@@ -29,8 +29,32 @@ pub fn register_memory_tools(
 ) -> Result<(), String> {
     let character_id = character_id.into();
     let character_uuid = crate::legacy_character_uuid(&character_id);
+    register_memory_tools_for_uuid(
+        registry,
+        character_uuid,
+        character_id,
+        device_id,
+        store,
+        peer,
+        cloud,
+    )
+}
+
+/// Registers the privacy-guarded Experience & Memory tools directly bound to an
+/// explicit `character_uuid` and plugin scope key so runtime and tools always
+/// target the exact same character ledger.
+pub fn register_memory_tools_for_uuid(
+    registry: &PluginRegistry,
+    character_uuid: Uuid,
+    scope_key: impl Into<String>,
+    device_id: impl Into<String>,
+    store: StoreHandle,
+    peer: Option<P2pNode>,
+    cloud: Option<CloudSyncClient>,
+) -> Result<(), String> {
+    let scope_key = scope_key.into();
     let ctx = MemoryToolContext {
-        character_id: character_id.clone(),
+        character_id: character_uuid.to_string(),
         character_uuid,
         device_id: device_id.into(),
         store,
@@ -46,7 +70,7 @@ pub fn register_memory_tools(
         Arc::new(MemoryUpdateRelationshipTool(ctx.clone())),
         Arc::new(MemoryUpdatePrivateTool(ctx)),
     ];
-    registry.register_plugin(CORE_MEMORY_PLUGIN_ID, Some(character_id), capabilities)?;
+    registry.register_plugin(CORE_MEMORY_PLUGIN_ID, Some(scope_key), capabilities)?;
     Ok(())
 }
 
@@ -73,9 +97,9 @@ fn check_experience_visibility(
     target_exp_id: Uuid,
     active_experience_id: Option<Uuid>,
 ) -> Result<(), String> {
-    let Some(active_id) = active_experience_id else {
-        return Ok(());
-    };
+    let active_id = active_experience_id.ok_or_else(|| {
+        "forbidden: active experience context is required (fail-closed)".to_string()
+    })?;
     let active_exp = state.experiences.get(&active_id).ok_or_else(|| {
         format!("forbidden: active experience `{active_id}` is unknown (fail-closed)")
     })?;
@@ -161,22 +185,20 @@ impl HostCapability for ExperienceListTool {
                 .map(|v| v as usize)
                 .unwrap_or(100);
 
+            let active_id = experience_id.ok_or_else(|| {
+                "forbidden: experience.list requires an active experience context (fail-closed)"
+                    .to_string()
+            })?;
             let state = ctx.load_state().await?;
-            let active_exp = match experience_id {
-                Some(active_id) => match state.experiences.get(&active_id) {
-                    Some(exp) => Some(exp),
-                    None => return Ok(json!({ "experiences": [] })),
-                },
-                None => None,
-            };
+            let active_exp = state.experiences.get(&active_id).ok_or_else(|| {
+                format!("forbidden: active experience `{active_id}` is unknown (fail-closed)")
+            })?;
 
             let mut list: Vec<_> = state
                 .experiences
                 .values()
                 .filter(|exp| {
-                    if let Some(active) = active_exp
-                        && !is_experience_visible_in_context(exp, active, &state.policy)
-                    {
+                    if !is_experience_visible_in_context(exp, active_exp, &state.policy) {
                         return false;
                     }
                     if let Some(s) = since
@@ -458,36 +480,26 @@ impl HostCapability for ExperienceCreateTool {
     ) -> BoxFuture<'_, Result<Value, String>> {
         let ctx = self.0.clone();
         Box::pin(async move {
+            let active_id = active_experience_id.ok_or_else(|| {
+                "forbidden: experience.create requires an active Direct experience context (fail-closed)"
+                    .to_string()
+            })?;
             let state = ctx.load_state().await?;
-            let (kind, participants) = match active_experience_id
-                .and_then(|id| state.experiences.get(&id))
-            {
-                Some(active) => match &active.kind {
-                    ExperienceKind::Direct { peer_user_id } => (
-                        ExperienceKind::Direct {
-                            peer_user_id: peer_user_id.clone(),
-                        },
-                        BTreeSet::from([peer_user_id.clone()]),
-                    ),
-                    ExperienceKind::Group => {
-                        return Err(
-                            "forbidden: cannot create new experiences from inside a Group context"
-                                .to_string(),
-                        );
-                    }
-                },
-                None => {
-                    let owner_uid = if state.policy.owner_user_id.is_empty() {
-                        "owner".to_string()
-                    } else {
-                        state.policy.owner_user_id.clone()
-                    };
-                    (
-                        ExperienceKind::Direct {
-                            peer_user_id: owner_uid.clone(),
-                        },
-                        BTreeSet::from([owner_uid]),
-                    )
+            let active = state.experiences.get(&active_id).ok_or_else(|| {
+                format!("forbidden: active experience `{active_id}` is unknown (fail-closed)")
+            })?;
+            let (kind, participants) = match &active.kind {
+                ExperienceKind::Direct { peer_user_id } => (
+                    ExperienceKind::Direct {
+                        peer_user_id: peer_user_id.clone(),
+                    },
+                    BTreeSet::from([peer_user_id.clone()]),
+                ),
+                ExperienceKind::Group => {
+                    return Err(
+                        "forbidden: cannot create new experiences from inside a Group context"
+                            .to_string(),
+                    );
                 }
             };
 
@@ -580,18 +592,24 @@ impl HostCapability for MemoryReadTool {
 
     fn invoke_with_context(
         &self,
-        args: Value,
+        _args: Value,
         _character_id: Option<&str>,
         active_experience_id: Option<Uuid>,
     ) -> BoxFuture<'_, Result<Value, String>> {
         let ctx = self.0.clone();
         Box::pin(async move {
+            let active_id = active_experience_id.ok_or_else(|| {
+                "forbidden: memory.read requires an active experience context (fail-closed)"
+                    .to_string()
+            })?;
             let state = ctx.load_state().await?;
-            let active_exp = active_experience_id.and_then(|id| state.experiences.get(&id));
+            let active_exp = state.experiences.get(&active_id).ok_or_else(|| {
+                format!("forbidden: active experience `{active_id}` is unknown (fail-closed)")
+            })?;
 
-            match active_exp.map(|e| &e.kind) {
-                Some(ExperienceKind::Group) => {
-                    let participants = &active_exp.unwrap().participants;
+            match &active_exp.kind {
+                ExperienceKind::Group => {
+                    let participants = &active_exp.participants;
                     let mut relationships = BTreeMap::new();
                     for uid in participants {
                         relationships.insert(
@@ -622,7 +640,7 @@ impl HostCapability for MemoryReadTool {
                     }
                     Ok(out)
                 }
-                Some(ExperienceKind::Direct { peer_user_id }) => {
+                ExperienceKind::Direct { peer_user_id } => {
                     let mut out = json!({
                         "soul": state.memory_content(&MemorySlot::Soul),
                         "relationship": state.memory_content(&MemorySlot::Relationship {
@@ -650,19 +668,6 @@ impl HostCapability for MemoryReadTool {
                         });
                     }
                     Ok(out)
-                }
-                None => {
-                    if let Some(slot_req) = args.get("slot").or_else(|| args.get("layer")).and_then(Value::as_str)
-                        && slot_req == "soul"
-                    {
-                        return Ok(json!({
-                            "slot": "soul",
-                            "content": state.memory_content(&MemorySlot::Soul),
-                        }));
-                    }
-                    Ok(json!({
-                        "soul": state.memory_content(&MemorySlot::Soul),
-                    }))
                 }
             }
         })

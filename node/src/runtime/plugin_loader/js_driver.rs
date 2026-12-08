@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use rquickjs::function::Async;
 use rquickjs::{AsyncContext, AsyncRuntime, CatchResultExt, Function, Promise};
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 use crate::runtime::plugin::{BoxFuture, CapabilitySpec, HostCapability, PluginRegistry};
 
@@ -63,6 +64,15 @@ impl HostCapability for JsPluginCapability {
         args: Value,
         character_id: Option<&str>,
     ) -> BoxFuture<'_, Result<Value, String>> {
+        self.invoke_with_context(args, character_id, None)
+    }
+
+    fn invoke_with_context(
+        &self,
+        args: Value,
+        character_id: Option<&str>,
+        experience_id: Option<Uuid>,
+    ) -> BoxFuture<'_, Result<Value, String>> {
         let source_code = self.source_code.clone();
         let export_key = self.export_key.clone();
         let tool_name = self.spec.name.clone();
@@ -90,17 +100,22 @@ impl HostCapability for JsPluginCapability {
                 let globals = ctx.globals();
                 let reg_for_js = registry.clone();
                 let cid_for_js = cid.clone();
+                let exp_for_js = experience_id;
                 let call_fn = Function::new(
                     ctx.clone(),
                     Async(move |name: String, call_args_json: String| {
                         let reg = reg_for_js.clone();
                         let cid = cid_for_js.clone();
+                        let exp_id = exp_for_js;
                         async move {
                             let outcome = match serde_json::from_str::<Value>(&call_args_json) {
-                                Ok(parsed) => match reg.invoke(&name, parsed, cid).await {
-                                    Ok(val) => json!({ "ok": true, "value": val }),
-                                    Err(err) => json!({ "ok": false, "error": err }),
-                                },
+                                Ok(parsed) => {
+                                    match reg.invoke_in_experience(&name, parsed, cid, exp_id).await
+                                    {
+                                        Ok(val) => json!({ "ok": true, "value": val }),
+                                        Err(err) => json!({ "ok": false, "error": err }),
+                                    }
+                                }
                                 Err(e) => json!({
                                     "ok": false,
                                     "error": format!("invalid JSON args for `{name}`: {e}")

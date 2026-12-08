@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use crate::core::{
     CompactReference, CompactTrigger, CoreState, EventEnvelope, EventPayload, ExperienceKind,
-    InputOrigin, LocalContext, ModelOutputItem, ToolCallResult,
+    ExperienceStatus, GroupAccessRole, InputOrigin, LocalContext, ModelOutputItem, ToolCallResult,
 };
 use crate::storage::StoreHandle;
 
@@ -510,8 +510,40 @@ impl CharacterRuntime {
         if !self.state.experiences.contains_key(&experience_id) {
             self.refresh_from_ledger().await?;
         }
-        if !self.state.experiences.contains_key(&experience_id) {
-            return Err(format!("unknown experience `{experience_id}`"));
+        let exp = self
+            .state
+            .experiences
+            .get(&experience_id)
+            .ok_or_else(|| format!("unknown experience `{experience_id}`"))?;
+
+        let authorized = if !self.state.policy.owner_user_id.is_empty() {
+            match &exp.kind {
+                ExperienceKind::Direct { peer_user_id } => {
+                    self.state.policy.is_owner(&speaker_user_id)
+                        || (speaker_user_id == *peer_user_id
+                            && self
+                                .state
+                                .policy
+                                .direct_chat_users
+                                .contains(&speaker_user_id))
+                }
+                ExperienceKind::Group => {
+                    self.state.policy.is_owner(&speaker_user_id)
+                        || (exp.participants.contains(&speaker_user_id)
+                            && self.state.policy.group_members.get(&speaker_user_id)
+                                == Some(&GroupAccessRole::Chat))
+                }
+            }
+        } else {
+            match &exp.kind {
+                ExperienceKind::Direct { peer_user_id } => speaker_user_id == *peer_user_id,
+                ExperienceKind::Group => exp.participants.contains(&speaker_user_id),
+            }
+        };
+        if !authorized {
+            return Err(format!(
+                "forbidden: speaker `{speaker_user_id}` is not authorized to speak in experience `{experience_id}`"
+            ));
         }
 
         self.active_experience_id = Some(experience_id);
@@ -582,10 +614,7 @@ impl CharacterRuntime {
     ) -> Result<TurnOutcome, String> {
         let owner_uid = self.resolved_owner_user_id();
         let mut initial_batch = Vec::new();
-        let exp_id = match self
-            .active_experience_id
-            .or_else(|| self.state.resolve_active_experience_for_device(&self.device_id))
-        {
+        let exp_id = match self.resolve_active_owner_direct_experience(&owner_uid) {
             Some(existing) => existing,
             None => {
                 let new_id = Uuid::now_v7();
@@ -803,7 +832,7 @@ impl CharacterRuntime {
             }
 
             if !tool_results.is_empty() {
-                self.sync_tool_mutations().await;
+                self.sync_tool_mutations(exp_id).await;
             }
 
             let tool_results_est_tokens: u64 = tool_results
@@ -987,15 +1016,28 @@ impl CharacterRuntime {
         }
     }
 
+    fn resolve_active_owner_direct_experience(&self, owner_uid: &str) -> Option<Uuid> {
+        self.state
+            .experiences
+            .values()
+            .filter(|exp| {
+                exp.status == ExperienceStatus::Active
+                    && exp.last_active_device_id == self.device_id
+                    && matches!(
+                        &exp.kind,
+                        ExperienceKind::Direct { peer_user_id } if peer_user_id == owner_uid
+                    )
+            })
+            .max_by_key(|exp| (exp.last_active_at, exp.experience_id))
+            .map(|exp| exp.experience_id)
+    }
+
     async fn ensure_active_experience_id(&mut self) -> Result<Uuid, String> {
-        if let Some(exp_id) = self
-            .active_experience_id
-            .or_else(|| self.state.resolve_active_experience_for_device(&self.device_id))
-        {
+        let owner_uid = self.resolved_owner_user_id();
+        if let Some(exp_id) = self.resolve_active_owner_direct_experience(&owner_uid) {
             self.active_experience_id = Some(exp_id);
             return Ok(exp_id);
         }
-        let owner_uid = self.resolved_owner_user_id();
         let new_id = Uuid::now_v7();
         let created = self.make_envelope(EventPayload::ExperienceCreated {
             experience_id: new_id,
@@ -1010,15 +1052,40 @@ impl CharacterRuntime {
         Ok(new_id)
     }
 
-    async fn sync_tool_mutations(&mut self) {
+    async fn sync_tool_mutations(&mut self, active_exp_id: Uuid) {
         let character_uuid = self.character_uuid();
         let Ok(events) = self.store.load_events(character_uuid).await else {
             return;
         };
         let new_state = CoreState::fold(character_uuid, &events);
-        let priority_mutated = new_state.experiences != self.state.experiences
-            || new_state.memories != self.state.memories;
-        if priority_mutated {
+        let memories_or_policy_mutated =
+            new_state.memories != self.state.memories || new_state.policy != self.state.policy;
+        let experiences_mutated = new_state.experiences != self.state.experiences;
+        if memories_or_policy_mutated || experiences_mutated {
+            if memories_or_policy_mutated {
+                // Keep the active turn's context append-only for Prefix Cache,
+                // but evict all other cached experiences so they rebuild with
+                // fresh memory/policy on their next turn.
+                self.contexts
+                    .retain(|&(_, exp_id), _| exp_id == active_exp_id);
+            } else {
+                // Evict non-active cached contexts whose kind/participants changed.
+                self.contexts.retain(|&(_, exp_id), _| {
+                    if exp_id == active_exp_id {
+                        return true;
+                    }
+                    match (
+                        self.state.experiences.get(&exp_id),
+                        new_state.experiences.get(&exp_id),
+                    ) {
+                        (Some(old_exp), Some(new_exp)) => {
+                            old_exp.kind == new_exp.kind
+                                && old_exp.participants == new_exp.participants
+                        }
+                        _ => false,
+                    }
+                });
+            }
             self.state = new_state;
             if let Some(notifier) = &self.priority_notifier {
                 notifier();

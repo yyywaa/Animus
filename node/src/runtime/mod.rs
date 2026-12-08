@@ -51,5 +51,5 @@ pub use tools::{
     MAX_WAKE_STDOUT_BYTES, RiskMatch, SecurityGuardrails, TaskCompletionNotice,
     execute_readonly_poll_command, match_high_risk_command, register_coding_tools,
     register_coding_tools_with_guardrails, register_default_toolset, register_memory_tools,
-    register_wake_tools, validate_wake_poll_command,
+    register_memory_tools_for_uuid, register_wake_tools, validate_wake_poll_command,
 };

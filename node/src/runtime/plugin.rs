@@ -332,6 +332,11 @@ impl PluginRegistry {
             .filter(|s| !s.is_empty());
 
         if let Some(device_ref) = target_device {
+            if tool_name.starts_with("memory.") || tool_name.starts_with("experience.") {
+                return Err(format!(
+                    "forbidden: character-local tool `{tool_name}` cannot be forwarded to remote device `{device_ref}`"
+                ));
+            }
             let router = self
                 .remote_router
                 .read()

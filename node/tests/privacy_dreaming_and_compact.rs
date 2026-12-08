@@ -10,7 +10,7 @@ use animus_node::core::{
 use animus_node::runtime::{
     BoxFuture, CharacterConfig, CharacterRuntime, DreamOutcome, DreamingEngine, JsSandbox,
     LlmProvider, ModelCompletion, ModelRequest, PluginRegistry, RUN_JS_TOOL_NAME, SandboxConfig,
-    TokenUsage, register_memory_tools,
+    TokenUsage, register_memory_tools_for_uuid,
 };
 use animus_node::storage::{
     KekProvider, LocalVault, SqliteStore, StorageError, StoreHandle, VaultUnlockMode,
@@ -288,8 +288,9 @@ async fn group_turn_rejects_private_write_and_direct_open_but_allows_relationshi
     let llm: Arc<dyn LlmProvider> = Arc::new(llm);
 
     let plugins = PluginRegistry::new();
-    register_memory_tools(
+    register_memory_tools_for_uuid(
         &plugins,
+        character_uuid,
         character_uuid.to_string(),
         "mac",
         store.clone(),
@@ -493,8 +494,9 @@ async fn direct_external_turn_with_shared_owner_memory_keeps_owner_private_reado
     let llm: Arc<dyn LlmProvider> = Arc::new(llm);
 
     let plugins = PluginRegistry::new();
-    register_memory_tools(
+    register_memory_tools_for_uuid(
         &plugins,
+        character_uuid,
         character_uuid.to_string(),
         "mac",
         store.clone(),
@@ -1105,4 +1107,216 @@ async fn dreaming_splits_direct_vs_group_and_emits_checkpoint_when_no_slot_updat
     .await
     .expect("second pass");
     assert_eq!(second_pass, DreamOutcome::SkippedNoNewEvents);
+}
+
+#[tokio::test]
+async fn owner_input_never_leaks_into_group_or_peer_and_guards_fail_closed() {
+    let dir = TempDir::new("owner-routing-and-guards");
+    let character_uuid = Uuid::now_v7();
+    let store = open_test_store(&dir, character_uuid);
+
+    let owner_uid = "u1:owner";
+    let alice_uid = "u1:alice";
+    let observer_uid = "u1:observer";
+    let stranger_uid = "u1:stranger";
+
+    let policy = CharacterPolicy {
+        owner_user_id: owner_uid.to_string(),
+        direct_chat_users: BTreeSet::from([alice_uid.to_string()]),
+        group_members: BTreeMap::from([
+            (alice_uid.to_string(), GroupAccessRole::Chat),
+            (observer_uid.to_string(), GroupAccessRole::Observe),
+        ]),
+        ..CharacterPolicy::default()
+    };
+
+    let exp_group = Uuid::now_v7();
+    let exp_direct_alice = Uuid::now_v7();
+
+    store
+        .append_local_batch(vec![
+            make_event(
+                character_uuid,
+                1_733_600_000_000,
+                "mac",
+                EventPayload::CharacterPolicyUpdated {
+                    policy,
+                    base_revision: 0,
+                    auth_claim: None,
+                },
+            ),
+            make_event(
+                character_uuid,
+                1_733_600_001_000,
+                "mac",
+                EventPayload::ExperienceCreated {
+                    experience_id: exp_group,
+                    title: Some("Group Room".to_string()),
+                    kind: ExperienceKind::Group,
+                    participants: BTreeSet::from([alice_uid.to_string(), observer_uid.to_string()]),
+                },
+            ),
+            make_event(
+                character_uuid,
+                1_733_600_002_000,
+                "mac",
+                EventPayload::ExperienceCreated {
+                    experience_id: exp_direct_alice,
+                    title: Some("Direct Alice".to_string()),
+                    kind: ExperienceKind::Direct {
+                        peer_user_id: alice_uid.to_string(),
+                    },
+                    participants: BTreeSet::from([alice_uid.to_string()]),
+                },
+            ),
+        ])
+        .await
+        .expect("seed ledger");
+
+    let (llm, _recorded) = ScriptedLlm::new(|_req, _idx| {
+        Ok(ModelCompletion {
+            items: vec![ModelOutputItem::Message {
+                text: "Ack.".to_string(),
+            }],
+            usage: None,
+        })
+    });
+    let llm: Arc<dyn LlmProvider> = Arc::new(llm);
+
+    let plugins = PluginRegistry::new();
+    register_memory_tools_for_uuid(
+        &plugins,
+        character_uuid,
+        character_uuid.to_string(),
+        "mac",
+        store.clone(),
+        None,
+        None,
+    )
+    .expect("register memory tools");
+
+    let config = CharacterConfig::new_with_uuid(
+        character_uuid,
+        "Cloudra",
+        "You are Cloudra.",
+        "mock-model",
+    );
+    let mut rt = CharacterRuntime::load(
+        config,
+        "mac",
+        store.clone(),
+        llm,
+        plugins.clone(),
+        JsSandbox::new(SandboxConfig::default()),
+    )
+    .await
+    .expect("load runtime");
+
+    // 1. Unauthorized speakers (Observe-only member or stranger) are rejected.
+    let err_observer = rt
+        .handle_experience_input(exp_group, observer_uid, "trying to speak as observer")
+        .await
+        .expect_err("observer must be rejected");
+    assert!(err_observer.contains("forbidden"), "{err_observer}");
+
+    let err_stranger = rt
+        .handle_experience_input(exp_direct_alice, stranger_uid, "spoofed direct input")
+        .await
+        .expect_err("stranger must be rejected");
+    assert!(err_stranger.contains("forbidden"), "{err_stranger}");
+
+    // 2. Run a Group turn and a Direct(Alice) turn, then call owner `handle_user_input`.
+    // Owner input MUST route to a dedicated Direct(owner) experience, never into Group or Direct(Alice).
+    rt.handle_experience_input(exp_group, alice_uid, "Group hello")
+        .await
+        .expect("group turn");
+    rt.handle_experience_input(exp_direct_alice, alice_uid, "Alice direct hello")
+        .await
+        .expect("direct alice turn");
+
+    let owner_turn = rt
+        .handle_user_input("OWNER_PRIVATE_THOUGHT_DO_NOT_LEAK")
+        .await
+        .expect("owner turn");
+    assert_ne!(owner_turn.experience_id, exp_group);
+    assert_ne!(owner_turn.experience_id, exp_direct_alice);
+
+    let events = store.load_events(character_uuid).await.expect("load events");
+    let state = CoreState::fold(character_uuid, &events);
+    let owner_exp = state
+        .experiences
+        .get(&owner_turn.experience_id)
+        .expect("owner experience created");
+    assert_eq!(
+        owner_exp.kind,
+        ExperienceKind::Direct {
+            peer_user_id: owner_uid.to_string(),
+        }
+    );
+
+    // Neither Group nor Direct(Alice) stream contains the owner's private message.
+    let group_stream = store
+        .load_experience_stream(&character_uuid.to_string(), exp_group)
+        .await
+        .expect("group stream");
+    assert!(!group_stream.iter().any(|e| matches!(
+        &e.payload,
+        EventPayload::InputRecorded { content, .. } if content.contains("OWNER_PRIVATE_THOUGHT_DO_NOT_LEAK")
+    )));
+    let alice_stream = store
+        .load_experience_stream(&character_uuid.to_string(), exp_direct_alice)
+        .await
+        .expect("alice stream");
+    assert!(!alice_stream.iter().any(|e| matches!(
+        &e.payload,
+        EventPayload::InputRecorded { content, .. } if content.contains("OWNER_PRIVATE_THOUGHT_DO_NOT_LEAK")
+    )));
+
+    // 3. Tools fail closed when experience_id is None or unknown.
+    let scope = Some(character_uuid.to_string());
+    assert!(
+        plugins
+            .invoke_in_experience("experience.list", json!({}), scope.clone(), None)
+            .await
+            .is_err(),
+        "experience.list must fail closed with None experience_id"
+    );
+    assert!(
+        plugins
+            .invoke_in_experience(
+                "experience.open",
+                json!({ "experience_id": exp_direct_alice.to_string() }),
+                scope.clone(),
+                None,
+            )
+            .await
+            .is_err(),
+        "experience.open must fail closed with None experience_id"
+    );
+    assert!(
+        plugins
+            .invoke_in_experience("memory.read", json!({}), scope.clone(), None)
+            .await
+            .is_err(),
+        "memory.read must fail closed with None experience_id"
+    );
+    assert!(
+        plugins
+            .invoke_in_experience("experience.create", json!({}), scope.clone(), None)
+            .await
+            .is_err(),
+        "experience.create must fail closed with None experience_id"
+    );
+
+    // 4. Remote `{ device }` forwarding of character-local memory/experience tools is rejected.
+    let fwd_err = plugins
+        .invoke_in_experience(
+            "experience.open",
+            json!({ "device": "remote-vps", "experience_id": exp_direct_alice.to_string() }),
+            scope,
+            Some(exp_group),
+        )
+        .await
+        .expect_err("forwarding experience.open to remote device must be rejected");
+    assert!(fwd_err.contains("forbidden"), "{fwd_err}");
 }
