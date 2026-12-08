@@ -188,6 +188,12 @@ impl SqliteStore {
                 payload,
             };
             envelope.validate()?;
+            let expected_header = event_header_for_envelope(&envelope, record.header.dek_version);
+            if record.header != expected_header {
+                return Err(StorageError::CorruptData(
+                    "event header does not match decrypted payload".to_string(),
+                ));
+            }
         }
 
         let tx = self
@@ -377,7 +383,7 @@ impl SqliteStore {
                  FROM events
                  WHERE character_uuid = ?1
                    AND sync_state = 'pending'
-                   AND dek_version != ?2
+                   AND dek_version < ?2
                  ORDER BY local_seq ASC",
             )?;
             let mapped = stmt.query_map(
@@ -615,6 +621,12 @@ fn decrypt_raw_row_with_vault(
         source_device_id: header.source_device_id.clone(),
         payload,
     };
+    let expected_header = event_header_for_envelope(&envelope, header.dek_version);
+    if header != expected_header {
+        return Err(StorageError::CorruptData(
+            "event header does not match decrypted payload".to_string(),
+        ));
+    }
 
     Ok(StoredEvent {
         local_seq,

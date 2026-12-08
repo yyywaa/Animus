@@ -37,6 +37,10 @@ pub const ENV_VAULT_KEY_FILE: &str = "ANIMUS_VAULT_KEY_FILE";
 /// that protects `vault.enc`. Allows deterministic testing without OS Keychain prompts.
 pub trait KekProvider: Send + Sync {
     fn load_or_create_kek(&self, service: &str, account: &str) -> Result<[u8; 32], StorageError>;
+
+    /// Read-only KEK lookup used when opening an already-initialized `vault.enc`.
+    /// Must return an error rather than generating new key material if the KEK is missing.
+    fn load_existing_kek(&self, service: &str, account: &str) -> Result<[u8; 32], StorageError>;
 }
 
 /// Desktop OS Keychain KEK provider (macOS Keychain, Windows Credential Manager, Linux Secret Service).
@@ -63,6 +67,21 @@ impl KekProvider for OsKeychainBackend {
             ))),
         }
     }
+
+    fn load_existing_kek(&self, service: &str, account: &str) -> Result<[u8; 32], StorageError> {
+        let entry = keyring::Entry::new(service, account)
+            .map_err(|e| StorageError::Vault(format!("failed to open OS keychain entry: {e}")))?;
+
+        match entry.get_password() {
+            Ok(hex_str) => parse_hex_key_32(&hex_str),
+            Err(keyring::Error::NoEntry) => Err(StorageError::Vault(format!(
+                "missing vault KEK in OS keychain for account `{account}`"
+            ))),
+            Err(e) => Err(StorageError::Vault(format!(
+                "failed to read vault KEK from OS keychain: {e}"
+            ))),
+        }
+    }
 }
 
 /// Headless VPS `0600` local key-file KEK provider.
@@ -73,6 +92,10 @@ pub struct KeyFileBackend {
 impl KekProvider for KeyFileBackend {
     fn load_or_create_kek(&self, _service: &str, _account: &str) -> Result<[u8; 32], StorageError> {
         load_or_create_key_file(&self.path)
+    }
+
+    fn load_existing_kek(&self, _service: &str, _account: &str) -> Result<[u8; 32], StorageError> {
+        load_existing_key_file(&self.path)
     }
 }
 
@@ -558,7 +581,7 @@ fn resolve_kek_for_existing(
             let kek = derive_key_argon2id(pass.as_bytes(), &salt)?;
             Ok((kek, Some(salt)))
         }
-        other => Ok((resolve_non_passphrase_kek(other, account)?, None)),
+        other => Ok((resolve_non_passphrase_kek(other, account, false)?, None)),
     }
 }
 
@@ -573,13 +596,14 @@ fn resolve_kek_for_new(
             let kek = derive_key_argon2id(pass.as_bytes(), &salt)?;
             Ok((kek, Some(salt)))
         }
-        other => Ok((resolve_non_passphrase_kek(other, account)?, None)),
+        other => Ok((resolve_non_passphrase_kek(other, account, true)?, None)),
     }
 }
 
 fn resolve_non_passphrase_kek(
     mode: &VaultUnlockMode,
     account: &str,
+    create_if_missing: bool,
 ) -> Result<Zeroizing<[u8; 32]>, StorageError> {
     match mode {
         VaultUnlockMode::Auto => {
@@ -591,39 +615,68 @@ fn resolve_non_passphrase_kek(
             if let Ok(file_val) = std::env::var(ENV_VAULT_KEY_FILE)
                 && !file_val.trim().is_empty()
             {
-                return Ok(Zeroizing::new(load_or_create_key_file(Path::new(
-                    file_val.trim(),
-                ))?));
+                let path = Path::new(file_val.trim());
+                let key = if create_if_missing {
+                    load_or_create_key_file(path)?
+                } else {
+                    load_existing_key_file(path)?
+                };
+                return Ok(Zeroizing::new(key));
             }
-            Ok(Zeroizing::new(
-                OsKeychainBackend.load_or_create_kek(KEYCHAIN_SERVICE, account)?,
-            ))
+            let key = if create_if_missing {
+                OsKeychainBackend.load_or_create_kek(KEYCHAIN_SERVICE, account)?
+            } else {
+                OsKeychainBackend.load_existing_kek(KEYCHAIN_SERVICE, account)?
+            };
+            Ok(Zeroizing::new(key))
         }
-        VaultUnlockMode::KeyFile(path) => Ok(Zeroizing::new(load_or_create_key_file(path)?)),
+        VaultUnlockMode::KeyFile(path) => {
+            let key = if create_if_missing {
+                load_or_create_key_file(path)?
+            } else {
+                load_existing_key_file(path)?
+            };
+            Ok(Zeroizing::new(key))
+        }
         VaultUnlockMode::HexKey(key) => Ok(Zeroizing::new(*key)),
-        VaultUnlockMode::Custom(provider) => Ok(Zeroizing::new(
-            provider.load_or_create_kek(KEYCHAIN_SERVICE, account)?,
-        )),
+        VaultUnlockMode::Custom(provider) => {
+            let key = if create_if_missing {
+                provider.load_or_create_kek(KEYCHAIN_SERVICE, account)?
+            } else {
+                provider.load_existing_kek(KEYCHAIN_SERVICE, account)?
+            };
+            Ok(Zeroizing::new(key))
+        }
         VaultUnlockMode::Passphrase(_) => unreachable!("handled by caller"),
     }
 }
 
+fn load_existing_key_file(path: &Path) -> Result<[u8; 32], StorageError> {
+    if !path.exists() {
+        return Err(StorageError::Vault(format!(
+            "vault key file {} does not exist",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(path)?.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(StorageError::Vault(format!(
+                "vault key file {} has insecure permissions {:04o}; expected 0600",
+                path.display(),
+                mode
+            )));
+        }
+    }
+    let raw = Zeroizing::new(fs::read_to_string(path)?);
+    parse_hex_key_32(&raw)
+}
+
 fn load_or_create_key_file(path: &Path) -> Result<[u8; 32], StorageError> {
     if path.exists() {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(path)?.permissions().mode() & 0o777;
-            if mode & 0o077 != 0 {
-                return Err(StorageError::Vault(format!(
-                    "vault key file {} has insecure permissions {:04o}; expected 0600",
-                    path.display(),
-                    mode
-                )));
-            }
-        }
-        let raw = Zeroizing::new(fs::read_to_string(path)?);
-        return parse_hex_key_32(&raw);
+        return load_existing_key_file(path);
     }
 
     if let Some(parent) = path.parent()
@@ -705,10 +758,18 @@ fn fill_random_bytes(dest: &mut [u8]) -> Result<(), StorageError> {
 }
 
 fn keychain_account_for_path(vault_path: &Path) -> String {
-    let canonical = vault_path
+    let parent = match vault_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let canonical_parent = parent
         .canonicalize()
-        .unwrap_or_else(|_| vault_path.to_path_buf());
-    format!("vault:{}", canonical.to_string_lossy())
+        .unwrap_or_else(|_| parent.to_path_buf());
+    let resolved = match vault_path.file_name() {
+        Some(name) => canonical_parent.join(name),
+        None => canonical_parent,
+    };
+    format!("vault:{}", resolved.to_string_lossy())
 }
 
 fn user_key_wrap_aad(user_id: &str, target_device_id: &str) -> Vec<u8> {
