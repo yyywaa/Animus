@@ -123,7 +123,6 @@ pub struct SessionCipher {
 }
 
 /// Send half of a split [`SessionCipher`].
-#[derive(Clone)]
 pub struct SessionSendCipher {
     key: [u8; 32],
     dir_tag: [u8; 4],
@@ -131,7 +130,6 @@ pub struct SessionSendCipher {
 }
 
 /// Receive half of a split [`SessionCipher`].
-#[derive(Clone)]
 pub struct SessionRecvCipher {
     key: [u8; 32],
     dir_tag: [u8; 4],
