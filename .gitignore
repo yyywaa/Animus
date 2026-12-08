@@ -35,3 +35,8 @@ dist-electron/
 /android/app/build/
 /android/app/src/main/jniLibs/
 /android/rust-bridge/target/
+
+# Shared Rust crates & isolated worktrees
+/crates/*/target/
+.worktrees/
+.superpowers/
