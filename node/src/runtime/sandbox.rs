@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 use rquickjs::function::Async;
 use rquickjs::{AsyncContext, AsyncRuntime, CatchResultExt, Function, Promise};
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 use crate::core::{MediaAttachment, MediaKind};
 
@@ -69,6 +70,18 @@ impl JsSandbox {
         timeout_override: Option<Duration>,
         cid_from_runtime: Option<String>,
     ) -> Result<SandboxOutput, String> {
+        self.execute_in_experience(code, plugins, timeout_override, cid_from_runtime, None)
+            .await
+    }
+
+    pub async fn execute_in_experience(
+        &self,
+        code: &str,
+        plugins: PluginRegistry,
+        timeout_override: Option<Duration>,
+        cid_from_runtime: Option<String>,
+        experience_id: Option<Uuid>,
+    ) -> Result<SandboxOutput, String> {
         let mut effective_timeout = timeout_override.unwrap_or(self.config.default_timeout);
         if let Some(cap) = self.config.max_timeout {
             effective_timeout = effective_timeout.min(cap);
@@ -124,12 +137,14 @@ impl JsSandbox {
 
             let plugins_for_js = plugins.clone();
             let cid_for_js = cid_from_runtime.clone();
+            let exp_for_js = experience_id;
             let attachments_for_call = Arc::clone(&attachments_for_js);
             let call_fn = Function::new(
                 ctx.clone(),
                 Async(move |name: String, args_json: String| {
                     let reg = plugins_for_js.clone();
                     let cid = cid_for_js.clone();
+                    let exp_id = exp_for_js;
                     let att_sink = Arc::clone(&attachments_for_call);
                     async move {
                         let outcome = match serde_json::from_str::<Value>(&args_json) {
@@ -140,7 +155,7 @@ impl JsSandbox {
                                     .map(str::trim)
                                     .filter(|s| !s.is_empty())
                                     .map(String::from);
-                                match reg.invoke(&name, parsed, cid).await {
+                                match reg.invoke_in_experience(&name, parsed, cid, exp_id).await {
                                     Ok(mut val) => match extract_sideband_media(
                                         &mut val,
                                         requested_device,

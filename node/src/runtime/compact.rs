@@ -43,14 +43,42 @@ impl CompactEngine {
         store: &StoreHandle,
         llm: &Arc<dyn LlmProvider>,
     ) -> Result<CompactOutcome, String> {
+        Self::run_compact(
+            crate::legacy_character_uuid(character_id),
+            device_id,
+            experience_id,
+            model,
+            trigger,
+            extra_references,
+            store,
+            llm,
+        )
+        .await
+    }
+
+    /// Runs prefix-free compaction strictly consuming only `experience_id`'s own
+    /// uncovered stream events (with `speaker_user_id` metadata) + prior checkpoint.
+    /// Never passes System Prefix (`Soul`, `Relationship`, `PrivateMemory`) to the model.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_compact(
+        character_uuid: Uuid,
+        device_id: &str,
+        experience_id: Uuid,
+        model: &str,
+        trigger: CompactTrigger,
+        extra_references: Vec<CompactReference>,
+        store: &StoreHandle,
+        llm: &Arc<dyn LlmProvider>,
+    ) -> Result<CompactOutcome, String> {
+        let character_key = character_uuid.to_string();
         let all_events = store
-            .load_for_fold(character_id)
+            .load_events(character_uuid)
             .await
             .map_err(|e| format!("compact failed to load ledger: {e}"))?;
-        let state = CoreState::fold(crate::legacy_character_uuid(character_id), &all_events);
+        let state = CoreState::fold(character_uuid, &all_events);
 
         let stream = store
-            .load_experience_stream(character_id, experience_id)
+            .load_experience_stream(&character_key, experience_id)
             .await
             .map_err(|e| format!("compact failed to load experience stream: {e}"))?;
 
@@ -63,7 +91,10 @@ impl CompactEngine {
         let uncovered: Vec<&EventEnvelope> = stream
             .iter()
             .filter(|ev| {
-                !matches!(ev.payload, EventPayload::CompactCheckpoint { .. })
+                !matches!(
+                    ev.payload,
+                    EventPayload::CompactCheckpoint { .. } | EventPayload::EventRevoked { .. }
+                ) && !state.revoked_event_ids.contains(&ev.event_id)
                     && !already_covered.contains(&ev.event_id)
             })
             .collect();
@@ -108,7 +139,7 @@ impl CompactEngine {
 
         let checkpoint_event = EventEnvelope::new(
             Uuid::now_v7(),
-            crate::legacy_character_uuid(character_id),
+            character_uuid,
             now_ms,
             device_id,
             EventPayload::CompactCheckpoint {

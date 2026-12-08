@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -6,8 +6,8 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::core::{
-    CoreState, EventEnvelope, EventPayload, ExperienceKind, ExperienceStatus, MemorySlot,
-    MemoryUpdateSource,
+    CharacterPolicy, CoreState, EventEnvelope, EventPayload, ExperienceKind, ExperienceStatus,
+    ExperienceSummary, MemorySlot, MemoryUpdateSource,
 };
 use crate::network::P2pNode;
 use crate::runtime::plugin::{BoxFuture, CapabilitySpec, HostCapability, PluginRegistry};
@@ -15,9 +15,10 @@ use crate::storage::{CloudSyncClient, StoreHandle};
 
 pub const CORE_MEMORY_PLUGIN_ID: &str = "core.memory";
 
-/// Registers the Experience & Memory tools (`experience.list`, `experience.open`,
-/// `experience.expand_compact`, `experience.create`, `experience.update`,
-/// `memory.read`, `memory.update_soul`, `memory.update_recent`) for a specific character.
+/// Registers the privacy-guarded Experience & Memory tools (`experience.list`,
+/// `experience.open`, `experience.expand_compact`, `experience.create`,
+/// `experience.update`, `memory.read`, `memory.update_soul`,
+/// `memory.update_relationship`, `memory.update_private`) for a specific character.
 pub fn register_memory_tools(
     registry: &PluginRegistry,
     character_id: impl Into<String>,
@@ -27,8 +28,10 @@ pub fn register_memory_tools(
     cloud: Option<CloudSyncClient>,
 ) -> Result<(), String> {
     let character_id = character_id.into();
+    let character_uuid = crate::legacy_character_uuid(&character_id);
     let ctx = MemoryToolContext {
         character_id: character_id.clone(),
+        character_uuid,
         device_id: device_id.into(),
         store,
     };
@@ -40,15 +43,57 @@ pub fn register_memory_tools(
         Arc::new(ExperienceUpdateTool(ctx.clone())),
         Arc::new(MemoryReadTool(ctx.clone())),
         Arc::new(MemoryUpdateSoulTool(ctx.clone())),
-        Arc::new(MemoryUpdateRecentTool(ctx)),
+        Arc::new(MemoryUpdateRelationshipTool(ctx.clone())),
+        Arc::new(MemoryUpdatePrivateTool(ctx)),
     ];
     registry.register_plugin(CORE_MEMORY_PLUGIN_ID, Some(character_id), capabilities)?;
+    Ok(())
+}
+
+/// Returns whether `target` experience is visible from within `active` experience
+/// under `policy`:
+/// - `Direct { peer_user_id }`: `target.is_visible_to(peer_user_id, policy)`
+/// - `Group`: `target` must also be `Group` AND jointly visible to every participant in `active`.
+pub(crate) fn is_experience_visible_in_context(
+    target: &ExperienceSummary,
+    active: &ExperienceSummary,
+    policy: &CharacterPolicy,
+) -> bool {
+    match &active.kind {
+        ExperienceKind::Direct { peer_user_id } => target.is_visible_to(peer_user_id, policy),
+        ExperienceKind::Group => {
+            matches!(target.kind, ExperienceKind::Group)
+                && target.is_visible_to_all(&active.participants, policy)
+        }
+    }
+}
+
+fn check_experience_visibility(
+    state: &CoreState,
+    target_exp_id: Uuid,
+    active_experience_id: Option<Uuid>,
+) -> Result<(), String> {
+    let Some(active_id) = active_experience_id else {
+        return Ok(());
+    };
+    let active_exp = state.experiences.get(&active_id).ok_or_else(|| {
+        format!("forbidden: active experience `{active_id}` is unknown (fail-closed)")
+    })?;
+    let target_exp = state.experiences.get(&target_exp_id).ok_or_else(|| {
+        format!("forbidden: experience `{target_exp_id}` is not visible in current context")
+    })?;
+    if !is_experience_visible_in_context(target_exp, active_exp, &state.policy) {
+        return Err(format!(
+            "forbidden: experience `{target_exp_id}` is not visible in current context"
+        ));
+    }
     Ok(())
 }
 
 #[derive(Clone)]
 struct MemoryToolContext {
     character_id: String,
+    character_uuid: Uuid,
     device_id: String,
     store: StoreHandle,
 }
@@ -57,10 +102,10 @@ impl MemoryToolContext {
     async fn load_state(&self) -> Result<CoreState, String> {
         let events = self
             .store
-            .load_for_fold(&self.character_id)
+            .load_events(self.character_uuid)
             .await
             .map_err(|e| format!("failed to load events: {e}"))?;
-        Ok(CoreState::fold(crate::legacy_character_uuid(&self.character_id), &events))
+        Ok(CoreState::fold(self.character_uuid, &events))
     }
 
     fn make_envelope(&self, payload: EventPayload) -> Result<EventEnvelope, String> {
@@ -70,7 +115,7 @@ impl MemoryToolContext {
             .unwrap_or(0);
         EventEnvelope::new(
             Uuid::now_v7(),
-            crate::legacy_character_uuid(&self.character_id),
+            self.character_uuid,
             now_ms,
             self.device_id.clone(),
             payload,
@@ -86,11 +131,20 @@ impl HostCapability for ExperienceListTool {
         CapabilitySpec {
             name: "experience.list".into(),
             signature: "{ since?: number, until?: number, status?: 'active'|'completed', limit?: number } -> { experiences }".into(),
-            description: "List full Experience directory within an optional time range (Unix ms).".into(),
+            description: "List visible Experience directory within an optional time range (Unix ms).".into(),
         }
     }
 
     fn invoke(&self, args: Value) -> BoxFuture<'_, Result<Value, String>> {
+        self.invoke_with_context(args, None, None)
+    }
+
+    fn invoke_with_context(
+        &self,
+        args: Value,
+        _character_id: Option<&str>,
+        experience_id: Option<Uuid>,
+    ) -> BoxFuture<'_, Result<Value, String>> {
         let ctx = self.0.clone();
         Box::pin(async move {
             let since = args.get("since").and_then(Value::as_i64);
@@ -108,10 +162,23 @@ impl HostCapability for ExperienceListTool {
                 .unwrap_or(100);
 
             let state = ctx.load_state().await?;
+            let active_exp = match experience_id {
+                Some(active_id) => match state.experiences.get(&active_id) {
+                    Some(exp) => Some(exp),
+                    None => return Ok(json!({ "experiences": [] })),
+                },
+                None => None,
+            };
+
             let mut list: Vec<_> = state
                 .experiences
                 .values()
                 .filter(|exp| {
+                    if let Some(active) = active_exp
+                        && !is_experience_visible_in_context(exp, active, &state.policy)
+                    {
+                        return false;
+                    }
                     if let Some(s) = since
                         && exp.last_active_at < s
                     {
@@ -165,11 +232,20 @@ impl HostCapability for ExperienceOpenTool {
         CapabilitySpec {
             name: "experience.open".into(),
             signature: "{ experience_id: string, source_peer?: string, offset?: number, limit?: number } -> { experience_id, total, events }".into(),
-            description: "Read events for an experience (local cache -> cloud D1 -> Iroh peer tail).".into(),
+            description: "Read events for a visible experience (local cache -> cloud D1 -> Iroh peer tail).".into(),
         }
     }
 
     fn invoke(&self, args: Value) -> BoxFuture<'_, Result<Value, String>> {
+        self.invoke_with_context(args, None, None)
+    }
+
+    fn invoke_with_context(
+        &self,
+        args: Value,
+        _character_id: Option<&str>,
+        active_experience_id: Option<Uuid>,
+    ) -> BoxFuture<'_, Result<Value, String>> {
         let ctx = self.0.clone();
         let peer = self.1.clone();
         let cloud = self.2.clone();
@@ -180,14 +256,11 @@ impl HostCapability for ExperienceOpenTool {
                 .ok_or_else(|| "missing string `experience_id`".to_string())?;
             let exp_id = Uuid::parse_str(exp_id_str)
                 .map_err(|e| format!("invalid `experience_id`: {e}"))?;
-            let offset = args
-                .get("offset")
-                .and_then(Value::as_u64)
-                .unwrap_or(0) as usize;
-            let limit = args
-                .get("limit")
-                .and_then(Value::as_u64)
-                .unwrap_or(100) as usize;
+            let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(100) as usize;
+
+            let state = ctx.load_state().await?;
+            check_experience_visibility(&state, exp_id, active_experience_id)?;
 
             let mut stream = ctx
                 .store
@@ -293,11 +366,20 @@ impl HostCapability for ExperienceExpandCompactTool {
         CapabilitySpec {
             name: "experience.expand_compact".into(),
             signature: "{ checkpoint_id: string, include_previous?: boolean, offset?: number, limit?: number } -> { checkpoint_id, experience_id, previous_checkpoint_id, total, events }".into(),
-            description: "Losslessly expand the original raw events covered by a CompactCheckpoint for JS filtering.".into(),
+            description: "Losslessly expand the original raw events covered by a visible CompactCheckpoint for JS filtering.".into(),
         }
     }
 
     fn invoke(&self, args: Value) -> BoxFuture<'_, Result<Value, String>> {
+        self.invoke_with_context(args, None, None)
+    }
+
+    fn invoke_with_context(
+        &self,
+        args: Value,
+        _character_id: Option<&str>,
+        active_experience_id: Option<Uuid>,
+    ) -> BoxFuture<'_, Result<Value, String>> {
         let ctx = self.0.clone();
         Box::pin(async move {
             let cp_id_str = args
@@ -310,20 +392,16 @@ impl HostCapability for ExperienceExpandCompactTool {
                 .get("include_previous")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let offset = args
-                .get("offset")
-                .and_then(Value::as_u64)
-                .unwrap_or(0) as usize;
-            let limit = args
-                .get("limit")
-                .and_then(Value::as_u64)
-                .unwrap_or(200) as usize;
+            let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(200) as usize;
 
             let state = ctx.load_state().await?;
             let record = state
                 .checkpoints
                 .get(&cp_id)
                 .ok_or_else(|| format!("unknown compact checkpoint `{cp_id}`"))?;
+
+            check_experience_visibility(&state, record.experience_id, active_experience_id)?;
 
             let target_ids: BTreeSet<Uuid> = if include_previous {
                 state.cumulative_covered_event_ids(cp_id)
@@ -369,17 +447,57 @@ impl HostCapability for ExperienceCreateTool {
     }
 
     fn invoke(&self, args: Value) -> BoxFuture<'_, Result<Value, String>> {
+        self.invoke_with_context(args, None, None)
+    }
+
+    fn invoke_with_context(
+        &self,
+        args: Value,
+        _character_id: Option<&str>,
+        active_experience_id: Option<Uuid>,
+    ) -> BoxFuture<'_, Result<Value, String>> {
         let ctx = self.0.clone();
         Box::pin(async move {
+            let state = ctx.load_state().await?;
+            let (kind, participants) = match active_experience_id
+                .and_then(|id| state.experiences.get(&id))
+            {
+                Some(active) => match &active.kind {
+                    ExperienceKind::Direct { peer_user_id } => (
+                        ExperienceKind::Direct {
+                            peer_user_id: peer_user_id.clone(),
+                        },
+                        BTreeSet::from([peer_user_id.clone()]),
+                    ),
+                    ExperienceKind::Group => {
+                        return Err(
+                            "forbidden: cannot create new experiences from inside a Group context"
+                                .to_string(),
+                        );
+                    }
+                },
+                None => {
+                    let owner_uid = if state.policy.owner_user_id.is_empty() {
+                        "owner".to_string()
+                    } else {
+                        state.policy.owner_user_id.clone()
+                    };
+                    (
+                        ExperienceKind::Direct {
+                            peer_user_id: owner_uid.clone(),
+                        },
+                        BTreeSet::from([owner_uid]),
+                    )
+                }
+            };
+
             let title = args.get("title").and_then(Value::as_str).map(str::to_string);
             let exp_id = Uuid::now_v7();
             let envelope = ctx.make_envelope(EventPayload::ExperienceCreated {
                 experience_id: exp_id,
                 title: title.clone(),
-                kind: ExperienceKind::Direct {
-                    peer_user_id: "owner".into(),
-                },
-                participants: BTreeSet::from(["owner".into()]),
+                kind,
+                participants,
             })?;
             ctx.store
                 .append_local(envelope)
@@ -397,21 +515,31 @@ impl HostCapability for ExperienceUpdateTool {
         CapabilitySpec {
             name: "experience.update".into(),
             signature: "{ experience_id?: string, title?: string, status?: 'active'|'completed' } -> { experience_id, updated: true }".into(),
-            description: "Rename or complete an Experience (defaults to current active Experience).".into(),
+            description: "Rename or complete a visible Experience (defaults to current active Experience; cannot modify participants).".into(),
         }
     }
 
     fn invoke(&self, args: Value) -> BoxFuture<'_, Result<Value, String>> {
+        self.invoke_with_context(args, None, None)
+    }
+
+    fn invoke_with_context(
+        &self,
+        args: Value,
+        _character_id: Option<&str>,
+        active_experience_id: Option<Uuid>,
+    ) -> BoxFuture<'_, Result<Value, String>> {
         let ctx = self.0.clone();
         Box::pin(async move {
+            let state = ctx.load_state().await?;
             let exp_id = match args.get("experience_id").and_then(Value::as_str) {
                 Some(s) => Uuid::parse_str(s).map_err(|e| format!("invalid `experience_id`: {e}"))?,
-                None => ctx
-                    .load_state()
-                    .await?
-                    .resolve_target_experience()
+                None => active_experience_id
+                    .or_else(|| state.resolve_target_experience())
                     .ok_or_else(|| "no active experience to update".to_string())?,
             };
+            check_experience_visibility(&state, exp_id, active_experience_id)?;
+
             let title = args.get("title").and_then(Value::as_str).map(str::to_string);
             let status = match args.get("status").and_then(Value::as_str) {
                 None => None,
@@ -441,43 +569,101 @@ impl HostCapability for MemoryReadTool {
     fn spec(&self) -> CapabilitySpec {
         CapabilitySpec {
             name: "memory.read".into(),
-            signature: "{ layer?: 'soul'|'user_long_term'|'user_recent' } -> { ... }".into(),
-            description: "Read current content of one or all three Memory layers (Soul, UserLongTerm, UserRecent).".into(),
+            signature: "{ slot?: 'soul'|'relationship'|'private_long_term'|'private_recent', user_id?: string } -> { ... }".into(),
+            description: "Read privacy-scoped memory slots visible in the current experience.".into(),
         }
     }
 
     fn invoke(&self, args: Value) -> BoxFuture<'_, Result<Value, String>> {
+        self.invoke_with_context(args, None, None)
+    }
+
+    fn invoke_with_context(
+        &self,
+        args: Value,
+        _character_id: Option<&str>,
+        active_experience_id: Option<Uuid>,
+    ) -> BoxFuture<'_, Result<Value, String>> {
         let ctx = self.0.clone();
         Box::pin(async move {
             let state = ctx.load_state().await?;
-            let owner_uid = if state.policy.owner_user_id.is_empty() {
-                "owner".to_string()
-            } else {
-                state.policy.owner_user_id.clone()
-            };
-            let lt_slot = MemorySlot::PrivateLongTerm {
-                user_id: owner_uid.clone(),
-            };
-            let rc_slot = MemorySlot::PrivateRecent { user_id: owner_uid };
-            match args.get("layer").and_then(Value::as_str) {
-                None => Ok(json!({
-                    "soul": state.memory_content(&MemorySlot::Soul),
-                    "user_long_term": state.memory_content(&lt_slot),
-                    "user_recent": state.memory_content(&rc_slot),
-                })),
-                Some("soul") => Ok(json!({
-                    "layer": "soul",
-                    "content": state.memory_content(&MemorySlot::Soul),
-                })),
-                Some("user_long_term") => Ok(json!({
-                    "layer": "user_long_term",
-                    "content": state.memory_content(&lt_slot),
-                })),
-                Some("user_recent") => Ok(json!({
-                    "layer": "user_recent",
-                    "content": state.memory_content(&rc_slot),
-                })),
-                Some(other) => Err(format!("unknown memory layer `{other}`")),
+            let active_exp = active_experience_id.and_then(|id| state.experiences.get(&id));
+
+            match active_exp.map(|e| &e.kind) {
+                Some(ExperienceKind::Group) => {
+                    let participants = &active_exp.unwrap().participants;
+                    let mut relationships = BTreeMap::new();
+                    for uid in participants {
+                        relationships.insert(
+                            uid.clone(),
+                            state
+                                .memory_content(&MemorySlot::Relationship {
+                                    user_id: uid.clone(),
+                                })
+                                .to_string(),
+                        );
+                    }
+                    let mut out = json!({
+                        "soul": state.memory_content(&MemorySlot::Soul),
+                        "relationships": relationships,
+                    });
+                    if state.policy.share_owner_private_memory_externally
+                        && !state.policy.owner_user_id.is_empty()
+                    {
+                        let owner = &state.policy.owner_user_id;
+                        out["owner_private_readonly"] = json!({
+                            "long_term": state.memory_content(&MemorySlot::PrivateLongTerm {
+                                user_id: owner.clone(),
+                            }),
+                            "recent": state.memory_content(&MemorySlot::PrivateRecent {
+                                user_id: owner.clone(),
+                            }),
+                        });
+                    }
+                    Ok(out)
+                }
+                Some(ExperienceKind::Direct { peer_user_id }) => {
+                    let mut out = json!({
+                        "soul": state.memory_content(&MemorySlot::Soul),
+                        "relationship": state.memory_content(&MemorySlot::Relationship {
+                            user_id: peer_user_id.clone(),
+                        }),
+                        "private_long_term": state.memory_content(&MemorySlot::PrivateLongTerm {
+                            user_id: peer_user_id.clone(),
+                        }),
+                        "private_recent": state.memory_content(&MemorySlot::PrivateRecent {
+                            user_id: peer_user_id.clone(),
+                        }),
+                    });
+                    if !state.policy.is_owner(peer_user_id)
+                        && state.policy.share_owner_private_memory_externally
+                        && !state.policy.owner_user_id.is_empty()
+                    {
+                        let owner = &state.policy.owner_user_id;
+                        out["owner_private_readonly"] = json!({
+                            "long_term": state.memory_content(&MemorySlot::PrivateLongTerm {
+                                user_id: owner.clone(),
+                            }),
+                            "recent": state.memory_content(&MemorySlot::PrivateRecent {
+                                user_id: owner.clone(),
+                            }),
+                        });
+                    }
+                    Ok(out)
+                }
+                None => {
+                    if let Some(slot_req) = args.get("slot").or_else(|| args.get("layer")).and_then(Value::as_str)
+                        && slot_req == "soul"
+                    {
+                        return Ok(json!({
+                            "slot": "soul",
+                            "content": state.memory_content(&MemorySlot::Soul),
+                        }));
+                    }
+                    Ok(json!({
+                        "soul": state.memory_content(&MemorySlot::Soul),
+                    }))
+                }
             }
         })
     }
@@ -489,8 +675,8 @@ impl HostCapability for MemoryUpdateSoulTool {
     fn spec(&self) -> CapabilitySpec {
         CapabilitySpec {
             name: "memory.update_soul".into(),
-            signature: "{ content: string } -> { layer: 'soul', updated: true }".into(),
-            description: "Rewrite Layer 1 (Soul) in your own voice to record how you see yourself, the world, your tastes, views, and personal evolution.".into(),
+            signature: "{ content: string } -> { slot: 'soul', updated: true }".into(),
+            description: "Rewrite Soul in your own voice to record how you see yourself, the world, your tastes, views, and personal evolution (never private user facts).".into(),
         }
     }
 
@@ -519,25 +705,32 @@ impl HostCapability for MemoryUpdateSoulTool {
                 .await
                 .map_err(|e| format!("failed to update soul memory: {e}"))?;
 
-            Ok(json!({ "layer": "soul", "updated": true }))
+            Ok(json!({ "slot": "soul", "layer": "soul", "updated": true }))
         })
     }
 }
 
-struct MemoryUpdateRecentTool(MemoryToolContext);
+struct MemoryUpdateRelationshipTool(MemoryToolContext);
 
-impl HostCapability for MemoryUpdateRecentTool {
+impl HostCapability for MemoryUpdateRelationshipTool {
     fn spec(&self) -> CapabilitySpec {
         CapabilitySpec {
-            name: "memory.update_recent".into(),
-            signature: "{ content: string } -> { layer: 'user_recent', updated: true }".into(),
-            description: "Update Layer 3 (UserRecent) preferences immediately when the user states new preferences or requests.".into(),
+            name: "memory.update_relationship".into(),
+            signature: "{ user_id: string, content: string } -> { slot: string, user_id: string, updated: true }".into(),
+            description: "Update non-private social impression (`Relationship`) for a user (public address, interaction style, expertise; never private secrets).".into(),
         }
     }
 
     fn invoke(&self, args: Value) -> BoxFuture<'_, Result<Value, String>> {
         let ctx = self.0.clone();
         Box::pin(async move {
+            let user_id = args
+                .get("user_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "missing non-empty string `user_id`".to_string())?
+                .to_string();
             let content = args
                 .get("content")
                 .and_then(Value::as_str)
@@ -545,15 +738,13 @@ impl HostCapability for MemoryUpdateRecentTool {
                 .to_string();
 
             let state = ctx.load_state().await?;
-            let owner_uid = if state.policy.owner_user_id.is_empty() {
-                "owner".to_string()
-            } else {
-                state.policy.owner_user_id.clone()
+            let slot = MemorySlot::Relationship {
+                user_id: user_id.clone(),
             };
-            let recent_slot = MemorySlot::PrivateRecent { user_id: owner_uid };
-            let base_revision = state.memory_revision(&recent_slot);
+            let slot_key = slot.slot_key();
+            let base_revision = state.memory_revision(&slot);
             let envelope = ctx.make_envelope(EventPayload::MemoryUpdated {
-                slot: recent_slot,
+                slot,
                 source: MemoryUpdateSource::AgentTool,
                 content,
                 base_revision,
@@ -564,9 +755,123 @@ impl HostCapability for MemoryUpdateRecentTool {
             ctx.store
                 .append_local(envelope)
                 .await
-                .map_err(|e| format!("failed to update user_recent memory: {e}"))?;
+                .map_err(|e| format!("failed to update relationship memory: {e}"))?;
 
-            Ok(json!({ "layer": "user_recent", "updated": true }))
+            Ok(json!({
+                "slot": slot_key,
+                "user_id": user_id,
+                "updated": true,
+            }))
+        })
+    }
+}
+
+struct MemoryUpdatePrivateTool(MemoryToolContext);
+
+impl HostCapability for MemoryUpdatePrivateTool {
+    fn spec(&self) -> CapabilitySpec {
+        CapabilitySpec {
+            name: "memory.update_private".into(),
+            signature: "{ user_id: string, layer: 'long_term'|'recent', content: string } -> { slot: string, user_id: string, layer: string, updated: true }".into(),
+            description: "Update 1:1 private memory (`PrivateLongTerm` or `PrivateRecent`). Hard-guarded to 1:1 Direct experiences for the matching peer_user_id only.".into(),
+        }
+    }
+
+    fn invoke(&self, args: Value) -> BoxFuture<'_, Result<Value, String>> {
+        self.invoke_with_context(args, None, None)
+    }
+
+    fn invoke_with_context(
+        &self,
+        args: Value,
+        _character_id: Option<&str>,
+        active_experience_id: Option<Uuid>,
+    ) -> BoxFuture<'_, Result<Value, String>> {
+        let ctx = self.0.clone();
+        Box::pin(async move {
+            let active_id = active_experience_id.ok_or_else(|| {
+                "forbidden: memory.update_private requires an active 1:1 Direct experience context"
+                    .to_string()
+            })?;
+
+            let user_id = args
+                .get("user_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "missing non-empty string `user_id`".to_string())?
+                .to_string();
+            let layer = args
+                .get("layer")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "missing string `layer` ('long_term' | 'recent')".to_string())?;
+            let content = args
+                .get("content")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "missing string `content`".to_string())?
+                .to_string();
+
+            let state = ctx.load_state().await?;
+            let active_exp = state.experiences.get(&active_id).ok_or_else(|| {
+                format!("forbidden: active experience `{active_id}` is unknown (fail-closed)")
+            })?;
+
+            match &active_exp.kind {
+                ExperienceKind::Group => {
+                    return Err(
+                        "forbidden: memory.update_private is strictly prohibited in Group experiences"
+                            .to_string(),
+                    );
+                }
+                ExperienceKind::Direct { peer_user_id } => {
+                    if *peer_user_id != user_id {
+                        if state.policy.is_owner(&user_id) {
+                            return Err(format!(
+                                "forbidden: owner private memory (`{user_id}`) is read-only inside Direct experience with `{peer_user_id}`"
+                            ));
+                        }
+                        return Err(format!(
+                            "forbidden: memory.update_private can only target active Direct peer `{peer_user_id}`, not `{user_id}`"
+                        ));
+                    }
+                }
+            }
+
+            let slot = match layer {
+                "long_term" => MemorySlot::PrivateLongTerm {
+                    user_id: user_id.clone(),
+                },
+                "recent" => MemorySlot::PrivateRecent {
+                    user_id: user_id.clone(),
+                },
+                other => {
+                    return Err(format!(
+                        "invalid private memory layer `{other}` (expected 'long_term' or 'recent')"
+                    ));
+                }
+            };
+            let slot_key = slot.slot_key();
+            let base_revision = state.memory_revision(&slot);
+            let envelope = ctx.make_envelope(EventPayload::MemoryUpdated {
+                slot,
+                source: MemoryUpdateSource::AgentTool,
+                content,
+                base_revision,
+                digested_event_ids: vec![],
+                resolves_conflict_id: None,
+            })?;
+
+            ctx.store
+                .append_local(envelope)
+                .await
+                .map_err(|e| format!("failed to update private memory: {e}"))?;
+
+            Ok(json!({
+                "slot": slot_key,
+                "user_id": user_id,
+                "layer": layer,
+                "updated": true,
+            }))
         })
     }
 }

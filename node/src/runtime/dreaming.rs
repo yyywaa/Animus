@@ -6,7 +6,7 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::core::{
-    ContextItem, ContextRole, CoreState, EventEnvelope, EventPayload, MemorySlot,
+    ContextItem, ContextRole, CoreState, EventEnvelope, EventPayload, ExperienceKind, MemorySlot,
     MemoryUpdateSource, ModelOutputItem, SyncChannel,
 };
 use crate::storage::StoreHandle;
@@ -34,8 +34,12 @@ struct LayerDreamDecision {
 /// Never touches the live conversation `LocalContext`. Processes each recently
 /// changed Experience in chronological order with its full current stream
 /// context (latest `CompactCheckpoint` summary + uncovered stream, or full
-/// stream), and evaluates each memory layer independently so `UserRecent`
-/// updates never automatically spill into `UserLongTerm` or `Soul`.
+/// stream), branching strictly on `ExperienceKind`:
+/// - `Direct { peer_user_id }`: `PrivateRecent(peer)` -> `PrivateLongTerm(peer)`
+///   -> `Relationship(peer)` -> `Soul`.
+/// - `Group`: `Relationship(uid)` per active speaker -> `Soul` (NEVER touches any `Private*` slot).
+/// When all inspected slots return `should_update: false`, emits
+/// `DreamCheckpointRecorded` without bumping any memory slot revision.
 pub struct DreamingEngine;
 
 impl DreamingEngine {
@@ -46,7 +50,15 @@ impl DreamingEngine {
         store: &StoreHandle,
         llm: &Arc<dyn LlmProvider>,
     ) -> Result<DreamOutcome, String> {
-        Self::run_once_with_cancel(character_id, device_id, model, store, llm, || false).await
+        Self::run_dreaming_for_character_with_cancel(
+            crate::legacy_character_uuid(character_id),
+            device_id,
+            model,
+            store,
+            llm,
+            || false,
+        )
+        .await
     }
 
     pub async fn run_once_with_cancel<F>(
@@ -60,11 +72,52 @@ impl DreamingEngine {
     where
         F: Fn() -> bool,
     {
+        Self::run_dreaming_for_character_with_cancel(
+            crate::legacy_character_uuid(character_id),
+            device_id,
+            model,
+            store,
+            llm,
+            is_cancelled,
+        )
+        .await
+    }
+
+    pub async fn run_dreaming_for_character(
+        character_uuid: Uuid,
+        device_id: &str,
+        model: &str,
+        store: &StoreHandle,
+        llm: &Arc<dyn LlmProvider>,
+    ) -> Result<DreamOutcome, String> {
+        Self::run_dreaming_for_character_with_cancel(
+            character_uuid,
+            device_id,
+            model,
+            store,
+            llm,
+            || false,
+        )
+        .await
+    }
+
+    pub async fn run_dreaming_for_character_with_cancel<F>(
+        character_uuid: Uuid,
+        device_id: &str,
+        model: &str,
+        store: &StoreHandle,
+        llm: &Arc<dyn LlmProvider>,
+        is_cancelled: F,
+    ) -> Result<DreamOutcome, String>
+    where
+        F: Fn() -> bool,
+    {
+        let character_key = character_uuid.to_string();
         let all_events = store
-            .load_for_fold(character_id)
+            .load_events(character_uuid)
             .await
             .map_err(|e| format!("dreaming failed to load ledger: {e}"))?;
-        let mut state = CoreState::fold(crate::legacy_character_uuid(character_id), &all_events);
+        let mut state = CoreState::fold(character_uuid, &all_events);
 
         let already_digested = state.all_digested_event_ids();
         let mut by_experience: BTreeMap<Uuid, Vec<EventEnvelope>> = BTreeMap::new();
@@ -112,20 +165,25 @@ impl DreamingEngine {
             }
 
             let full_stream = store
-                .load_experience_stream(character_id, exp_id)
+                .load_experience_stream(&character_key, exp_id)
                 .await
                 .map_err(|e| format!("dreaming failed to load experience stream {exp_id}: {e}"))?;
 
             let undigested_ids: BTreeSet<Uuid> =
                 undigested_evs.iter().map(|e| e.event_id).collect();
-            let context_text = build_experience_context(&state, exp_id, &full_stream, &undigested_ids);
+            let context_text =
+                build_experience_context(&state, exp_id, &full_stream, &undigested_ids);
             let digested_vec: Vec<Uuid> = undigested_evs.iter().map(|e| e.event_id).collect();
 
+            let slot_order = select_slots_for_experience(&state, exp_id, &undigested_evs);
+
             let changed_layers = process_unit(
-                character_id,
+                character_uuid,
+                exp_id,
                 device_id,
                 model,
                 &mut state,
+                &slot_order,
                 &context_text,
                 &digested_vec,
                 store,
@@ -147,12 +205,16 @@ impl DreamingEngine {
                 orphan_events.iter().map(|e| e.event_id).collect();
             let context_text = format_events_section(None, &orphan_events, &undigested_ids);
             let digested_vec: Vec<Uuid> = orphan_events.iter().map(|e| e.event_id).collect();
+            // Fail-closed for orphan events without an ExperienceKind: Soul only.
+            let slot_order = vec![MemorySlot::Soul];
 
             let changed_layers = process_unit(
-                character_id,
+                character_uuid,
+                Uuid::nil(),
                 device_id,
                 model,
                 &mut state,
+                &slot_order,
                 &context_text,
                 &digested_vec,
                 store,
@@ -181,12 +243,57 @@ impl DreamingEngine {
     }
 }
 
+/// Determines the ordered list of `MemorySlot`s to evaluate for a single experience:
+/// - `Direct { peer_user_id }`: `PrivateRecent(peer)` -> `PrivateLongTerm(peer)` -> `Relationship(peer)` -> `Soul`.
+/// - `Group` (or unknown/unestablished, fail-closed): `Relationship(uid)` for each
+///   distinct active speaker in `undigested_evs` -> `Soul`. NEVER touches `Private*`.
+fn select_slots_for_experience(
+    state: &CoreState,
+    experience_id: Uuid,
+    undigested_evs: &[EventEnvelope],
+) -> Vec<MemorySlot> {
+    match state.experiences.get(&experience_id).map(|e| &e.kind) {
+        Some(ExperienceKind::Direct { peer_user_id }) => vec![
+            MemorySlot::PrivateRecent {
+                user_id: peer_user_id.clone(),
+            },
+            MemorySlot::PrivateLongTerm {
+                user_id: peer_user_id.clone(),
+            },
+            MemorySlot::Relationship {
+                user_id: peer_user_id.clone(),
+            },
+            MemorySlot::Soul,
+        ],
+        Some(ExperienceKind::Group) | None => {
+            let active_speakers: BTreeSet<String> = undigested_evs
+                .iter()
+                .filter_map(|ev| match &ev.payload {
+                    EventPayload::InputRecorded {
+                        speaker_user_id: Some(uid),
+                        ..
+                    } if !uid.trim().is_empty() => Some(uid.clone()),
+                    _ => None,
+                })
+                .collect();
+            let mut slots: Vec<MemorySlot> = active_speakers
+                .into_iter()
+                .map(|user_id| MemorySlot::Relationship { user_id })
+                .collect();
+            slots.push(MemorySlot::Soul);
+            slots
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn process_unit(
-    character_id: &str,
+    character_uuid: Uuid,
+    experience_id: Uuid,
     device_id: &str,
     model: &str,
     state: &mut CoreState,
+    slot_order: &[MemorySlot],
     experience_context: &str,
     digested_ids: &[Uuid],
     store: &StoreHandle,
@@ -197,25 +304,10 @@ async fn process_unit(
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
 
-    let owner_uid = if state.policy.owner_user_id.is_empty() {
-        "owner".to_string()
-    } else {
-        state.policy.owner_user_id.clone()
-    };
-    let layer_order = [
-        MemorySlot::PrivateRecent {
-            user_id: owner_uid.clone(),
-        },
-        MemorySlot::PrivateLongTerm {
-            user_id: owner_uid,
-        },
-        MemorySlot::Soul,
-    ];
-
     let mut batch = Vec::new();
     let mut updated_layers = Vec::new();
 
-    for slot in &layer_order {
+    for slot in slot_order {
         let current_content = state.memory_content(slot).to_string();
         let prompt_items = build_layer_prompt(slot, &current_content, experience_context);
         let outputs = llm
@@ -244,7 +336,7 @@ async fn process_unit(
                 let base_rev = state.memory_revision(slot);
                 let ev = EventEnvelope::new(
                     Uuid::now_v7(),
-                    crate::legacy_character_uuid(character_id),
+                    character_uuid,
                     now_ms,
                     device_id,
                     EventPayload::MemoryUpdated {
@@ -266,15 +358,15 @@ async fn process_unit(
     if batch.is_empty() {
         let ev = EventEnvelope::new(
             Uuid::now_v7(),
-            crate::legacy_character_uuid(character_id),
+            character_uuid,
             now_ms,
             device_id,
             EventPayload::DreamCheckpointRecorded {
-                experience_id: Uuid::nil(),
+                experience_id,
                 digested_event_ids: digested_ids.to_vec(),
             },
         )
-        .map_err(|e| format!("invalid dreaming marker event: {e}"))?;
+        .map_err(|e| format!("invalid dreaming checkpoint event: {e}"))?;
         batch.push(ev);
     }
 
@@ -365,46 +457,58 @@ fn format_events_section(
 }
 
 fn build_layer_prompt(
-    layer: &MemorySlot,
+    slot: &MemorySlot,
     current_content: &str,
     experience_context: &str,
 ) -> Vec<ContextItem> {
-    let (layer_label, rules) = match layer {
-        MemorySlot::PrivateRecent { .. } | MemorySlot::Relationship { .. } => (
-            "Layer 3: UserRecent",
-            concat!(
-                "You are running a Dreaming pass specifically for Layer 3 (`UserRecent`).\n",
-                "Goal: keep short-term active context, ongoing projects, recent moods, and current tasks accurate while dropping obsolete items.\n",
-                "Use the full Experience stream context (including [PRIOR_CONTEXT]) to understand continuity, and focus on what changed in [NEW] events.\n",
-                "If nothing in this experience warrants changing UserRecent, set `should_update` to false and `content` to null.\n",
-                "Reply with strict JSON only: {\"should_update\": true|false, \"content\": \"...\" | null}."
+    let (slot_label, rules) = match slot {
+        MemorySlot::PrivateRecent { user_id } => (
+            format!("PrivateRecent ({user_id})"),
+            format!(
+                "You are running a Dreaming pass specifically for `PrivateRecent ({user_id})`.\n\
+                 Goal: keep short-term 1:1 private context, ongoing personal matters, recent moods, and active private interactions with `{user_id}` accurate while dropping obsolete items.\n\
+                 Use the full Experience stream context (including [PRIOR_CONTEXT]) to understand continuity, and focus on what changed in [NEW] events.\n\
+                 If nothing in this experience warrants changing PrivateRecent, return {{\"should_update\": false, \"content\": null}}.\n\
+                 Reply with strict JSON only: {{\"should_update\": true|false, \"content\": \"...\" | null}}."
             ),
         ),
-        MemorySlot::PrivateLongTerm { .. } => (
-            "Layer 2: UserLongTerm",
-            concat!(
-                "You are running a Dreaming pass specifically for Layer 2 (`UserLongTerm`).\n",
-                "Goal: decide independently whether this experience revealed genuinely durable, long-term facts, stable preferences, life milestones, or enduring relationship context.\n",
-                "IMPORTANT: Most recent conversations do NOT belong in UserLongTerm. Do NOT promote temporary tasks, passing moods, or ordinary recent chatter.\n",
-                "If no long-term change occurred, return {\"should_update\": false, \"content\": null}.\n",
-                "If a genuine long-term update is needed, integrate it cleanly into the existing document while distinguishing past vs current state.\n",
-                "Reply with strict JSON only: {\"should_update\": true|false, \"content\": \"...\" | null}."
+        MemorySlot::PrivateLongTerm { user_id } => (
+            format!("PrivateLongTerm ({user_id})"),
+            format!(
+                "You are running a Dreaming pass specifically for `PrivateLongTerm ({user_id})`.\n\
+                 Goal: decide independently whether this 1:1 private experience revealed genuinely durable, long-term personal facts, stable private preferences, life milestones, or enduring private context for `{user_id}`.\n\
+                 IMPORTANT: Most recent conversations do NOT belong in PrivateLongTerm. Do NOT promote temporary tasks, passing moods, or ordinary recent chatter.\n\
+                 If no long-term change occurred, return {{\"should_update\": false, \"content\": null}}.\n\
+                 If a genuine long-term update is needed, integrate it cleanly into the existing document while distinguishing past vs current state.\n\
+                 Reply with strict JSON only: {{\"should_update\": true|false, \"content\": \"...\" | null}}."
+            ),
+        ),
+        MemorySlot::Relationship { user_id } => (
+            format!("Relationship ({user_id})"),
+            format!(
+                "You are running a Dreaming pass specifically for the NON-PRIVATE `Relationship ({user_id})` slot.\n\
+                 Goal: maintain public, shareable social impressions of `{user_id}` (preferred name/address, communication style, collaboration role, areas of expertise).\n\
+                 STRICT PRIVACY RULE: NEVER include private secrets, personal confessions, emotional vulnerabilities, or anything that could not be safely seen in a group conversation.\n\
+                 If nothing publicly shareable changed about `{user_id}`, return {{\"should_update\": false, \"content\": null}}.\n\
+                 Reply with strict JSON only: {{\"should_update\": true|false, \"content\": \"...\" | null}}."
             ),
         ),
         MemorySlot::Soul => (
-            "Layer 1: Soul",
+            "Soul".to_string(),
             concat!(
-                "You are running a Dreaming pass specifically for Layer 1 (`Soul`).\n",
+                "You are running a Dreaming pass specifically for `Soul`.\n",
                 "Goal: decide independently whether this experience genuinely shifted the character's own living worldview, tastes, stance, or self-reflection in first person.\n",
+                "STRICT PRIVACY RULE: Soul is purely about the character's own self. NEVER write any specific user's private facts, secrets, or personal details into Soul.\n",
                 "IMPORTANT: Soul changes rarely. Never flatten it into generic helpful-assistant prose and do NOT update it for routine tasks or user facts.\n",
                 "If nothing genuinely shifted the character's inner perspective, return {\"should_update\": false, \"content\": null}.\n",
                 "Reply with strict JSON only: {\"should_update\": true|false, \"content\": \"...\" | null}."
-            ),
+            )
+            .to_string(),
         ),
     };
 
     let user_body = format!(
-        "# Current {layer_label}\n{}\n\n{}",
+        "# Current {slot_label}\n{}\n\n{}",
         if current_content.trim().is_empty() {
             "(empty)"
         } else {
@@ -416,7 +520,7 @@ fn build_layer_prompt(
     vec![
         ContextItem::Message {
             role: ContextRole::System,
-            content: rules.to_string(),
+            content: rules,
         },
         ContextItem::Message {
             role: ContextRole::User,

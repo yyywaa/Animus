@@ -3,12 +3,16 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 pub const DEFAULT_AUTO_COMPACT_THRESHOLD_TOKENS: u64 = 100_000;
 
 /// Static/hot-reloadable definition of an independent Character.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CharacterConfig {
+    #[serde(default)]
+    pub character_uuid: Uuid,
+    #[serde(default)]
     pub character_id: String,
     pub display_name: String,
     pub base_instructions: String,
@@ -41,8 +45,11 @@ impl CharacterConfig {
         base_instructions: impl Into<String>,
         model: impl Into<String>,
     ) -> Self {
+        let character_id = character_id.into();
+        let character_uuid = crate::legacy_character_uuid(&character_id);
         Self {
-            character_id: character_id.into(),
+            character_uuid,
+            character_id,
             display_name: display_name.into(),
             base_instructions: base_instructions.into(),
             model: model.into(),
@@ -52,9 +59,53 @@ impl CharacterConfig {
         }
     }
 
+    pub fn new_with_uuid(
+        character_uuid: Uuid,
+        display_name: impl Into<String>,
+        base_instructions: impl Into<String>,
+        model: impl Into<String>,
+    ) -> Self {
+        Self {
+            character_uuid,
+            character_id: character_uuid.to_string(),
+            display_name: display_name.into(),
+            base_instructions: base_instructions.into(),
+            model: model.into(),
+            max_steps: default_max_steps(),
+            max_recent_experiences: default_max_recent_experiences(),
+            auto_compact_threshold_tokens: default_auto_compact_threshold_tokens(),
+        }
+    }
+
+    /// Returns the immutable `character_uuid`, falling back to legacy deterministic
+    /// UUID derivation only when loading an unmigrated config with a nil UUID.
+    pub fn resolved_uuid(&self) -> Uuid {
+        if !self.character_uuid.is_nil() {
+            self.character_uuid
+        } else {
+            crate::legacy_character_uuid(&self.character_id)
+        }
+    }
+
+    /// Returns the character scope key used for plugin registrations and storage lookups.
+    pub fn scope_key(&self) -> String {
+        if !self.character_id.is_empty() {
+            self.character_id.clone()
+        } else {
+            self.character_uuid.to_string()
+        }
+    }
+
     pub fn load_from_file(path: &Path) -> io::Result<Self> {
         let raw = fs::read_to_string(path)?;
-        serde_json::from_str(&raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+        let mut cfg: Self = serde_json::from_str(&raw)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        if cfg.character_uuid.is_nil() && !cfg.character_id.is_empty() {
+            cfg.character_uuid = crate::legacy_character_uuid(&cfg.character_id);
+        } else if cfg.character_id.is_empty() && !cfg.character_uuid.is_nil() {
+            cfg.character_id = cfg.character_uuid.to_string();
+        }
+        Ok(cfg)
     }
 
     pub fn save_to_file(&self, path: &Path) -> io::Result<()> {
@@ -87,5 +138,11 @@ impl CharacterConfig {
         data_root
             .join("characters")
             .join(format!("{character_id}.json"))
+    }
+
+    pub fn default_config_path_for_uuid(data_root: &Path, character_uuid: Uuid) -> PathBuf {
+        data_root
+            .join("characters")
+            .join(format!("{character_uuid}.json"))
     }
 }
