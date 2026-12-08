@@ -370,3 +370,203 @@ async fn character_scoped_plugins_isolate_memory_tools_between_characters() {
         .unwrap_err();
     assert!(alice_err.contains("unknown or unloaded tool"));
 }
+
+#[tokio::test]
+async fn auto_compact_triggers_on_reported_input_tokens_during_tool_loop() {
+    use animus_node::runtime::{ModelCompletion, RuntimeStreamEvent, TokenUsage};
+    use std::sync::Mutex;
+
+    struct UsageScriptedLlm {
+        step: Mutex<usize>,
+        seen_inputs: Mutex<Vec<String>>,
+    }
+
+    impl LlmProvider for UsageScriptedLlm {
+        fn complete<'a>(
+            &'a self,
+            request: ModelRequest<'a>,
+        ) -> BoxFuture<'a, Result<Vec<ModelOutputItem>, String>> {
+            let input_json = serde_json::to_string(request.input).unwrap_or_default();
+            self.seen_inputs.lock().unwrap().push(input_json);
+            let idx = {
+                let mut g = self.step.lock().unwrap();
+                let v = *g;
+                *g += 1;
+                v
+            };
+            Box::pin(async move {
+                match idx {
+                    // CompactEngine calls `complete()` (non-usage) to produce the summary.
+                    1 => Ok(vec![ModelOutputItem::Message {
+                        text: "Auto-compacted handoff summary.".into(),
+                    }]),
+                    _ => Ok(vec![ModelOutputItem::Message {
+                        text: "Done after auto-compact.".into(),
+                    }]),
+                }
+            })
+        }
+
+        fn complete_stream_with_usage<'a>(
+            &'a self,
+            request: ModelRequest<'a>,
+            _delta_tx: tokio::sync::mpsc::Sender<animus_node::runtime::StreamDelta>,
+        ) -> BoxFuture<'a, Result<ModelCompletion, String>> {
+            let input_json = serde_json::to_string(request.input).unwrap_or_default();
+            self.seen_inputs.lock().unwrap().push(input_json);
+            let idx = {
+                let mut g = self.step.lock().unwrap();
+                let v = *g;
+                *g += 1;
+                v
+            };
+            Box::pin(async move {
+                match idx {
+                    0 => Ok(ModelCompletion {
+                        items: vec![ModelOutputItem::ToolCall {
+                            call_id: "call_auto_1".into(),
+                            tool_name: "run_js".into(),
+                            arguments_json: r#"{"code":"return 42;"}"#.into(),
+                        }],
+                        usage: Some(TokenUsage {
+                            input_tokens: 12_000,
+                            output_tokens: 100,
+                        }),
+                    }),
+                    _ => Ok(ModelCompletion {
+                        items: vec![ModelOutputItem::Message {
+                            text: "Final answer after auto-compact.".into(),
+                        }],
+                        usage: Some(TokenUsage {
+                            input_tokens: 2_000,
+                            output_tokens: 50,
+                        }),
+                    }),
+                }
+            })
+        }
+    }
+
+    let dir = TempDir::new("auto-compact-usage");
+    let paths = DataPaths::from_root(&dir.path);
+    let store = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths).unwrap());
+
+    let plugins = PluginRegistry::new();
+    plugins.register_tool_docs_capability().unwrap();
+    let llm = Arc::new(UsageScriptedLlm {
+        step: Mutex::new(0),
+        seen_inputs: Mutex::new(Vec::new()),
+    });
+
+    let mut cfg = CharacterConfig::new("cloudra", "Cloudra", "You are Cloudra.", "gpt-5");
+    cfg.auto_compact_threshold_tokens = 10_000;
+
+    let mut rt = CharacterRuntime::load(
+        cfg,
+        "mac",
+        store.clone(),
+        llm.clone(),
+        plugins,
+        JsSandbox::new(SandboxConfig::default()),
+    )
+    .await
+    .unwrap();
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+    let outcome = rt
+        .handle_user_input_stream("Please run a quick check", tx)
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome.final_message.as_deref(),
+        Some("Final answer after auto-compact.")
+    );
+    assert_eq!(outcome.steps_executed, 2);
+
+    let mut saw_compacted_event = false;
+    while let Ok(ev) = rx.try_recv() {
+        if let RuntimeStreamEvent::Compacted { trigger, .. } = ev {
+            assert_eq!(trigger, CompactTrigger::ContextLimit);
+            saw_compacted_event = true;
+        }
+    }
+    assert!(saw_compacted_event, "SSE stream should emit Compacted event");
+
+    // Third LLM call (post-compact continuation step) must see the compacted summary.
+    let seen = llm.seen_inputs.lock().unwrap();
+    assert_eq!(seen.len(), 3);
+    assert!(seen[2].contains("Auto-compacted handoff summary."));
+
+    // Ledger must contain a CompactCheckpoint with trigger = ContextLimit.
+    let all = store.load_for_fold("cloudra").await.unwrap();
+    assert!(all.iter().any(|ev| matches!(
+        ev.payload,
+        EventPayload::CompactCheckpoint {
+            trigger: CompactTrigger::ContextLimit,
+            ..
+        }
+    )));
+}
+
+#[tokio::test]
+async fn auto_compact_falls_back_to_estimate_and_respects_zero_disable() {
+    struct SimpleLlm;
+    impl LlmProvider for SimpleLlm {
+        fn complete<'a>(
+            &'a self,
+            _request: ModelRequest<'a>,
+        ) -> BoxFuture<'a, Result<Vec<ModelOutputItem>, String>> {
+            Box::pin(async move {
+                Ok(vec![ModelOutputItem::Message {
+                    text: "Compact or reply.".into(),
+                }])
+            })
+        }
+    }
+
+    // 1. Threshold = 0 disables auto-compact completely even with large messages.
+    let dir_off = TempDir::new("auto-compact-disabled");
+    let store_off = StoreHandle::spawn(
+        SqliteStore::open_in_data_dir(&DataPaths::from_root(&dir_off.path)).unwrap(),
+    );
+    let mut cfg_off = CharacterConfig::new("cloudra", "Cloudra", "Base.", "gpt-5");
+    cfg_off.auto_compact_threshold_tokens = 0;
+    let mut rt_off = CharacterRuntime::load(
+        cfg_off,
+        "mac",
+        store_off.clone(),
+        Arc::new(SimpleLlm),
+        PluginRegistry::new(),
+        JsSandbox::new(SandboxConfig::default()),
+    )
+    .await
+    .unwrap();
+    rt_off.handle_user_input("x".repeat(6_000)).await.unwrap();
+    assert!(
+        rt_off.state().checkpoints.is_empty(),
+        "threshold 0 must disable auto-compact"
+    );
+
+    // 2. Usage = None falls back to LocalContext::estimate_tokens() and triggers compact.
+    let dir_on = TempDir::new("auto-compact-estimate");
+    let store_on = StoreHandle::spawn(
+        SqliteStore::open_in_data_dir(&DataPaths::from_root(&dir_on.path)).unwrap(),
+    );
+    let mut cfg_on = CharacterConfig::new("cloudra", "Cloudra", "Base.", "gpt-5");
+    cfg_on.auto_compact_threshold_tokens = 1_500;
+    let mut rt_on = CharacterRuntime::load(
+        cfg_on,
+        "mac",
+        store_on.clone(),
+        Arc::new(SimpleLlm),
+        PluginRegistry::new(),
+        JsSandbox::new(SandboxConfig::default()),
+    )
+    .await
+    .unwrap();
+    rt_on.handle_user_input("x".repeat(6_000)).await.unwrap();
+    assert!(
+        !rt_on.state().checkpoints.is_empty(),
+        "estimate_tokens fallback should trigger ContextLimit compact"
+    );
+}

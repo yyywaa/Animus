@@ -365,28 +365,41 @@ impl ApiState {
         Ok(total_resolved)
     }
 
+pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
+
     /// Runs incremental Dreaming for all characters that have undigested Stream
-    /// events. When cloud sync is configured, acquires a global exclusive
+    /// events and have not run Dreaming within the last 24 hours.
+    /// When cloud sync is configured, acquires a global exclusive
     /// `LeaseGuard` (`dream:<character_id>`) so only one online device runs Dreaming.
     pub async fn run_scheduled_dreaming_once(&self) -> Result<usize, String> {
         let characters = self.list_characters()?;
         let device_id = self.config_snapshot().device_id;
         let llm = self.current_llm();
         let cloud_client = self.coordinator.cloud_client();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
         let mut updated_characters = 0usize;
 
         for ch in characters {
-            // Fast local idle check: skip without touching cloud leases if nothing new.
+            // Fast local idle & 24h cooldown check: skip without touching cloud leases.
             let events = self
                 .store
                 .load_for_fold(&ch.character_id)
                 .await
                 .map_err(|e| format!("dream pre-check load failed: {e}"))?;
             let folded = CoreState::fold(&ch.character_id, &events);
+            if let Some(last_dreamed_at) = folded.last_dreamed_at
+                && now_ms.saturating_sub(last_dreamed_at) < Self::DREAMING_INTERVAL_MS
+            {
+                continue;
+            }
             let digested = folded.all_digested_event_ids();
             let has_undigested = events.iter().any(|ev| {
                 ev.payload.sync_channel() == SyncChannel::Stream
                     && !digested.contains(&ev.event_id)
+                    && !folded.revoked_event_ids.contains(&ev.event_id)
             });
             if !has_undigested {
                 continue;
@@ -444,7 +457,7 @@ impl ApiState {
     /// Spawns all long-running node background services:
     /// 1. Priority sync + automatic isolated conflict Fix loop.
     /// 2. 24h rolling local backup + metered cloud Stream upload watchdog.
-    /// 3. Periodic lease-guarded Dreaming loop (every 60 minutes).
+    /// 3. Daily lease-guarded Dreaming loop (checked every 15 minutes, 24h cooldown).
     pub fn spawn_background_services(&self, shutdown: watch::Receiver<bool>) {
         // Loop 1: Priority real-time sync + automatic conflict Fix.
         let prio_state = self.clone();
@@ -502,7 +515,7 @@ impl ApiState {
             }
         });
 
-        // Loop 3: Periodic lease-guarded Dreaming (every 60 minutes).
+        // Loop 3: Daily lease-guarded Dreaming (checks every 15 minutes; runs once per 24h).
         let dream_state = self.clone();
         let mut dream_shutdown = shutdown.clone();
         tokio::spawn(async move {
@@ -511,7 +524,7 @@ impl ApiState {
                     _ = dream_shutdown.changed() => {
                         if *dream_shutdown.borrow() { break; }
                     }
-                    _ = tokio::time::sleep(Duration::from_secs(60 * 60)) => {}
+                    _ = tokio::time::sleep(Duration::from_secs(15 * 60)) => {}
                 }
                 if *dream_shutdown.borrow() {
                     break;
@@ -1325,6 +1338,26 @@ impl ClientRpcHandler for ApiState {
                     let ch = self.load_character(id)?;
                     let device_id = self.config_snapshot().device_id;
                     let llm = self.current_llm();
+                    let _lease = if let Some(cloud) = self.coordinator.cloud_client() {
+                        match cloud
+                            .acquire_lease_with_watchdog(
+                                format!("dream:{id}"),
+                                &device_id,
+                                Duration::from_secs(60),
+                                Duration::from_secs(15),
+                            )
+                            .await?
+                        {
+                            Some(guard) => Some(guard),
+                            None => {
+                                return Err(
+                                    "another device currently holds the Dreaming lease".to_string(),
+                                );
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     let outcome =
                         DreamingEngine::run_once(id, &device_id, &ch.model, &self.store, &llm)
                             .await?;

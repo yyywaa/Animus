@@ -27,8 +27,8 @@ pub use dreaming::{DreamOutcome, DreamingEngine};
 pub use engine::{CharacterRuntime, RuntimeStreamEvent, TurnOutcome};
 pub use fix::{ConflictFixEngine, ConflictFixOutcome};
 pub use llm::{
-    LlmProvider, ModelRequest, RUN_JS_TOOL_NAME, ResponsesClient, StreamDelta, StreamDeltaField,
-    run_js_tool_definition,
+    LlmProvider, ModelCompletion, ModelRequest, RUN_JS_TOOL_NAME, ResponsesClient, StreamDelta,
+    StreamDeltaField, TokenUsage, run_js_tool_definition,
 };
 pub use plugin::{
     BoxFuture, CapabilitySpec, GET_TOOL_DOCS_NAME, HostCapability, PluginRegistry,

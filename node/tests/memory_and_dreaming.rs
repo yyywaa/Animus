@@ -246,20 +246,39 @@ impl LlmProvider for CountingDreamLlm {
         let call_idx = self.calls.fetch_add(1, Ordering::SeqCst);
         let prompt_str = serde_json::to_string(request.input).unwrap();
         Box::pin(async move {
-            let body = if call_idx == 0 {
+            let body = if call_idx < 3 {
                 assert!(prompt_str.contains("I love Rust channels"));
-                json!({
-                    "user_long_term": "Builds Rust systems with channel-based concurrency.",
-                    "user_recent": "Designing Animus dreaming and memory tools."
-                })
-                .to_string()
+                if prompt_str.contains("Layer 3: UserRecent") {
+                    json!({
+                        "should_update": true,
+                        "content": "Designing Animus dreaming and memory tools."
+                    })
+                    .to_string()
+                } else if prompt_str.contains("Layer 2: UserLongTerm") {
+                    json!({
+                        "should_update": true,
+                        "content": "Builds Rust systems with channel-based concurrency."
+                    })
+                    .to_string()
+                } else {
+                    json!({ "should_update": false, "content": null }).to_string()
+                }
             } else {
+                // Late offline event arrives on the same experience: Dreaming must pass
+                // full experience context (both PRIOR_CONTEXT and NEW), not bare delta.
+                assert!(prompt_str.contains("I love Rust channels"));
+                assert!(prompt_str.contains("PRIOR_CONTEXT"));
                 assert!(prompt_str.contains("LATE_SYNCED_OFFLINE_NOTE"));
-                json!({
-                    "user_long_term": null,
-                    "user_recent": "Designing Animus dreaming; also noted offline update."
-                })
-                .to_string()
+                assert!(prompt_str.contains("[NEW]"));
+                if prompt_str.contains("Layer 3: UserRecent") {
+                    json!({
+                        "should_update": true,
+                        "content": "Designing Animus dreaming; also noted offline update."
+                    })
+                    .to_string()
+                } else {
+                    json!({ "should_update": false, "content": null }).to_string()
+                }
             };
             Ok(vec![ModelOutputItem::Message { text: body }])
         })
@@ -316,7 +335,7 @@ async fn dreaming_consolidates_incrementally_skips_when_idle_and_catches_late_ev
     });
     let llm: Arc<dyn LlmProvider> = llm_concrete.clone();
 
-    // Pass 1: digests the 1 undigested stream event and updates Layer 2 & Layer 3.
+    // Pass 1: digests 1 experience (3 per-layer judgment calls) and updates UserRecent & UserLongTerm.
     let res1 = DreamingEngine::run_once("cloudra", "vps", "gpt-5", &store, &llm)
         .await
         .expect("first dream pass");
@@ -324,18 +343,21 @@ async fn dreaming_consolidates_incrementally_skips_when_idle_and_catches_late_ev
         res1,
         DreamOutcome::Updated {
             digested_count: 1,
-            updated_layers: vec![MemoryLayer::UserLongTerm, MemoryLayer::UserRecent],
+            experiences_processed: 1,
+            updated_layers: vec![MemoryLayer::UserRecent, MemoryLayer::UserLongTerm],
         }
     );
+    assert_eq!(llm_concrete.calls.load(Ordering::SeqCst), 3);
 
     // Pass 2: no new stream events -> skipped with zero LLM calls.
     let res2 = DreamingEngine::run_once("cloudra", "vps", "gpt-5", &store, &llm)
         .await
         .expect("second dream pass");
     assert_eq!(res2, DreamOutcome::SkippedNoNewEvents);
-    assert_eq!(llm_concrete.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(llm_concrete.calls.load(Ordering::SeqCst), 3);
 
-    // Late-arriving offline event (even with an older timestamp!) is still caught.
+    // Late-arriving offline event (even with an older timestamp!) is still caught
+    // with full prior experience context intact.
     store
         .append_local(env(
             "cloudra",
@@ -357,14 +379,16 @@ async fn dreaming_consolidates_incrementally_skips_when_idle_and_catches_late_ev
         res3,
         DreamOutcome::Updated {
             digested_count: 1,
+            experiences_processed: 1,
             updated_layers: vec![MemoryLayer::UserRecent],
         }
     );
-    assert_eq!(llm_concrete.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(llm_concrete.calls.load(Ordering::SeqCst), 6);
 
-    // Verify Layer 1 Soul remained untouched when dreaming returned no soul update.
+    // Verify Layer 1 Soul remained untouched and last_dreamed_at was recorded.
     let final_events = store.load_for_fold("cloudra").await.unwrap();
     let final_state = CoreState::fold("cloudra", &final_events);
+    assert!(final_state.last_dreamed_at.is_some());
     assert_eq!(
         final_state.memory(MemoryLayer::Soul).content,
         "Initial Soul."
@@ -435,4 +459,161 @@ async fn soul_bootstrap_guides_character_and_update_soul_tool_persists_evolution
         }
         other => panic!("expected system message, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn dreaming_processes_multiple_changed_experiences_in_order_and_uses_compact_summary() {
+    use animus_node::core::CompactTrigger;
+    use std::sync::Mutex;
+
+    struct MultiExpDreamLlm {
+        prompts: Mutex<Vec<String>>,
+    }
+
+    impl LlmProvider for MultiExpDreamLlm {
+        fn complete<'a>(
+            &'a self,
+            request: ModelRequest<'a>,
+        ) -> BoxFuture<'a, Result<Vec<ModelOutputItem>, String>> {
+            let prompt_str = serde_json::to_string(request.input).unwrap();
+            let call_idx = {
+                let mut g = self.prompts.lock().unwrap();
+                let idx = g.len();
+                g.push(prompt_str.clone());
+                idx
+            };
+            Box::pin(async move {
+                let body = match call_idx {
+                    // Experience 1 (earlier): UserRecent updates, LongTerm & Soul stay untouched.
+                    0 => {
+                        assert!(prompt_str.contains("COMPACT_SUMMARY_E1"));
+                        assert!(prompt_str.contains("E1_POST_COMPACT_MSG"));
+                        assert!(!prompt_str.contains("E1_COVERED_OLD_MSG"));
+                        json!({ "should_update": true, "content": "Recent after E1." })
+                    }
+                    1 | 2 => json!({ "should_update": false, "content": null }),
+                    // Experience 2 (later): sees updated UserRecent from E1!
+                    3 => {
+                        assert!(prompt_str.contains("Recent after E1."));
+                        assert!(prompt_str.contains("E2_NEW_MSG"));
+                        json!({ "should_update": true, "content": "Recent after E1 + E2." })
+                    }
+                    // Only E2 triggers a Soul shift; LongTerm still stays untouched.
+                    4 => json!({ "should_update": false, "content": null }),
+                    _ => json!({ "should_update": true, "content": "Evolved Soul from E2." }),
+                };
+                Ok(vec![ModelOutputItem::Message {
+                    text: body.to_string(),
+                }])
+            })
+        }
+    }
+
+    let dir = TempDir::new("dreaming-multi-exp");
+    let store = StoreHandle::spawn(
+        SqliteStore::open_in_data_dir(&DataPaths::from_root(&dir.path)).unwrap(),
+    );
+
+    let e1 = Uuid::now_v7();
+    let e2 = Uuid::now_v7();
+    let e1_old = env(
+        "cloudra",
+        100,
+        "mac",
+        EventPayload::InputRecorded {
+            experience_id: e1,
+            origin: InputOrigin::UserClient,
+            content: "E1_COVERED_OLD_MSG".into(),
+        },
+    );
+    let e1_old_id = e1_old.event_id;
+
+    store
+        .append_local_batch(vec![
+            env(
+                "cloudra",
+                50,
+                "mac",
+                EventPayload::ExperienceCreated {
+                    experience_id: e1,
+                    title: Some("First Exp".into()),
+                },
+            ),
+            e1_old,
+            env(
+                "cloudra",
+                120,
+                "mac",
+                EventPayload::CompactCheckpoint {
+                    experience_id: e1,
+                    trigger: CompactTrigger::ContextLimit,
+                    previous_checkpoint_id: None,
+                    covered_event_ids: vec![e1_old_id],
+                    summary: "COMPACT_SUMMARY_E1".into(),
+                    references: vec![],
+                    model: "gpt-5".into(),
+                },
+            ),
+            env(
+                "cloudra",
+                150,
+                "mac",
+                EventPayload::InputRecorded {
+                    experience_id: e1,
+                    origin: InputOrigin::UserClient,
+                    content: "E1_POST_COMPACT_MSG".into(),
+                },
+            ),
+            env(
+                "cloudra",
+                200,
+                "pc",
+                EventPayload::ExperienceCreated {
+                    experience_id: e2,
+                    title: Some("Second Exp".into()),
+                },
+            ),
+            env(
+                "cloudra",
+                250,
+                "pc",
+                EventPayload::InputRecorded {
+                    experience_id: e2,
+                    origin: InputOrigin::UserClient,
+                    content: "E2_NEW_MSG".into(),
+                },
+            ),
+        ])
+        .await
+        .unwrap();
+
+    let llm_concrete = Arc::new(MultiExpDreamLlm {
+        prompts: Mutex::new(Vec::new()),
+    });
+    let llm: Arc<dyn LlmProvider> = llm_concrete.clone();
+
+    let outcome = DreamingEngine::run_once("cloudra", "vps", "gpt-5", &store, &llm)
+        .await
+        .expect("multi-experience dream pass");
+    assert_eq!(
+        outcome,
+        DreamOutcome::Updated {
+            digested_count: 4,
+            experiences_processed: 2,
+            updated_layers: vec![MemoryLayer::UserRecent, MemoryLayer::Soul],
+        }
+    );
+    assert_eq!(llm_concrete.prompts.lock().unwrap().len(), 6);
+
+    let final_events = store.load_for_fold("cloudra").await.unwrap();
+    let final_state = CoreState::fold("cloudra", &final_events);
+    assert_eq!(
+        final_state.memory(MemoryLayer::UserRecent).content,
+        "Recent after E1 + E2."
+    );
+    assert_eq!(final_state.memory(MemoryLayer::UserLongTerm).revision, 0);
+    assert_eq!(
+        final_state.memory(MemoryLayer::Soul).content,
+        "Evolved Soul from E2."
+    );
 }

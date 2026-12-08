@@ -708,3 +708,84 @@ fn function_call_output_renders_plain_string_without_attachments_and_parts_with_
     assert_eq!(parts[1]["type"], "input_image");
     assert_eq!(parts[1]["image_url"], "data:image/png;base64,AA==");
 }
+
+#[test]
+fn local_context_estimate_tokens_scales_with_text_and_caps_base64_images() {
+    use animus_node::core::{MediaAttachment, MediaKind};
+
+    let exp_id = Uuid::now_v7();
+    let e_created = env(
+        10,
+        "mac-1",
+        EventPayload::ExperienceCreated {
+            experience_id: exp_id,
+            title: Some("Estimate".into()),
+        },
+    );
+    let e_short = env(
+        20,
+        "mac-1",
+        EventPayload::InputRecorded {
+            experience_id: exp_id,
+            origin: InputOrigin::UserClient,
+            content: "short".into(),
+        },
+    );
+    let state = CoreState::fold("cloudra", [&e_created, &e_short]);
+    let ctx_short = LocalContext::build_initial(&state, "Base", 10, Some(exp_id), [&e_created, &e_short]);
+    let base_tokens = ctx_short.estimate_tokens();
+
+    let e_long = env(
+        30,
+        "mac-1",
+        EventPayload::InputRecorded {
+            experience_id: exp_id,
+            origin: InputOrigin::UserClient,
+            content: "x".repeat(3_000),
+        },
+    );
+    let mut ctx_long = ctx_short.clone();
+    ctx_long.append_event(&e_long);
+    assert!(
+        ctx_long.estimate_tokens() >= base_tokens + 900,
+        "long text should increase estimated tokens"
+    );
+
+    // Huge base64 image data URL must be counted with a fixed budget (~1000 tokens),
+    // not raw base64 byte length (~100k tokens).
+    let huge_b64 = format!("data:image/png;base64,{}", "A".repeat(300_000));
+    let step_img = env(
+        40,
+        "mac-1",
+        EventPayload::agent_step_completed(
+            exp_id,
+            "gpt-5",
+            vec![ModelOutputItem::ToolCall {
+                call_id: "c_img".into(),
+                tool_name: "run_js".into(),
+                arguments_json: r#"{"code":"return 1"}"#.into(),
+            }],
+            vec![ToolCallResult {
+                call_id: "c_img".into(),
+                output: "ok".into(),
+                is_error: false,
+                attachments: vec![MediaAttachment {
+                    kind: MediaKind::Image,
+                    mime_type: "image/png".into(),
+                    bytes: 200_000,
+                    source_path: "/tmp/big.png".into(),
+                    source_device_id: Some("mac-1".into()),
+                    inline_data_url: Some(huge_b64),
+                }],
+            }],
+        )
+        .unwrap(),
+    );
+    let mut ctx_img = ctx_short.clone();
+    ctx_img.append_event(&step_img);
+    let delta = ctx_img.estimate_tokens() - base_tokens;
+    assert!(
+        delta < 5_000,
+        "base64 image should not inflate token estimate (got delta={delta})"
+    );
+}

@@ -961,7 +961,7 @@ async fn api_state_auto_fixes_conflicts_and_runs_lease_guarded_dreaming() {
     };
 
     let merger_llm: Arc<dyn LlmProvider> = Arc::new(MockMergerLlm {
-        merged_text: r#"{"user_recent":"Dreamed summary from VPS"}"#.into(),
+        merged_text: r#"{"should_update":true,"content":"Dreamed summary from VPS"}"#.into(),
     });
     let (dir_vps, vps_state) = make_state("vps", merger_llm.clone());
     let (dir_mac, mac_state) = make_state("mac", merger_llm);
@@ -986,6 +986,29 @@ async fn api_state_auto_fixes_conflicts_and_runs_lease_guarded_dreaming() {
     // VPS holds the dream lease while Mac tries to run scheduled dreaming -> Mac skips cleanly.
     let vps_updated = vps_state.run_scheduled_dreaming_once().await.unwrap();
     assert_eq!(vps_updated, 1);
+
+    // Immediately appending another Stream event on VPS must NOT re-trigger scheduled
+    // Dreaming within the 24-hour daily cooldown.
+    vps_state
+        .store
+        .append_local(
+            EventEnvelope::new(
+                Uuid::now_v7(),
+                "cloudra",
+                1_700_000_055_000,
+                "vps",
+                EventPayload::InputRecorded {
+                    experience_id: exp_id,
+                    origin: InputOrigin::UserClient,
+                    content: "Follow-up message within same day".into(),
+                },
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let vps_cooldown_updated = vps_state.run_scheduled_dreaming_once().await.unwrap();
+    assert_eq!(vps_cooldown_updated, 0);
 
     // Hold lease explicitly for VPS to prove Mac skips when another device holds it.
     let cloud_client = loopback_sync_client(&base_url);

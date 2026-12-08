@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -17,25 +18,24 @@ pub enum DreamOutcome {
     SkippedNoNewEvents,
     Updated {
         digested_count: usize,
+        experiences_processed: usize,
         updated_layers: Vec<MemoryLayer>,
     },
 }
 
 #[derive(Debug, Deserialize)]
-struct DreamProposal {
+struct LayerDreamDecision {
+    should_update: bool,
     #[serde(default)]
-    soul: Option<String>,
-    #[serde(default)]
-    user_long_term: Option<String>,
-    #[serde(default)]
-    user_recent: Option<String>,
+    content: Option<String>,
 }
 
 /// Independent short-lived background Dreaming runner.
-/// Never touches the live conversation `LocalContext`, allows restrained
-/// first-person evolution of Layer 1 (`Soul`), consolidates `UserLongTerm` and
-/// `UserRecent`, and tracks exact `digested_event_ids` so late-synced events
-/// from offline devices are never missed.
+/// Never touches the live conversation `LocalContext`. Processes each recently
+/// changed Experience in chronological order with its full current stream
+/// context (latest `CompactCheckpoint` summary + uncovered stream, or full
+/// stream), and evaluates each memory layer independently so `UserRecent`
+/// updates never automatically spill into `UserLongTerm` or `Soul`.
 pub struct DreamingEngine;
 
 impl DreamingEngine {
@@ -46,28 +46,171 @@ impl DreamingEngine {
         store: &StoreHandle,
         llm: &Arc<dyn LlmProvider>,
     ) -> Result<DreamOutcome, String> {
+        Self::run_once_with_cancel(character_id, device_id, model, store, llm, || false).await
+    }
+
+    pub async fn run_once_with_cancel<F>(
+        character_id: &str,
+        device_id: &str,
+        model: &str,
+        store: &StoreHandle,
+        llm: &Arc<dyn LlmProvider>,
+        is_cancelled: F,
+    ) -> Result<DreamOutcome, String>
+    where
+        F: Fn() -> bool,
+    {
         let all_events = store
             .load_for_fold(character_id)
             .await
             .map_err(|e| format!("dreaming failed to load ledger: {e}"))?;
-        let state = CoreState::fold(character_id, &all_events);
+        let mut state = CoreState::fold(character_id, &all_events);
 
         let already_digested = state.all_digested_event_ids();
-        let undigested: Vec<&EventEnvelope> = all_events
-            .iter()
-            .filter(|ev| {
-                ev.payload.sync_channel() == SyncChannel::Stream
-                    && !already_digested.contains(&ev.event_id)
-            })
-            .collect();
+        let mut by_experience: BTreeMap<Uuid, Vec<EventEnvelope>> = BTreeMap::new();
+        let mut orphan_events: Vec<EventEnvelope> = Vec::new();
 
-        if undigested.is_empty() {
+        for ev in &all_events {
+            if ev.payload.sync_channel() != SyncChannel::Stream
+                || already_digested.contains(&ev.event_id)
+                || state.revoked_event_ids.contains(&ev.event_id)
+            {
+                continue;
+            }
+            if let Some(exp_id) = ev.payload.experience_id() {
+                by_experience.entry(exp_id).or_default().push(ev.clone());
+            } else {
+                orphan_events.push(ev.clone());
+            }
+        }
+
+        if by_experience.is_empty() && orphan_events.is_empty() {
             return Ok(DreamOutcome::SkippedNoNewEvents);
         }
 
-        let digested_ids: Vec<Uuid> = undigested.iter().map(|e| e.event_id).collect();
-        let prompt_items = build_dreaming_prompt(&state, &undigested);
+        // Order changed experiences chronologically by last_active_at (tie-break by UUID).
+        let mut ordered_experiences: Vec<(i64, Uuid, Vec<EventEnvelope>)> = by_experience
+            .into_iter()
+            .map(|(exp_id, evs)| {
+                let ts = state
+                    .experiences
+                    .get(&exp_id)
+                    .map(|s| s.last_active_at)
+                    .unwrap_or_else(|| evs.iter().map(|e| e.occurred_at).max().unwrap_or(0));
+                (ts, exp_id, evs)
+            })
+            .collect();
+        ordered_experiences.sort_by_key(|(ts, exp_id, _)| (*ts, *exp_id));
 
+        let mut total_digested = 0usize;
+        let mut experiences_processed = 0usize;
+        let mut updated_layers_set: Vec<MemoryLayer> = Vec::new();
+
+        for (_ts, exp_id, undigested_evs) in ordered_experiences {
+            if is_cancelled() {
+                break;
+            }
+
+            let full_stream = store
+                .load_experience_stream(character_id, exp_id)
+                .await
+                .map_err(|e| format!("dreaming failed to load experience stream {exp_id}: {e}"))?;
+
+            let undigested_ids: BTreeSet<Uuid> =
+                undigested_evs.iter().map(|e| e.event_id).collect();
+            let context_text = build_experience_context(&state, exp_id, &full_stream, &undigested_ids);
+            let digested_vec: Vec<Uuid> = undigested_evs.iter().map(|e| e.event_id).collect();
+
+            let changed_layers = process_unit(
+                character_id,
+                device_id,
+                model,
+                &mut state,
+                &context_text,
+                &digested_vec,
+                store,
+                llm,
+            )
+            .await?;
+
+            total_digested += digested_vec.len();
+            experiences_processed += 1;
+            for layer in changed_layers {
+                if !updated_layers_set.contains(&layer) {
+                    updated_layers_set.push(layer);
+                }
+            }
+        }
+
+        if !orphan_events.is_empty() && !is_cancelled() {
+            let undigested_ids: BTreeSet<Uuid> =
+                orphan_events.iter().map(|e| e.event_id).collect();
+            let context_text = format_events_section(None, &orphan_events, &undigested_ids);
+            let digested_vec: Vec<Uuid> = orphan_events.iter().map(|e| e.event_id).collect();
+
+            let changed_layers = process_unit(
+                character_id,
+                device_id,
+                model,
+                &mut state,
+                &context_text,
+                &digested_vec,
+                store,
+                llm,
+            )
+            .await?;
+
+            total_digested += digested_vec.len();
+            experiences_processed += 1;
+            for layer in changed_layers {
+                if !updated_layers_set.contains(&layer) {
+                    updated_layers_set.push(layer);
+                }
+            }
+        }
+
+        if experiences_processed == 0 {
+            return Ok(DreamOutcome::SkippedNoNewEvents);
+        }
+
+        Ok(DreamOutcome::Updated {
+            digested_count: total_digested,
+            experiences_processed,
+            updated_layers: updated_layers_set,
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn process_unit(
+    character_id: &str,
+    device_id: &str,
+    model: &str,
+    state: &mut CoreState,
+    experience_context: &str,
+    digested_ids: &[Uuid],
+    store: &StoreHandle,
+    llm: &Arc<dyn LlmProvider>,
+) -> Result<Vec<MemoryLayer>, String> {
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+
+    // Evaluate each layer independently: UserRecent -> UserLongTerm -> Soul.
+    // A change to UserRecent never implies UserLongTerm or Soul must change.
+    let layer_order = [
+        MemoryLayer::UserRecent,
+        MemoryLayer::UserLongTerm,
+        MemoryLayer::Soul,
+    ];
+
+    let mut batch = Vec::new();
+    let mut updated_layers = Vec::new();
+
+    for layer in layer_order {
+        let current_content = state.memory(layer).content.clone();
+        let prompt_items = build_layer_prompt(layer, &current_content, experience_context);
         let outputs = llm
             .complete(ModelRequest {
                 model,
@@ -83,125 +226,197 @@ impl DreamingEngine {
                 ModelOutputItem::Message { text } => Some(text),
                 _ => None,
             })
-            .ok_or_else(|| "dreaming model returned no message".to_string())?;
+            .ok_or_else(|| format!("dreaming model returned no message for {layer:?}"))?;
 
-        let proposal = parse_dream_proposal(&raw_text)?;
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
-
-        let mut batch = Vec::new();
-        let mut updated_layers = Vec::new();
-
-        if let Some(soul) = proposal.soul {
-            let trimmed = soul.trim();
-            if !trimmed.is_empty() && trimmed != state.memory(MemoryLayer::Soul).content.trim() {
-                let base_rev = state.memory(MemoryLayer::Soul).revision;
-                batch.push(
-                    EventEnvelope::new(
-                        Uuid::now_v7(),
-                        character_id,
-                        now_ms,
-                        device_id,
-                        EventPayload::MemoryUpdated {
-                            layer: MemoryLayer::Soul,
-                            source: MemoryUpdateSource::Dreaming,
-                            content: soul,
-                            base_revision: base_rev,
-                            digested_event_ids: digested_ids.clone(),
-                            resolves_conflict_id: None,
-                        },
-                    )
-                    .map_err(|e| format!("invalid dreaming soul event: {e}"))?,
-                );
-                updated_layers.push(MemoryLayer::Soul);
-            }
-        }
-
-        if let Some(long_term) = proposal.user_long_term {
-            let base_rev = state.memory(MemoryLayer::UserLongTerm).revision;
-            batch.push(
-                EventEnvelope::new(
+        let decision = parse_layer_decision(&raw_text)?;
+        if decision.should_update
+            && let Some(new_content) = decision.content
+        {
+            let trimmed = new_content.trim();
+            if !trimmed.is_empty() && trimmed != current_content.trim() {
+                let base_rev = state.memory(layer).revision;
+                let ev = EventEnvelope::new(
                     Uuid::now_v7(),
                     character_id,
                     now_ms,
                     device_id,
                     EventPayload::MemoryUpdated {
-                        layer: MemoryLayer::UserLongTerm,
+                        layer,
                         source: MemoryUpdateSource::Dreaming,
-                        content: long_term,
+                        content: new_content,
                         base_revision: base_rev,
-                        digested_event_ids: digested_ids.clone(),
+                        digested_event_ids: digested_ids.to_vec(),
                         resolves_conflict_id: None,
                     },
                 )
-                .map_err(|e| format!("invalid dreaming long_term event: {e}"))?,
-            );
-            updated_layers.push(MemoryLayer::UserLongTerm);
+                .map_err(|e| format!("invalid dreaming {layer:?} event: {e}"))?;
+                batch.push(ev);
+                updated_layers.push(layer);
+            }
         }
-
-        // Always record `digested_event_ids` on UserRecent (keeping existing content if unchanged)
-        // so these events are marked digested even if only one layer changed.
-        let recent_content = proposal
-            .user_recent
-            .unwrap_or_else(|| state.memory(MemoryLayer::UserRecent).content.clone());
-        let recent_rev = state.memory(MemoryLayer::UserRecent).revision;
-        batch.push(
-            EventEnvelope::new(
-                Uuid::now_v7(),
-                character_id,
-                now_ms,
-                device_id,
-                EventPayload::MemoryUpdated {
-                    layer: MemoryLayer::UserRecent,
-                    source: MemoryUpdateSource::Dreaming,
-                    content: recent_content,
-                    base_revision: recent_rev,
-                    digested_event_ids: digested_ids.clone(),
-                    resolves_conflict_id: None,
-                },
-            )
-            .map_err(|e| format!("invalid dreaming recent event: {e}"))?,
-        );
-        updated_layers.push(MemoryLayer::UserRecent);
-
-        store
-            .append_local_batch(batch)
-            .await
-            .map_err(|e| format!("dreaming failed to persist memory updates: {e}"))?;
-
-        Ok(DreamOutcome::Updated {
-            digested_count: digested_ids.len(),
-            updated_layers,
-        })
     }
+
+    // Ensure `digested_event_ids` and `last_dreamed_at` always advance even if
+    // the model decided no layer needed content changes for this experience.
+    if batch.is_empty() {
+        let recent_doc = state.memory(MemoryLayer::UserRecent);
+        let ev = EventEnvelope::new(
+            Uuid::now_v7(),
+            character_id,
+            now_ms,
+            device_id,
+            EventPayload::MemoryUpdated {
+                layer: MemoryLayer::UserRecent,
+                source: MemoryUpdateSource::Dreaming,
+                content: recent_doc.content.clone(),
+                base_revision: recent_doc.revision,
+                digested_event_ids: digested_ids.to_vec(),
+                resolves_conflict_id: None,
+            },
+        )
+        .map_err(|e| format!("invalid dreaming marker event: {e}"))?;
+        batch.push(ev);
+    }
+
+    store
+        .append_local_batch(batch.clone())
+        .await
+        .map_err(|e| format!("dreaming failed to persist memory updates: {e}"))?;
+
+    for ev in &batch {
+        state.apply_in_place(ev);
+    }
+
+    Ok(updated_layers)
 }
 
-fn build_dreaming_prompt(state: &CoreState, undigested: &[&EventEnvelope]) -> Vec<ContextItem> {
-    let system = concat!(
-        "You are running an offline Dreaming memory consolidation pass for a single Character.\n",
-        "Rules:\n",
-        "1. Layer 1 (`soul`) is the character's own living worldview, tastes, views, and self-reflection in first person. Return `null` unless recent experiences genuinely shifted how the character sees itself or the world; never flatten it into generic helpful-assistant prose.\n",
-        "2. Consolidate stable, recurring facts into Layer 2 (`user_long_term`), distinguishing past vs current state.\n",
-        "3. Refresh Layer 3 (`user_recent`) with current preferences/active context and forget obsolete items.\n",
-        "4. Reply with strict JSON only: {\"soul\": \"...\" | null, \"user_long_term\": \"...\" | null, \"user_recent\": \"...\" | null}."
-    );
+/// Builds the full current context for a single Experience so the model always
+/// sees continuity rather than isolated delta fragments:
+/// - If compacted before: latest `CompactCheckpoint` summary + all uncovered events.
+/// - Otherwise: all non-revoked events in this Experience's stream.
+fn build_experience_context(
+    state: &CoreState,
+    experience_id: Uuid,
+    full_stream: &[EventEnvelope],
+    undigested_ids: &BTreeSet<Uuid>,
+) -> String {
+    let title = state
+        .experiences
+        .get(&experience_id)
+        .and_then(|s| s.title.as_deref())
+        .unwrap_or("(untitled)");
 
-    let events_json = serde_json::to_string_pretty(undigested).unwrap_or_else(|_| "[]".to_string());
+    let (checkpoint_summary, events_to_show): (Option<&str>, Vec<EventEnvelope>) =
+        if let Some(cp) = state.latest_checkpoint(experience_id) {
+            let covered = state.cumulative_covered_event_ids(cp.checkpoint_event_id);
+            let remaining = full_stream
+                .iter()
+                .filter(|ev| {
+                    !state.revoked_event_ids.contains(&ev.event_id)
+                        && !matches!(ev.payload, EventPayload::CompactCheckpoint { .. })
+                        && !covered.contains(&ev.event_id)
+                })
+                .cloned()
+                .collect();
+            (Some(cp.summary.as_str()), remaining)
+        } else {
+            let all = full_stream
+                .iter()
+                .filter(|ev| {
+                    !state.revoked_event_ids.contains(&ev.event_id)
+                        && !matches!(ev.payload, EventPayload::CompactCheckpoint { .. })
+                })
+                .cloned()
+                .collect();
+            (None, all)
+        };
+
+    let header = format!("# Experience: {title} ({experience_id})\n\n");
+    let body = format_events_section(checkpoint_summary, &events_to_show, undigested_ids);
+    format!("{header}{body}")
+}
+
+fn format_events_section(
+    checkpoint_summary: Option<&str>,
+    events: &[EventEnvelope],
+    undigested_ids: &BTreeSet<Uuid>,
+) -> String {
+    let mut sections = Vec::new();
+    if let Some(summary) = checkpoint_summary {
+        sections.push(format!("## Previous Compact Summary\n{summary}"));
+    }
+
+    let mut lines = Vec::new();
+    for ev in events {
+        let tag = if undigested_ids.contains(&ev.event_id) {
+            "NEW"
+        } else {
+            "PRIOR_CONTEXT"
+        };
+        let rendered = serde_json::to_string(ev).unwrap_or_else(|_| "{}".to_string());
+        lines.push(format!("[{tag}] {rendered}"));
+    }
+    sections.push(format!(
+        "## Stream Context ({} events; [NEW] marks events added since the last Dreaming pass)\n{}",
+        events.len(),
+        lines.join("\n")
+    ));
+    sections.join("\n\n")
+}
+
+fn build_layer_prompt(
+    layer: MemoryLayer,
+    current_content: &str,
+    experience_context: &str,
+) -> Vec<ContextItem> {
+    let (layer_label, rules) = match layer {
+        MemoryLayer::UserRecent => (
+            "Layer 3: UserRecent",
+            concat!(
+                "You are running a Dreaming pass specifically for Layer 3 (`UserRecent`).\n",
+                "Goal: keep short-term active context, ongoing projects, recent moods, and current tasks accurate while dropping obsolete items.\n",
+                "Use the full Experience stream context (including [PRIOR_CONTEXT]) to understand continuity, and focus on what changed in [NEW] events.\n",
+                "If nothing in this experience warrants changing UserRecent, set `should_update` to false and `content` to null.\n",
+                "Reply with strict JSON only: {\"should_update\": true|false, \"content\": \"...\" | null}."
+            ),
+        ),
+        MemoryLayer::UserLongTerm => (
+            "Layer 2: UserLongTerm",
+            concat!(
+                "You are running a Dreaming pass specifically for Layer 2 (`UserLongTerm`).\n",
+                "Goal: decide independently whether this experience revealed genuinely durable, long-term facts, stable preferences, life milestones, or enduring relationship context.\n",
+                "IMPORTANT: Most recent conversations do NOT belong in UserLongTerm. Do NOT promote temporary tasks, passing moods, or ordinary recent chatter.\n",
+                "If no long-term change occurred, return {\"should_update\": false, \"content\": null}.\n",
+                "If a genuine long-term update is needed, integrate it cleanly into the existing document while distinguishing past vs current state.\n",
+                "Reply with strict JSON only: {\"should_update\": true|false, \"content\": \"...\" | null}."
+            ),
+        ),
+        MemoryLayer::Soul => (
+            "Layer 1: Soul",
+            concat!(
+                "You are running a Dreaming pass specifically for Layer 1 (`Soul`).\n",
+                "Goal: decide independently whether this experience genuinely shifted the character's own living worldview, tastes, stance, or self-reflection in first person.\n",
+                "IMPORTANT: Soul changes rarely. Never flatten it into generic helpful-assistant prose and do NOT update it for routine tasks or user facts.\n",
+                "If nothing genuinely shifted the character's inner perspective, return {\"should_update\": false, \"content\": null}.\n",
+                "Reply with strict JSON only: {\"should_update\": true|false, \"content\": \"...\" | null}."
+            ),
+        ),
+    };
+
     let user_body = format!(
-        "# Layer 1: Soul (current)\n{}\n\n# Layer 2: UserLongTerm (current)\n{}\n\n# Layer 3: UserRecent (current)\n{}\n\n# Undigested Stream Events ({})\n{}",
-        state.memory(MemoryLayer::Soul).content,
-        state.memory(MemoryLayer::UserLongTerm).content,
-        state.memory(MemoryLayer::UserRecent).content,
-        undigested.len(),
-        events_json,
+        "# Current {layer_label}\n{}\n\n{}",
+        if current_content.trim().is_empty() {
+            "(empty)"
+        } else {
+            current_content
+        },
+        experience_context,
     );
 
     vec![
         ContextItem::Message {
             role: ContextRole::System,
-            content: system.to_string(),
+            content: rules.to_string(),
         },
         ContextItem::Message {
             role: ContextRole::User,
@@ -210,7 +425,7 @@ fn build_dreaming_prompt(state: &CoreState, undigested: &[&EventEnvelope]) -> Ve
     ]
 }
 
-fn parse_dream_proposal(raw: &str) -> Result<DreamProposal, String> {
+fn parse_layer_decision(raw: &str) -> Result<LayerDreamDecision, String> {
     let trimmed = raw.trim();
     let json_slice = trimmed
         .strip_prefix("```json")
@@ -220,5 +435,5 @@ fn parse_dream_proposal(raw: &str) -> Result<DreamProposal, String> {
         .unwrap_or(trimmed);
 
     serde_json::from_str(json_slice)
-        .map_err(|e| format!("failed to parse dreaming JSON proposal: {e} (raw: {trimmed})"))
+        .map_err(|e| format!("failed to parse dreaming layer JSON decision: {e} (raw: {trimmed})"))
 }

@@ -29,6 +29,18 @@ pub struct StreamDelta {
     pub delta: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TokenUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelCompletion {
+    pub items: Vec<ModelOutputItem>,
+    pub usage: Option<TokenUsage>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ModelRequest<'a> {
     pub model: &'a str,
@@ -42,6 +54,17 @@ pub trait LlmProvider: Send + Sync {
         &'a self,
         request: ModelRequest<'a>,
     ) -> BoxFuture<'a, Result<Vec<ModelOutputItem>, String>>;
+
+    /// Variant returning both parsed output items and optional provider-reported token usage.
+    fn complete_with_usage<'a>(
+        &'a self,
+        request: ModelRequest<'a>,
+    ) -> BoxFuture<'a, Result<ModelCompletion, String>> {
+        Box::pin(async move {
+            let items = self.complete(request).await?;
+            Ok(ModelCompletion { items, usage: None })
+        })
+    }
 
     /// Variant allowing callers (such as isolated safety guards) to supply an
     /// explicit tool schema list instead of the default `run_js` tool.
@@ -105,6 +128,18 @@ pub trait LlmProvider: Send + Sync {
                 }
             }
             Ok(outputs)
+        })
+    }
+
+    /// Streaming variant returning both finalized output items and optional provider-reported usage.
+    fn complete_stream_with_usage<'a>(
+        &'a self,
+        request: ModelRequest<'a>,
+        delta_tx: mpsc::Sender<StreamDelta>,
+    ) -> BoxFuture<'a, Result<ModelCompletion, String>> {
+        Box::pin(async move {
+            let items = self.complete_stream(request, delta_tx).await?;
+            Ok(ModelCompletion { items, usage: None })
         })
     }
 }
@@ -179,7 +214,7 @@ impl ResponsesClient {
         body
     }
 
-    fn send_non_streaming(&self, body: Value) -> BoxFuture<'_, Result<Vec<ModelOutputItem>, String>> {
+    fn send_non_streaming(&self, body: Value) -> BoxFuture<'_, Result<ModelCompletion, String>> {
         let url = format!("{}/responses", self.base_url);
         let api_key = self.api_key.clone();
         let http = self.http.clone();
@@ -206,7 +241,14 @@ impl ResponsesClient {
             let parsed: WireResponsesOutput = serde_json::from_str(&raw_text)
                 .map_err(|e| format!("failed to parse responses API JSON: {e}"))?;
 
-            Ok(parse_wire_output(parsed.output))
+            let usage = parsed.usage.map(|u| TokenUsage {
+                input_tokens: u.input_tokens,
+                output_tokens: u.output_tokens,
+            });
+            Ok(ModelCompletion {
+                items: parse_wire_output(parsed.output),
+                usage,
+            })
         })
     }
 }
@@ -218,6 +260,15 @@ impl LlmProvider for ResponsesClient {
     ) -> BoxFuture<'a, Result<Vec<ModelOutputItem>, String>> {
         let default_tools = vec![run_js_tool_definition()];
         let body = Self::build_request_body_with_tools(&request, false, &default_tools);
+        Box::pin(async move { Ok(self.send_non_streaming(body).await?.items) })
+    }
+
+    fn complete_with_usage<'a>(
+        &'a self,
+        request: ModelRequest<'a>,
+    ) -> BoxFuture<'a, Result<ModelCompletion, String>> {
+        let default_tools = vec![run_js_tool_definition()];
+        let body = Self::build_request_body_with_tools(&request, false, &default_tools);
         self.send_non_streaming(body)
     }
 
@@ -227,7 +278,7 @@ impl LlmProvider for ResponsesClient {
         tools: &'a [Value],
     ) -> BoxFuture<'a, Result<Vec<ModelOutputItem>, String>> {
         let body = Self::build_request_body_with_tools(&request, false, tools);
-        self.send_non_streaming(body)
+        Box::pin(async move { Ok(self.send_non_streaming(body).await?.items) })
     }
 
     fn complete_stream<'a>(
@@ -235,6 +286,19 @@ impl LlmProvider for ResponsesClient {
         request: ModelRequest<'a>,
         delta_tx: mpsc::Sender<StreamDelta>,
     ) -> BoxFuture<'a, Result<Vec<ModelOutputItem>, String>> {
+        Box::pin(async move {
+            Ok(self
+                .complete_stream_with_usage(request, delta_tx)
+                .await?
+                .items)
+        })
+    }
+
+    fn complete_stream_with_usage<'a>(
+        &'a self,
+        request: ModelRequest<'a>,
+        delta_tx: mpsc::Sender<StreamDelta>,
+    ) -> BoxFuture<'a, Result<ModelCompletion, String>> {
         let url = format!("{}/responses", self.base_url);
         let body = Self::build_request_body(&request, true);
         let api_key = self.api_key.clone();
@@ -258,6 +322,7 @@ impl LlmProvider for ResponsesClient {
             let mut byte_stream = resp.bytes_stream();
             let mut raw_buffer: Vec<u8> = Vec::new();
             let mut final_output: Option<Vec<ModelOutputItem>> = None;
+            let mut final_usage: Option<TokenUsage> = None;
             let mut fallback_text = String::new();
 
             while let Some(chunk) = byte_stream.next().await {
@@ -268,25 +333,43 @@ impl LlmProvider for ResponsesClient {
                     let frame_bytes: Vec<u8> = raw_buffer.drain(..sep_idx).collect();
                     raw_buffer.drain(..sep_len);
                     let frame = String::from_utf8_lossy(&frame_bytes);
-                    process_sse_frame(&frame, &delta_tx, &mut final_output, &mut fallback_text)
-                        .await?;
+                    process_sse_frame(
+                        &frame,
+                        &delta_tx,
+                        &mut final_output,
+                        &mut final_usage,
+                        &mut fallback_text,
+                    )
+                    .await?;
                 }
             }
 
             if !raw_buffer.is_empty() {
                 let frame = String::from_utf8_lossy(&raw_buffer);
                 if !frame.trim().is_empty() {
-                    process_sse_frame(&frame, &delta_tx, &mut final_output, &mut fallback_text)
-                        .await?;
+                    process_sse_frame(
+                        &frame,
+                        &delta_tx,
+                        &mut final_output,
+                        &mut final_usage,
+                        &mut fallback_text,
+                    )
+                    .await?;
                 }
             }
 
             if let Some(items) = final_output {
-                Ok(items)
+                Ok(ModelCompletion {
+                    items,
+                    usage: final_usage,
+                })
             } else if !fallback_text.is_empty() {
-                Ok(vec![ModelOutputItem::Message {
-                    text: fallback_text,
-                }])
+                Ok(ModelCompletion {
+                    items: vec![ModelOutputItem::Message {
+                        text: fallback_text,
+                    }],
+                    usage: final_usage,
+                })
             } else {
                 Err("SSE stream ended without response.completed event".to_string())
             }
@@ -317,6 +400,7 @@ async fn process_sse_frame(
     frame: &str,
     delta_tx: &mpsc::Sender<StreamDelta>,
     final_output: &mut Option<Vec<ModelOutputItem>>,
+    final_usage: &mut Option<TokenUsage>,
     fallback_text: &mut String,
 ) -> Result<(), String> {
     let mut data_lines = Vec::new();
@@ -380,12 +464,18 @@ async fn process_sse_frame(
             }
         }
         "response.completed" => {
-            if let Some(output_arr) = ev
-                .get("response")
-                .and_then(|r| r.get("output"))
-                .and_then(Value::as_array)
-            {
-                *final_output = Some(parse_wire_output(output_arr.clone()));
+            if let Some(resp_obj) = ev.get("response") {
+                if let Some(output_arr) = resp_obj.get("output").and_then(Value::as_array) {
+                    *final_output = Some(parse_wire_output(output_arr.clone()));
+                }
+                if let Some(usage) = resp_obj.get("usage")
+                    && let Ok(parsed) = serde_json::from_value::<WireUsage>(usage.clone())
+                {
+                    *final_usage = Some(TokenUsage {
+                        input_tokens: parsed.input_tokens,
+                        output_tokens: parsed.output_tokens,
+                    });
+                }
             }
         }
         "error" | "response.failed" => {
@@ -423,9 +513,19 @@ pub fn run_js_tool_definition() -> Value {
 }
 
 #[derive(Debug, Deserialize)]
+struct WireUsage {
+    #[serde(default)]
+    input_tokens: u64,
+    #[serde(default)]
+    output_tokens: u64,
+}
+
+#[derive(Debug, Deserialize)]
 struct WireResponsesOutput {
     #[serde(default)]
     output: Vec<Value>,
+    #[serde(default)]
+    usage: Option<WireUsage>,
 }
 
 fn parse_wire_output(items: Vec<Value>) -> Vec<ModelOutputItem> {

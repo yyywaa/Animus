@@ -3,7 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 use super::event::{
-    CompactReference, EventEnvelope, EventPayload, ExperienceStatus, MemoryLayer, WakeRule,
+    CompactReference, EventEnvelope, EventPayload, ExperienceStatus, MemoryLayer,
+    MemoryUpdateSource, WakeRule,
 };
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -61,6 +62,7 @@ pub struct CoreState {
     pub wake_rules: BTreeMap<Uuid, WakeRule>,
     pub revoked_event_ids: BTreeSet<Uuid>,
     pub seen_event_ids: BTreeSet<Uuid>,
+    pub last_dreamed_at: Option<i64>,
 }
 
 impl CoreState {
@@ -78,6 +80,7 @@ impl CoreState {
             wake_rules: BTreeMap::new(),
             revoked_event_ids: BTreeSet::new(),
             seen_event_ids: BTreeSet::new(),
+            last_dreamed_at: None,
         }
     }
 
@@ -109,11 +112,11 @@ impl CoreState {
         match &event.payload {
             EventPayload::MemoryUpdated {
                 layer,
+                source,
                 content,
                 base_revision,
                 digested_event_ids,
                 resolves_conflict_id,
-                ..
             } => {
                 let doc = self.memories.entry(*layer).or_default();
                 if doc.revision == *base_revision {
@@ -121,6 +124,12 @@ impl CoreState {
                     doc.revision = base_revision + 1;
                     doc.digested_event_ids
                         .extend(digested_event_ids.iter().copied());
+                    if *source == MemoryUpdateSource::Dreaming {
+                        self.last_dreamed_at = Some(
+                            self.last_dreamed_at
+                                .map_or(event.occurred_at, |prev| prev.max(event.occurred_at)),
+                        );
+                    }
                     if let Some(conflict_id) = resolves_conflict_id {
                         self.open_conflicts.remove(conflict_id);
                     }

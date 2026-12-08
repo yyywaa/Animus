@@ -255,6 +255,60 @@ impl LocalContext {
             ),
         });
     }
+
+    /// Conservative token estimate for pre-request auto-compact checks and
+    /// fallback when a model endpoint omits `usage.input_tokens`.
+    /// Base64 image data URLs are counted with a fixed per-image token budget
+    /// rather than raw string byte length.
+    pub fn estimate_tokens(&self) -> u64 {
+        const IMAGE_TOKEN_BUDGET: u64 = 1_000;
+        let mut text_bytes: u64 = 0;
+        let mut image_tokens: u64 = 0;
+
+        for item in &self.items {
+            match item {
+                ContextItem::Message { content, .. } => {
+                    text_bytes += content.len() as u64 + 16;
+                }
+                ContextItem::Reasoning {
+                    summary,
+                    encrypted_content,
+                    ..
+                } => {
+                    for part in summary {
+                        text_bytes += part.text.len() as u64 + 8;
+                    }
+                    if let Some(enc) = encrypted_content {
+                        text_bytes += (enc.len() as u64) / 4;
+                    }
+                }
+                ContextItem::FunctionCall {
+                    name, arguments, ..
+                } => {
+                    text_bytes += name.len() as u64 + arguments.len() as u64 + 24;
+                }
+                ContextItem::FunctionCallOutput { output, .. } => match output {
+                    FunctionCallOutputContent::Text(s) => {
+                        text_bytes += s.len() as u64 + 16;
+                    }
+                    FunctionCallOutputContent::Parts(parts) => {
+                        for part in parts {
+                            match part {
+                                InputContentPart::InputText { text } => {
+                                    text_bytes += text.len() as u64 + 8;
+                                }
+                                InputContentPart::InputImage { .. } => {
+                                    image_tokens += IMAGE_TOKEN_BUDGET;
+                                }
+                            }
+                        }
+                    }
+                },
+            }
+        }
+
+        (text_bytes / 3) + image_tokens
+    }
 }
 
 fn append_payload_items(items: &mut Vec<ContextItem>, event: &EventEnvelope) {

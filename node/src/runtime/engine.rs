@@ -65,6 +65,12 @@ pub enum RuntimeStreamEvent {
         step: usize,
         event_id: Uuid,
     },
+    Compacted {
+        experience_id: Uuid,
+        checkpoint_event_id: Uuid,
+        covered_count: usize,
+        trigger: CompactTrigger,
+    },
     TurnCompleted {
         experience_id: Uuid,
         steps_executed: usize,
@@ -492,6 +498,38 @@ impl CharacterRuntime {
         Ok(outcome)
     }
 
+    async fn maybe_auto_compact(
+        &mut self,
+        observed_tokens: u64,
+        event_tx: Option<&mpsc::Sender<RuntimeStreamEvent>>,
+    ) -> Result<bool, String> {
+        let threshold = self.config.auto_compact_threshold_tokens;
+        if threshold == 0 || observed_tokens < threshold {
+            return Ok(false);
+        }
+        match self.compact_now(CompactTrigger::ContextLimit, vec![]).await? {
+            CompactOutcome::Compacted {
+                checkpoint_event_id,
+                experience_id,
+                covered_count,
+                ..
+            } => {
+                if let Some(tx) = event_tx {
+                    let _ = tx
+                        .send(RuntimeStreamEvent::Compacted {
+                            experience_id,
+                            checkpoint_event_id,
+                            covered_count,
+                            trigger: CompactTrigger::ContextLimit,
+                        })
+                        .await;
+                }
+                Ok(true)
+            }
+            CompactOutcome::SkippedNoUncoveredEvents => Ok(false),
+        }
+    }
+
     async fn run_step_loop(
         &mut self,
         exp_id: Uuid,
@@ -500,9 +538,15 @@ impl CharacterRuntime {
         let cache_key = format!("{}:{}", self.device_id, self.config.character_id);
         let mut steps_executed = 0;
         let mut final_message = None;
+        let mut compacted_prev_step = false;
 
         for step_idx in 0..self.config.max_steps {
-            let outputs = if let Some(tx) = &event_tx {
+            if !compacted_prev_step {
+                let pre_est = self.context.estimate_tokens();
+                let _ = self.maybe_auto_compact(pre_est, event_tx.as_ref()).await?;
+            }
+
+            let completion = if let Some(tx) = &event_tx {
                 let (delta_tx, mut delta_rx) = mpsc::channel::<StreamDelta>(64);
                 let fwd_tx = tx.clone();
                 let forwarder = tokio::spawn(async move {
@@ -520,7 +564,7 @@ impl CharacterRuntime {
                 });
                 let result = self
                     .llm
-                    .complete_stream(
+                    .complete_stream_with_usage(
                         ModelRequest {
                             model: &self.config.model,
                             input: self.context.items(),
@@ -533,13 +577,15 @@ impl CharacterRuntime {
                 result?
             } else {
                 self.llm
-                    .complete(ModelRequest {
+                    .complete_with_usage(ModelRequest {
                         model: &self.config.model,
                         input: self.context.items(),
                         prompt_cache_key: Some(&cache_key),
                     })
                     .await?
             };
+            let outputs = completion.items;
+            let reported_usage = completion.usage;
 
             let mut tool_results = Vec::new();
             for item in &outputs {
@@ -580,6 +626,11 @@ impl CharacterRuntime {
                 self.sync_tool_mutations().await;
             }
 
+            let tool_results_est_tokens: u64 = tool_results
+                .iter()
+                .map(|r| (r.output.len() as u64) / 3 + (r.attachments.len() as u64) * 1_000)
+                .sum();
+
             let step_payload = EventPayload::agent_step_completed(
                 exp_id,
                 self.config.model.clone(),
@@ -601,6 +652,17 @@ impl CharacterRuntime {
                     })
                     .await;
             }
+
+            let observed_tokens = match reported_usage {
+                Some(u) => u
+                    .input_tokens
+                    .saturating_add(u.output_tokens)
+                    .saturating_add(tool_results_est_tokens),
+                None => self.context.estimate_tokens(),
+            };
+            compacted_prev_step = self
+                .maybe_auto_compact(observed_tokens, event_tx.as_ref())
+                .await?;
 
             let has_tool_calls = outputs
                 .iter()
