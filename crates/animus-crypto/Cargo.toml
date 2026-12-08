@@ -1,0 +1,40 @@
+[package]
+name = "animus-crypto"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "Shared pure-Rust hybrid post-quantum cryptography, AAD envelope, and auth claims for Animus."
+
+[features]
+default = ["rng"]
+rng = [
+    "dep:getrandom",
+    "chacha20poly1305/getrandom",
+    "ml-dsa/getrandom",
+    "x-wing/getrandom",
+]
+wasm = []
+wasm_js = ["rng", "getrandom/wasm_js"]
+
+[dependencies]
+argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
+base64 = { version = "0.22", default-features = false, features = ["alloc"] }
+blake3 = { version = "1.8", default-features = false, features = ["pure", "zeroize"] }
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }
+ed25519-dalek = { version = "3.0", default-features = false, features = ["fast", "zeroize", "serde"] }
+getrandom = { version = "0.4", optional = true, features = ["sys_rng"] }
+hex = { version = "0.4", default-features = false, features = ["alloc"] }
+hkdf = "0.13"
+hmac = { version = "0.13", default-features = false, features = ["zeroize"] }
+ml-dsa = { version = "0.1", default-features = false, features = ["alloc", "zeroize"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = { version = "0.11", default-features = false }
+subtle = "2.6"
+thiserror = "2"
+uuid = { version = "1", default-features = false, features = ["serde"] }
+x-wing = { version = "0.1", default-features = false, features = ["zeroize"] }
+zeroize = { version = "1.8", features = ["derive"] }
+
+[dev-dependencies]
+uuid = { version = "1", features = ["serde", "v4", "v7"] }
