@@ -1,0 +1,475 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
+
+use animus_crypto::{CharacterAuthClaim, CryptoError, EventHeader, decrypt_payload, encrypt_payload};
+use animus_node::core::{
+    CharacterPolicy, EventEnvelope, EventPayload, InputOrigin, MemorySlot, MemoryUpdateSource,
+    PeerScope, SyncChannel,
+};
+use animus_node::storage::{
+    KekProvider, LocalVault, SqliteStore, StorageError, VaultUnlockMode,
+};
+use rusqlite::Connection;
+use uuid::Uuid;
+
+struct StaticKekProvider([u8; 32]);
+
+impl KekProvider for StaticKekProvider {
+    fn load_or_create_kek(&self, _service: &str, _account: &str) -> Result<[u8; 32], StorageError> {
+        Ok(self.0)
+    }
+}
+
+fn temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("animus-task3-{name}-{}", Uuid::new_v4()));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn open_raw_sqlcipher(path: &std::path::Path, db_key: &[u8; 32]) -> Connection {
+    let conn = Connection::open(path).expect("open raw sqlite");
+    let key_pragma = format!("PRAGMA key = \"x'{}'\";", hex::encode(db_key));
+    conn.execute_batch(&key_pragma).expect("apply pragma key");
+    conn
+}
+
+#[test]
+fn sqlcipher_db_rejects_missing_key_and_contains_zero_plaintext() {
+    let dir = temp_dir("sqlcipher");
+    let vault_path = dir.join("vault.enc");
+    let db_path = dir.join("ledger.db");
+
+    let mut vault = LocalVault::unlock_or_init(
+        &vault_path,
+        VaultUnlockMode::Custom(Arc::new(StaticKekProvider([0x11; 32]))),
+    )
+    .expect("unlock vault");
+
+    let character_uuid = Uuid::now_v7();
+    let exp_id = Uuid::now_v7();
+    let dek = [0x42u8; 32];
+    vault
+        .put_dek(character_uuid, 1, dek)
+        .expect("store character dek");
+    let db_key = vault.db_key();
+    let shared_vault = Arc::new(RwLock::new(vault));
+
+    let secret_message = "TOP_SECRET_DRAGON_MESSAGE_9f8a7b_NEVER_IN_PLAINTEXT";
+    let input_event = EventEnvelope::new(
+        Uuid::now_v7(),
+        character_uuid,
+        1_733_600_000_000,
+        "dev-mac",
+        EventPayload::InputRecorded {
+            experience_id: exp_id,
+            origin: InputOrigin::UserClient,
+            content: secret_message.to_string(),
+            speaker_user_id: Some("u1:owner".to_string()),
+        },
+    )
+    .expect("valid input event");
+
+    {
+        let mut store = SqliteStore::open_encrypted(&db_path, db_key, Arc::clone(&shared_vault))
+            .expect("open encrypted store");
+        store.append_local(&input_event).expect("append event");
+    }
+
+    // 1. Opening without SQLCipher key must fail on query.
+    let unkeyed = Connection::open(&db_path).expect("raw file open");
+    let unkeyed_query = unkeyed.query_row(
+        "SELECT count(*) FROM sqlite_master",
+        [],
+        |row| row.get::<_, i64>(0),
+    );
+    assert!(
+        unkeyed_query.is_err(),
+        "opening SQLCipher DB without PRAGMA key must fail"
+    );
+    drop(unkeyed);
+
+    // 2. Opening via SqliteStore with wrong key must fail immediately.
+    let wrong_key = [0x99u8; 32];
+    assert!(
+        SqliteStore::open_encrypted(&db_path, wrong_key, Arc::clone(&shared_vault)).is_err(),
+        "opening SQLCipher DB with wrong key must fail"
+    );
+
+    // 3. Raw DB bytes (and any WAL/SHM files) must contain zero plaintext message strings.
+    let needle = secret_message.as_bytes();
+    for candidate in [
+        db_path.clone(),
+        dir.join("ledger.db-wal"),
+        dir.join("ledger.db-shm"),
+    ] {
+        if candidate.exists() {
+            let raw = fs::read(&candidate).expect("read raw db bytes");
+            assert!(
+                !raw.windows(needle.len()).any(|w| w == needle),
+                "plaintext secret leaked into {}",
+                candidate.display()
+            );
+        }
+    }
+
+    // 4. Re-opening with the correct key decrypts and returns the original event.
+    let reopened = SqliteStore::open_encrypted(&db_path, db_key, shared_vault)
+        .expect("reopen encrypted store");
+    let loaded = reopened
+        .load_events(character_uuid)
+        .expect("load events with valid key");
+    assert_eq!(loaded, vec![input_event]);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tampering_header_columns_causes_aad_mismatch_on_load_events() {
+    let dir = temp_dir("aad-tamper");
+    let vault_path = dir.join("vault.enc");
+    let db_path = dir.join("ledger.db");
+
+    let mut vault = LocalVault::unlock_or_init(
+        &vault_path,
+        VaultUnlockMode::Custom(Arc::new(StaticKekProvider([0x22; 32]))),
+    )
+    .expect("unlock vault");
+
+    let character_uuid = Uuid::now_v7();
+    let exp_id = Uuid::now_v7();
+    vault
+        .put_dek(character_uuid, 1, [0x55u8; 32])
+        .expect("put dek");
+    let db_key = vault.db_key();
+    let shared_vault = Arc::new(RwLock::new(vault));
+
+    let mut store = SqliteStore::open_encrypted(&db_path, db_key, Arc::clone(&shared_vault))
+        .expect("open encrypted store");
+
+    let input_event = EventEnvelope::new(
+        Uuid::now_v7(),
+        character_uuid,
+        1_733_600_001_000,
+        "dev-mac",
+        EventPayload::InputRecorded {
+            experience_id: exp_id,
+            origin: InputOrigin::UserClient,
+            content: "hello AAD".to_string(),
+            speaker_user_id: Some("u1:owner".to_string()),
+        },
+    )
+    .expect("valid input event");
+
+    let mem_event = EventEnvelope::new(
+        Uuid::now_v7(),
+        character_uuid,
+        1_733_600_002_000,
+        "dev-mac",
+        EventPayload::MemoryUpdated {
+            slot: MemorySlot::Soul,
+            source: MemoryUpdateSource::Manual,
+            content: "I am a green dragon.".to_string(),
+            base_revision: 0,
+            digested_event_ids: vec![],
+            resolves_conflict_id: None,
+        },
+    )
+    .expect("valid memory event");
+
+    store.append_local(&input_event).expect("append input");
+    store.append_local(&mem_event).expect("append memory");
+    assert_eq!(store.load_events(character_uuid).expect("initial load").len(), 2);
+
+    // Tamper `experience_id` directly in SQLite.
+    let raw = open_raw_sqlcipher(&db_path, &db_key);
+    let tampered_exp = Uuid::now_v7();
+    raw.execute(
+        "UPDATE events SET experience_id = ?1 WHERE event_id = ?2",
+        rusqlite::params![tampered_exp.to_string(), input_event.event_id.to_string()],
+    )
+    .expect("tamper experience_id");
+
+    let err = store
+        .load_events(character_uuid)
+        .expect_err("tampered experience_id must fail AAD verification");
+    assert!(
+        matches!(err, StorageError::Crypto(CryptoError::AeadDecryptionFailed)),
+        "expected AeadDecryptionFailed, got: {err:?}"
+    );
+
+    // Restore `experience_id`, then tamper `slot_key` directly in SQLite.
+    raw.execute(
+        "UPDATE events SET experience_id = ?1 WHERE event_id = ?2",
+        rusqlite::params![exp_id.to_string(), input_event.event_id.to_string()],
+    )
+    .expect("restore experience_id");
+    assert_eq!(store.load_events(character_uuid).expect("restored load").len(), 2);
+
+    raw.execute(
+        "UPDATE events SET slot_key = ?1 WHERE event_id = ?2",
+        rusqlite::params!["rel:u1:attacker", mem_event.event_id.to_string()],
+    )
+    .expect("tamper slot_key");
+
+    let err = store
+        .load_events(character_uuid)
+        .expect_err("tampered slot_key must fail AAD verification");
+    assert!(
+        matches!(err, StorageError::Crypto(CryptoError::AeadDecryptionFailed)),
+        "expected AeadDecryptionFailed, got: {err:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn reencrypt_pending_after_dek_rotation_reencrypts_normal_and_skips_policy_update() {
+    let dir = temp_dir("reencrypt");
+    let vault_path = dir.join("vault.enc");
+    let db_path = dir.join("ledger.db");
+
+    let mut vault = LocalVault::unlock_or_init(
+        &vault_path,
+        VaultUnlockMode::Custom(Arc::new(StaticKekProvider([0x33; 32]))),
+    )
+    .expect("unlock vault");
+
+    let owner_sk = vault
+        .user_signing_key()
+        .expect("owner signing key")
+        .clone();
+    let owner_uid = owner_sk.user_id();
+    let character_uuid = Uuid::now_v7();
+    let exp_id = Uuid::now_v7();
+
+    vault
+        .put_dek(character_uuid, 1, [0xA1u8; 32])
+        .expect("put dek v1");
+    let db_key = vault.db_key();
+    let shared_vault = Arc::new(RwLock::new(vault));
+
+    let mut store = SqliteStore::open_encrypted(&db_path, db_key, Arc::clone(&shared_vault))
+        .expect("open encrypted store");
+
+    let input_event = EventEnvelope::new(
+        Uuid::now_v7(),
+        character_uuid,
+        1_733_600_010_000,
+        "dev-mac",
+        EventPayload::InputRecorded {
+            experience_id: exp_id,
+            origin: InputOrigin::UserClient,
+            content: "pending message written while offline".to_string(),
+            speaker_user_id: Some(owner_uid.clone()),
+        },
+    )
+    .expect("valid input event");
+
+    let mut sync_devices = BTreeSet::new();
+    sync_devices.insert("dev-mac".to_string());
+    let mut territory_grants = BTreeMap::new();
+    let mut scopes = BTreeSet::new();
+    scopes.insert(PeerScope::RpcTool);
+    territory_grants.insert("dev-mac".to_string(), scopes);
+
+    let mut policy = CharacterPolicy::new(owner_uid.clone());
+    policy.sync_device_ids = sync_devices.clone();
+    policy.territory_grants = territory_grants.clone();
+    policy.active_dek_version = 1;
+
+    let auth_claim = CharacterAuthClaim::sign_with_default_expiry(
+        &owner_sk,
+        character_uuid,
+        1,
+        1,
+        sync_devices,
+        territory_grants,
+        1_733_600_011_000,
+    )
+    .expect("sign auth claim");
+
+    let policy_event = EventEnvelope::new(
+        Uuid::now_v7(),
+        character_uuid,
+        1_733_600_011_000,
+        "dev-mac",
+        EventPayload::CharacterPolicyUpdated {
+            policy,
+            base_revision: 0,
+            auth_claim: Some(auth_claim),
+        },
+    )
+    .expect("valid policy event");
+
+    store.append_local(&input_event).expect("append input");
+    store.append_local(&policy_event).expect("append policy");
+
+    let raw = open_raw_sqlcipher(&db_path, &db_key);
+    let (orig_input_ver, orig_input_ct): (u32, Vec<u8>) = raw
+        .query_row(
+            "SELECT dek_version, payload_enc FROM events WHERE event_id = ?1",
+            [input_event.event_id.to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("query original input row");
+    let (orig_policy_ver, orig_policy_ct): (u32, Vec<u8>) = raw
+        .query_row(
+            "SELECT dek_version, payload_enc FROM events WHERE event_id = ?1",
+            [policy_event.event_id.to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("query original policy row");
+    assert_eq!(orig_input_ver, 1);
+    assert_eq!(orig_policy_ver, 1);
+
+    // Rotate DEK to version 2 in vault.
+    shared_vault
+        .write()
+        .expect("vault write lock")
+        .put_dek(character_uuid, 2, [0xB2u8; 32])
+        .expect("put dek v2");
+
+    let report = store
+        .reencrypt_pending_after_dek_rotation(character_uuid, 2)
+        .expect("reencrypt pending events");
+
+    assert_eq!(report.reencrypted_event_ids, vec![input_event.event_id]);
+    assert_eq!(report.skipped_policy_event_ids, vec![policy_event.event_id]);
+
+    let (new_input_ver, new_input_ct): (u32, Vec<u8>) = raw
+        .query_row(
+            "SELECT dek_version, payload_enc FROM events WHERE event_id = ?1",
+            [input_event.event_id.to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("query reencrypted input row");
+    let (new_policy_ver, new_policy_ct): (u32, Vec<u8>) = raw
+        .query_row(
+            "SELECT dek_version, payload_enc FROM events WHERE event_id = ?1",
+            [policy_event.event_id.to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("query untouched policy row");
+
+    assert_eq!(new_input_ver, 2);
+    assert_ne!(new_input_ct, orig_input_ct);
+    assert_eq!(new_policy_ver, 1);
+    assert_eq!(
+        new_policy_ct, orig_policy_ct,
+        "CharacterPolicyUpdated ciphertext must never be mutated by DEK re-encryption"
+    );
+
+    let loaded = store
+        .load_events(character_uuid)
+        .expect("load both events after rotation");
+    assert_eq!(loaded, vec![input_event, policy_event]);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn owned_device_bundle_export_import_transfers_identity_and_dek_to_vps_keyfile_node() {
+    let dir = temp_dir("bundle-sync");
+    let desktop_vault_path = dir.join("desktop/vault.enc");
+    let vps_vault_path = dir.join("vps/vault.enc");
+    let vps_key_file = dir.join("vps/vault.key");
+
+    let mut desktop_vault = LocalVault::unlock_or_init(
+        &desktop_vault_path,
+        VaultUnlockMode::Custom(Arc::new(StaticKekProvider([0x44; 32]))),
+    )
+    .expect("unlock desktop vault");
+
+    let character_uuid = Uuid::now_v7();
+    let dek_v1 = [0xC1u8; 32];
+    let dek_v2 = [0xC2u8; 32];
+    desktop_vault
+        .put_dek(character_uuid, 1, dek_v1)
+        .expect("put dek v1");
+    desktop_vault
+        .put_dek(character_uuid, 2, dek_v2)
+        .expect("put dek v2");
+
+    let primary_user_id = desktop_vault
+        .user_id()
+        .expect("desktop vault has user_id");
+
+    // Secondary owned VPS node unlocked via 0600 local key file.
+    let mut vps_vault = LocalVault::unlock_or_init(
+        &vps_vault_path,
+        VaultUnlockMode::KeyFile(vps_key_file.clone()),
+    )
+    .expect("unlock vps vault via key file");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&vps_key_file)
+            .expect("vps key file metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "headless VPS key file must be mode 0600");
+    }
+
+    let vps_device_id = "vps-node-01";
+    let vps_kem_pk = vps_vault.device_kem_key().public_key();
+
+    let bundle = desktop_vault
+        .export_owned_device_bundle(vps_device_id, &vps_kem_pk, &[character_uuid])
+        .expect("export owned-device bundle");
+
+    let summary = vps_vault
+        .import_owned_device_bundle(vps_device_id, &bundle)
+        .expect("import owned-device bundle on VPS");
+
+    assert_eq!(summary.user_id, primary_user_id);
+    assert_eq!(vps_vault.user_id().as_deref(), Some(primary_user_id.as_str()));
+    assert_eq!(
+        vps_vault.get_dek(character_uuid, 1).expect("vps dek v1"),
+        dek_v1
+    );
+    assert_eq!(
+        vps_vault.get_dek(character_uuid, 2).expect("vps dek v2"),
+        dek_v2
+    );
+
+    // Restart VPS vault from disk using the same 0600 key file and verify decryption interoperability.
+    drop(vps_vault);
+    let reopened_vps = LocalVault::unlock_or_init(
+        &vps_vault_path,
+        VaultUnlockMode::KeyFile(vps_key_file),
+    )
+    .expect("reopen vps vault");
+    assert_eq!(
+        reopened_vps.user_id().as_deref(),
+        Some(primary_user_id.as_str())
+    );
+    let transferred_dek = reopened_vps
+        .get_dek(character_uuid, 2)
+        .expect("persisted dek v2");
+    assert_eq!(transferred_dek, dek_v2);
+
+    // Verify VPS can decrypt an event encrypted by Desktop under DEK v2.
+    let header = EventHeader {
+        event_id: Uuid::now_v7(),
+        character_uuid,
+        channel: SyncChannel::Stream,
+        event_type: "input_recorded".to_string(),
+        experience_id: Some(Uuid::now_v7()),
+        slot_key: None,
+        base_revision: None,
+        resolves_conflict_id: None,
+        occurred_at: 1_733_600_020_000,
+        source_device_id: "desktop-mac".to_string(),
+        dek_version: 2,
+    };
+    let ct = encrypt_payload(&dek_v2, &header, b"{\"hello\":\"vps\"}")
+        .expect("encrypt on desktop");
+    let pt = decrypt_payload(&transferred_dek, &header, &ct).expect("decrypt on vps");
+    assert_eq!(pt, b"{\"hello\":\"vps\"}");
+
+    let _ = fs::remove_dir_all(&dir);
+}

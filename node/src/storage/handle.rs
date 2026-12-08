@@ -8,7 +8,7 @@ use crate::core::{EventEnvelope, SyncChannel};
 
 use super::sqlite::SqliteStore;
 use super::types::{
-    AppendOutcome, PendingExperienceSummary, StorageError, StoredEvent, SyncBatch,
+    AppendOutcome, PendingExperienceSummary, ReencryptReport, StorageError, StoredEvent, SyncBatch,
 };
 
 const CHANNEL_CAPACITY: usize = 256;
@@ -30,9 +30,18 @@ enum DbCommand {
         batch: SyncBatch,
         reply: oneshot::Sender<Result<(), StorageError>>,
     },
+    LoadEvents {
+        character_uuid: Uuid,
+        reply: oneshot::Sender<Result<Vec<EventEnvelope>, StorageError>>,
+    },
     LoadForFold {
         character_id: String,
         reply: oneshot::Sender<Result<Vec<EventEnvelope>, StorageError>>,
+    },
+    ReencryptPendingAfterDekRotation {
+        character_uuid: Uuid,
+        new_dek_version: u32,
+        reply: oneshot::Sender<Result<ReencryptReport, StorageError>>,
     },
     LoadExperienceStream {
         character_id: String,
@@ -90,11 +99,29 @@ impl StoreHandle {
                         DbCommand::ApplySyncBatch { batch, reply } => {
                             let _ = reply.send(store.apply_sync_batch(&batch));
                         }
+                        DbCommand::LoadEvents {
+                            character_uuid,
+                            reply,
+                        } => {
+                            let _ = reply.send(store.load_events(character_uuid));
+                        }
                         DbCommand::LoadForFold {
                             character_id,
                             reply,
                         } => {
                             let _ = reply.send(store.load_for_fold(&character_id));
+                        }
+                        DbCommand::ReencryptPendingAfterDekRotation {
+                            character_uuid,
+                            new_dek_version,
+                            reply,
+                        } => {
+                            let _ = reply.send(
+                                store.reencrypt_pending_after_dek_rotation(
+                                    character_uuid,
+                                    new_dek_version,
+                                ),
+                            );
                         }
                         DbCommand::LoadExperienceStream {
                             character_id,
@@ -162,6 +189,21 @@ impl StoreHandle {
             .await
     }
 
+    pub async fn load_events(
+        &self,
+        character_uuid: Uuid,
+    ) -> Result<Vec<EventEnvelope>, StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(
+            DbCommand::LoadEvents {
+                character_uuid,
+                reply,
+            },
+            rx,
+        )
+        .await
+    }
+
     pub async fn load_for_fold(
         &self,
         character_id: impl Into<String>,
@@ -170,6 +212,23 @@ impl StoreHandle {
         self.send(
             DbCommand::LoadForFold {
                 character_id: character_id.into(),
+                reply,
+            },
+            rx,
+        )
+        .await
+    }
+
+    pub async fn reencrypt_pending_after_dek_rotation(
+        &self,
+        character_uuid: Uuid,
+        new_dek_version: u32,
+    ) -> Result<ReencryptReport, StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(
+            DbCommand::ReencryptPendingAfterDekRotation {
+                character_uuid,
+                new_dek_version,
                 reply,
             },
             rx,

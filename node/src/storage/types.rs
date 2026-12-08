@@ -1,6 +1,7 @@
 use std::fmt;
 use std::io;
 
+use animus_crypto::{CryptoError, EventHeader};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -35,18 +36,34 @@ impl SyncState {
 }
 
 pub(crate) fn channel_as_str(channel: SyncChannel) -> &'static str {
-    match channel {
-        SyncChannel::Priority => "priority",
-        SyncChannel::Stream => "stream",
+    channel.as_str()
+}
+
+pub(crate) fn parse_channel(raw: &str) -> Result<SyncChannel, StorageError> {
+    match raw {
+        "priority" => Ok(SyncChannel::Priority),
+        "stream" => Ok(SyncChannel::Stream),
+        other => Err(StorageError::CorruptData(format!(
+            "unknown sync channel `{other}`"
+        ))),
     }
 }
 
-/// Storage-layer wrapper holding sync metadata outside `core::EventEnvelope`.
+/// Encrypted ledger record as exchanged with Cloudflare D1 or stored in SQLite.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncryptedEventRecord {
+    pub header: EventHeader,
+    pub payload_enc: Vec<u8>,
+}
+
+/// Storage-layer wrapper holding sync metadata and encrypted wire form outside `core::EventEnvelope`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredEvent {
     pub local_seq: i64,
     pub cloud_seq: Option<u64>,
     pub sync_state: SyncState,
+    pub header: EventHeader,
+    pub payload_enc: Vec<u8>,
     pub envelope: EventEnvelope,
 }
 
@@ -54,6 +71,12 @@ pub struct StoredEvent {
 pub enum AppendOutcome {
     Inserted { local_seq: i64 },
     AlreadyExists,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReencryptReport {
+    pub reencrypted_event_ids: Vec<Uuid>,
+    pub skipped_policy_event_ids: Vec<Uuid>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,7 +99,7 @@ pub struct SyncBatch {
     pub channel: SyncChannel,
     pub acked: Vec<SyncedAck>,
     pub rejected_event_ids: Vec<Uuid>,
-    pub remote_events: Vec<(u64, EventEnvelope)>,
+    pub remote_events: Vec<(u64, EncryptedEventRecord)>,
     pub new_cursor: Option<u64>,
 }
 
@@ -86,6 +109,12 @@ pub enum StorageError {
     Io(io::Error),
     Json(serde_json::Error),
     Core(CoreError),
+    Crypto(CryptoError),
+    Vault(String),
+    MissingDek {
+        character_uuid: Uuid,
+        dek_version: Option<u32>,
+    },
     CorruptData(String),
     ChannelClosed,
 }
@@ -97,6 +126,16 @@ impl fmt::Display for StorageError {
             StorageError::Io(e) => write!(f, "io error: {e}"),
             StorageError::Json(e) => write!(f, "json serialization error: {e}"),
             StorageError::Core(e) => write!(f, "invalid event: {e}"),
+            StorageError::Crypto(e) => write!(f, "crypto error: {e}"),
+            StorageError::Vault(msg) => write!(f, "vault error: {msg}"),
+            StorageError::MissingDek {
+                character_uuid,
+                dek_version: Some(v),
+            } => write!(f, "missing DEK v{v} for character {character_uuid}"),
+            StorageError::MissingDek {
+                character_uuid,
+                dek_version: None,
+            } => write!(f, "no active DEK found for character {character_uuid}"),
             StorageError::CorruptData(msg) => write!(f, "corrupt ledger data: {msg}"),
             StorageError::ChannelClosed => write!(f, "storage worker thread is shut down"),
         }
@@ -126,5 +165,11 @@ impl From<serde_json::Error> for StorageError {
 impl From<CoreError> for StorageError {
     fn from(value: CoreError) -> Self {
         Self::Core(value)
+    }
+}
+
+impl From<CryptoError> for StorageError {
+    fn from(value: CryptoError) -> Self {
+        Self::Crypto(value)
     }
 }

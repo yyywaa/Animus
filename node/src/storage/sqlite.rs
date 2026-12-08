@@ -1,32 +1,65 @@
 use std::fs;
 use std::path::Path;
+use std::sync::{Arc, RwLock};
 
+use animus_crypto::{EventHeader, decrypt_payload, encrypt_payload};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::core::{EventEnvelope, EventPayload, SyncChannel};
 
 use super::backup::backup_connection_to;
 use super::paths::DataPaths;
-use super::schema::{configure_connection, init_schema};
+use super::schema::{apply_sqlcipher_key, configure_connection, init_schema};
 use super::types::{
-    AppendOutcome, PendingExperienceSummary, StorageError, StoredEvent, SyncBatch, SyncState,
-    channel_as_str,
+    AppendOutcome, PendingExperienceSummary, ReencryptReport, StorageError, StoredEvent, SyncBatch,
+    SyncState, channel_as_str, parse_channel,
 };
+use super::vault::{LocalVault, VaultUnlockMode};
 
-/// Single-writer local SQLite ledger. Owned by the dedicated `animus-sqlite`
-/// worker thread via `StoreHandle` in async runtimes.
+/// Single-writer local SQLCipher-encrypted SQLite ledger with full-AAD event payload encryption.
+/// Owned by the dedicated `animus-sqlite` worker thread via `StoreHandle` in async runtimes.
 pub struct SqliteStore {
     conn: Connection,
+    db_key: Zeroizing<[u8; 32]>,
+    vault: Arc<RwLock<LocalVault>>,
+}
+
+struct RawEventRow {
+    local_seq: i64,
+    event_id: String,
+    character_uuid: String,
+    channel: String,
+    event_type: String,
+    experience_id: Option<String>,
+    slot_key: Option<String>,
+    base_revision: Option<i64>,
+    resolves_conflict_id: Option<String>,
+    occurred_at: i64,
+    source_device_id: String,
+    dek_version: i64,
+    payload_enc: Vec<u8>,
+    cloud_seq: Option<i64>,
+    sync_state: String,
 }
 
 impl SqliteStore {
     pub fn open_in_data_dir(paths: &DataPaths) -> Result<Self, StorageError> {
         paths.ensure_dirs()?;
-        Self::open(&paths.ledger_db)
+        let vault = LocalVault::unlock_or_init(
+            &paths.root().join("vault.enc"),
+            VaultUnlockMode::Auto,
+        )?;
+        let db_key = vault.db_key();
+        Self::open_encrypted(&paths.ledger_db, db_key, Arc::new(RwLock::new(vault)))
     }
 
-    pub fn open(db_path: &Path) -> Result<Self, StorageError> {
+    pub fn open_encrypted(
+        db_path: &Path,
+        db_key: [u8; 32],
+        vault: Arc<RwLock<LocalVault>>,
+    ) -> Result<Self, StorageError> {
         if let Some(parent) = db_path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -34,45 +67,24 @@ impl SqliteStore {
         }
 
         let conn = Connection::open(db_path)?;
+        apply_sqlcipher_key(&conn, &db_key)?;
         configure_connection(&conn)?;
         init_schema(&conn)?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            db_key: Zeroizing::new(db_key),
+            vault,
+        })
     }
 
     pub fn append_local(&mut self, event: &EventEnvelope) -> Result<AppendOutcome, StorageError> {
         event.validate()?;
-
-        let channel = channel_as_str(event.payload.sync_channel());
-        let experience_id = event.payload.experience_id().map(|id| id.to_string());
-        let payload_json = serde_json::to_string(&event.payload)?;
+        let (header, payload_enc) = self.encrypt_envelope(event)?;
 
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let inserted = tx.execute(
-            "INSERT OR IGNORE INTO events (
-                event_id, character_id, channel, experience_id, occurred_at,
-                source_device_id, payload_json, cloud_seq, sync_state
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8)",
-            params![
-                event.event_id.to_string(),
-                event.character_uuid.to_string(),
-                channel,
-                experience_id,
-                event.occurred_at,
-                event.source_device_id,
-                payload_json,
-                SyncState::Pending.as_str(),
-            ],
-        )?;
-
-        let outcome = if inserted == 0 {
-            AppendOutcome::AlreadyExists
-        } else {
-            AppendOutcome::Inserted {
-                local_seq: tx.last_insert_rowid(),
-            }
-        };
+        let outcome = insert_encrypted_row(&tx, &header, &payload_enc)?;
         tx.commit()?;
         Ok(outcome)
     }
@@ -83,14 +95,19 @@ impl SqliteStore {
         &mut self,
         events: &[EventEnvelope],
     ) -> Result<Vec<AppendOutcome>, StorageError> {
+        let mut encrypted = Vec::with_capacity(events.len());
         for event in events {
             event.validate()?;
+            encrypted.push(self.encrypt_envelope(event)?);
         }
 
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let outcomes = Self::insert_batch(&tx, events)?;
+        let mut outcomes = Vec::with_capacity(encrypted.len());
+        for (header, payload_enc) in &encrypted {
+            outcomes.push(insert_encrypted_row(&tx, header, payload_enc)?);
+        }
         tx.commit()?;
         Ok(outcomes)
     }
@@ -98,73 +115,79 @@ impl SqliteStore {
     /// Claim a client-generated input ID in the same transaction as the input
     /// and any new experience. A retry returns its original experience ID.
     pub fn accept_chat_input(&mut self, events: &[EventEnvelope]) -> Result<Option<Uuid>, StorageError> {
+        let mut encrypted = Vec::with_capacity(events.len());
         for event in events {
             event.validate()?;
+            encrypted.push(self.encrypt_envelope(event)?);
         }
         let Some(input) = events.last() else {
             return Err(StorageError::CorruptData("missing chat input".into()));
         };
-        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let prior: Option<(String, String, String)> = tx.query_row(
-            "SELECT character_id, source_device_id, payload_json FROM events WHERE event_id = ?1",
-            [input.event_id.to_string()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        ).optional()?;
-        if let Some((character, device, payload)) = prior {
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let prior: Option<RawEventRow> = tx
+            .query_row(
+                "SELECT local_seq, event_id, character_uuid, channel, event_type,
+                        experience_id, slot_key, base_revision, resolves_conflict_id,
+                        occurred_at, source_device_id, dek_version, payload_enc,
+                        cloud_seq, sync_state
+                 FROM events WHERE event_id = ?1",
+                [input.event_id.to_string()],
+                read_raw_event_row,
+            )
+            .optional()?;
+
+        if let Some(raw_row) = prior {
+            let stored = decrypt_raw_row_with_vault(&self.vault, raw_row)?;
             if let (
-                EventPayload::InputRecorded { experience_id, origin, content, .. },
-                EventPayload::InputRecorded { origin: new_origin, content: new_text, .. }
-            ) = (serde_json::from_str(&payload)?, &input.payload)
-                && character == input.character_uuid.to_string() && device == input.source_device_id
-                && &origin == new_origin && &content == new_text {
+                EventPayload::InputRecorded {
+                    experience_id,
+                    origin,
+                    content,
+                    ..
+                },
+                EventPayload::InputRecorded {
+                    origin: new_origin,
+                    content: new_text,
+                    ..
+                },
+            ) = (stored.envelope.payload, &input.payload)
+                && stored.envelope.character_uuid == input.character_uuid
+                && stored.envelope.source_device_id == input.source_device_id
+                && &origin == new_origin
+                && &content == new_text
+            {
                 return Ok(Some(experience_id));
             }
-            return Err(StorageError::CorruptData("chat request ID reused for a different input".into()));
+            return Err(StorageError::CorruptData(
+                "chat request ID reused for a different input".into(),
+            ));
         }
-        Self::insert_batch(&tx, events)?;
+
+        for (header, payload_enc) in &encrypted {
+            insert_encrypted_row(&tx, header, payload_enc)?;
+        }
         tx.commit()?;
         Ok(None)
     }
 
-    fn insert_batch(tx: &rusqlite::Transaction<'_>, events: &[EventEnvelope]) -> Result<Vec<AppendOutcome>, StorageError> {
-        let mut outcomes = Vec::with_capacity(events.len());
-
-        for event in events {
-            let channel = channel_as_str(event.payload.sync_channel());
-            let experience_id = event.payload.experience_id().map(|id| id.to_string());
-            let payload_json = serde_json::to_string(&event.payload)?;
-
-            let inserted = tx.execute(
-                "INSERT OR IGNORE INTO events (
-                    event_id, character_id, channel, experience_id, occurred_at,
-                    source_device_id, payload_json, cloud_seq, sync_state
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8)",
-                params![
-                    event.event_id.to_string(),
-                    event.character_uuid.to_string(),
-                    channel,
-                    experience_id,
-                    event.occurred_at,
-                    event.source_device_id,
-                    payload_json,
-                    SyncState::Pending.as_str(),
-                ],
-            )?;
-
-            if inserted == 0 {
-                outcomes.push(AppendOutcome::AlreadyExists);
-            } else {
-                outcomes.push(AppendOutcome::Inserted {
-                    local_seq: tx.last_insert_rowid(),
-                });
-            }
-        }
-
-        Ok(outcomes)
-    }
-
     pub fn apply_sync_batch(&mut self, batch: &SyncBatch) -> Result<(), StorageError> {
-        for (_, event) in &batch.remote_events {
-            event.validate()?;
+        // Verify AAD decryption and core invariants for all remote events before writing.
+        for (_, record) in &batch.remote_events {
+            let dek = self.get_dek(record.header.character_uuid, record.header.dek_version)?;
+            let plaintext =
+                Zeroizing::new(decrypt_payload(&dek, &record.header, &record.payload_enc)?);
+            let payload: EventPayload = serde_json::from_slice(&plaintext)?;
+            let envelope = EventEnvelope {
+                event_id: record.header.event_id,
+                character_uuid: record.header.character_uuid,
+                occurred_at: record.header.occurred_at,
+                source_device_id: record.header.source_device_id.clone(),
+                payload,
+            };
+            envelope.validate()?;
         }
 
         let tx = self
@@ -194,28 +217,32 @@ impl SqliteStore {
             )?;
         }
 
-        for (cloud_seq, event) in &batch.remote_events {
+        for (cloud_seq, record) in &batch.remote_events {
             let seq = to_sqlite_seq(*cloud_seq)?;
-            let channel = channel_as_str(event.payload.sync_channel());
-            let experience_id = event.payload.experience_id().map(|id| id.to_string());
-            let payload_json = serde_json::to_string(&event.payload)?;
-
+            let h = &record.header;
+            let base_rev = h.base_revision.map(to_sqlite_seq).transpose()?;
             tx.execute(
                 "INSERT INTO events (
-                    event_id, character_id, channel, experience_id, occurred_at,
-                    source_device_id, payload_json, cloud_seq, sync_state
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                    event_id, character_uuid, channel, event_type, experience_id,
+                    slot_key, base_revision, resolves_conflict_id, occurred_at,
+                    source_device_id, dek_version, payload_enc, cloud_seq, sync_state
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
                 ON CONFLICT(event_id) DO UPDATE SET
                     cloud_seq = excluded.cloud_seq,
                     sync_state = excluded.sync_state",
                 params![
-                    event.event_id.to_string(),
-                    event.character_uuid.to_string(),
-                    channel,
-                    experience_id,
-                    event.occurred_at,
-                    event.source_device_id,
-                    payload_json,
+                    h.event_id.to_string(),
+                    h.character_uuid.to_string(),
+                    channel_as_str(h.channel),
+                    h.event_type,
+                    h.experience_id.map(|id| id.to_string()),
+                    h.slot_key,
+                    base_rev,
+                    h.resolves_conflict_id.map(|id| id.to_string()),
+                    h.occurred_at,
+                    h.source_device_id,
+                    i64::from(h.dek_version),
+                    record.payload_enc,
                     seq,
                     SyncState::Synced.as_str(),
                 ],
@@ -237,24 +264,33 @@ impl SqliteStore {
         Ok(())
     }
 
-    pub fn load_for_fold(&self, character_id: &str) -> Result<Vec<EventEnvelope>, StorageError> {
+    /// Loads and decrypts all non-rejected events for `character_uuid` in canonical fold order,
+    /// verifying full [`EventHeader`] AAD binding on every row.
+    pub fn load_events(&self, character_uuid: Uuid) -> Result<Vec<EventEnvelope>, StorageError> {
         let mut stmt = self.conn.prepare(
-            "SELECT local_seq, event_id, character_id, occurred_at, source_device_id,
-                    payload_json, cloud_seq, sync_state
+            "SELECT local_seq, event_id, character_uuid, channel, event_type,
+                    experience_id, slot_key, base_revision, resolves_conflict_id,
+                    occurred_at, source_device_id, dek_version, payload_enc,
+                    cloud_seq, sync_state
              FROM events
-             WHERE character_id = ?1 AND sync_state != 'rejected'
+             WHERE character_uuid = ?1 AND sync_state != 'rejected'
              ORDER BY
                  CASE WHEN sync_state = 'synced' THEN 0 ELSE 1 END ASC,
                  cloud_seq ASC,
                  local_seq ASC",
         )?;
 
-        let rows = stmt.query_map(params![character_id], map_stored_event)?;
+        let rows = stmt.query_map(params![character_uuid.to_string()], read_raw_event_row)?;
         let mut out = Vec::new();
         for row in rows {
-            out.push(row??.envelope);
+            out.push(self.decrypt_raw_row(row?)?.envelope);
         }
         Ok(out)
+    }
+
+    pub fn load_for_fold(&self, character_id: &str) -> Result<Vec<EventEnvelope>, StorageError> {
+        let character_uuid = resolve_character_uuid(character_id);
+        self.load_events(character_uuid)
     }
 
     pub fn load_experience_stream(
@@ -262,11 +298,14 @@ impl SqliteStore {
         character_id: &str,
         experience_id: Uuid,
     ) -> Result<Vec<EventEnvelope>, StorageError> {
+        let character_uuid = resolve_character_uuid(character_id);
         let mut stmt = self.conn.prepare(
-            "SELECT local_seq, event_id, character_id, occurred_at, source_device_id,
-                    payload_json, cloud_seq, sync_state
+            "SELECT local_seq, event_id, character_uuid, channel, event_type,
+                    experience_id, slot_key, base_revision, resolves_conflict_id,
+                    occurred_at, source_device_id, dek_version, payload_enc,
+                    cloud_seq, sync_state
              FROM events
-             WHERE character_id = ?1
+             WHERE character_uuid = ?1
                AND sync_state != 'rejected'
                AND channel = 'stream'
                AND experience_id = ?2
@@ -277,12 +316,12 @@ impl SqliteStore {
         )?;
 
         let rows = stmt.query_map(
-            params![character_id, experience_id.to_string()],
-            map_stored_event,
+            params![character_uuid.to_string(), experience_id.to_string()],
+            read_raw_event_row,
         )?;
         let mut out = Vec::new();
         for row in rows {
-            out.push(row??.envelope);
+            out.push(self.decrypt_raw_row(row?)?.envelope);
         }
         Ok(out)
     }
@@ -294,32 +333,110 @@ impl SqliteStore {
     ) -> Result<Vec<StoredEvent>, StorageError> {
         let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
         let mut stmt = self.conn.prepare(
-            "SELECT local_seq, event_id, character_id, occurred_at, source_device_id,
-                    payload_json, cloud_seq, sync_state
+            "SELECT local_seq, event_id, character_uuid, channel, event_type,
+                    experience_id, slot_key, base_revision, resolves_conflict_id,
+                    occurred_at, source_device_id, dek_version, payload_enc,
+                    cloud_seq, sync_state
              FROM events
              WHERE sync_state = 'pending' AND channel = ?1
              ORDER BY local_seq ASC
              LIMIT ?2",
         )?;
 
-        let rows = stmt.query_map(params![channel_as_str(channel), limit_i64], map_stored_event)?;
+        let rows = stmt.query_map(
+            params![channel_as_str(channel), limit_i64],
+            read_raw_event_row,
+        )?;
         let mut out = Vec::new();
         for row in rows {
-            out.push(row??);
+            out.push(self.decrypt_raw_row(row?)?);
         }
         Ok(out)
+    }
+
+    /// Re-encrypts normal local pending events for `character_uuid` under `new_dek_version`.
+    /// Never mutates or re-signs `CharacterPolicyUpdated` (or `OwnerKeyRotated`) events;
+    /// those are skipped and reported in `skipped_policy_event_ids`.
+    pub fn reencrypt_pending_after_dek_rotation(
+        &mut self,
+        character_uuid: Uuid,
+        new_dek_version: u32,
+    ) -> Result<ReencryptReport, StorageError> {
+        let new_dek = Zeroizing::new(self.get_dek(character_uuid, new_dek_version)?);
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let pending_rows: Vec<RawEventRow> = {
+            let mut stmt = tx.prepare(
+                "SELECT local_seq, event_id, character_uuid, channel, event_type,
+                        experience_id, slot_key, base_revision, resolves_conflict_id,
+                        occurred_at, source_device_id, dek_version, payload_enc,
+                        cloud_seq, sync_state
+                 FROM events
+                 WHERE character_uuid = ?1
+                   AND sync_state = 'pending'
+                   AND dek_version != ?2
+                 ORDER BY local_seq ASC",
+            )?;
+            let mapped = stmt.query_map(
+                params![character_uuid.to_string(), i64::from(new_dek_version)],
+                read_raw_event_row,
+            )?;
+            let mut rows = Vec::new();
+            for row in mapped {
+                rows.push(row?);
+            }
+            rows
+        };
+
+        let mut reencrypted_event_ids = Vec::new();
+        let mut skipped_policy_event_ids = Vec::new();
+
+        for raw in pending_rows {
+            let local_seq = raw.local_seq;
+            let header = parse_header_from_raw(&raw)?;
+            if is_owner_signed_policy_event(&header.event_type) {
+                skipped_policy_event_ids.push(header.event_id);
+                continue;
+            }
+
+            let old_dek = Zeroizing::new(get_dek_from_vault(
+                &self.vault,
+                header.character_uuid,
+                header.dek_version,
+            )?);
+            let plaintext = Zeroizing::new(decrypt_payload(&old_dek, &header, &raw.payload_enc)?);
+
+            let mut new_header = header;
+            new_header.dek_version = new_dek_version;
+            let new_payload_enc = encrypt_payload(&new_dek, &new_header, &plaintext)?;
+
+            tx.execute(
+                "UPDATE events SET dek_version = ?1, payload_enc = ?2 WHERE local_seq = ?3",
+                params![i64::from(new_dek_version), new_payload_enc, local_seq],
+            )?;
+            reencrypted_event_ids.push(new_header.event_id);
+        }
+
+        tx.commit()?;
+        Ok(ReencryptReport {
+            reencrypted_event_ids,
+            skipped_policy_event_ids,
+        })
     }
 
     /// Aggregates local pending `stream` events grouped by `experience_id` so the UI
     /// or API can display per-project upload queues with titles and approximate byte sizes.
     pub fn list_pending_experiences(&self) -> Result<Vec<PendingExperienceSummary>, StorageError> {
         let mut stmt = self.conn.prepare(
-            "SELECT experience_id, character_id, COUNT(*) AS cnt, SUM(LENGTH(payload_json)) AS bytes
+            "SELECT experience_id, character_uuid, COUNT(*) AS cnt, SUM(LENGTH(payload_enc)) AS bytes
              FROM events
              WHERE sync_state = 'pending'
                AND channel = 'stream'
                AND experience_id IS NOT NULL
-             GROUP BY experience_id, character_id
+             GROUP BY experience_id, character_uuid
              ORDER BY MAX(occurred_at) DESC",
         )?;
 
@@ -380,24 +497,28 @@ impl SqliteStore {
         experience_id: Uuid,
     ) -> Result<Option<String>, StorageError> {
         let mut stmt = self.conn.prepare(
-            "SELECT payload_json FROM events
-             WHERE character_id = ?1
+            "SELECT local_seq, event_id, character_uuid, channel, event_type,
+                    experience_id, slot_key, base_revision, resolves_conflict_id,
+                    occurred_at, source_device_id, dek_version, payload_enc,
+                    cloud_seq, sync_state
+             FROM events
+             WHERE character_uuid = ?1
                AND experience_id = ?2
                AND channel = 'priority'
                AND sync_state != 'rejected'
              ORDER BY local_seq DESC",
         )?;
-        let rows = stmt.query_map(params![character_id, experience_id.to_string()], |row| {
-            row.get::<_, String>(0)
-        })?;
+        let rows = stmt.query_map(
+            params![character_id, experience_id.to_string()],
+            read_raw_event_row,
+        )?;
         for row in rows {
-            let raw = row?;
-            if let Ok(payload) = serde_json::from_str::<crate::core::EventPayload>(&raw) {
-                match payload {
-                    crate::core::EventPayload::ExperienceUpdated {
+            if let Ok(stored) = self.decrypt_raw_row(row?) {
+                match stored.envelope.payload {
+                    EventPayload::ExperienceUpdated {
                         title: Some(t), ..
                     }
-                    | crate::core::EventPayload::ExperienceCreated {
+                    | EventPayload::ExperienceCreated {
                         title: Some(t), ..
                     } => return Ok(Some(t)),
                     _ => {}
@@ -425,48 +546,251 @@ impl SqliteStore {
     }
 
     pub fn backup_to(&self, dest_path: &Path) -> Result<(), StorageError> {
-        backup_connection_to(&self.conn, dest_path)
+        backup_connection_to(&self.conn, dest_path, &self.db_key)
     }
+
+    fn get_dek(&self, character_uuid: Uuid, dek_version: u32) -> Result<[u8; 32], StorageError> {
+        get_dek_from_vault(&self.vault, character_uuid, dek_version)
+    }
+
+    fn encrypt_envelope(
+        &self,
+        event: &EventEnvelope,
+    ) -> Result<(EventHeader, Vec<u8>), StorageError> {
+        let (dek_version, dek) = {
+            let guard = self
+                .vault
+                .read()
+                .map_err(|_| StorageError::Vault("vault lock poisoned".to_string()))?;
+            let (ver, key) = guard.active_dek(event.character_uuid)?;
+            (ver, Zeroizing::new(key))
+        };
+        let header = event_header_for_envelope(event, dek_version);
+        let plaintext = Zeroizing::new(serde_json::to_vec(&event.payload)?);
+        let payload_enc = encrypt_payload(&dek, &header, &plaintext)?;
+        Ok((header, payload_enc))
+    }
+
+    fn decrypt_raw_row(&self, raw: RawEventRow) -> Result<StoredEvent, StorageError> {
+        decrypt_raw_row_with_vault(&self.vault, raw)
+    }
+}
+
+fn get_dek_from_vault(
+    vault: &Arc<RwLock<LocalVault>>,
+    character_uuid: Uuid,
+    dek_version: u32,
+) -> Result<[u8; 32], StorageError> {
+    let guard = vault
+        .read()
+        .map_err(|_| StorageError::Vault("vault lock poisoned".to_string()))?;
+    guard.get_dek(character_uuid, dek_version)
+}
+
+fn decrypt_raw_row_with_vault(
+    vault: &Arc<RwLock<LocalVault>>,
+    raw: RawEventRow,
+) -> Result<StoredEvent, StorageError> {
+    let local_seq = raw.local_seq;
+    let cloud_seq = match raw.cloud_seq {
+        None => None,
+        Some(v) => Some(u64::try_from(v).map_err(|_| {
+            StorageError::CorruptData(format!("negative cloud_seq: {v}"))
+        })?),
+    };
+    let sync_state = SyncState::parse(&raw.sync_state)?;
+    let header = parse_header_from_raw(&raw)?;
+    let dek = Zeroizing::new(get_dek_from_vault(
+        vault,
+        header.character_uuid,
+        header.dek_version,
+    )?);
+    let plaintext = Zeroizing::new(decrypt_payload(&dek, &header, &raw.payload_enc)?);
+    let payload: EventPayload = serde_json::from_slice(&plaintext)?;
+
+    let envelope = EventEnvelope {
+        event_id: header.event_id,
+        character_uuid: header.character_uuid,
+        occurred_at: header.occurred_at,
+        source_device_id: header.source_device_id.clone(),
+        payload,
+    };
+
+    Ok(StoredEvent {
+        local_seq,
+        cloud_seq,
+        sync_state,
+        header,
+        payload_enc: raw.payload_enc,
+        envelope,
+    })
+}
+
+pub fn payload_event_type(payload: &EventPayload) -> &'static str {
+    match payload {
+        EventPayload::MemoryUpdated { .. } => "memory_updated",
+        EventPayload::ConflictRecorded { .. } => "conflict_recorded",
+        EventPayload::ExperienceCreated { .. } => "experience_created",
+        EventPayload::ExperienceUpdated { .. } => "experience_updated",
+        EventPayload::InputRecorded { .. } => "input_recorded",
+        EventPayload::AgentStepCompleted { .. } => "agent_step_completed",
+        EventPayload::CompactCheckpoint { .. } => "compact_checkpoint",
+        EventPayload::EventRevoked { .. } => "event_revoked",
+        EventPayload::WakeRuleUpserted { .. } => "wake_rule_upserted",
+        EventPayload::WakeRuleDeleted { .. } => "wake_rule_deleted",
+        EventPayload::CharacterPolicyUpdated { .. } => "character_policy_updated",
+        EventPayload::DreamCheckpointRecorded { .. } => "dream_checkpoint_recorded",
+        EventPayload::OwnerKeyRotated { .. } => "owner_key_rotated",
+    }
+}
+
+pub fn event_header_for_envelope(event: &EventEnvelope, dek_version: u32) -> EventHeader {
+    let base_revision = match &event.payload {
+        EventPayload::MemoryUpdated { base_revision, .. }
+        | EventPayload::ConflictRecorded { base_revision, .. }
+        | EventPayload::CharacterPolicyUpdated { base_revision, .. } => Some(*base_revision),
+        _ => None,
+    };
+    let resolves_conflict_id = match &event.payload {
+        EventPayload::MemoryUpdated {
+            resolves_conflict_id,
+            ..
+        } => *resolves_conflict_id,
+        _ => None,
+    };
+
+    EventHeader {
+        event_id: event.event_id,
+        character_uuid: event.character_uuid,
+        channel: event.payload.sync_channel(),
+        event_type: payload_event_type(&event.payload).to_string(),
+        experience_id: event.payload.experience_id(),
+        slot_key: event.payload.slot_key(),
+        base_revision,
+        resolves_conflict_id,
+        occurred_at: event.occurred_at,
+        source_device_id: event.source_device_id.clone(),
+        dek_version,
+    }
+}
+
+fn is_owner_signed_policy_event(event_type: &str) -> bool {
+    matches!(
+        event_type,
+        "character_policy_updated" | "owner_key_rotated"
+    )
+}
+
+fn resolve_character_uuid(character_id: &str) -> Uuid {
+    Uuid::parse_str(character_id).unwrap_or_else(|_| crate::legacy_character_uuid(character_id))
+}
+
+fn insert_encrypted_row(
+    tx: &rusqlite::Transaction<'_>,
+    header: &EventHeader,
+    payload_enc: &[u8],
+) -> Result<AppendOutcome, StorageError> {
+    let base_rev = header.base_revision.map(to_sqlite_seq).transpose()?;
+    let inserted = tx.execute(
+        "INSERT OR IGNORE INTO events (
+            event_id, character_uuid, channel, event_type, experience_id,
+            slot_key, base_revision, resolves_conflict_id, occurred_at,
+            source_device_id, dek_version, payload_enc, cloud_seq, sync_state
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL, ?13)",
+        params![
+            header.event_id.to_string(),
+            header.character_uuid.to_string(),
+            channel_as_str(header.channel),
+            header.event_type,
+            header.experience_id.map(|id| id.to_string()),
+            header.slot_key,
+            base_rev,
+            header.resolves_conflict_id.map(|id| id.to_string()),
+            header.occurred_at,
+            header.source_device_id,
+            i64::from(header.dek_version),
+            payload_enc,
+            SyncState::Pending.as_str(),
+        ],
+    )?;
+
+    if inserted == 0 {
+        Ok(AppendOutcome::AlreadyExists)
+    } else {
+        Ok(AppendOutcome::Inserted {
+            local_seq: tx.last_insert_rowid(),
+        })
+    }
+}
+
+fn read_raw_event_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawEventRow> {
+    Ok(RawEventRow {
+        local_seq: row.get(0)?,
+        event_id: row.get(1)?,
+        character_uuid: row.get(2)?,
+        channel: row.get(3)?,
+        event_type: row.get(4)?,
+        experience_id: row.get(5)?,
+        slot_key: row.get(6)?,
+        base_revision: row.get(7)?,
+        resolves_conflict_id: row.get(8)?,
+        occurred_at: row.get(9)?,
+        source_device_id: row.get(10)?,
+        dek_version: row.get(11)?,
+        payload_enc: row.get(12)?,
+        cloud_seq: row.get(13)?,
+        sync_state: row.get(14)?,
+    })
+}
+
+fn parse_header_from_raw(raw: &RawEventRow) -> Result<EventHeader, StorageError> {
+    let event_id = Uuid::parse_str(&raw.event_id)
+        .map_err(|e| StorageError::CorruptData(format!("invalid event_id: {e}")))?;
+    let character_uuid = Uuid::parse_str(&raw.character_uuid)
+        .map_err(|e| StorageError::CorruptData(format!("invalid character_uuid: {e}")))?;
+    let channel = parse_channel(&raw.channel)?;
+    let experience_id = raw
+        .experience_id
+        .as_deref()
+        .map(|s| {
+            Uuid::parse_str(s)
+                .map_err(|e| StorageError::CorruptData(format!("invalid experience_id: {e}")))
+        })
+        .transpose()?;
+    let base_revision = raw
+        .base_revision
+        .map(|v| {
+            u64::try_from(v)
+                .map_err(|_| StorageError::CorruptData(format!("negative base_revision: {v}")))
+        })
+        .transpose()?;
+    let resolves_conflict_id = raw
+        .resolves_conflict_id
+        .as_deref()
+        .map(|s| {
+            Uuid::parse_str(s).map_err(|e| {
+                StorageError::CorruptData(format!("invalid resolves_conflict_id: {e}"))
+            })
+        })
+        .transpose()?;
+    let dek_version = u32::try_from(raw.dek_version)
+        .map_err(|_| StorageError::CorruptData(format!("invalid dek_version: {}", raw.dek_version)))?;
+
+    Ok(EventHeader {
+        event_id,
+        character_uuid,
+        channel,
+        event_type: raw.event_type.clone(),
+        experience_id,
+        slot_key: raw.slot_key.clone(),
+        base_revision,
+        resolves_conflict_id,
+        occurred_at: raw.occurred_at,
+        source_device_id: raw.source_device_id.clone(),
+        dek_version,
+    })
 }
 
 fn to_sqlite_seq(seq: u64) -> Result<i64, StorageError> {
     i64::try_from(seq).map_err(|_| StorageError::CorruptData(format!("cloud_seq overflow: {seq}")))
-}
-
-fn map_stored_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<StoredEvent, StorageError>> {
-    let local_seq: i64 = row.get(0)?;
-    let event_id_str: String = row.get(1)?;
-    let character_id: String = row.get(2)?;
-    let occurred_at: i64 = row.get(3)?;
-    let source_device_id: String = row.get(4)?;
-    let payload_json: String = row.get(5)?;
-    let cloud_seq_raw: Option<i64> = row.get(6)?;
-    let sync_state_raw: String = row.get(7)?;
-
-    let parsed = (|| -> Result<StoredEvent, StorageError> {
-        let event_id = Uuid::parse_str(&event_id_str)
-            .map_err(|e| StorageError::CorruptData(format!("invalid event_id: {e}")))?;
-        let payload: EventPayload = serde_json::from_str(&payload_json)?;
-        let cloud_seq = match cloud_seq_raw {
-            None => None,
-            Some(v) => Some(u64::try_from(v).map_err(|_| {
-                StorageError::CorruptData(format!("negative cloud_seq: {v}"))
-            })?),
-        };
-        let sync_state = SyncState::parse(&sync_state_raw)?;
-        Ok(StoredEvent {
-            local_seq,
-            cloud_seq,
-            sync_state,
-            envelope: EventEnvelope {
-                event_id,
-                character_uuid: crate::legacy_character_uuid(&character_id),
-                occurred_at,
-                source_device_id,
-                payload,
-            },
-        })
-    })();
-
-    Ok(parsed)
 }

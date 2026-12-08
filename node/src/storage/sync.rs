@@ -1,14 +1,17 @@
 use std::time::{Duration, Instant};
 
+use animus_crypto::{CharacterAuthClaim, EventHeader};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
-use crate::core::{EventEnvelope, SyncChannel};
+use crate::core::{EventPayload, SyncChannel};
 
 use super::handle::StoreHandle;
-use super::types::{SyncBatch, SyncedAck};
+use super::types::{EncryptedEventRecord, StoredEvent, SyncBatch, SyncedAck};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncRoundReport {
@@ -28,13 +31,49 @@ pub struct LeaseStatus {
     pub expires_at: i64,
 }
 
+/// Encrypted event wire representation exchanged with Cloudflare Workers + D1.
+/// Carries the plaintext [`EventHeader`] (bound as AEAD AAD), base64-encoded ciphertext,
+/// and an optional owner-signed [`CharacterAuthClaim`] for `CharacterPolicyUpdated` events.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EncryptedEventWire {
+    #[serde(flatten)]
+    pub header: EventHeader,
+    pub payload_enc_b64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_claim: Option<CharacterAuthClaim>,
+}
+
+impl EncryptedEventWire {
+    pub fn from_stored(stored: &StoredEvent) -> Self {
+        let auth_claim = match &stored.envelope.payload {
+            EventPayload::CharacterPolicyUpdated { auth_claim, .. } => auth_claim.clone(),
+            _ => None,
+        };
+        Self {
+            header: stored.header.clone(),
+            payload_enc_b64: B64.encode(&stored.payload_enc),
+            auth_claim,
+        }
+    }
+
+    pub fn into_record(self) -> Result<EncryptedEventRecord, String> {
+        let payload_enc = B64
+            .decode(&self.payload_enc_b64)
+            .map_err(|e| format!("invalid base64 payload_enc: {e}"))?;
+        Ok(EncryptedEventRecord {
+            header: self.header,
+            payload_enc,
+        })
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct SyncRequestWire<'a> {
     device_id: &'a str,
     channel: &'static str,
     since_cloud_seq: u64,
     limit: usize,
-    pending_events: &'a [EventEnvelope],
+    pending_events: &'a [EncryptedEventWire],
 }
 
 #[derive(Debug, Deserialize)]
@@ -46,7 +85,7 @@ struct SyncedAckWire {
 #[derive(Debug, Deserialize)]
 struct CloudEventRecordWire {
     cloud_seq: u64,
-    event: EventEnvelope,
+    event: EncryptedEventWire,
 }
 
 #[derive(Debug, Deserialize)]
@@ -69,7 +108,7 @@ struct LeaseRequestWire<'a> {
     ttl_ms: u64,
 }
 
-/// HTTP client for the Cloudflare Workers + D1 authoritative ledger.
+/// HTTP client for the Cloudflare Workers + D1 authoritative encrypted ledger.
 /// All sync mutations apply to local SQLite atomically via `StoreHandle`.
 #[derive(Clone)]
 pub struct CloudSyncClient {
@@ -82,7 +121,14 @@ impl std::fmt::Debug for CloudSyncClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CloudSyncClient")
             .field("base_url", &self.base_url)
-            .field("token", &if self.token.is_some() { "<redacted>" } else { "<none>" })
+            .field(
+                "token",
+                &if self.token.is_some() {
+                    "<redacted>"
+                } else {
+                    "<none>"
+                },
+            )
             .finish()
     }
 }
@@ -114,10 +160,10 @@ impl CloudSyncClient {
         }
     }
 
-    /// Executes one full bidirectional sync round on a single channel:
-    /// 1. Read local pending events and channel cursor.
-    /// 2. POST to `/api/v1/sync`.
-    /// 3. Apply acked/rejected/remote events and new cursor in one atomic SQLite tx.
+    /// Executes one full bidirectional encrypted sync round on a single channel:
+    /// 1. Read local pending encrypted events and channel cursor.
+    /// 2. POST encrypted records to `/api/v1/sync`.
+    /// 3. Verify & apply acked/rejected/remote encrypted events and new cursor in one atomic SQLite tx.
     ///
     /// On any network or server failure, local SQLite is left untouched so pending
     /// events are never dropped.
@@ -138,15 +184,18 @@ impl CloudSyncClient {
             .await
             .map_err(|e| format!("failed to read sync cursor: {e}"))?;
 
-        let envelopes: Vec<EventEnvelope> = pending.into_iter().map(|s| s.envelope).collect();
-        let pushed_count = envelopes.len();
+        let wire_events: Vec<EncryptedEventWire> = pending
+            .iter()
+            .map(EncryptedEventWire::from_stored)
+            .collect();
+        let pushed_count = wire_events.len();
 
         let payload = SyncRequestWire {
             device_id,
             channel: channel_wire_name(channel),
             since_cloud_seq,
             limit,
-            pending_events: &envelopes,
+            pending_events: &wire_events,
         };
 
         let url = format!("{}/api/v1/sync", self.base_url);
@@ -176,6 +225,11 @@ impl CloudSyncClient {
         let pulled_count = wire.remote_events.len();
         let next_cursor = wire.next_cursor;
 
+        let mut remote_events = Vec::with_capacity(wire.remote_events.len());
+        for record in wire.remote_events {
+            remote_events.push((record.cloud_seq, record.event.into_record()?));
+        }
+
         let batch = SyncBatch {
             channel,
             acked: wire
@@ -187,11 +241,7 @@ impl CloudSyncClient {
                 })
                 .collect(),
             rejected_event_ids: wire.rejected_event_ids,
-            remote_events: wire
-                .remote_events
-                .into_iter()
-                .map(|r| (r.cloud_seq, r.event))
-                .collect(),
+            remote_events,
             new_cursor: (next_cursor > since_cloud_seq).then_some(next_cursor),
         };
 
@@ -210,7 +260,7 @@ impl CloudSyncClient {
         })
     }
 
-    /// Syncs `Priority` first (Memory + Experience Index + Conflicts), then `Stream`.
+    /// Syncs `Priority` first (Memory + Experience Index + Policy + Conflicts), then `Stream`.
     pub async fn sync_all(
         &self,
         store: &StoreHandle,
@@ -245,15 +295,18 @@ impl CloudSyncClient {
             .await
             .map_err(|e| format!("failed to read stream cursor: {e}"))?;
 
-        let envelopes: Vec<EventEnvelope> = pending.into_iter().map(|s| s.envelope).collect();
-        let pushed_count = envelopes.len();
+        let wire_events: Vec<EncryptedEventWire> = pending
+            .iter()
+            .map(EncryptedEventWire::from_stored)
+            .collect();
+        let pushed_count = wire_events.len();
 
         let payload = SyncRequestWire {
             device_id,
             channel: channel_wire_name(SyncChannel::Stream),
             since_cloud_seq,
             limit,
-            pending_events: &envelopes,
+            pending_events: &wire_events,
         };
 
         let url = format!("{}/api/v1/sync", self.base_url);
@@ -283,6 +336,11 @@ impl CloudSyncClient {
         let pulled_count = wire.remote_events.len();
         let next_cursor = wire.next_cursor;
 
+        let mut remote_events = Vec::with_capacity(wire.remote_events.len());
+        for record in wire.remote_events {
+            remote_events.push((record.cloud_seq, record.event.into_record()?));
+        }
+
         let batch = SyncBatch {
             channel: SyncChannel::Stream,
             acked: wire
@@ -294,11 +352,7 @@ impl CloudSyncClient {
                 })
                 .collect(),
             rejected_event_ids: wire.rejected_event_ids,
-            remote_events: wire
-                .remote_events
-                .into_iter()
-                .map(|r| (r.cloud_seq, r.event))
-                .collect(),
+            remote_events,
             new_cursor: (next_cursor > since_cloud_seq).then_some(next_cursor),
         };
 
@@ -317,7 +371,7 @@ impl CloudSyncClient {
         })
     }
 
-    /// Pulls a single experience's authoritative `stream` events on demand from
+    /// Pulls a single experience's authoritative encrypted `stream` events on demand from
     /// Cloudflare D1 (paginating with `after_seq`) and caches them locally
     /// without advancing the global `stream` cursor.
     pub async fn pull_experience_stream(
@@ -367,15 +421,16 @@ impl CloudSyncClient {
                 .map(|r| r.cloud_seq)
                 .unwrap_or(after_seq);
 
+            let mut remote_events = Vec::with_capacity(wire.events.len());
+            for record in wire.events {
+                remote_events.push((record.cloud_seq, record.event.into_record()?));
+            }
+
             let batch = SyncBatch {
                 channel: SyncChannel::Stream,
                 acked: Vec::new(),
                 rejected_event_ids: Vec::new(),
-                remote_events: wire
-                    .events
-                    .into_iter()
-                    .map(|r| (r.cloud_seq, r.event))
-                    .collect(),
+                remote_events,
                 // Never advance global stream cursor on a targeted single-experience pull.
                 new_cursor: None,
             };
@@ -449,7 +504,9 @@ impl CloudSyncClient {
 
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let client = self.clone();
-        let interval = renew_interval.min(effective_ttl / 2).max(Duration::from_millis(50));
+        let interval = renew_interval
+            .min(effective_ttl / 2)
+            .max(Duration::from_millis(50));
 
         let task = tokio::spawn(async move {
             let mut deadline = Instant::now() + effective_ttl;
@@ -484,10 +541,7 @@ impl CloudSyncClient {
             }
         });
 
-        Ok(Some(LeaseGuard {
-            cancel_rx,
-            task,
-        }))
+        Ok(Some(LeaseGuard { cancel_rx, task }))
     }
 }
 
@@ -519,10 +573,7 @@ impl Drop for LeaseGuard {
 }
 
 fn channel_wire_name(channel: SyncChannel) -> &'static str {
-    match channel {
-        SyncChannel::Priority => "priority",
-        SyncChannel::Stream => "stream",
-    }
+    channel.as_str()
 }
 
 fn percent_encode_path_segment(s: &str) -> String {
