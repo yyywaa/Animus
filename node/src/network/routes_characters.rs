@@ -13,7 +13,7 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::core::{
-    CompactReference, CompactTrigger, CoreState, EventEnvelope, EventPayload, MemoryLayer,
+    CompactReference, CompactTrigger, CoreState, EventEnvelope, EventPayload, MemorySlot,
     MemoryUpdateSource,
 };
 use crate::runtime::{CharacterConfig, DreamingEngine, RuntimeStreamEvent};
@@ -141,20 +141,29 @@ async fn get_memory(
         .load_for_fold(&id)
         .await
         .map_err(|e| internal_err(e.to_string()))?;
-    let core = CoreState::fold(&id, &events);
+    let core = CoreState::fold(crate::legacy_character_uuid(&id), &events);
+    let owner_uid = if core.policy.owner_user_id.is_empty() {
+        "owner".to_string()
+    } else {
+        core.policy.owner_user_id.clone()
+    };
+    let lt_slot = MemorySlot::PrivateLongTerm {
+        user_id: owner_uid.clone(),
+    };
+    let rc_slot = MemorySlot::PrivateRecent { user_id: owner_uid };
     Ok(Json(json!({
         "character_id": id,
         "soul": {
-            "content": core.memory(MemoryLayer::Soul).content,
-            "revision": core.memory(MemoryLayer::Soul).revision,
+            "content": core.memory_content(&MemorySlot::Soul),
+            "revision": core.memory_revision(&MemorySlot::Soul),
         },
         "user_long_term": {
-            "content": core.memory(MemoryLayer::UserLongTerm).content,
-            "revision": core.memory(MemoryLayer::UserLongTerm).revision,
+            "content": core.memory_content(&lt_slot),
+            "revision": core.memory_revision(&lt_slot),
         },
         "user_recent": {
-            "content": core.memory(MemoryLayer::UserRecent).content,
-            "revision": core.memory(MemoryLayer::UserRecent).revision,
+            "content": core.memory_content(&rc_slot),
+            "revision": core.memory_revision(&rc_slot),
         },
     })))
 }
@@ -169,20 +178,24 @@ async fn put_memory_layer(
     Path((id, layer_str)): Path<(String, String)>,
     Json(body): Json<PutMemoryBody>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let layer = match layer_str.as_str() {
-        "soul" => MemoryLayer::Soul,
-        "user_long_term" => MemoryLayer::UserLongTerm,
-        "user_recent" => MemoryLayer::UserRecent,
-        other => return Err(bad_request(format!("unknown memory layer `{other}`"))),
-    };
-
     let events = state
         .store
         .load_for_fold(&id)
         .await
         .map_err(|e| internal_err(e.to_string()))?;
-    let core = CoreState::fold(&id, &events);
-    let base_revision = core.memory(layer).revision;
+    let core = CoreState::fold(crate::legacy_character_uuid(&id), &events);
+    let owner_uid = if core.policy.owner_user_id.is_empty() {
+        "owner".to_string()
+    } else {
+        core.policy.owner_user_id.clone()
+    };
+    let slot = match layer_str.as_str() {
+        "soul" => MemorySlot::Soul,
+        "user_long_term" => MemorySlot::PrivateLongTerm { user_id: owner_uid },
+        "user_recent" => MemorySlot::PrivateRecent { user_id: owner_uid },
+        other => return Err(bad_request(format!("unknown memory layer `{other}`"))),
+    };
+    let base_revision = core.memory_revision(&slot);
     let device_id = state.config_snapshot().device_id;
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -191,11 +204,11 @@ async fn put_memory_layer(
 
     let envelope = EventEnvelope::new(
         Uuid::now_v7(),
-        id.clone(),
+        crate::legacy_character_uuid(&id),
         now_ms,
         device_id,
         EventPayload::MemoryUpdated {
-            layer,
+            slot,
             source: MemoryUpdateSource::Manual,
             content: body.content,
             base_revision,
@@ -229,7 +242,7 @@ async fn list_experiences(
         .load_for_fold(&id)
         .await
         .map_err(|e| internal_err(e.to_string()))?;
-    let core = CoreState::fold(&id, &events);
+    let core = CoreState::fold(crate::legacy_character_uuid(&id), &events);
     let mut list: Vec<_> = core.experiences.values().collect();
     list.sort_by(|a, b| b.last_active_at.cmp(&a.last_active_at));
 
@@ -276,7 +289,7 @@ async fn get_active_stream(
         .load_for_fold(&id)
         .await
         .map_err(|e| internal_err(e.to_string()))?;
-    let core = CoreState::fold(&id, &all);
+    let core = CoreState::fold(crate::legacy_character_uuid(&id), &all);
     let exp_id = core.resolve_active_experience_for_device(&device_id);
     let events = match exp_id {
         Some(eid) => state
@@ -318,7 +331,7 @@ async fn revoke_events(
         .unwrap_or(0);
     let envelope = EventEnvelope::new(
         Uuid::now_v7(),
-        &id,
+        crate::legacy_character_uuid(&id),
         now_ms,
         device_id,
         EventPayload::EventRevoked {

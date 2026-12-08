@@ -1,10 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use animus_crypto::{CharacterAuthClaim, HybridVerifyKey};
 use uuid::Uuid;
 
 use super::event::{
-    CompactReference, EventEnvelope, EventPayload, ExperienceStatus, MemoryLayer,
-    MemoryUpdateSource, WakeRule,
+    CharacterPolicy, CompactReference, CoreError, EventEnvelope, EventPayload, ExperienceKind,
+    ExperienceStatus, MemorySlot, MemoryUpdateSource, WakeRule,
 };
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -17,7 +18,7 @@ pub struct MemoryDoc {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenConflict {
     pub conflict_event_id: Uuid,
-    pub layer: MemoryLayer,
+    pub slot: MemorySlot,
     pub rejected_event_id: Uuid,
     pub base_revision: u64,
     pub cloud_revision: u64,
@@ -42,53 +43,96 @@ pub struct CheckpointRecord {
 pub struct ExperienceSummary {
     pub experience_id: Uuid,
     pub title: Option<String>,
+    pub kind: ExperienceKind,
+    pub participants: BTreeSet<String>,
     pub status: ExperienceStatus,
     pub source_device_id: String,
     pub last_active_device_id: String,
     pub created_at: i64,
     pub last_active_at: i64,
     pub latest_checkpoint_id: Option<Uuid>,
+    pub(crate) kind_established: bool,
+}
+
+impl ExperienceSummary {
+    /// Returns whether `user_id` is authorized to view this experience under `policy`.
+    /// - Owner sees all experiences of their character.
+    /// - `Direct { peer_user_id }`: only `peer_user_id` (when permitted in `direct_chat_users`) and owner.
+    /// - `Group`: only users present in both `self.participants` and `policy.group_members` (plus owner).
+    pub fn is_visible_to(&self, user_id: &str, policy: &CharacterPolicy) -> bool {
+        if policy.is_owner(user_id) {
+            return true;
+        }
+        match &self.kind {
+            ExperienceKind::Direct { peer_user_id } => {
+                peer_user_id == user_id && policy.direct_chat_users.contains(user_id)
+            }
+            ExperienceKind::Group => {
+                self.participants.contains(user_id) && policy.group_members.contains_key(user_id)
+            }
+        }
+    }
+
+    /// Returns whether this experience is jointly visible to every user in `viewer_users`.
+    pub fn is_visible_to_all(
+        &self,
+        viewer_users: &BTreeSet<String>,
+        policy: &CharacterPolicy,
+    ) -> bool {
+        !viewer_users.is_empty()
+            && viewer_users
+                .iter()
+                .all(|uid| self.is_visible_to(uid, policy))
+    }
 }
 
 /// Deterministic state for a single character derived solely by folding
 /// that character's immutable events.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CoreState {
-    pub character_id: String,
-    pub memories: BTreeMap<MemoryLayer, MemoryDoc>,
+    pub character_uuid: Uuid,
+    pub policy: CharacterPolicy,
+    pub policy_revision: u64,
+    pub owner_public_key: Option<HybridVerifyKey>,
+    pub latest_auth_claim: Option<CharacterAuthClaim>,
+    pub memories: BTreeMap<MemorySlot, MemoryDoc>,
     pub open_conflicts: BTreeMap<Uuid, OpenConflict>,
     pub experiences: BTreeMap<Uuid, ExperienceSummary>,
     pub checkpoints: BTreeMap<Uuid, CheckpointRecord>,
     pub wake_rules: BTreeMap<Uuid, WakeRule>,
     pub revoked_event_ids: BTreeSet<Uuid>,
+    pub dream_digested_event_ids: BTreeSet<Uuid>,
     pub seen_event_ids: BTreeSet<Uuid>,
     pub last_dreamed_at: Option<i64>,
 }
 
 impl CoreState {
-    pub fn new(character_id: impl Into<String>) -> Self {
+    pub fn new(character_uuid: Uuid) -> Self {
         let mut memories = BTreeMap::new();
-        for layer in MemoryLayer::ALL {
-            memories.insert(layer, MemoryDoc::default());
-        }
+        memories.insert(MemorySlot::Soul, MemoryDoc::default());
         Self {
-            character_id: character_id.into(),
+            character_uuid,
+            policy: CharacterPolicy::default(),
+            policy_revision: 0,
+            owner_public_key: None,
+            latest_auth_claim: None,
             memories,
             open_conflicts: BTreeMap::new(),
             experiences: BTreeMap::new(),
             checkpoints: BTreeMap::new(),
             wake_rules: BTreeMap::new(),
             revoked_event_ids: BTreeSet::new(),
+            dream_digested_event_ids: BTreeSet::new(),
             seen_event_ids: BTreeSet::new(),
             last_dreamed_at: None,
         }
     }
 
     pub fn fold<'a>(
-        character_id: impl Into<String>,
+        character_uuid: Uuid,
         events: impl IntoIterator<Item = &'a EventEnvelope>,
     ) -> Self {
-        let mut state = Self::new(character_id);
+        let mut state = Self::new(character_uuid);
         for event in events {
             state.apply_in_place(event);
         }
@@ -101,8 +145,49 @@ impl CoreState {
         next
     }
 
+    /// Validates both envelope-level invariants and state-dependent transition invariants
+    /// (such as forbidding `Direct -> Group` conversions or mutating `Direct` participants).
+    pub fn validate_event(&self, event: &EventEnvelope) -> Result<(), CoreError> {
+        event.validate()?;
+        match &event.payload {
+            EventPayload::ExperienceCreated {
+                experience_id,
+                kind,
+                ..
+            } => {
+                if let Some(existing) = self.experiences.get(experience_id)
+                    && existing.kind_established
+                    && existing.kind != *kind
+                {
+                    return Err(CoreError::InvalidExperienceTransition(format!(
+                        "cannot change experience `{experience_id}` kind from `{:?}` to `{:?}`",
+                        existing.kind, kind
+                    )));
+                }
+            }
+            EventPayload::ExperienceUpdated {
+                experience_id,
+                participants: Some(new_participants),
+                ..
+            } => {
+                if let Some(existing) = self.experiences.get(experience_id)
+                    && let ExperienceKind::Direct { peer_user_id } = &existing.kind
+                {
+                    let expected = BTreeSet::from([peer_user_id.clone()]);
+                    if *new_participants != expected {
+                        return Err(CoreError::InvalidExperienceTransition(format!(
+                            "cannot change participants of Direct experience `{experience_id}`"
+                        )));
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     pub fn apply_in_place(&mut self, event: &EventEnvelope) {
-        if event.character_id != self.character_id {
+        if event.character_uuid != self.character_uuid {
             return;
         }
         if !self.seen_event_ids.insert(event.event_id) {
@@ -111,14 +196,14 @@ impl CoreState {
 
         match &event.payload {
             EventPayload::MemoryUpdated {
-                layer,
+                slot,
                 source,
                 content,
                 base_revision,
                 digested_event_ids,
                 resolves_conflict_id,
             } => {
-                let doc = self.memories.entry(*layer).or_default();
+                let doc = self.memories.entry(slot.clone()).or_default();
                 if doc.revision == *base_revision {
                     doc.content = content.clone();
                     doc.revision = base_revision + 1;
@@ -137,7 +222,7 @@ impl CoreState {
             }
 
             EventPayload::ConflictRecorded {
-                layer,
+                slot,
                 rejected_event_id,
                 base_revision,
                 cloud_revision,
@@ -147,7 +232,7 @@ impl CoreState {
                     event.event_id,
                     OpenConflict {
                         conflict_event_id: event.event_id,
-                        layer: *layer,
+                        slot: slot.clone(),
                         rejected_event_id: *rejected_event_id,
                         base_revision: *base_revision,
                         cloud_revision: *cloud_revision,
@@ -161,12 +246,34 @@ impl CoreState {
             EventPayload::ExperienceCreated {
                 experience_id,
                 title,
+                kind,
+                participants,
             } => {
+                if let ExperienceKind::Direct { peer_user_id } = kind
+                    && participants.iter().any(|p| p != peer_user_id)
+                {
+                    return;
+                }
+                let normalized_participants = match kind {
+                    ExperienceKind::Direct { peer_user_id } => {
+                        BTreeSet::from([peer_user_id.clone()])
+                    }
+                    ExperienceKind::Group => participants.clone(),
+                };
+
                 self.experiences
                     .entry(*experience_id)
                     .and_modify(|exp| {
-                        // Fill authoritative creation metadata if stream/update events
-                        // created a provisional entry before `ExperienceCreated` arrived.
+                        // Never allow an established Direct experience to convert to Group
+                        // or overwrite its kind/participants.
+                        if exp.kind_established && exp.kind != *kind {
+                            return;
+                        }
+                        if !exp.kind_established {
+                            exp.kind = kind.clone();
+                            exp.participants = normalized_participants.clone();
+                            exp.kind_established = true;
+                        }
                         exp.source_device_id = event.source_device_id.clone();
                         exp.created_at = exp.created_at.min(event.occurred_at);
                         if exp.title.is_none() {
@@ -180,12 +287,15 @@ impl CoreState {
                     .or_insert_with(|| ExperienceSummary {
                         experience_id: *experience_id,
                         title: title.clone(),
+                        kind: kind.clone(),
+                        participants: normalized_participants,
                         status: ExperienceStatus::Active,
                         source_device_id: event.source_device_id.clone(),
                         last_active_device_id: event.source_device_id.clone(),
                         created_at: event.occurred_at,
                         last_active_at: event.occurred_at,
                         latest_checkpoint_id: None,
+                        kind_established: true,
                     });
             }
 
@@ -193,8 +303,15 @@ impl CoreState {
                 experience_id,
                 title,
                 status,
+                participants,
             } => {
                 let exp = self.ensure_experience_entry(*experience_id, event);
+                if let Some(new_participants) = participants {
+                    // Security invariant: Direct experiences cannot gain/change participants.
+                    if matches!(exp.kind, ExperienceKind::Group) {
+                        exp.participants = new_participants.clone();
+                    }
+                }
                 if let Some(new_title) = title {
                     exp.title = Some(new_title.clone());
                 }
@@ -274,6 +391,45 @@ impl CoreState {
             EventPayload::WakeRuleDeleted { rule_id } => {
                 self.wake_rules.remove(rule_id);
             }
+
+            EventPayload::CharacterPolicyUpdated {
+                policy,
+                base_revision,
+                auth_claim,
+            } => {
+                if self.policy_revision == *base_revision {
+                    self.policy = policy.clone();
+                    self.policy_revision = base_revision + 1;
+                    if let Some(claim) = auth_claim {
+                        self.latest_auth_claim = Some(claim.clone());
+                    }
+                }
+            }
+
+            EventPayload::DreamCheckpointRecorded {
+                digested_event_ids, ..
+            } => {
+                self.dream_digested_event_ids
+                    .extend(digested_event_ids.iter().copied());
+                self.last_dreamed_at = Some(
+                    self.last_dreamed_at
+                        .map_or(event.occurred_at, |prev| prev.max(event.occurred_at)),
+                );
+            }
+
+            EventPayload::OwnerKeyRotated {
+                previous_owner_user_id,
+                new_owner_user_id,
+                new_owner_public_key,
+                ..
+            } => {
+                if self.policy.owner_user_id.is_empty()
+                    || self.policy.owner_user_id == *previous_owner_user_id
+                {
+                    self.policy.owner_user_id = new_owner_user_id.clone();
+                    self.owner_public_key = Some(new_owner_public_key.clone());
+                }
+            }
         }
     }
 
@@ -287,19 +443,35 @@ impl CoreState {
             .or_insert_with(|| ExperienceSummary {
                 experience_id,
                 title: None,
+                // Fail-closed provisional kind until authoritative ExperienceCreated arrives.
+                kind: ExperienceKind::Group,
+                participants: BTreeSet::new(),
                 status: ExperienceStatus::Active,
                 source_device_id: event.source_device_id.clone(),
                 last_active_device_id: event.source_device_id.clone(),
                 created_at: event.occurred_at,
                 last_active_at: event.occurred_at,
                 latest_checkpoint_id: None,
+                kind_established: false,
             })
     }
 
-    pub fn memory(&self, layer: MemoryLayer) -> &MemoryDoc {
+    pub fn memory(&self, slot: &MemorySlot) -> Option<&MemoryDoc> {
+        self.memories.get(slot)
+    }
+
+    pub fn soul(&self) -> &MemoryDoc {
         self.memories
-            .get(&layer)
-            .expect("all MemoryLayer variants are initialized in CoreState::new")
+            .get(&MemorySlot::Soul)
+            .expect("MemorySlot::Soul is initialized in CoreState::new")
+    }
+
+    pub fn memory_revision(&self, slot: &MemorySlot) -> u64 {
+        self.memories.get(slot).map_or(0, |d| d.revision)
+    }
+
+    pub fn memory_content(&self, slot: &MemorySlot) -> &str {
+        self.memories.get(slot).map_or("", |d| d.content.as_str())
     }
 
     pub fn latest_checkpoint(&self, experience_id: Uuid) -> Option<&CheckpointRecord> {
@@ -329,11 +501,12 @@ impl CoreState {
         covered
     }
 
-    /// Returns all event IDs already digested across `UserLongTerm` and `UserRecent`.
+    /// Returns all event IDs already digested across all memory slots and
+    /// `DreamCheckpointRecorded` markers.
     pub fn all_digested_event_ids(&self) -> BTreeSet<Uuid> {
-        let mut set = BTreeSet::new();
-        for layer in [MemoryLayer::UserLongTerm, MemoryLayer::UserRecent] {
-            set.extend(self.memory(layer).digested_event_ids.iter().copied());
+        let mut set = self.dream_digested_event_ids.clone();
+        for doc in self.memories.values() {
+            set.extend(doc.digested_event_ids.iter().copied());
         }
         set
     }
@@ -348,7 +521,7 @@ impl CoreState {
             .map(|exp| exp.experience_id)
     }
 
-    /// Cognitive scoping order: Character first (`self.character_id`), Device
+    /// Cognitive scoping order: Character first (`self.character_uuid`), Device
     /// second (`device_id`). Returns the most recently active `Active` experience
     /// on `device_id` so switching to another device loads only the directory
     /// instead of pre-stuffing another device's raw stream.

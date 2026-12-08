@@ -515,7 +515,7 @@ impl P2pNode {
         match response {
             RpcResponse::ExperienceTail { character_id, experience_id, events, provisional: true }
                 if character_id == character && experience_id == experience
-                    && events.iter().all(|event| event.character_id == character
+                    && events.iter().all(|event| event.character_uuid == crate::legacy_character_uuid(character)
                         && event.payload.experience_id() == Some(experience)) => Ok(events),
             RpcResponse::Error { code, message } => Err(format!("{source}: {code}: {message}")),
             _ => Err("unexpected experience tail from source".into()),

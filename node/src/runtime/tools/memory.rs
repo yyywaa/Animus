@@ -6,7 +6,8 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::core::{
-    CoreState, EventEnvelope, EventPayload, ExperienceStatus, MemoryLayer, MemoryUpdateSource,
+    CoreState, EventEnvelope, EventPayload, ExperienceKind, ExperienceStatus, MemorySlot,
+    MemoryUpdateSource,
 };
 use crate::network::P2pNode;
 use crate::runtime::plugin::{BoxFuture, CapabilitySpec, HostCapability, PluginRegistry};
@@ -59,7 +60,7 @@ impl MemoryToolContext {
             .load_for_fold(&self.character_id)
             .await
             .map_err(|e| format!("failed to load events: {e}"))?;
-        Ok(CoreState::fold(&self.character_id, &events))
+        Ok(CoreState::fold(crate::legacy_character_uuid(&self.character_id), &events))
     }
 
     fn make_envelope(&self, payload: EventPayload) -> Result<EventEnvelope, String> {
@@ -69,7 +70,7 @@ impl MemoryToolContext {
             .unwrap_or(0);
         EventEnvelope::new(
             Uuid::now_v7(),
-            self.character_id.clone(),
+            crate::legacy_character_uuid(&self.character_id),
             now_ms,
             self.device_id.clone(),
             payload,
@@ -375,6 +376,10 @@ impl HostCapability for ExperienceCreateTool {
             let envelope = ctx.make_envelope(EventPayload::ExperienceCreated {
                 experience_id: exp_id,
                 title: title.clone(),
+                kind: ExperienceKind::Direct {
+                    peer_user_id: "owner".into(),
+                },
+                participants: BTreeSet::from(["owner".into()]),
             })?;
             ctx.store
                 .append_local(envelope)
@@ -419,6 +424,7 @@ impl HostCapability for ExperienceUpdateTool {
                 experience_id: exp_id,
                 title,
                 status,
+                participants: None,
             })?;
             ctx.store
                 .append_local(envelope)
@@ -444,23 +450,32 @@ impl HostCapability for MemoryReadTool {
         let ctx = self.0.clone();
         Box::pin(async move {
             let state = ctx.load_state().await?;
+            let owner_uid = if state.policy.owner_user_id.is_empty() {
+                "owner".to_string()
+            } else {
+                state.policy.owner_user_id.clone()
+            };
+            let lt_slot = MemorySlot::PrivateLongTerm {
+                user_id: owner_uid.clone(),
+            };
+            let rc_slot = MemorySlot::PrivateRecent { user_id: owner_uid };
             match args.get("layer").and_then(Value::as_str) {
                 None => Ok(json!({
-                    "soul": state.memory(MemoryLayer::Soul).content,
-                    "user_long_term": state.memory(MemoryLayer::UserLongTerm).content,
-                    "user_recent": state.memory(MemoryLayer::UserRecent).content,
+                    "soul": state.memory_content(&MemorySlot::Soul),
+                    "user_long_term": state.memory_content(&lt_slot),
+                    "user_recent": state.memory_content(&rc_slot),
                 })),
                 Some("soul") => Ok(json!({
                     "layer": "soul",
-                    "content": state.memory(MemoryLayer::Soul).content,
+                    "content": state.memory_content(&MemorySlot::Soul),
                 })),
                 Some("user_long_term") => Ok(json!({
                     "layer": "user_long_term",
-                    "content": state.memory(MemoryLayer::UserLongTerm).content,
+                    "content": state.memory_content(&lt_slot),
                 })),
                 Some("user_recent") => Ok(json!({
                     "layer": "user_recent",
-                    "content": state.memory(MemoryLayer::UserRecent).content,
+                    "content": state.memory_content(&rc_slot),
                 })),
                 Some(other) => Err(format!("unknown memory layer `{other}`")),
             }
@@ -489,9 +504,9 @@ impl HostCapability for MemoryUpdateSoulTool {
                 .to_string();
 
             let state = ctx.load_state().await?;
-            let base_revision = state.memory(MemoryLayer::Soul).revision;
+            let base_revision = state.memory_revision(&MemorySlot::Soul);
             let envelope = ctx.make_envelope(EventPayload::MemoryUpdated {
-                layer: MemoryLayer::Soul,
+                slot: MemorySlot::Soul,
                 source: MemoryUpdateSource::AgentTool,
                 content,
                 base_revision,
@@ -530,9 +545,15 @@ impl HostCapability for MemoryUpdateRecentTool {
                 .to_string();
 
             let state = ctx.load_state().await?;
-            let base_revision = state.memory(MemoryLayer::UserRecent).revision;
+            let owner_uid = if state.policy.owner_user_id.is_empty() {
+                "owner".to_string()
+            } else {
+                state.policy.owner_user_id.clone()
+            };
+            let recent_slot = MemorySlot::PrivateRecent { user_id: owner_uid };
+            let base_revision = state.memory_revision(&recent_slot);
             let envelope = ctx.make_envelope(EventPayload::MemoryUpdated {
-                layer: MemoryLayer::UserRecent,
+                slot: recent_slot,
                 source: MemoryUpdateSource::AgentTool,
                 content,
                 base_revision,

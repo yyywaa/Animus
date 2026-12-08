@@ -6,6 +6,7 @@ license = "GPL-3.0-or-later"
 description = "Animus — A ghost wandering across your devices."
 
 [dependencies]
+animus-crypto = { path = "../crates/animus-crypto" }
 axum = "0.8"
 base64 = "0.22"
 futures-util = "0.3"

@@ -47,7 +47,7 @@ impl CompactEngine {
             .load_for_fold(character_id)
             .await
             .map_err(|e| format!("compact failed to load ledger: {e}"))?;
-        let state = CoreState::fold(character_id, &all_events);
+        let state = CoreState::fold(crate::legacy_character_uuid(character_id), &all_events);
 
         let stream = store
             .load_experience_stream(character_id, experience_id)
@@ -108,7 +108,7 @@ impl CompactEngine {
 
         let checkpoint_event = EventEnvelope::new(
             Uuid::now_v7(),
-            character_id,
+            crate::legacy_character_uuid(character_id),
             now_ms,
             device_id,
             EventPayload::CompactCheckpoint {

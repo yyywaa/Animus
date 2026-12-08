@@ -6,7 +6,7 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::core::{
-    ContextItem, ContextRole, CoreState, EventEnvelope, EventPayload, MemoryLayer,
+    ContextItem, ContextRole, CoreState, EventEnvelope, EventPayload, MemorySlot,
     MemoryUpdateSource, ModelOutputItem, SyncChannel,
 };
 use crate::storage::StoreHandle;
@@ -19,7 +19,7 @@ pub enum DreamOutcome {
     Updated {
         digested_count: usize,
         experiences_processed: usize,
-        updated_layers: Vec<MemoryLayer>,
+        updated_layers: Vec<MemorySlot>,
     },
 }
 
@@ -64,7 +64,7 @@ impl DreamingEngine {
             .load_for_fold(character_id)
             .await
             .map_err(|e| format!("dreaming failed to load ledger: {e}"))?;
-        let mut state = CoreState::fold(character_id, &all_events);
+        let mut state = CoreState::fold(crate::legacy_character_uuid(character_id), &all_events);
 
         let already_digested = state.all_digested_event_ids();
         let mut by_experience: BTreeMap<Uuid, Vec<EventEnvelope>> = BTreeMap::new();
@@ -104,7 +104,7 @@ impl DreamingEngine {
 
         let mut total_digested = 0usize;
         let mut experiences_processed = 0usize;
-        let mut updated_layers_set: Vec<MemoryLayer> = Vec::new();
+        let mut updated_layers_set: Vec<MemorySlot> = Vec::new();
 
         for (_ts, exp_id, undigested_evs) in ordered_experiences {
             if is_cancelled() {
@@ -191,26 +191,33 @@ async fn process_unit(
     digested_ids: &[Uuid],
     store: &StoreHandle,
     llm: &Arc<dyn LlmProvider>,
-) -> Result<Vec<MemoryLayer>, String> {
+) -> Result<Vec<MemorySlot>, String> {
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
 
-    // Evaluate each layer independently: UserRecent -> UserLongTerm -> Soul.
-    // A change to UserRecent never implies UserLongTerm or Soul must change.
+    let owner_uid = if state.policy.owner_user_id.is_empty() {
+        "owner".to_string()
+    } else {
+        state.policy.owner_user_id.clone()
+    };
     let layer_order = [
-        MemoryLayer::UserRecent,
-        MemoryLayer::UserLongTerm,
-        MemoryLayer::Soul,
+        MemorySlot::PrivateRecent {
+            user_id: owner_uid.clone(),
+        },
+        MemorySlot::PrivateLongTerm {
+            user_id: owner_uid,
+        },
+        MemorySlot::Soul,
     ];
 
     let mut batch = Vec::new();
     let mut updated_layers = Vec::new();
 
-    for layer in layer_order {
-        let current_content = state.memory(layer).content.clone();
-        let prompt_items = build_layer_prompt(layer, &current_content, experience_context);
+    for slot in &layer_order {
+        let current_content = state.memory_content(slot).to_string();
+        let prompt_items = build_layer_prompt(slot, &current_content, experience_context);
         let outputs = llm
             .complete(ModelRequest {
                 model,
@@ -226,7 +233,7 @@ async fn process_unit(
                 ModelOutputItem::Message { text } => Some(text),
                 _ => None,
             })
-            .ok_or_else(|| format!("dreaming model returned no message for {layer:?}"))?;
+            .ok_or_else(|| format!("dreaming model returned no message for {slot:?}"))?;
 
         let decision = parse_layer_decision(&raw_text)?;
         if decision.should_update
@@ -234,14 +241,14 @@ async fn process_unit(
         {
             let trimmed = new_content.trim();
             if !trimmed.is_empty() && trimmed != current_content.trim() {
-                let base_rev = state.memory(layer).revision;
+                let base_rev = state.memory_revision(slot);
                 let ev = EventEnvelope::new(
                     Uuid::now_v7(),
-                    character_id,
+                    crate::legacy_character_uuid(character_id),
                     now_ms,
                     device_id,
                     EventPayload::MemoryUpdated {
-                        layer,
+                        slot: slot.clone(),
                         source: MemoryUpdateSource::Dreaming,
                         content: new_content,
                         base_revision: base_rev,
@@ -249,29 +256,22 @@ async fn process_unit(
                         resolves_conflict_id: None,
                     },
                 )
-                .map_err(|e| format!("invalid dreaming {layer:?} event: {e}"))?;
+                .map_err(|e| format!("invalid dreaming {slot:?} event: {e}"))?;
                 batch.push(ev);
-                updated_layers.push(layer);
+                updated_layers.push(slot.clone());
             }
         }
     }
 
-    // Ensure `digested_event_ids` and `last_dreamed_at` always advance even if
-    // the model decided no layer needed content changes for this experience.
     if batch.is_empty() {
-        let recent_doc = state.memory(MemoryLayer::UserRecent);
         let ev = EventEnvelope::new(
             Uuid::now_v7(),
-            character_id,
+            crate::legacy_character_uuid(character_id),
             now_ms,
             device_id,
-            EventPayload::MemoryUpdated {
-                layer: MemoryLayer::UserRecent,
-                source: MemoryUpdateSource::Dreaming,
-                content: recent_doc.content.clone(),
-                base_revision: recent_doc.revision,
+            EventPayload::DreamCheckpointRecorded {
+                experience_id: Uuid::nil(),
                 digested_event_ids: digested_ids.to_vec(),
-                resolves_conflict_id: None,
             },
         )
         .map_err(|e| format!("invalid dreaming marker event: {e}"))?;
@@ -365,12 +365,12 @@ fn format_events_section(
 }
 
 fn build_layer_prompt(
-    layer: MemoryLayer,
+    layer: &MemorySlot,
     current_content: &str,
     experience_context: &str,
 ) -> Vec<ContextItem> {
     let (layer_label, rules) = match layer {
-        MemoryLayer::UserRecent => (
+        MemorySlot::PrivateRecent { .. } | MemorySlot::Relationship { .. } => (
             "Layer 3: UserRecent",
             concat!(
                 "You are running a Dreaming pass specifically for Layer 3 (`UserRecent`).\n",
@@ -380,7 +380,7 @@ fn build_layer_prompt(
                 "Reply with strict JSON only: {\"should_update\": true|false, \"content\": \"...\" | null}."
             ),
         ),
-        MemoryLayer::UserLongTerm => (
+        MemorySlot::PrivateLongTerm { .. } => (
             "Layer 2: UserLongTerm",
             concat!(
                 "You are running a Dreaming pass specifically for Layer 2 (`UserLongTerm`).\n",
@@ -391,7 +391,7 @@ fn build_layer_prompt(
                 "Reply with strict JSON only: {\"should_update\": true|false, \"content\": \"...\" | null}."
             ),
         ),
-        MemoryLayer::Soul => (
+        MemorySlot::Soul => (
             "Layer 1: Soul",
             concat!(
                 "You are running a Dreaming pass specifically for Layer 1 (`Soul`).\n",

@@ -1,6 +1,10 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+pub use animus_crypto::{
+    CharacterAuthClaim, HybridSignature, HybridVerifyKey, PeerScope, SyncChannel,
+};
+use animus_crypto::compute_user_id;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -9,7 +13,7 @@ use uuid::Uuid;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EventEnvelope {
     pub event_id: Uuid,
-    pub character_id: String,
+    pub character_uuid: Uuid,
     pub occurred_at: i64,
     pub source_device_id: String,
     pub payload: EventPayload,
@@ -18,25 +22,26 @@ pub struct EventEnvelope {
 impl EventEnvelope {
     pub fn new(
         event_id: Uuid,
-        character_id: impl Into<String>,
+        character_uuid: Uuid,
         occurred_at: i64,
         source_device_id: impl Into<String>,
         payload: EventPayload,
     ) -> Result<Self, CoreError> {
         let envelope = Self {
             event_id,
-            character_id: character_id.into(),
+            character_uuid,
             occurred_at,
             source_device_id: source_device_id.into(),
             payload,
         };
         envelope.validate()?;
+        envelope.payload.validate_new()?;
         Ok(envelope)
     }
 
     pub fn validate(&self) -> Result<(), CoreError> {
-        if self.character_id.trim().is_empty() {
-            return Err(CoreError::EmptyField("character_id"));
+        if self.character_uuid.is_nil() {
+            return Err(CoreError::EmptyField("character_uuid"));
         }
         if self.source_device_id.trim().is_empty() {
             return Err(CoreError::EmptyField("source_device_id"));
@@ -45,23 +50,93 @@ impl EventEnvelope {
     }
 }
 
-/// Three global memory layers ordered from slowest decay (most cache-stable)
-/// to fastest decay.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MemoryLayer {
-    #[serde(alias = "self_identity")]
+/// Privacy-split global memory slots for a character.
+/// Each slot has an independent optimistic-locking revision keyed by `slot_key()`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MemorySlot {
+    /// 1. Pure self: character's personality, stance, taste, and worldview.
+    /// Must never contain any specific user's private facts.
     Soul,
-    UserLongTerm,
-    UserRecent,
+    /// 2. Non-private social impression of a user: public impression, address,
+    /// interaction style, expertise. Must never contain private secrets.
+    Relationship { user_id: String },
+    /// 3. Strictly private long-term memory accumulated only in 1:1 Direct chat
+    /// with `user_id`.
+    PrivateLongTerm { user_id: String },
+    /// 4. Strictly private recent memory accumulated only in 1:1 Direct chat
+    /// with `user_id`.
+    PrivateRecent { user_id: String },
 }
 
-impl MemoryLayer {
-    pub const ALL: [MemoryLayer; 3] = [
-        MemoryLayer::Soul,
-        MemoryLayer::UserLongTerm,
-        MemoryLayer::UserRecent,
-    ];
+impl MemorySlot {
+    /// Canonical storage/optimistic-lock key:
+    /// `"soul"`, `"rel:<uid>"`, `"priv_lt:<uid>"`, `"priv_rc:<uid>"`.
+    pub fn slot_key(&self) -> String {
+        match self {
+            MemorySlot::Soul => "soul".to_string(),
+            MemorySlot::Relationship { user_id } => format!("rel:{user_id}"),
+            MemorySlot::PrivateLongTerm { user_id } => format!("priv_lt:{user_id}"),
+            MemorySlot::PrivateRecent { user_id } => format!("priv_rc:{user_id}"),
+        }
+    }
+
+    /// Parses a canonical `slot_key` back into a [`MemorySlot`].
+    pub fn from_slot_key(key: &str) -> Result<Self, CoreError> {
+        if key == "soul" {
+            return Ok(MemorySlot::Soul);
+        }
+        if let Some(uid) = key.strip_prefix("rel:") {
+            if uid.trim().is_empty() {
+                return Err(CoreError::InvalidSlotKey(key.to_string()));
+            }
+            return Ok(MemorySlot::Relationship {
+                user_id: uid.to_string(),
+            });
+        }
+        if let Some(uid) = key.strip_prefix("priv_lt:") {
+            if uid.trim().is_empty() {
+                return Err(CoreError::InvalidSlotKey(key.to_string()));
+            }
+            return Ok(MemorySlot::PrivateLongTerm {
+                user_id: uid.to_string(),
+            });
+        }
+        if let Some(uid) = key.strip_prefix("priv_rc:") {
+            if uid.trim().is_empty() {
+                return Err(CoreError::InvalidSlotKey(key.to_string()));
+            }
+            return Ok(MemorySlot::PrivateRecent {
+                user_id: uid.to_string(),
+            });
+        }
+        Err(CoreError::InvalidSlotKey(key.to_string()))
+    }
+
+    pub fn user_id(&self) -> Option<&str> {
+        match self {
+            MemorySlot::Soul => None,
+            MemorySlot::Relationship { user_id }
+            | MemorySlot::PrivateLongTerm { user_id }
+            | MemorySlot::PrivateRecent { user_id } => Some(user_id.as_str()),
+        }
+    }
+
+    pub fn is_private(&self) -> bool {
+        matches!(
+            self,
+            MemorySlot::PrivateLongTerm { .. } | MemorySlot::PrivateRecent { .. }
+        )
+    }
+
+    pub fn validate(&self) -> Result<(), CoreError> {
+        if let Some(uid) = self.user_id()
+            && uid.trim().is_empty()
+        {
+            return Err(CoreError::EmptyField("slot.user_id"));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,6 +146,127 @@ pub enum MemoryUpdateSource {
     AgentTool,
     Dreaming,
     ConflictFix,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ExperienceKind {
+    /// 1:1 private conversation with `peer_user_id` (when `peer_user_id == owner_user_id`,
+    /// this is the owner's private solo conversation).
+    Direct { peer_user_id: String },
+    /// Multi-party collaborative/group conversation.
+    Group,
+}
+
+impl ExperienceKind {
+    pub fn validate(&self) -> Result<(), CoreError> {
+        match self {
+            ExperienceKind::Direct { peer_user_id } => {
+                if peer_user_id.trim().is_empty() {
+                    return Err(CoreError::EmptyField("experience.peer_user_id"));
+                }
+                Ok(())
+            }
+            ExperienceKind::Group => Ok(()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupAccessRole {
+    Chat,
+    Observe,
+}
+
+fn default_dek_version() -> u32 {
+    1
+}
+
+/// Owner-managed authorization and sharing policy for a character.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CharacterPolicy {
+    pub owner_user_id: String,
+    #[serde(default)]
+    pub direct_chat_users: BTreeSet<String>,
+    #[serde(default)]
+    pub group_members: BTreeMap<String, GroupAccessRole>,
+    #[serde(default)]
+    pub share_owner_private_memory_externally: bool,
+    #[serde(default)]
+    pub sync_device_ids: BTreeSet<String>,
+    #[serde(default)]
+    pub territory_grants: BTreeMap<String, BTreeSet<PeerScope>>,
+    #[serde(default)]
+    pub revoked_device_ids: BTreeSet<String>,
+    #[serde(default = "default_dek_version")]
+    pub active_dek_version: u32,
+}
+
+impl Default for CharacterPolicy {
+    fn default() -> Self {
+        Self {
+            owner_user_id: String::new(),
+            direct_chat_users: BTreeSet::new(),
+            group_members: BTreeMap::new(),
+            share_owner_private_memory_externally: false,
+            sync_device_ids: BTreeSet::new(),
+            territory_grants: BTreeMap::new(),
+            revoked_device_ids: BTreeSet::new(),
+            active_dek_version: 1,
+        }
+    }
+}
+
+impl CharacterPolicy {
+    pub fn new(owner_user_id: impl Into<String>) -> Self {
+        Self {
+            owner_user_id: owner_user_id.into(),
+            ..Self::default()
+        }
+    }
+
+    pub fn is_owner(&self, user_id: &str) -> bool {
+        !self.owner_user_id.is_empty() && self.owner_user_id == user_id
+    }
+
+    pub fn can_direct_chat(&self, user_id: &str) -> bool {
+        self.is_owner(user_id) || self.direct_chat_users.contains(user_id)
+    }
+
+    pub fn group_role(&self, user_id: &str) -> Option<GroupAccessRole> {
+        if self.is_owner(user_id) {
+            Some(GroupAccessRole::Chat)
+        } else {
+            self.group_members.get(user_id).copied()
+        }
+    }
+
+    pub fn is_visible_user(&self, user_id: &str) -> bool {
+        self.can_direct_chat(user_id) || self.group_members.contains_key(user_id)
+    }
+
+    pub fn validate(&self) -> Result<(), CoreError> {
+        if self.owner_user_id.trim().is_empty() {
+            return Err(CoreError::EmptyField("policy.owner_user_id"));
+        }
+        if self.direct_chat_users.iter().any(|u| u.trim().is_empty()) {
+            return Err(CoreError::EmptyField("policy.direct_chat_users"));
+        }
+        if self.group_members.keys().any(|u| u.trim().is_empty()) {
+            return Err(CoreError::EmptyField("policy.group_members"));
+        }
+        if self.sync_device_ids.iter().any(|d| d.trim().is_empty()) {
+            return Err(CoreError::EmptyField("policy.sync_device_ids"));
+        }
+        if self.territory_grants.keys().any(|d| d.trim().is_empty()) {
+            return Err(CoreError::EmptyField("policy.territory_grants"));
+        }
+        if self.revoked_device_ids.iter().any(|d| d.trim().is_empty()) {
+            return Err(CoreError::EmptyField("policy.revoked_device_ids"));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -204,13 +400,17 @@ pub fn validate_readonly_bash_command(command: &str) -> Result<(), String> {
                 i += 1;
             }
             b'>' if !in_single && !in_double => {
-                return Err("output redirection (`>`) is forbidden in read-only wake polling".to_string());
+                return Err(
+                    "output redirection (`>`) is forbidden in read-only wake polling".to_string(),
+                );
             }
             b'&' if !in_single && !in_double => {
                 if i + 1 < bytes.len() && bytes[i + 1] == b'&' {
                     i += 1;
                 } else {
-                    return Err("backgrounding (`&`) is forbidden in read-only wake polling".to_string());
+                    return Err(
+                        "backgrounding (`&`) is forbidden in read-only wake polling".to_string(),
+                    );
                 }
             }
             _ => {}
@@ -224,8 +424,20 @@ pub fn validate_readonly_bash_command(command: &str) -> Result<(), String> {
         "umount", "shutdown", "reboot", "eval", "exec",
     ];
     const FORBIDDEN_GIT_SUBS: &[&str] = &[
-        "commit", "push", "reset", "checkout", "clean", "merge", "rebase", "pull", "add", "rm",
-        "mv", "stash", "apply", "cherry-pick",
+        "commit",
+        "push",
+        "reset",
+        "checkout",
+        "clean",
+        "merge",
+        "rebase",
+        "pull",
+        "add",
+        "rm",
+        "mv",
+        "stash",
+        "apply",
+        "cherry-pick",
     ];
 
     for segment in trimmed.split([';', '|']).flat_map(|s| s.split("&&")) {
@@ -239,20 +451,26 @@ pub fn validate_readonly_bash_command(command: &str) -> Result<(), String> {
         };
         let cmd = cmd_raw.rsplit('/').next().unwrap_or(cmd_raw);
         if FORBIDDEN_BINS.contains(&cmd) {
-            return Err(format!("command `{cmd}` is not allowed in read-only wake polling"));
+            return Err(format!(
+                "command `{cmd}` is not allowed in read-only wake polling"
+            ));
         }
         if (cmd == "sed" || cmd == "perl")
             && tokens[idx + 1..]
                 .iter()
                 .any(|arg| *arg == "-i" || arg.starts_with("-i"))
         {
-            return Err(format!("in-place `{cmd} -i` is not allowed in read-only wake polling"));
+            return Err(format!(
+                "in-place `{cmd} -i` is not allowed in read-only wake polling"
+            ));
         }
         if cmd == "git"
             && let Some(&sub) = tokens.get(idx + 1)
             && FORBIDDEN_GIT_SUBS.contains(&sub)
         {
-            return Err(format!("`git {sub}` is not allowed in read-only wake polling"));
+            return Err(format!(
+                "`git {sub}` is not allowed in read-only wake polling"
+            ));
         }
     }
 
@@ -337,17 +555,11 @@ pub struct CompactReference {
     pub note: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SyncChannel {
-    Priority,
-    Stream,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EventPayload {
     MemoryUpdated {
-        layer: MemoryLayer,
+        slot: MemorySlot,
         source: MemoryUpdateSource,
         content: String,
         base_revision: u64,
@@ -355,7 +567,7 @@ pub enum EventPayload {
         resolves_conflict_id: Option<Uuid>,
     },
     ConflictRecorded {
-        layer: MemoryLayer,
+        slot: MemorySlot,
         rejected_event_id: Uuid,
         base_revision: u64,
         cloud_revision: u64,
@@ -364,16 +576,23 @@ pub enum EventPayload {
     ExperienceCreated {
         experience_id: Uuid,
         title: Option<String>,
+        kind: ExperienceKind,
+        #[serde(default)]
+        participants: BTreeSet<String>,
     },
     ExperienceUpdated {
         experience_id: Uuid,
         title: Option<String>,
         status: Option<ExperienceStatus>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        participants: Option<BTreeSet<String>>,
     },
     InputRecorded {
         experience_id: Uuid,
         origin: InputOrigin,
         content: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        speaker_user_id: Option<String>,
     },
     AgentStepCompleted {
         experience_id: Uuid,
@@ -404,6 +623,26 @@ pub enum EventPayload {
     WakeRuleDeleted {
         rule_id: Uuid,
     },
+    CharacterPolicyUpdated {
+        policy: CharacterPolicy,
+        base_revision: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auth_claim: Option<CharacterAuthClaim>,
+    },
+    /// Lightweight dreaming progress marker when all inspected slots returned
+    /// `should_update: false`. Advances `digested_event_ids` and `last_dreamed_at`
+    /// without bumping any `MemorySlot` revision.
+    DreamCheckpointRecorded {
+        experience_id: Uuid,
+        digested_event_ids: Vec<Uuid>,
+    },
+    /// Cryptographic root owner key rotation preserving `character_uuid`.
+    OwnerKeyRotated {
+        previous_owner_user_id: String,
+        new_owner_user_id: String,
+        new_owner_public_key: HybridVerifyKey,
+        rotation_signature: HybridSignature,
+    },
 }
 
 impl EventPayload {
@@ -423,18 +662,58 @@ impl EventPayload {
         Ok(payload)
     }
 
+    /// Strict validation applied only to newly constructed events via [`EventEnvelope::new`],
+    /// allowing legacy deserialized events to retain `speaker_user_id: None`.
+    pub fn validate_new(&self) -> Result<(), CoreError> {
+        if let EventPayload::InputRecorded {
+            origin: InputOrigin::UserClient,
+            speaker_user_id,
+            ..
+        } = self
+        {
+            match speaker_user_id {
+                Some(uid) if !uid.trim().is_empty() => {}
+                _ => return Err(CoreError::EmptyField("speaker_user_id")),
+            }
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<(), CoreError> {
         match self {
-            EventPayload::MemoryUpdated { layer, source, .. } => {
-                // Live agent tool calls may update Layer 1 (Soul) and Layer 3 (UserRecent),
-                // while Layer 2 (UserLongTerm) is reserved for Dreaming, Manual, or ConflictFix.
-                if *source == MemoryUpdateSource::AgentTool
-                    && !matches!(layer, MemoryLayer::Soul | MemoryLayer::UserRecent)
+            EventPayload::MemoryUpdated { slot, .. }
+            | EventPayload::ConflictRecorded { slot, .. } => slot.validate(),
+            EventPayload::ExperienceCreated {
+                kind, participants, ..
+            } => {
+                kind.validate()?;
+                if participants.iter().any(|p| p.trim().is_empty()) {
+                    return Err(CoreError::EmptyField("participants"));
+                }
+                if let ExperienceKind::Direct { peer_user_id } = kind
+                    && participants.iter().any(|p| p != peer_user_id)
                 {
-                    return Err(CoreError::ForbiddenMemoryWrite {
-                        layer: *layer,
-                        source: *source,
-                    });
+                    return Err(CoreError::InvalidExperienceTransition(format!(
+                        "Direct experience for `{peer_user_id}` cannot include other participants"
+                    )));
+                }
+                Ok(())
+            }
+            EventPayload::ExperienceUpdated { participants, .. } => {
+                if let Some(parts) = participants
+                    && parts.iter().any(|p| p.trim().is_empty())
+                {
+                    return Err(CoreError::EmptyField("participants"));
+                }
+                Ok(())
+            }
+            EventPayload::InputRecorded {
+                speaker_user_id, ..
+            } => {
+                if let Some(uid) = speaker_user_id
+                    && uid.trim().is_empty()
+                {
+                    return Err(CoreError::EmptyField("speaker_user_id"));
                 }
                 Ok(())
             }
@@ -513,7 +792,30 @@ impl EventPayload {
                 }
                 Ok(())
             }
-            _ => Ok(()),
+            EventPayload::CharacterPolicyUpdated { policy, .. } => policy.validate(),
+            EventPayload::OwnerKeyRotated {
+                previous_owner_user_id,
+                new_owner_user_id,
+                new_owner_public_key,
+                ..
+            } => {
+                if previous_owner_user_id.trim().is_empty() {
+                    return Err(CoreError::EmptyField("previous_owner_user_id"));
+                }
+                if new_owner_user_id.trim().is_empty() {
+                    return Err(CoreError::EmptyField("new_owner_user_id"));
+                }
+                let expected = compute_user_id(new_owner_public_key);
+                if *new_owner_user_id != expected {
+                    return Err(CoreError::InvalidOwnerKeyRotation(format!(
+                        "new_owner_user_id `{new_owner_user_id}` does not match public key fingerprint `{expected}`"
+                    )));
+                }
+                Ok(())
+            }
+            EventPayload::EventRevoked { .. }
+            | EventPayload::WakeRuleDeleted { .. }
+            | EventPayload::DreamCheckpointRecorded { .. } => Ok(()),
         }
     }
 
@@ -524,7 +826,10 @@ impl EventPayload {
             | EventPayload::ExperienceCreated { .. }
             | EventPayload::ExperienceUpdated { .. }
             | EventPayload::WakeRuleUpserted { .. }
-            | EventPayload::WakeRuleDeleted { .. } => SyncChannel::Priority,
+            | EventPayload::WakeRuleDeleted { .. }
+            | EventPayload::CharacterPolicyUpdated { .. }
+            | EventPayload::DreamCheckpointRecorded { .. }
+            | EventPayload::OwnerKeyRotated { .. } => SyncChannel::Priority,
             EventPayload::InputRecorded { .. }
             | EventPayload::AgentStepCompleted { .. }
             | EventPayload::CompactCheckpoint { .. }
@@ -537,13 +842,24 @@ impl EventPayload {
             EventPayload::MemoryUpdated { .. }
             | EventPayload::ConflictRecorded { .. }
             | EventPayload::WakeRuleUpserted { .. }
-            | EventPayload::WakeRuleDeleted { .. } => None,
+            | EventPayload::WakeRuleDeleted { .. }
+            | EventPayload::CharacterPolicyUpdated { .. }
+            | EventPayload::OwnerKeyRotated { .. } => None,
             EventPayload::ExperienceCreated { experience_id, .. }
             | EventPayload::ExperienceUpdated { experience_id, .. }
             | EventPayload::InputRecorded { experience_id, .. }
             | EventPayload::AgentStepCompleted { experience_id, .. }
             | EventPayload::CompactCheckpoint { experience_id, .. }
-            | EventPayload::EventRevoked { experience_id, .. } => Some(*experience_id),
+            | EventPayload::EventRevoked { experience_id, .. }
+            | EventPayload::DreamCheckpointRecorded { experience_id, .. } => Some(*experience_id),
+        }
+    }
+
+    pub fn slot_key(&self) -> Option<String> {
+        match self {
+            EventPayload::MemoryUpdated { slot, .. }
+            | EventPayload::ConflictRecorded { slot, .. } => Some(slot.slot_key()),
+            _ => None,
         }
     }
 }
@@ -589,10 +905,9 @@ fn validate_tool_call_pairing(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoreError {
     EmptyField(&'static str),
-    ForbiddenMemoryWrite {
-        layer: MemoryLayer,
-        source: MemoryUpdateSource,
-    },
+    InvalidSlotKey(String),
+    InvalidExperienceTransition(String),
+    InvalidOwnerKeyRotation(String),
     DuplicateToolCallId(String),
     DuplicateToolResultId(String),
     MissingToolResult(String),
@@ -604,11 +919,16 @@ impl fmt::Display for CoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             CoreError::EmptyField(field) => write!(f, "required field `{field}` must not be empty"),
-            CoreError::ForbiddenMemoryWrite { layer, source } => write!(
-                f,
-                "memory layer `{layer:?}` cannot be modified by `{source:?}`"
-            ),
-            CoreError::DuplicateToolCallId(id) => write!(f, "duplicate tool call_id `{id}` in step"),
+            CoreError::InvalidSlotKey(key) => write!(f, "invalid memory slot key `{key}`"),
+            CoreError::InvalidExperienceTransition(msg) => {
+                write!(f, "invalid experience transition: {msg}")
+            }
+            CoreError::InvalidOwnerKeyRotation(msg) => {
+                write!(f, "invalid owner key rotation: {msg}")
+            }
+            CoreError::DuplicateToolCallId(id) => {
+                write!(f, "duplicate tool call_id `{id}` in step")
+            }
             CoreError::DuplicateToolResultId(id) => {
                 write!(f, "duplicate tool result call_id `{id}` in step")
             }

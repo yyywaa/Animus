@@ -54,7 +54,7 @@ async fn receive_webhook(
             Json(json!({ "error": format!("failed to load character state: {e}") })),
         )
     })?;
-    let core = CoreState::fold(&character_id, &events);
+    let core = CoreState::fold(crate::legacy_character_uuid(&character_id), &events);
     let Some(rule) = core.wake_rules.get(&rule_id) else {
         return Err((
             StatusCode::NOT_FOUND,

@@ -116,7 +116,7 @@ impl CharacterRuntime {
             .load_for_fold(&config.character_id)
             .await
             .map_err(|e| format!("failed to load ledger for fold: {e}"))?;
-        let state = CoreState::fold(&config.character_id, &events);
+        let state = CoreState::fold(crate::legacy_character_uuid(&config.character_id), &events);
 
         let resume_exp = state.resolve_active_experience_for_device(&device_id);
         let mut stream = match resume_exp {
@@ -135,11 +135,12 @@ impl CharacterRuntime {
             config.base_instructions.trim(),
             plugins.describe_for_context(Some(&config.character_id))
         );
-        let context = LocalContext::build_initial(
+        let context = LocalContext::build_for_experience(
             &state,
             &instructions,
+            resume_exp.unwrap_or_else(Uuid::nil),
+            &state.policy,
             config.max_recent_experiences,
-            resume_exp,
             &stream,
         );
 
@@ -175,19 +176,9 @@ impl CharacterRuntime {
             .load_for_fold(&self.config.character_id)
             .await
             .map_err(|e| format!("failed to reload ledger: {e}"))?;
-        let new_state = CoreState::fold(&self.config.character_id, &events);
+        let new_state = CoreState::fold(crate::legacy_character_uuid(&self.config.character_id), &events);
 
-        let memory_changed = [
-            crate::core::MemoryLayer::Soul,
-            crate::core::MemoryLayer::UserLongTerm,
-            crate::core::MemoryLayer::UserRecent,
-        ]
-        .iter()
-        .any(|layer| {
-            let old = self.state.memory(*layer);
-            let cur = new_state.memory(*layer);
-            old.revision != cur.revision || old.content != cur.content
-        });
+        let memory_changed = self.state.memories != new_state.memories;
 
         if memory_changed {
             let resume_exp = new_state.resolve_active_experience_for_device(&self.device_id);
@@ -207,11 +198,12 @@ impl CharacterRuntime {
                 self.config.base_instructions.trim(),
                 self.plugins.describe_for_context(Some(&self.config.character_id))
             );
-            self.context = LocalContext::build_initial(
+            self.context = LocalContext::build_for_experience(
                 &new_state,
                 &instructions,
+                resume_exp.unwrap_or_else(Uuid::nil),
+                &new_state.policy,
                 self.config.max_recent_experiences,
-                resume_exp,
                 &stream,
             );
             self.state = new_state;
@@ -274,7 +266,7 @@ impl CharacterRuntime {
                 .load_for_fold(&self.config.character_id)
                 .await
                 .map_err(|e| format!("reload ledger after compact: {e}"))?;
-            self.state = CoreState::fold(&self.config.character_id, &events);
+            self.state = CoreState::fold(crate::legacy_character_uuid(&self.config.character_id), &events);
             let mut stream = self
                 .store
                 .load_experience_stream(&self.config.character_id, exp_id)
@@ -287,11 +279,12 @@ impl CharacterRuntime {
                 self.plugins
                     .describe_for_context(Some(&self.config.character_id))
             );
-            self.context = LocalContext::build_initial(
+            self.context = LocalContext::build_for_experience(
                 &self.state,
                 &instructions,
+                exp_id,
+                &self.state.policy,
                 self.config.max_recent_experiences,
-                Some(exp_id),
                 &stream,
             );
         }
@@ -319,6 +312,7 @@ impl CharacterRuntime {
             experience_id: exp_id,
             origin: InputOrigin::RuntimeNotice,
             content: notice.into(),
+            speaker_user_id: None,
         })?;
         self.commit_events(vec![event]).await
     }
@@ -378,6 +372,7 @@ impl CharacterRuntime {
             experience_id: exp_id,
             origin: InputOrigin::ExternalTrigger,
             content,
+            speaker_user_id: None,
         })?;
         self.commit_events(vec![event]).await?;
 
@@ -448,6 +443,10 @@ impl CharacterRuntime {
                 initial_batch.push(self.make_envelope(EventPayload::ExperienceCreated {
                     experience_id: new_id,
                     title: None,
+                    kind: crate::core::ExperienceKind::Direct {
+                        peer_user_id: "owner".into(),
+                    },
+                    participants: std::collections::BTreeSet::from(["owner".into()]),
                 })?);
                 new_id
             }
@@ -457,6 +456,7 @@ impl CharacterRuntime {
             experience_id: exp_id,
             origin: InputOrigin::UserClient,
             content: text,
+            speaker_user_id: Some("owner".into()),
         })?;
         if let Some(id) = request_id {
             input.event_id = id;
@@ -763,6 +763,10 @@ impl CharacterRuntime {
         let created = self.make_envelope(EventPayload::ExperienceCreated {
             experience_id: new_id,
             title: None,
+            kind: crate::core::ExperienceKind::Direct {
+                peer_user_id: "owner".into(),
+            },
+            participants: std::collections::BTreeSet::from(["owner".into()]),
         })?;
         self.context.set_active_experience_id(new_id);
         self.commit_events(vec![created]).await?;
@@ -773,7 +777,7 @@ impl CharacterRuntime {
         let Ok(events) = self.store.load_for_fold(&self.config.character_id).await else {
             return;
         };
-        let new_state = CoreState::fold(&self.config.character_id, &events);
+        let new_state = CoreState::fold(crate::legacy_character_uuid(&self.config.character_id), &events);
         let priority_mutated = new_state.experiences != self.state.experiences
             || new_state.memories != self.state.memories;
         if priority_mutated {
@@ -814,7 +818,7 @@ impl CharacterRuntime {
             .unwrap_or(0);
         EventEnvelope::new(
             Uuid::now_v7(),
-            self.config.character_id.clone(),
+            crate::legacy_character_uuid(&self.config.character_id),
             now_ms,
             self.device_id.clone(),
             payload,

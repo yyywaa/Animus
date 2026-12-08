@@ -56,7 +56,7 @@ impl SqliteStore {
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8)",
             params![
                 event.event_id.to_string(),
-                event.character_id,
+                event.character_uuid.to_string(),
                 channel,
                 experience_id,
                 event.occurred_at,
@@ -111,10 +111,10 @@ impl SqliteStore {
         ).optional()?;
         if let Some((character, device, payload)) = prior {
             if let (
-                EventPayload::InputRecorded { experience_id, origin, content },
+                EventPayload::InputRecorded { experience_id, origin, content, .. },
                 EventPayload::InputRecorded { origin: new_origin, content: new_text, .. }
             ) = (serde_json::from_str(&payload)?, &input.payload)
-                && character == input.character_id && device == input.source_device_id
+                && character == input.character_uuid.to_string() && device == input.source_device_id
                 && &origin == new_origin && &content == new_text {
                 return Ok(Some(experience_id));
             }
@@ -140,7 +140,7 @@ impl SqliteStore {
                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8)",
                 params![
                     event.event_id.to_string(),
-                    event.character_id,
+                    event.character_uuid.to_string(),
                     channel,
                     experience_id,
                     event.occurred_at,
@@ -210,7 +210,7 @@ impl SqliteStore {
                     sync_state = excluded.sync_state",
                 params![
                     event.event_id.to_string(),
-                    event.character_id,
+                    event.character_uuid.to_string(),
                     channel,
                     experience_id,
                     event.occurred_at,
@@ -460,7 +460,7 @@ fn map_stored_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<StoredEv
             sync_state,
             envelope: EventEnvelope {
                 event_id,
-                character_id,
+                character_uuid: crate::legacy_character_uuid(&character_id),
                 occurred_at,
                 source_device_id,
                 payload,

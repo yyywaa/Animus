@@ -4,8 +4,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 use crate::core::{
-    ContextItem, ContextRole, CoreState, EventEnvelope, EventPayload, MemoryLayer,
-    MemoryUpdateSource, ModelOutputItem, OpenConflict,
+    ContextItem, ContextRole, CoreState, EventEnvelope, EventPayload, MemoryUpdateSource,
+    ModelOutputItem, OpenConflict,
 };
 use crate::storage::StoreHandle;
 
@@ -36,7 +36,7 @@ impl ConflictFixEngine {
             .load_for_fold(character_id)
             .await
             .map_err(|e| format!("fix engine failed to load ledger: {e}"))?;
-        let mut working_state = CoreState::fold(character_id, &events);
+        let mut working_state = CoreState::fold(crate::legacy_character_uuid(character_id), &events);
 
         if working_state.open_conflicts.is_empty() {
             return Ok(ConflictFixOutcome {
@@ -50,8 +50,9 @@ impl ConflictFixEngine {
         let mut emitted_event_ids = Vec::new();
 
         for conflict in &conflicts {
-            let current_doc = working_state.memory(conflict.layer);
-            let prompt = build_fix_prompt(conflict, &current_doc.content);
+            let current_content = working_state.memory_content(&conflict.slot).to_string();
+            let current_rev = working_state.memory_revision(&conflict.slot);
+            let prompt = build_fix_prompt(conflict, &current_content);
 
             let outputs = llm
                 .complete(ModelRequest {
@@ -83,13 +84,13 @@ impl ConflictFixEngine {
 
             let fix_event = EventEnvelope::new(
                 Uuid::now_v7(),
-                character_id,
+                crate::legacy_character_uuid(character_id),
                 now_ms,
                 device_id,
                 EventPayload::MemoryUpdated {
-                    layer: conflict.layer,
+                    slot: conflict.slot.clone(),
                     content: merged_content,
-                    base_revision: current_doc.revision,
+                    base_revision: current_rev,
                     source: MemoryUpdateSource::ConflictFix,
                     digested_event_ids: Vec::new(),
                     resolves_conflict_id: Some(conflict.conflict_event_id),
@@ -116,11 +117,7 @@ impl ConflictFixEngine {
 }
 
 fn build_fix_prompt(conflict: &OpenConflict, cloud_content: &str) -> Vec<ContextItem> {
-    let layer_name = match conflict.layer {
-        MemoryLayer::Soul => "soul",
-        MemoryLayer::UserLongTerm => "user_long_term",
-        MemoryLayer::UserRecent => "user_recent",
-    };
+    let layer_name = conflict.slot.slot_key();
 
     let system = ContextItem::Message {
         role: ContextRole::System,

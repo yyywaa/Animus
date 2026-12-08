@@ -9,7 +9,7 @@ use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc, watch};
 use uuid::Uuid;
 
 use crate::core::{
-    CompactTrigger, CoreState, EventEnvelope, EventPayload, InputOrigin, MemoryLayer,
+    CompactTrigger, CoreState, EventEnvelope, EventPayload, InputOrigin, MemorySlot,
     MemoryUpdateSource, ModelOutputItem, SyncChannel, WakeTriggerKind,
 };
 use crate::network::p2p::{ClientRpcHandler, P2pNode, PeerStore};
@@ -389,7 +389,7 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
                 .load_for_fold(&ch.character_id)
                 .await
                 .map_err(|e| format!("dream pre-check load failed: {e}"))?;
-            let folded = CoreState::fold(&ch.character_id, &events);
+            let folded = CoreState::fold(crate::legacy_character_uuid(&ch.character_id), &events);
             if let Some(last_dreamed_at) = folded.last_dreamed_at
                 && now_ms.saturating_sub(last_dreamed_at) < Self::DREAMING_INTERVAL_MS
             {
@@ -633,7 +633,7 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
             let Ok(events) = self.store.load_for_fold(&ch.character_id).await else {
                 continue;
             };
-            let core = CoreState::fold(&ch.character_id, &events);
+            let core = CoreState::fold(crate::legacy_character_uuid(&ch.character_id), &events);
             for rule in core.wake_rules.values() {
                 if !rule.enabled {
                     continue;
@@ -834,7 +834,7 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
     ) -> Result<(), String> {
         let env = EventEnvelope::new(
             Uuid::now_v7(),
-            character_id,
+            crate::legacy_character_uuid(character_id),
             now_ms,
             device_id,
             EventPayload::WakeRuleDeleted { rule_id },
@@ -1015,8 +1015,8 @@ impl ClientRpcHandler for ApiState {
                     for ch in chars {
                         let soul_preview = match self.store.load_for_fold(&ch.character_id).await {
                             Ok(events) => {
-                                let core = CoreState::fold(&ch.character_id, &events);
-                                core.memory(MemoryLayer::Soul)
+                                let core = CoreState::fold(crate::legacy_character_uuid(&ch.character_id), &events);
+                                core.soul()
                                     .content
                                     .chars()
                                     .take(120)
@@ -1106,20 +1106,29 @@ impl ClientRpcHandler for ApiState {
                         .load_for_fold(id)
                         .await
                         .map_err(|e| e.to_string())?;
-                    let core = CoreState::fold(id, &events);
+                    let core = CoreState::fold(crate::legacy_character_uuid(id), &events);
+                    let owner_uid = if core.policy.owner_user_id.is_empty() {
+                        "owner".to_string()
+                    } else {
+                        core.policy.owner_user_id.clone()
+                    };
+                    let lt_slot = MemorySlot::PrivateLongTerm {
+                        user_id: owner_uid.clone(),
+                    };
+                    let rc_slot = MemorySlot::PrivateRecent { user_id: owner_uid };
                     serde_json::json!({
                         "character_id": id,
                         "soul": {
-                            "content": core.memory(MemoryLayer::Soul).content,
-                            "revision": core.memory(MemoryLayer::Soul).revision,
+                            "content": core.memory_content(&MemorySlot::Soul),
+                            "revision": core.memory_revision(&MemorySlot::Soul),
                         },
                         "user_long_term": {
-                            "content": core.memory(MemoryLayer::UserLongTerm).content,
-                            "revision": core.memory(MemoryLayer::UserLongTerm).revision,
+                            "content": core.memory_content(&lt_slot),
+                            "revision": core.memory_revision(&lt_slot),
                         },
                         "user_recent": {
-                            "content": core.memory(MemoryLayer::UserRecent).content,
-                            "revision": core.memory(MemoryLayer::UserRecent).revision,
+                            "content": core.memory_content(&rc_slot),
+                            "revision": core.memory_revision(&rc_slot),
                         },
                     })
                 }
@@ -1137,19 +1146,24 @@ impl ClientRpcHandler for ApiState {
                         .and_then(|v| v.as_str())
                         .ok_or_else(|| "missing content".to_string())?
                         .to_string();
-                    let layer = match layer_str {
-                        "soul" => MemoryLayer::Soul,
-                        "user_long_term" => MemoryLayer::UserLongTerm,
-                        "user_recent" => MemoryLayer::UserRecent,
-                        other => return Err(format!("unknown memory layer `{other}`")),
-                    };
                     let events = self
                         .store
                         .load_for_fold(id)
                         .await
                         .map_err(|e| e.to_string())?;
-                    let core = CoreState::fold(id, &events);
-                    let base_revision = core.memory(layer).revision;
+                    let core = CoreState::fold(crate::legacy_character_uuid(id), &events);
+                    let owner_uid = if core.policy.owner_user_id.is_empty() {
+                        "owner".to_string()
+                    } else {
+                        core.policy.owner_user_id.clone()
+                    };
+                    let slot = match layer_str {
+                        "soul" => MemorySlot::Soul,
+                        "user_long_term" => MemorySlot::PrivateLongTerm { user_id: owner_uid },
+                        "user_recent" => MemorySlot::PrivateRecent { user_id: owner_uid },
+                        other => return Err(format!("unknown memory layer `{other}`")),
+                    };
+                    let base_revision = core.memory_revision(&slot);
                     let now_ms = SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .map(|d| d.as_millis() as i64)
@@ -1157,11 +1171,11 @@ impl ClientRpcHandler for ApiState {
                     let device_id = self.config_snapshot().device_id;
                     let env = EventEnvelope::new(
                         Uuid::now_v7(),
-                        id,
+                        crate::legacy_character_uuid(id),
                         now_ms,
                         device_id,
                         EventPayload::MemoryUpdated {
-                            layer,
+                            slot,
                             source: MemoryUpdateSource::Manual,
                             content,
                             base_revision,
@@ -1191,7 +1205,7 @@ impl ClientRpcHandler for ApiState {
                         .load_for_fold(id)
                         .await
                         .map_err(|e| e.to_string())?;
-                    let core = CoreState::fold(id, &events);
+                    let core = CoreState::fold(crate::legacy_character_uuid(id), &events);
                     let device_id = self.config_snapshot().device_id;
                     let exp_id = match payload.get("experience_id").and_then(|v| v.as_str()) {
                         Some(raw) => Some(Uuid::parse_str(raw).map_err(|e| e.to_string())?),

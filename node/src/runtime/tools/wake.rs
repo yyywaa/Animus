@@ -104,7 +104,7 @@ impl WakeToolContext {
             .load_for_fold(&self.character_id)
             .await
             .map_err(|e| format!("failed to load events: {e}"))?;
-        Ok(CoreState::fold(&self.character_id, &events))
+        Ok(CoreState::fold(crate::legacy_character_uuid(&self.character_id), &events))
     }
 
     fn now_ms() -> i64 {
@@ -117,7 +117,7 @@ impl WakeToolContext {
     fn make_envelope(&self, payload: EventPayload) -> Result<EventEnvelope, String> {
         EventEnvelope::new(
             Uuid::now_v7(),
-            self.character_id.clone(),
+            crate::legacy_character_uuid(&self.character_id),
             Self::now_ms(),
             self.device_id.clone(),
             payload,

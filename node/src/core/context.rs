@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::event::{
-    CompactReference, EventEnvelope, EventPayload, ExperienceStatus, InputOrigin, MemoryLayer,
-    ModelOutputItem,
+    CharacterPolicy, CompactReference, EventEnvelope, EventPayload, ExperienceKind,
+    ExperienceStatus, InputOrigin, MemorySlot, ModelOutputItem,
 };
 use super::state::{CheckpointRecord, CoreState, ExperienceSummary};
 
@@ -104,13 +104,18 @@ pub const DEFAULT_SOUL_BOOTSTRAP: &str = "\
 
 当某段经历让你产生了新的想法，或者你觉得自己看待世界和自己的方式发生了变化时，可以随时调用 `memory.update_soul({ content })` 亲手改写这里（它会替换当前 Soul 全文，写入前请先保留你想延续的部分）。不必为了写而写，只在你真正想留下点什么的时候动笔。";
 
-/// Append-only local working context for a single device.
-/// Prefix order strictly follows the five-layer memory decay gradient:
-/// base instructions -> Soul -> UserLongTerm -> UserRecent
-/// -> Experience directory -> (optional Compact + uncovered stream) -> append-only tail.
+/// Append-only local working context for a single `(character_uuid, experience_id)` on a device.
+/// Prefix strictly enforces physical privacy isolation by `ExperienceKind`:
+/// - `Direct { peer_user_id }`: Soul -> Relationship(peer) -> Private*(peer)
+///   (+ social-circle Relationships when peer is Owner; or optional read-only Owner Private*
+///   when `share_owner_private_memory_externally` is true) -> filtered Experience directory.
+/// - `Group`: Soul -> non-private Relationship(p) for each participant `p`
+///   (+ optional read-only Owner Private* when flag is true) -> jointly-visible Experience directory.
+///   NEVER loads any participant's `PrivateLongTerm` / `PrivateRecent`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalContext {
-    character_id: String,
+    character_uuid: Uuid,
+    owner_user_id: String,
     active_experience_id: Option<Uuid>,
     items: Vec<ContextItem>,
     prefix_len: usize,
@@ -118,23 +123,24 @@ pub struct LocalContext {
 }
 
 impl LocalContext {
-    pub fn build_initial<'a>(
+    pub fn build_for_experience<'a>(
         state: &CoreState,
         base_instructions: &str,
+        experience_id: Uuid,
+        viewer_policy: &CharacterPolicy,
         max_experiences: usize,
-        resume_experience_id: Option<Uuid>,
-        experience_stream: impl IntoIterator<Item = &'a EventEnvelope>,
+        stream: impl IntoIterator<Item = &'a EventEnvelope>,
     ) -> Self {
         let mut items = Vec::new();
         let mut applied_event_ids = BTreeSet::new();
 
-        // Stable prefix: system instructions + three memory layers (slowest decay first).
+        // Stable prefix: base instructions -> Soul -> privacy-isolated memory slots.
         let mut system_sections = Vec::new();
         if !base_instructions.trim().is_empty() {
             system_sections.push(base_instructions.trim().to_string());
         }
 
-        let soul_content = state.memory(MemoryLayer::Soul).content.trim();
+        let soul_content = state.soul().content.trim();
         let soul_section = if soul_content.is_empty() {
             DEFAULT_SOUL_BOOTSTRAP
         } else {
@@ -142,13 +148,91 @@ impl LocalContext {
         };
         system_sections.push(format!("# Soul\n{soul_section}"));
 
-        for (layer, heading) in [
-            (MemoryLayer::UserLongTerm, "# User Long-Term Memory"),
-            (MemoryLayer::UserRecent, "# User Recent Preferences"),
-        ] {
-            let content = state.memory(layer).content.trim();
-            if !content.is_empty() {
-                system_sections.push(format!("{heading}\n{content}"));
+        let experience = state.experiences.get(&experience_id);
+        match experience.map(|e| &e.kind) {
+            Some(ExperienceKind::Direct { peer_user_id }) => {
+                push_slot_if_non_empty(
+                    &mut system_sections,
+                    state,
+                    &MemorySlot::Relationship {
+                        user_id: peer_user_id.clone(),
+                    },
+                    &format!("# Relationship ({peer_user_id})"),
+                );
+                push_slot_if_non_empty(
+                    &mut system_sections,
+                    state,
+                    &MemorySlot::PrivateLongTerm {
+                        user_id: peer_user_id.clone(),
+                    },
+                    &format!("# Private Long-Term Memory ({peer_user_id})"),
+                );
+                push_slot_if_non_empty(
+                    &mut system_sections,
+                    state,
+                    &MemorySlot::PrivateRecent {
+                        user_id: peer_user_id.clone(),
+                    },
+                    &format!("# Private Recent Memory ({peer_user_id})"),
+                );
+
+                if viewer_policy.is_owner(peer_user_id) {
+                    // Owner solo chat: include non-private Relationship summaries of social circle
+                    // (strictly excluding other users' Private* slots).
+                    let mut social_lines = Vec::new();
+                    for (slot, doc) in &state.memories {
+                        if let MemorySlot::Relationship { user_id } = slot
+                            && user_id != peer_user_id
+                        {
+                            let trimmed = doc.content.trim();
+                            if !trimmed.is_empty() {
+                                social_lines.push(format!("## {user_id}\n{trimmed}"));
+                            }
+                        }
+                    }
+                    if !social_lines.is_empty() {
+                        system_sections.push(format!(
+                            "# Social Circle Relationships\n{}",
+                            social_lines.join("\n\n")
+                        ));
+                    }
+                } else if viewer_policy.share_owner_private_memory_externally
+                    && !viewer_policy.owner_user_id.is_empty()
+                {
+                    push_owner_readonly_memory(
+                        &mut system_sections,
+                        state,
+                        &viewer_policy.owner_user_id,
+                        true,
+                    );
+                }
+            }
+            Some(ExperienceKind::Group) => {
+                let participants = &experience.unwrap().participants;
+                for uid in participants {
+                    push_slot_if_non_empty(
+                        &mut system_sections,
+                        state,
+                        &MemorySlot::Relationship {
+                            user_id: uid.clone(),
+                        },
+                        &format!("# Relationship ({uid})"),
+                    );
+                }
+                if viewer_policy.share_owner_private_memory_externally
+                    && !viewer_policy.owner_user_id.is_empty()
+                {
+                    let include_owner_rel = !participants.contains(&viewer_policy.owner_user_id);
+                    push_owner_readonly_memory(
+                        &mut system_sections,
+                        state,
+                        &viewer_policy.owner_user_id,
+                        include_owner_rel,
+                    );
+                }
+            }
+            None => {
+                // Fail-closed: unknown experience loads only base instructions + Soul.
             }
         }
 
@@ -159,8 +243,9 @@ impl LocalContext {
             });
         }
 
-        // Layer 4 directory: recent experiences (titles & metadata only, no sync revisions).
-        let directory = format_experience_directory(state, max_experiences);
+        // Filtered experience directory enforcing visibility boundaries.
+        let directory =
+            format_experience_directory(state, experience, viewer_policy, max_experiences);
         if let Some(dir_text) = directory {
             items.push(ContextItem::Message {
                 role: ContextRole::User,
@@ -168,40 +253,40 @@ impl LocalContext {
             });
         }
 
-        // Optional Layer 5 resume: CompactCheckpoint (with explicit index & references) + uncovered stream.
-        if let Some(exp_id) = resume_experience_id {
-            let mut covered_ids = BTreeSet::new();
-            if let Some(checkpoint) = state.latest_checkpoint(exp_id) {
-                covered_ids = state.cumulative_covered_event_ids(checkpoint.checkpoint_event_id);
-                items.push(ContextItem::Message {
-                    role: ContextRole::User,
-                    content: format_checkpoint(checkpoint, covered_ids.len()),
-                });
-                applied_event_ids.insert(checkpoint.checkpoint_event_id);
-                applied_event_ids.extend(covered_ids.iter().copied());
-            }
+        // Resume checkpoint + uncovered stream for `experience_id`.
+        let mut covered_ids = BTreeSet::new();
+        if let Some(checkpoint) = state.latest_checkpoint(experience_id) {
+            covered_ids = state.cumulative_covered_event_ids(checkpoint.checkpoint_event_id);
+            items.push(ContextItem::Message {
+                role: ContextRole::User,
+                content: format_checkpoint(checkpoint, covered_ids.len()),
+            });
+            applied_event_ids.insert(checkpoint.checkpoint_event_id);
+            applied_event_ids.extend(covered_ids.iter().copied());
+        }
 
-            for event in experience_stream {
-                if event.character_id != state.character_id {
-                    continue;
-                }
-                if event.payload.experience_id() != Some(exp_id) {
-                    continue;
-                }
-                if covered_ids.contains(&event.event_id)
-                    || state.revoked_event_ids.contains(&event.event_id)
-                    || !applied_event_ids.insert(event.event_id)
-                {
-                    continue;
-                }
-                append_payload_items(&mut items, event);
+        let owner_user_id = viewer_policy.owner_user_id.clone();
+        for event in stream {
+            if event.character_uuid != state.character_uuid {
+                continue;
             }
+            if event.payload.experience_id() != Some(experience_id) {
+                continue;
+            }
+            if covered_ids.contains(&event.event_id)
+                || state.revoked_event_ids.contains(&event.event_id)
+                || !applied_event_ids.insert(event.event_id)
+            {
+                continue;
+            }
+            append_payload_items(&mut items, event, &owner_user_id);
         }
 
         let prefix_len = items.len();
         Self {
-            character_id: state.character_id.clone(),
-            active_experience_id: resume_experience_id,
+            character_uuid: state.character_uuid,
+            owner_user_id,
+            active_experience_id: Some(experience_id),
             items,
             prefix_len,
             applied_event_ids,
@@ -212,8 +297,12 @@ impl LocalContext {
         self.active_experience_id = Some(experience_id);
     }
 
-    pub fn character_id(&self) -> &str {
-        &self.character_id
+    pub fn character_uuid(&self) -> Uuid {
+        self.character_uuid
+    }
+
+    pub fn active_experience_id(&self) -> Option<Uuid> {
+        self.active_experience_id
     }
 
     pub fn items(&self) -> &[ContextItem] {
@@ -226,7 +315,7 @@ impl LocalContext {
 
     /// Appends a new stream event to the tail without mutating any prior item.
     pub fn append_event(&mut self, event: &EventEnvelope) {
-        if event.character_id != self.character_id {
+        if event.character_uuid != self.character_uuid {
             return;
         }
         if let Some(ev_exp_id) = event.payload.experience_id() {
@@ -239,7 +328,7 @@ impl LocalContext {
         if !self.applied_event_ids.insert(event.event_id) {
             return;
         }
-        append_payload_items(&mut self.items, event);
+        append_payload_items(&mut self.items, event, &self.owner_user_id);
     }
 
     /// Appends a lightweight cross-device directory update hint at the tail,
@@ -311,14 +400,73 @@ impl LocalContext {
     }
 }
 
-fn append_payload_items(items: &mut Vec<ContextItem>, event: &EventEnvelope) {
+fn push_slot_if_non_empty(
+    sections: &mut Vec<String>,
+    state: &CoreState,
+    slot: &MemorySlot,
+    heading: &str,
+) {
+    let content = state.memory_content(slot).trim();
+    if !content.is_empty() {
+        sections.push(format!("{heading}\n{content}"));
+    }
+}
+
+fn push_owner_readonly_memory(
+    sections: &mut Vec<String>,
+    state: &CoreState,
+    owner_user_id: &str,
+    include_relationship: bool,
+) {
+    if include_relationship {
+        push_slot_if_non_empty(
+            sections,
+            state,
+            &MemorySlot::Relationship {
+                user_id: owner_user_id.to_string(),
+            },
+            &format!("# Owner Relationship ({owner_user_id}, read-only)"),
+        );
+    }
+    push_slot_if_non_empty(
+        sections,
+        state,
+        &MemorySlot::PrivateLongTerm {
+            user_id: owner_user_id.to_string(),
+        },
+        &format!("# Owner Private Long-Term Memory ({owner_user_id}, read-only)"),
+    );
+    push_slot_if_non_empty(
+        sections,
+        state,
+        &MemorySlot::PrivateRecent {
+            user_id: owner_user_id.to_string(),
+        },
+        &format!("# Owner Private Recent Memory ({owner_user_id}, read-only)"),
+    );
+}
+
+fn append_payload_items(
+    items: &mut Vec<ContextItem>,
+    event: &EventEnvelope,
+    owner_user_id: &str,
+) {
     match &event.payload {
         EventPayload::InputRecorded {
-            origin, content, ..
+            origin,
+            content,
+            speaker_user_id,
+            ..
         } => {
             items.push(ContextItem::Message {
                 role: ContextRole::User,
-                content: format_input(*origin, content, event.occurred_at),
+                content: format_input(
+                    *origin,
+                    content,
+                    event.occurred_at,
+                    speaker_user_id.as_deref(),
+                    owner_user_id,
+                ),
             });
         }
         EventPayload::AgentStepCompleted {
@@ -399,7 +547,7 @@ fn append_payload_items(items: &mut Vec<ContextItem>, event: &EventEnvelope) {
                 });
             }
         }
-        // Directory/Memory/Conflict/Compact events do not inject raw stream messages directly.
+        // Directory/Memory/Conflict/Compact/Policy/Dreaming events do not inject raw stream messages.
         EventPayload::MemoryUpdated { .. }
         | EventPayload::ConflictRecorded { .. }
         | EventPayload::ExperienceCreated { .. }
@@ -407,16 +555,38 @@ fn append_payload_items(items: &mut Vec<ContextItem>, event: &EventEnvelope) {
         | EventPayload::CompactCheckpoint { .. }
         | EventPayload::EventRevoked { .. }
         | EventPayload::WakeRuleUpserted { .. }
-        | EventPayload::WakeRuleDeleted { .. } => {}
+        | EventPayload::WakeRuleDeleted { .. }
+        | EventPayload::CharacterPolicyUpdated { .. }
+        | EventPayload::DreamCheckpointRecorded { .. }
+        | EventPayload::OwnerKeyRotated { .. } => {}
     }
 }
 
-fn format_input(origin: InputOrigin, content: &str, occurred_at_ms: i64) -> String {
+fn format_speaker_tag(speaker_user_id: Option<&str>, owner_user_id: &str) -> String {
+    match speaker_user_id {
+        Some(uid) if !owner_user_id.is_empty() && uid == owner_user_id => {
+            format!("[Owner:{uid}] ")
+        }
+        Some(uid) => format!("[Peer:{uid}] "),
+        None => "[UnknownSpeaker] ".to_string(),
+    }
+}
+
+fn format_input(
+    origin: InputOrigin,
+    content: &str,
+    occurred_at_ms: i64,
+    speaker_user_id: Option<&str>,
+    owner_user_id: &str,
+) -> String {
     let ts_prefix = format_utc_timestamp(occurred_at_ms)
         .map(|ts| format!("[{ts}] "))
         .unwrap_or_default();
     match origin {
-        InputOrigin::UserClient => format!("{ts_prefix}{content}"),
+        InputOrigin::UserClient => {
+            let speaker = format_speaker_tag(speaker_user_id, owner_user_id);
+            format!("{ts_prefix}{speaker}{content}")
+        }
         InputOrigin::SystemPrompt => format!("[system_prompt] {ts_prefix}\n{content}"),
         InputOrigin::PostToolGuidance => format!("[post_tool_guidance]\n{content}"),
         InputOrigin::ExternalTrigger => format!("[external_trigger] {ts_prefix}\n{content}"),
@@ -458,12 +628,32 @@ fn format_utc_timestamp(occurred_at_ms: i64) -> Option<String> {
     ))
 }
 
-fn format_experience_directory(state: &CoreState, max_experiences: usize) -> Option<String> {
+fn format_experience_directory(
+    state: &CoreState,
+    active_experience: Option<&ExperienceSummary>,
+    viewer_policy: &CharacterPolicy,
+    max_experiences: usize,
+) -> Option<String> {
     if state.experiences.is_empty() || max_experiences == 0 {
         return None;
     }
+    let active_exp = active_experience?;
 
-    let mut recent: Vec<&ExperienceSummary> = state.experiences.values().collect();
+    let mut recent: Vec<&ExperienceSummary> = state
+        .experiences
+        .values()
+        .filter(|exp| match &active_exp.kind {
+            ExperienceKind::Direct { peer_user_id } => exp.is_visible_to(peer_user_id, viewer_policy),
+            ExperienceKind::Group => {
+                exp.is_visible_to_all(&active_exp.participants, viewer_policy)
+            }
+        })
+        .collect();
+
+    if recent.is_empty() {
+        return None;
+    }
+
     recent.sort_by(|a, b| {
         b.last_active_at
             .cmp(&a.last_active_at)
@@ -471,7 +661,10 @@ fn format_experience_directory(state: &CoreState, max_experiences: usize) -> Opt
     });
     recent.truncate(max_experiences);
 
-    let mut lines = vec!["[experience_directory] Recent experiences (use experience.open to inspect details):".to_string()];
+    let mut lines = vec![
+        "[experience_directory] Recent experiences (use experience.open to inspect details):"
+            .to_string(),
+    ];
     for exp in recent {
         let title = exp.title.as_deref().unwrap_or("(untitled)");
         lines.push(format!(
