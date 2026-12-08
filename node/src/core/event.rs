@@ -46,6 +46,48 @@ impl EventEnvelope {
         if self.source_device_id.trim().is_empty() {
             return Err(CoreError::EmptyField("source_device_id"));
         }
+        if let EventPayload::CharacterPolicyUpdated {
+            policy,
+            base_revision,
+            auth_claim: Some(claim),
+        } = &self.payload
+        {
+            if claim.character_uuid != self.character_uuid {
+                return Err(CoreError::InvalidAuthClaim(format!(
+                    "auth_claim character_uuid `{}` does not match envelope `{}`",
+                    claim.character_uuid, self.character_uuid
+                )));
+            }
+            if claim.owner_user_id != policy.owner_user_id {
+                return Err(CoreError::InvalidAuthClaim(format!(
+                    "auth_claim owner_user_id `{}` does not match policy `{}`",
+                    claim.owner_user_id, policy.owner_user_id
+                )));
+            }
+            let expected_rev = base_revision.saturating_add(1);
+            if claim.policy_revision != expected_rev {
+                return Err(CoreError::InvalidAuthClaim(format!(
+                    "auth_claim policy_revision `{}` does not match expected `{expected_rev}`",
+                    claim.policy_revision
+                )));
+            }
+            if claim.active_dek_version != policy.active_dek_version {
+                return Err(CoreError::InvalidAuthClaim(format!(
+                    "auth_claim active_dek_version `{}` does not match policy `{}`",
+                    claim.active_dek_version, policy.active_dek_version
+                )));
+            }
+            if claim.sync_device_ids != policy.sync_device_ids {
+                return Err(CoreError::InvalidAuthClaim(
+                    "auth_claim sync_device_ids does not match policy".into(),
+                ));
+            }
+            if claim.territory_grants != policy.territory_grants {
+                return Err(CoreError::InvalidAuthClaim(
+                    "auth_claim territory_grants does not match policy".into(),
+                ));
+            }
+        }
         self.payload.validate()
     }
 }
@@ -902,11 +944,46 @@ fn validate_tool_call_pairing(
     Ok(())
 }
 
+/// Deterministic domain-separated canonical transcript signed by the previous owner
+/// when issuing [`EventPayload::OwnerKeyRotated`].
+pub fn owner_key_rotation_signing_bytes(
+    character_uuid: Uuid,
+    previous_owner_user_id: &str,
+    new_owner_user_id: &str,
+    new_owner_public_key: &HybridVerifyKey,
+    effective_at: i64,
+) -> Vec<u8> {
+    const DOMAIN: &[u8] = b"animus-owner-key-rotated-v2:";
+    let pk_bytes = new_owner_public_key.canonical_bytes();
+    let mut buf = Vec::with_capacity(
+        DOMAIN.len()
+            + 16
+            + 4
+            + previous_owner_user_id.len()
+            + 4
+            + new_owner_user_id.len()
+            + 4
+            + pk_bytes.len()
+            + 8,
+    );
+    buf.extend_from_slice(DOMAIN);
+    buf.extend_from_slice(character_uuid.as_bytes());
+    buf.extend_from_slice(&(previous_owner_user_id.len() as u32).to_be_bytes());
+    buf.extend_from_slice(previous_owner_user_id.as_bytes());
+    buf.extend_from_slice(&(new_owner_user_id.len() as u32).to_be_bytes());
+    buf.extend_from_slice(new_owner_user_id.as_bytes());
+    buf.extend_from_slice(&(pk_bytes.len() as u32).to_be_bytes());
+    buf.extend_from_slice(&pk_bytes);
+    buf.extend_from_slice(&effective_at.to_be_bytes());
+    buf
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoreError {
     EmptyField(&'static str),
     InvalidSlotKey(String),
     InvalidExperienceTransition(String),
+    InvalidAuthClaim(String),
     InvalidOwnerKeyRotation(String),
     DuplicateToolCallId(String),
     DuplicateToolResultId(String),
@@ -922,6 +999,9 @@ impl fmt::Display for CoreError {
             CoreError::InvalidSlotKey(key) => write!(f, "invalid memory slot key `{key}`"),
             CoreError::InvalidExperienceTransition(msg) => {
                 write!(f, "invalid experience transition: {msg}")
+            }
+            CoreError::InvalidAuthClaim(msg) => {
+                write!(f, "invalid character auth claim: {msg}")
             }
             CoreError::InvalidOwnerKeyRotation(msg) => {
                 write!(f, "invalid owner key rotation: {msg}")

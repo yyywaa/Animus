@@ -1,11 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use animus_crypto::{CharacterAuthClaim, HybridVerifyKey};
+use animus_crypto::{CharacterAuthClaim, HybridVerifyKey, compute_user_id};
 use uuid::Uuid;
 
 use super::event::{
     CharacterPolicy, CompactReference, CoreError, EventEnvelope, EventPayload, ExperienceKind,
-    ExperienceStatus, MemorySlot, MemoryUpdateSource, WakeRule,
+    ExperienceStatus, MemorySlot, MemoryUpdateSource, WakeRule, owner_key_rotation_signing_bytes,
 };
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -179,6 +179,35 @@ impl CoreState {
                             "cannot change participants of Direct experience `{experience_id}`"
                         )));
                     }
+                }
+            }
+            EventPayload::OwnerKeyRotated {
+                previous_owner_user_id,
+                new_owner_user_id,
+                new_owner_public_key,
+                rotation_signature,
+            } => {
+                if *previous_owner_user_id != self.policy.owner_user_id {
+                    return Err(CoreError::InvalidOwnerKeyRotation(format!(
+                        "previous_owner_user_id `{previous_owner_user_id}` does not match current owner `{}`",
+                        self.policy.owner_user_id
+                    )));
+                }
+                if let Some(ref current_pk) = self.owner_public_key {
+                    let transcript = owner_key_rotation_signing_bytes(
+                        event.character_uuid,
+                        previous_owner_user_id,
+                        new_owner_user_id,
+                        new_owner_public_key,
+                        event.occurred_at,
+                    );
+                    current_pk
+                        .verify(&transcript, rotation_signature)
+                        .map_err(|e| {
+                            CoreError::InvalidOwnerKeyRotation(format!(
+                                "rotation signature verification failed: {e}"
+                            ))
+                        })?;
                 }
             }
             _ => {}
@@ -421,14 +450,31 @@ impl CoreState {
                 previous_owner_user_id,
                 new_owner_user_id,
                 new_owner_public_key,
-                ..
+                rotation_signature,
             } => {
-                if self.policy.owner_user_id.is_empty()
-                    || self.policy.owner_user_id == *previous_owner_user_id
-                {
-                    self.policy.owner_user_id = new_owner_user_id.clone();
-                    self.owner_public_key = Some(new_owner_public_key.clone());
+                if compute_user_id(new_owner_public_key) != *new_owner_user_id {
+                    return;
                 }
+                if !self.policy.owner_user_id.is_empty()
+                    && self.policy.owner_user_id != *previous_owner_user_id
+                {
+                    return;
+                }
+                if let Some(ref current_pk) = self.owner_public_key {
+                    let transcript = owner_key_rotation_signing_bytes(
+                        event.character_uuid,
+                        previous_owner_user_id,
+                        new_owner_user_id,
+                        new_owner_public_key,
+                        event.occurred_at,
+                    );
+                    if current_pk.verify(&transcript, rotation_signature).is_err() {
+                        return;
+                    }
+                }
+                self.policy.owner_user_id = new_owner_user_id.clone();
+                self.owner_public_key = Some(new_owner_public_key.clone());
+                self.latest_auth_claim = None;
             }
         }
     }

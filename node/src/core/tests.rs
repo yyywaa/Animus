@@ -1,12 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use animus_crypto::HybridSigningKey;
+use animus_crypto::{CharacterAuthClaim, HybridSigningKey};
 use uuid::Uuid;
 
 use super::{
     CharacterPolicy, ContextItem, ContextRole, CoreError, CoreState, EventEnvelope, EventPayload,
     ExperienceKind, ExperienceStatus, GroupAccessRole, InputOrigin, LocalContext, MemorySlot,
-    MemoryUpdateSource,
+    MemoryUpdateSource, owner_key_rotation_signing_bytes,
 };
 
 fn make_event(
@@ -662,13 +662,49 @@ fn dream_checkpoint_recorded_advances_digested_events_without_bumping_memory_rev
 }
 
 #[test]
-fn owner_key_rotated_updates_owner_user_id_while_preserving_character_uuid() {
+fn group_with_owner_and_alice_excludes_direct_alice_from_directory() {
+    let (char_uuid, policy, mut state, _direct_owner_id, _direct_alice_id, _group_ab_id) =
+        build_multi_user_fixture(false);
+
+    let group_owner_alice_id = Uuid::now_v7();
+    let create_group = make_event(
+        char_uuid,
+        1020,
+        "mac",
+        EventPayload::ExperienceCreated {
+            experience_id: group_owner_alice_id,
+            title: Some("EXP_GROUP_OWNER_ALICE".into()),
+            kind: ExperienceKind::Group,
+            participants: BTreeSet::from(["u1:owner".into(), "u1:alice".into()]),
+        },
+    );
+    state.apply_in_place(&create_group);
+
+    let ctx = LocalContext::build_for_experience(
+        &state,
+        "Base instructions.",
+        group_owner_alice_id,
+        &policy,
+        20,
+        std::iter::empty(),
+    );
+    let full = all_text(&ctx);
+    assert!(full.contains("EXP_GROUP_OWNER_ALICE"));
+    assert!(!full.contains("EXP_DIRECT_ALICE"));
+    assert!(!full.contains("EXP_DIRECT_OWNER"));
+}
+
+#[test]
+fn owner_key_rotated_updates_owner_user_id_clears_auth_claim_and_verifies_signature() {
     let char_uuid = Uuid::now_v7();
     let old_owner_sk = HybridSigningKey::generate().expect("generate old owner key");
     let new_owner_sk = HybridSigningKey::generate().expect("generate new owner key");
+    let third_owner_sk = HybridSigningKey::generate().expect("generate third owner key");
     let old_owner_id = old_owner_sk.user_id();
     let new_owner_id = new_owner_sk.user_id();
+    let third_owner_id = third_owner_sk.user_id();
     let new_owner_pk = new_owner_sk.verify_key().clone();
+    let third_owner_pk = third_owner_sk.verify_key().clone();
 
     let initial_policy = CharacterPolicy {
         owner_user_id: old_owner_id.clone(),
@@ -681,9 +717,49 @@ fn owner_key_rotated_updates_owner_user_id_while_preserving_character_uuid() {
         active_dek_version: 1,
     };
 
-    let rotation_sig = old_owner_sk.sign(
-        format!("owner-rotate:{char_uuid}:{old_owner_id}:{new_owner_id}").as_bytes(),
+    let valid_claim = CharacterAuthClaim::sign_with_default_expiry(
+        &old_owner_sk,
+        char_uuid,
+        1,
+        1,
+        initial_policy.sync_device_ids.clone(),
+        initial_policy.territory_grants.clone(),
+        1000,
+    )
+    .expect("sign valid claim");
+
+    // Mismatched auth_claim (wrong policy_revision) must be rejected by EventEnvelope::validate.
+    let bad_claim = CharacterAuthClaim::sign_with_default_expiry(
+        &old_owner_sk,
+        char_uuid,
+        99,
+        1,
+        initial_policy.sync_device_ids.clone(),
+        initial_policy.territory_grants.clone(),
+        1000,
+    )
+    .expect("sign bad claim");
+    let bad_policy_event = EventEnvelope::new(
+        Uuid::now_v7(),
+        char_uuid,
+        1000,
+        "mac",
+        EventPayload::CharacterPolicyUpdated {
+            policy: initial_policy.clone(),
+            base_revision: 0,
+            auth_claim: Some(bad_claim),
+        },
     );
+    assert!(matches!(bad_policy_event, Err(CoreError::InvalidAuthClaim(_))));
+
+    let transcript_1 = owner_key_rotation_signing_bytes(
+        char_uuid,
+        &old_owner_id,
+        &new_owner_id,
+        &new_owner_pk,
+        2000,
+    );
+    let rotation_sig_1 = old_owner_sk.sign(&transcript_1);
 
     let events = vec![
         make_event(
@@ -693,7 +769,7 @@ fn owner_key_rotated_updates_owner_user_id_while_preserving_character_uuid() {
             EventPayload::CharacterPolicyUpdated {
                 policy: initial_policy,
                 base_revision: 0,
-                auth_claim: None,
+                auth_claim: Some(valid_claim),
             },
         ),
         make_event(
@@ -701,10 +777,10 @@ fn owner_key_rotated_updates_owner_user_id_while_preserving_character_uuid() {
             2000,
             "mac",
             EventPayload::OwnerKeyRotated {
-                previous_owner_user_id: old_owner_id,
+                previous_owner_user_id: old_owner_id.clone(),
                 new_owner_user_id: new_owner_id.clone(),
                 new_owner_public_key: new_owner_pk.clone(),
-                rotation_signature: rotation_sig,
+                rotation_signature: rotation_sig_1,
             },
         ),
     ];
@@ -712,7 +788,69 @@ fn owner_key_rotated_updates_owner_user_id_while_preserving_character_uuid() {
     let state = CoreState::fold(char_uuid, &events);
     assert_eq!(state.character_uuid, char_uuid);
     assert_eq!(state.policy.owner_user_id, new_owner_id);
-    assert_eq!(state.owner_public_key, Some(new_owner_pk));
+    assert_eq!(state.owner_public_key, Some(new_owner_pk.clone()));
+    // Previous owner's auth_claim must be cleared on rotation.
+    assert_eq!(state.latest_auth_claim, None);
+
+    // Second rotation with wrong previous_owner_user_id must fail validate_event.
+    let wrong_prev = make_event(
+        char_uuid,
+        3000,
+        "mac",
+        EventPayload::OwnerKeyRotated {
+            previous_owner_user_id: old_owner_id.clone(),
+            new_owner_user_id: third_owner_id.clone(),
+            new_owner_public_key: third_owner_pk.clone(),
+            rotation_signature: old_owner_sk.sign(b"stale"),
+        },
+    );
+    assert!(matches!(
+        state.validate_event(&wrong_prev),
+        Err(CoreError::InvalidOwnerKeyRotation(_))
+    ));
+
+    // Second rotation signed by wrong key (old_owner_sk instead of new_owner_sk) must fail signature check.
+    let transcript_2 = owner_key_rotation_signing_bytes(
+        char_uuid,
+        &new_owner_id,
+        &third_owner_id,
+        &third_owner_pk,
+        3000,
+    );
+    let forged_rot = make_event(
+        char_uuid,
+        3000,
+        "mac",
+        EventPayload::OwnerKeyRotated {
+            previous_owner_user_id: new_owner_id.clone(),
+            new_owner_user_id: third_owner_id.clone(),
+            new_owner_public_key: third_owner_pk.clone(),
+            rotation_signature: old_owner_sk.sign(&transcript_2),
+        },
+    );
+    assert!(matches!(
+        state.validate_event(&forged_rot),
+        Err(CoreError::InvalidOwnerKeyRotation(_))
+    ));
+    let after_forged = state.apply(&forged_rot);
+    assert_eq!(after_forged.policy.owner_user_id, new_owner_id);
+
+    // Properly signed second rotation succeeds.
+    let valid_rot_2 = make_event(
+        char_uuid,
+        3000,
+        "mac",
+        EventPayload::OwnerKeyRotated {
+            previous_owner_user_id: new_owner_id,
+            new_owner_user_id: third_owner_id.clone(),
+            new_owner_public_key: third_owner_pk.clone(),
+            rotation_signature: new_owner_sk.sign(&transcript_2),
+        },
+    );
+    assert!(state.validate_event(&valid_rot_2).is_ok());
+    let after_valid_2 = state.apply(&valid_rot_2);
+    assert_eq!(after_valid_2.policy.owner_user_id, third_owner_id);
+    assert_eq!(after_valid_2.character_uuid, char_uuid);
 }
 
 #[test]

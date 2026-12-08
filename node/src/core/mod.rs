@@ -18,6 +18,6 @@ pub use event::{
     GroupAccessRole, HybridSignature, HybridVerifyKey, InputOrigin, MAX_WAKE_RULES_PER_CHARACTER,
     MIN_WAKE_INTERVAL_SECS, MIN_WAKE_POLL_SECS, MediaAttachment, MediaKind, MemorySlot,
     MemoryUpdateSource, ModelOutputItem, PeerScope, StdoutMatchMode, SyncChannel, ToolCallResult,
-    WakeRule, WakeTriggerKind, validate_readonly_bash_command,
+    WakeRule, WakeTriggerKind, owner_key_rotation_signing_bytes, validate_readonly_bash_command,
 };
 pub use state::{CheckpointRecord, CoreState, ExperienceSummary, MemoryDoc, OpenConflict};

@@ -645,7 +645,8 @@ fn format_experience_directory(
         .filter(|exp| match &active_exp.kind {
             ExperienceKind::Direct { peer_user_id } => exp.is_visible_to(peer_user_id, viewer_policy),
             ExperienceKind::Group => {
-                exp.is_visible_to_all(&active_exp.participants, viewer_policy)
+                matches!(exp.kind, ExperienceKind::Group)
+                    && exp.is_visible_to_all(&active_exp.participants, viewer_policy)
             }
         })
         .collect();
