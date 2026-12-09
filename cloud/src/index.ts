@@ -1,91 +1,151 @@
-import { handleAcquireLease, handlePullExperienceStream, handleSync } from "./ledger.js";
-import type { LeaseRequest, SyncRequest } from "./types.js";
+import {
+  authenticateCloudRequest,
+  DEFAULT_AUTH_WINDOW_MS,
+  getDefaultProductionVerifier,
+  isUuid,
+  type PqcVerifier,
+} from "./auth.ts";
+import {
+  ForbiddenLedgerError,
+  handleAcquireLease,
+  handlePullExperienceStream,
+  handleSync,
+} from "./ledger.ts";
+import type { LeaseRequest, SyncRequest } from "./types.ts";
 
 export interface Env {
   DB?: D1Database;
   BACKUP_BUCKET?: R2Bucket;
-  SYNC_TOKEN?: string;
+  PQC_WASM?: WebAssembly.Module;
+  AUTH_WINDOW_MS?: string;
 }
 
-function checkAuth(request: Request, env: Env): Response | null {
-  if (!env.SYNC_TOKEN) {
-    return Response.json(
-      { error: "SYNC_TOKEN is not configured" },
-      { status: 503 },
-    );
-  }
-  const auth = request.headers.get("Authorization") ?? "";
-  if (auth !== `Bearer ${env.SYNC_TOKEN}`) {
-    return Response.json({ error: "unauthorized" }, { status: 401 });
-  }
-  return null;
+export interface WorkerDeps {
+  verifier?: PqcVerifier;
+  nowMs?: () => number;
+  maxSkewMs?: number;
 }
 
-export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
-    const url = new URL(request.url);
+const TEXT_DECODER = new TextDecoder();
 
-    if (request.method === "GET" && url.pathname === "/health") {
-      return Response.json({
-        status: "ok",
-        service: "animus-cloud",
+export function createWorkerHandler(deps: WorkerDeps = {}): ExportedHandler<Env> {
+  return {
+    async fetch(request: Request, env: Env): Promise<Response> {
+      const url = new URL(request.url);
+
+      if (request.method === "GET" && url.pathname === "/health") {
+        return Response.json({
+          status: "ok",
+          service: "animus-cloud",
+        });
+      }
+
+      if (!env.DB) {
+        return Response.json(
+          { error: "D1 database binding `DB` is not configured" },
+          { status: 503 },
+        );
+      }
+
+      const nowMs = deps.nowMs ? deps.nowMs() : Date.now();
+      const rawWindow = env.AUTH_WINDOW_MS?.trim();
+      const envWindow = rawWindow && rawWindow.length > 0 ? Number(rawWindow) : Number.NaN;
+      const maxSkewMs =
+        deps.maxSkewMs ??
+        (Number.isFinite(envWindow) && envWindow >= 0 ? envWindow : DEFAULT_AUTH_WINDOW_MS);
+      const verifier = deps.verifier ?? (await getDefaultProductionVerifier(env.PQC_WASM));
+
+      const bodyBytes =
+        request.method === "GET" || request.method === "HEAD"
+          ? new Uint8Array(0)
+          : new Uint8Array(await request.arrayBuffer());
+
+      const authOutcome = await authenticateCloudRequest(env.DB, verifier, request, bodyBytes, {
+        nowMs,
+        maxSkewMs,
       });
-    }
+      if (!authOutcome.ok) {
+        return Response.json({ error: authOutcome.error }, { status: authOutcome.status });
+      }
+      const auth = authOutcome.auth;
 
-    const authErr = checkAuth(request, env);
-    if (authErr) return authErr;
-
-    if (!env.DB) {
-      return Response.json(
-        { error: "D1 database binding `DB` is not configured" },
-        { status: 503 },
-      );
-    }
-
-    if (request.method === "POST" && url.pathname === "/api/v1/sync") {
-      const body = (await request.json()) as SyncRequest;
-      const res = await handleSync(env.DB, body);
-      return Response.json(res);
-    }
-
-    if (request.method === "POST" && url.pathname === "/api/v1/leases/acquire") {
-      const body = (await request.json()) as LeaseRequest;
-      const res = await handleAcquireLease(env.DB, body);
-      return Response.json(res);
-    }
-
-    // GET /api/v1/characters/<character_id>/experiences/<experience_id>/stream
-    if (request.method === "GET") {
-      const segs = url.pathname.split("/").filter(Boolean);
-      if (
-        segs.length === 7 &&
-        segs[0] === "api" &&
-        segs[1] === "v1" &&
-        segs[2] === "characters" &&
-        segs[4] === "experiences" &&
-        segs[6] === "stream"
-      ) {
-        const rawCid = segs[3];
-        const rawExpId = segs[5];
-        if (rawCid && rawExpId) {
-          const characterId = decodeURIComponent(rawCid);
-          const experienceId = decodeURIComponent(rawExpId);
-          const limitParam = Number(url.searchParams.get("limit") ?? "500");
-          const limit = Number.isFinite(limitParam) ? limitParam : 500;
-          const afterSeqParam = Number(url.searchParams.get("after_seq") ?? "0");
-          const afterSeq = Number.isFinite(afterSeqParam) && afterSeqParam > 0 ? afterSeqParam : 0;
-          const res = await handlePullExperienceStream(
-            env.DB,
-            characterId,
-            experienceId,
-            limit,
-            afterSeq,
-          );
+      if (request.method === "POST" && url.pathname === "/api/v1/sync") {
+        let body: SyncRequest;
+        try {
+          body = JSON.parse(TEXT_DECODER.decode(bodyBytes)) as SyncRequest;
+        } catch {
+          return Response.json({ error: "invalid_json" }, { status: 400 });
+        }
+        try {
+          const res = await handleSync(env.DB, verifier, auth, body, nowMs);
           return Response.json(res);
+        } catch (err) {
+          if (err instanceof ForbiddenLedgerError) {
+            return Response.json({ error: err.message }, { status: 403 });
+          }
+          throw err;
         }
       }
-    }
 
-    return Response.json({ error: "not_found" }, { status: 404 });
-  },
-} satisfies ExportedHandler<Env>;
+      if (request.method === "POST" && url.pathname === "/api/v1/leases/acquire") {
+        let body: LeaseRequest;
+        try {
+          body = JSON.parse(TEXT_DECODER.decode(bodyBytes)) as LeaseRequest;
+        } catch {
+          return Response.json({ error: "invalid_json" }, { status: 400 });
+        }
+        try {
+          const res = await handleAcquireLease(env.DB, auth, body, nowMs);
+          return Response.json(res);
+        } catch (err) {
+          if (err instanceof ForbiddenLedgerError) {
+            return Response.json({ error: err.message }, { status: 403 });
+          }
+          throw err;
+        }
+      }
+
+      // GET /api/v1/characters/<character_uuid>/experiences/<experience_id>/stream
+      if (request.method === "GET") {
+        const segs = url.pathname.split("/").filter(Boolean);
+        if (
+          segs.length === 7 &&
+          segs[0] === "api" &&
+          segs[1] === "v1" &&
+          segs[2] === "characters" &&
+          segs[4] === "experiences" &&
+          segs[6] === "stream"
+        ) {
+          const rawCid = segs[3];
+          const rawExpId = segs[5];
+          if (rawCid && rawExpId) {
+            const characterUuid = decodeURIComponent(rawCid).toLowerCase();
+            const experienceId = decodeURIComponent(rawExpId).toLowerCase();
+            if (characterUuid !== auth.characterUuid) {
+              return Response.json({ error: "character_uuid_mismatch" }, { status: 403 });
+            }
+            if (!isUuid(experienceId)) {
+              return Response.json({ error: "invalid_experience_id" }, { status: 400 });
+            }
+            const limitParam = Number(url.searchParams.get("limit") ?? "500");
+            const limit = Number.isFinite(limitParam) ? limitParam : 500;
+            const afterSeqParam = Number(url.searchParams.get("after_seq") ?? "0");
+            const afterSeq = Number.isFinite(afterSeqParam) && afterSeqParam > 0 ? afterSeqParam : 0;
+            const res = await handlePullExperienceStream(
+              env.DB,
+              characterUuid,
+              experienceId,
+              limit,
+              afterSeq,
+            );
+            return Response.json(res);
+          }
+        }
+      }
+
+      return Response.json({ error: "not_found" }, { status: 404 });
+    },
+  };
+}
+
+export default createWorkerHandler();

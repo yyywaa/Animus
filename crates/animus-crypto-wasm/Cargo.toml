@@ -1,0 +1,24 @@
+[package]
+name = "animus-crypto-wasm"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "WebAssembly cdylib and host verification CLI wrapper around animus-crypto for Cloudflare Workers."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "animus-crypto-cli"
+required-features = ["cli"]
+
+[features]
+default = []
+cli = ["animus-crypto/rng", "dep:uuid"]
+
+[dependencies]
+animus-crypto = { path = "../animus-crypto", default-features = false }
+base64 = { version = "0.22", default-features = false, features = ["alloc"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", optional = true, features = ["serde", "v4", "v7"] }

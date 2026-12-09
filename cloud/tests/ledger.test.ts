@@ -1,401 +1,844 @@
 import assert from "node:assert/strict";
-import fs from "node:fs";
-import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import crypto from "node:crypto";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
 
+import { createWorkerHandler } from "../src/index.ts";
 import { handleSync } from "../src/ledger.ts";
-import type { EventEnvelope } from "../src/types.ts";
+import type { AuthContext, EncryptedEventWire, SyncResponse } from "../src/types.ts";
+import {
+  buildSignedCloudRequest,
+  decryptEventWire,
+  encryptEventWire,
+  keygenUser,
+  NativeBridgePqcVerifier,
+  signClaim,
+  signDelegation,
+} from "./helpers/pqc_bridge.ts";
+import { SqliteD1Harness } from "./helpers/sqlite_d1.ts";
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const MIGRATION_SQL = fs.readFileSync(
-  path.resolve(__dirname, "../migrations/0001_init.sql"),
-  "utf8",
-);
+const verifier = new NativeBridgePqcVerifier();
 
-interface StatementOp {
-  sql: string;
-  params: unknown[];
-}
-
-class SqliteD1Harness {
-  readonly raw: DatabaseSync;
-  failBatchOnMatch: RegExp | null = null;
-
-  constructor() {
-    this.raw = new DatabaseSync(":memory:");
-    this.raw.exec(MIGRATION_SQL);
-  }
-
-  asD1(): D1Database {
-    const self = this;
-    const makeStmt = (sql: string, params: unknown[] = []) => {
-      const op: StatementOp = { sql, params };
-      return {
-        _op: op,
-        bind(...bound: unknown[]) {
-          return makeStmt(sql, bound);
-        },
-        async first<T = Record<string, unknown>>() {
-          const stmt = self.raw.prepare(sql);
-          const row = stmt.get(...(params as never[]));
-          return (row as T | undefined) ?? null;
-        },
-        async all<T = Record<string, unknown>>() {
-          const stmt = self.raw.prepare(sql);
-          const rows = stmt.all(...(params as never[])) as T[];
-          return { results: rows, success: true, meta: { changes: rows.length } };
-        },
-        async run() {
-          const stmt = self.raw.prepare(sql);
-          const info = stmt.run(...(params as never[]));
-          return {
-            results: [],
-            success: true,
-            meta: { changes: Number(info.changes ?? 0) },
-          };
-        },
-      };
-    };
-
-    return {
-      prepare(sql: string) {
-        return makeStmt(sql);
-      },
-      async batch(stmts: Array<{ _op: StatementOp }>) {
-        self.raw.exec("BEGIN IMMEDIATE");
-        try {
-          const results = [];
-          for (const s of stmts) {
-            const { sql, params } = s._op;
-            if (self.failBatchOnMatch && self.failBatchOnMatch.test(sql)) {
-              self.failBatchOnMatch = null;
-              throw new Error("simulated D1 transient batch failure");
-            }
-            const stmt = self.raw.prepare(sql);
-            if (/\bRETURNING\b/i.test(sql) || /^\s*SELECT\b/i.test(sql)) {
-              const rows = stmt.all(...(params as never[]));
-              results.push({ results: rows, success: true, meta: { changes: rows.length } });
-            } else {
-              const info = stmt.run(...(params as never[]));
-              results.push({
-                results: [],
-                success: true,
-                meta: { changes: Number(info.changes ?? 0) },
-              });
-            }
-          }
-          self.raw.exec("COMMIT");
-          return results;
-        } catch (err) {
-          self.raw.exec("ROLLBACK");
-          throw err;
-        }
-      },
-    } as unknown as D1Database;
-  }
-
-  getRevision(characterId: string, layer: string): number | null {
-    const row = this.raw
-      .prepare("SELECT current_revision FROM memory_revisions WHERE character_id = ?1 AND layer = ?2")
-      .get(characterId, layer) as { current_revision: number } | undefined;
-    return row ? row.current_revision : null;
-  }
-
-  listCloudEvents(): Array<{ cloud_seq: number; event_id: string; payload: Record<string, unknown> }> {
-    const rows = this.raw
-      .prepare("SELECT cloud_seq, event_id, payload_json FROM cloud_events ORDER BY cloud_seq ASC")
-      .all() as Array<{ cloud_seq: number; event_id: string; payload_json: string }>;
-    return rows.map((r) => ({
-      cloud_seq: r.cloud_seq,
-      event_id: r.event_id,
-      payload: JSON.parse(r.payload_json) as Record<string, unknown>,
-    }));
-  }
-}
-
-function makeMemoryEvent(opts: {
-  event_id: string;
-  character_id?: string;
-  device?: string;
-  layer?: string;
-  base_revision: number;
-  content: string;
-  resolves_conflict_id?: string;
-}): EventEnvelope {
+function makeEnv(harness: SqliteD1Harness) {
   return {
-    event_id: opts.event_id,
-    character_id: opts.character_id ?? "char-1",
-    occurred_at: Date.now(),
-    source_device_id: opts.device ?? "dev-a",
-    payload: {
-      type: "memory_updated",
-      layer: opts.layer ?? "user_long_term",
-      base_revision: opts.base_revision,
-      content: opts.content,
-      source: "dreaming",
-      digested_event_ids: [],
-      ...(opts.resolves_conflict_id ? { resolves_conflict_id: opts.resolves_conflict_id } : {}),
-    },
+    DB: harness.asD1(),
+  } as unknown as Parameters<ReturnType<typeof createWorkerHandler>["fetch"]>[1];
+}
+
+function makeAuthCtx(opts: {
+  characterUuid: string;
+  deviceId: string;
+  ownerUserId: string;
+  ownerPkJson: string;
+  syncDeviceIds: string[];
+}): AuthContext {
+  return {
+    characterUuid: opts.characterUuid,
+    deviceId: opts.deviceId,
+    ownerUserId: opts.ownerUserId,
+    ownerPublicKeyJson: opts.ownerPkJson,
+    syncDeviceIds: opts.syncDeviceIds,
+    policyRevision: 1,
+    activeDekVersion: 1,
+    isBootstrap: false,
   };
 }
 
-test("P0-1: failed cloud_events insert must not advance memory_revisions (atomic commit)", async () => {
+test("ledger: memory_updated locks atomically on (character_uuid, slot_key) across all 4 slot families", async () => {
+  const nowMs = 1_765_200_000_000;
   const harness = new SqliteD1Harness();
   const db = harness.asD1();
 
-  // Inject failure on INSERT INTO cloud_events inside db.batch.
-  harness.failBatchOnMatch = /INSERT INTO cloud_events/i;
+  const owner = keygenUser();
+  const charUuid = crypto.randomUUID();
+  const dek = crypto.randomBytes(32);
+  const aliceUid = "u1:" + "a".repeat(64);
 
-  await assert.rejects(
-    () =>
-      handleSync(db, {
+  const claim = signClaim({
+    ownerSkB64: owner.sk_b64,
+    characterUuid: charUuid,
+    policyRevision: 1,
+    activeDekVersion: 1,
+    syncDeviceIds: ["dev-a", "dev-b"],
+    issuedAt: nowMs,
+    expiresAt: nowMs + 86_400_000,
+  });
+  harness.seedCharacterAuth({ characterUuid: charUuid, ownerPk: owner.pk, claim });
+  const authA = makeAuthCtx({
+    characterUuid: charUuid,
+    deviceId: "dev-a",
+    ownerUserId: owner.user_id,
+    ownerPkJson: JSON.stringify(owner.pk),
+    syncDeviceIds: ["dev-a", "dev-b"],
+  });
+
+  const slots = [
+    "soul",
+    `rel:${aliceUid}`,
+    `priv_lt:${aliceUid}`,
+    `priv_rc:${aliceUid}`,
+  ];
+  const pending: EncryptedEventWire[] = slots.map((slotKey, idx) =>
+    encryptEventWire({
+      dek,
+      header: {
+        event_id: crypto.randomUUID(),
+        character_uuid: charUuid,
+        channel: "priority",
+        event_type: "memory_updated",
+        experience_id: null,
+        slot_key: slotKey,
+        base_revision: 0,
+        resolves_conflict_id: null,
+        occurred_at: nowMs + idx,
+        source_device_id: "dev-a",
+        dek_version: 1,
+      },
+      plaintextPayload: {
+        type: "memory_updated",
+        slot_key: slotKey,
+        content: `TOP_SECRET_MEMORY_${slotKey}`,
+      },
+    }),
+  );
+
+  const res1 = await handleSync(
+    db,
+    verifier,
+    authA,
+    {
+      device_id: "dev-a",
+      channel: "priority",
+      since_cloud_seq: 0,
+      pending_events: pending,
+    },
+    nowMs,
+  );
+  assert.equal(res1.acked.length, 4);
+  assert.equal(res1.rejected_event_ids.length, 0);
+  for (const slotKey of slots) {
+    assert.equal(harness.getMemoryRevision(charUuid, slotKey), 1);
+  }
+
+  // Updating priv_lt:<alice> at base_revision=1 leaves soul/rel/priv_rc at revision 1 and bumps only priv_lt to 2
+  const privLtNext = encryptEventWire({
+    dek,
+    header: {
+      event_id: crypto.randomUUID(),
+      character_uuid: charUuid,
+      channel: "priority",
+      event_type: "memory_updated",
+      experience_id: null,
+      slot_key: `priv_lt:${aliceUid}`,
+      base_revision: 1,
+      resolves_conflict_id: null,
+      occurred_at: nowMs + 10,
+      source_device_id: "dev-a",
+      dek_version: 1,
+    },
+    plaintextPayload: {
+      type: "memory_updated",
+      content: "UPDATED_PRIVATE_LONG_TERM",
+    },
+  });
+  const res2 = await handleSync(
+    db,
+    verifier,
+    authA,
+    {
+      device_id: "dev-a",
+      channel: "priority",
+      since_cloud_seq: 0,
+      pending_events: [privLtNext],
+    },
+    nowMs + 10,
+  );
+  assert.equal(res2.acked.length, 1);
+  assert.equal(harness.getMemoryRevision(charUuid, `priv_lt:${aliceUid}`), 2);
+  assert.equal(harness.getMemoryRevision(charUuid, "soul"), 1);
+  assert.equal(harness.getMemoryRevision(charUuid, `rel:${aliceUid}`), 1);
+  assert.equal(harness.getMemoryRevision(charUuid, `priv_rc:${aliceUid}`), 1);
+
+  // Verify zero plaintext in D1 cloud_events and real AAD decryption succeeds via animus-crypto
+  const rawRows = harness.listRawCloudEvents();
+  assert.equal(rawRows.length, 5);
+  for (const row of rawRows) {
+    const rawText = Buffer.from(row.payload_enc).toString("utf8");
+    assert.equal(rawText.includes("TOP_SECRET_MEMORY"), false);
+    assert.equal(rawText.includes("UPDATED_PRIVATE_LONG_TERM"), false);
+  }
+  const pulledLast = res2.remote_events[res2.remote_events.length - 1]!.event;
+  const decrypted = decryptEventWire({
+    dek,
+    header: pulledLast,
+    payloadEncB64: pulledLast.payload_enc_b64,
+  });
+  assert.equal(decrypted.content, "UPDATED_PRIVATE_LONG_TERM");
+});
+
+test("ledger: dream_checkpoint_recorded commits on priority channel without touching memory_revisions", async () => {
+  const nowMs = 1_765_200_000_000;
+  const harness = new SqliteD1Harness();
+  const db = harness.asD1();
+
+  const owner = keygenUser();
+  const charUuid = crypto.randomUUID();
+  const expUuid = crypto.randomUUID();
+  const dek = crypto.randomBytes(32);
+
+  const claim = signClaim({
+    ownerSkB64: owner.sk_b64,
+    characterUuid: charUuid,
+    policyRevision: 1,
+    activeDekVersion: 1,
+    syncDeviceIds: ["dev-a"],
+    issuedAt: nowMs,
+    expiresAt: nowMs + 86_400_000,
+  });
+  harness.seedCharacterAuth({ characterUuid: charUuid, ownerPk: owner.pk, claim });
+  const authA = makeAuthCtx({
+    characterUuid: charUuid,
+    deviceId: "dev-a",
+    ownerUserId: owner.user_id,
+    ownerPkJson: JSON.stringify(owner.pk),
+    syncDeviceIds: ["dev-a"],
+  });
+
+  const dreamEv = encryptEventWire({
+    dek,
+    header: {
+      event_id: crypto.randomUUID(),
+      character_uuid: charUuid,
+      channel: "priority",
+      event_type: "dream_checkpoint_recorded",
+      experience_id: expUuid,
+      slot_key: null,
+      base_revision: null,
+      resolves_conflict_id: null,
+      occurred_at: nowMs,
+      source_device_id: "dev-a",
+      dek_version: 1,
+    },
+    plaintextPayload: {
+      type: "dream_checkpoint_recorded",
+      experience_id: expUuid,
+      digested_event_ids: [crypto.randomUUID()],
+    },
+  });
+
+  const res = await handleSync(
+    db,
+    verifier,
+    authA,
+    {
+      device_id: "dev-a",
+      channel: "priority",
+      since_cloud_seq: 0,
+      pending_events: [dreamEv],
+    },
+    nowMs,
+  );
+  assert.equal(res.acked.length, 1);
+  assert.equal(res.rejected_event_ids.length, 0);
+  assert.equal(harness.listMemoryRevisions(charUuid).length, 0);
+  const rows = harness.listRawCloudEvents();
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0]!.event_type, "dream_checkpoint_recorded");
+  assert.equal(rows[0]!.channel, "priority");
+  assert.equal(rows[0]!.experience_id, expUuid);
+});
+
+test("ledger: tampered CharacterAuthClaim, tampered payload_enc, or stale policy_revision is rejected", async () => {
+  const nowMs = 1_765_200_000_000;
+  const harness = new SqliteD1Harness();
+  const worker = createWorkerHandler({ verifier, nowMs: () => nowMs });
+  const env = makeEnv(harness);
+
+  const owner = keygenUser();
+  const charUuid = crypto.randomUUID();
+  const dek = crypto.randomBytes(32);
+  const devA = keygenUser();
+  const delA = signDelegation({
+    userSkB64: owner.sk_b64,
+    deviceId: "dev-a",
+    deviceSigSkB64: devA.sk_b64,
+    issuedAt: nowMs - 1_000,
+    expiresAt: nowMs + 86_400_000,
+  });
+
+  const claim1 = signClaim({
+    ownerSkB64: owner.sk_b64,
+    characterUuid: charUuid,
+    policyRevision: 1,
+    activeDekVersion: 1,
+    syncDeviceIds: ["dev-a"],
+    issuedAt: nowMs,
+    expiresAt: nowMs + 86_400_000,
+  });
+  harness.seedCharacterAuth({ characterUuid: charUuid, ownerPk: owner.pk, claim: claim1 });
+
+  // 1. Tampered CharacterAuthClaim (add unauthorized device after signing)
+  const claim2 = signClaim({
+    ownerSkB64: owner.sk_b64,
+    characterUuid: charUuid,
+    policyRevision: 2,
+    activeDekVersion: 1,
+    syncDeviceIds: ["dev-a"],
+    issuedAt: nowMs + 100,
+    expiresAt: nowMs + 86_400_000,
+  });
+  const tamperedClaim = {
+    ...claim2,
+    sync_device_ids: ["dev-a", "dev-evil"],
+  };
+  const evTamperedClaim = encryptEventWire({
+    dek,
+    header: {
+      event_id: crypto.randomUUID(),
+      character_uuid: charUuid,
+      channel: "priority",
+      event_type: "character_policy_updated",
+      experience_id: null,
+      slot_key: null,
+      base_revision: 1,
+      resolves_conflict_id: null,
+      occurred_at: nowMs + 100,
+      source_device_id: "dev-a",
+      dek_version: 1,
+    },
+    plaintextPayload: { type: "character_policy_updated", base_revision: 1 },
+    ownerSkB64: owner.sk_b64,
+    authClaim: tamperedClaim,
+  });
+
+  // 2. Valid claim2, but payload_enc tampered after owner signed policy_event_signing_bytes
+  const validPolicyEv = encryptEventWire({
+    dek,
+    header: {
+      event_id: crypto.randomUUID(),
+      character_uuid: charUuid,
+      channel: "priority",
+      event_type: "character_policy_updated",
+      experience_id: null,
+      slot_key: null,
+      base_revision: 1,
+      resolves_conflict_id: null,
+      occurred_at: nowMs + 200,
+      source_device_id: "dev-a",
+      dek_version: 1,
+    },
+    plaintextPayload: { type: "character_policy_updated", base_revision: 1 },
+    ownerSkB64: owner.sk_b64,
+    authClaim: claim2,
+  });
+  const encBytes = Buffer.from(validPolicyEv.payload_enc_b64, "base64");
+  encBytes[encBytes.length - 1]! ^= 0x42;
+  const evTamperedCipher = {
+    ...validPolicyEv,
+    payload_enc_b64: encBytes.toString("base64"),
+  };
+
+  // 3. Stale policy_revision (base_revision = 0 when current_revision = 1)
+  const evStaleRev = encryptEventWire({
+    dek,
+    header: {
+      event_id: crypto.randomUUID(),
+      character_uuid: charUuid,
+      channel: "priority",
+      event_type: "character_policy_updated",
+      experience_id: null,
+      slot_key: null,
+      base_revision: 0,
+      resolves_conflict_id: null,
+      occurred_at: nowMs + 300,
+      source_device_id: "dev-a",
+      dek_version: 1,
+    },
+    plaintextPayload: { type: "character_policy_updated", base_revision: 0 },
+    ownerSkB64: owner.sk_b64,
+    authClaim: claim1,
+  });
+
+  const resp = await worker.fetch(
+    buildSignedCloudRequest({
+      method: "POST",
+      pathAndQuery: "/api/v1/sync",
+      characterUuid: charUuid,
+      deviceId: "dev-a",
+      deviceSigSkB64: devA.sk_b64,
+      delegation: delA,
+      timestampMs: nowMs + 300,
+      body: {
         device_id: "dev-a",
         channel: "priority",
         since_cloud_seq: 0,
-        pending_events: [
-          makeMemoryEvent({
-            event_id: "ev-1",
-            base_revision: 0,
-            content: "first memory",
-          }),
-        ],
-      }),
+        pending_events: [evTamperedClaim, evTamperedCipher, evStaleRev],
+      },
+    }),
+    env,
+  );
+  assert.equal(resp.status, 200);
+  const body = (await resp.json()) as SyncResponse;
+  assert.equal(body.acked.length, 0);
+  assert.deepEqual(body.rejected_event_ids, [
+    evTamperedClaim.event_id,
+    evTamperedCipher.event_id,
+    evStaleRev.event_id,
+  ]);
+  assert.equal(harness.getPolicyRevision(charUuid), 1);
+  assert.deepEqual(harness.getAuthClaimRow(charUuid)?.sync_device_ids, ["dev-a"]);
+  assert.equal(harness.listRawCloudEvents().length, 0);
+});
+
+test("ledger: atomic rollback, pipelined conflict rejection, and single-resolution resolves_conflict_id", async () => {
+  const nowMs = 1_765_200_000_000;
+  const harness = new SqliteD1Harness();
+  const db = harness.asD1();
+
+  const owner = keygenUser();
+  const charUuid = crypto.randomUUID();
+  const dek = crypto.randomBytes(32);
+  const slotKey = `priv_lt:${owner.user_id}`;
+
+  const claim = signClaim({
+    ownerSkB64: owner.sk_b64,
+    characterUuid: charUuid,
+    policyRevision: 1,
+    activeDekVersion: 1,
+    syncDeviceIds: ["dev-a", "dev-b"],
+    issuedAt: nowMs,
+    expiresAt: nowMs + 86_400_000,
+  });
+  harness.seedCharacterAuth({ characterUuid: charUuid, ownerPk: owner.pk, claim });
+  const authA = makeAuthCtx({
+    characterUuid: charUuid,
+    deviceId: "dev-a",
+    ownerUserId: owner.user_id,
+    ownerPkJson: JSON.stringify(owner.pk),
+    syncDeviceIds: ["dev-a", "dev-b"],
+  });
+  const authB = makeAuthCtx({
+    characterUuid: charUuid,
+    deviceId: "dev-b",
+    ownerUserId: owner.user_id,
+    ownerPkJson: JSON.stringify(owner.pk),
+    syncDeviceIds: ["dev-a", "dev-b"],
+  });
+
+  const makeMem = (deviceId: string, baseRev: number, content: string, resolvesConflictId: string | null = null) =>
+    encryptEventWire({
+      dek,
+      header: {
+        event_id: crypto.randomUUID(),
+        character_uuid: charUuid,
+        channel: "priority",
+        event_type: "memory_updated",
+        experience_id: null,
+        slot_key: slotKey,
+        base_revision: baseRev,
+        resolves_conflict_id: resolvesConflictId,
+        occurred_at: nowMs,
+        source_device_id: deviceId,
+        dek_version: 1,
+      },
+      plaintextPayload: { type: "memory_updated", content },
+    });
+
+  // 1. Simulated D1 batch failure rolls back memory_revisions atomically
+  const evA0 = makeMem("dev-a", 0, "first");
+  harness.failBatchOnMatch = /INSERT INTO cloud_events/i;
+  await assert.rejects(
+    () =>
+      handleSync(
+        db,
+        verifier,
+        authA,
+        { device_id: "dev-a", channel: "priority", since_cloud_seq: 0, pending_events: [evA0] },
+        nowMs,
+      ),
     /simulated D1 transient batch failure/,
   );
+  assert.equal(harness.listRawCloudEvents().length, 0);
+  const revAfterFail = harness.getMemoryRevision(charUuid, slotKey);
+  assert.ok(revAfterFail === null || revAfterFail === 0);
 
-  // Revision must still be 0 (or row rolled back), NOT permanently stuck at 1 with 0 events.
-  assert.equal(harness.listCloudEvents().length, 0);
-  const revAfterFailure = harness.getRevision("char-1", "user_long_term");
-  assert.ok(
-    revAfterFailure === null || revAfterFailure === 0,
-    `expected revision 0/null after rolled-back batch, got ${revAfterFailure}`,
+  // 2. Device B commits base=0 -> revision 1
+  const evB0 = makeMem("dev-b", 0, "remote B");
+  const syncB = await handleSync(
+    db,
+    verifier,
+    authB,
+    { device_id: "dev-b", channel: "priority", since_cloud_seq: 0, pending_events: [evB0] },
+    nowMs,
   );
-
-  // Retrying the same event with base_revision=0 must succeed cleanly.
-  const retry = await handleSync(db, {
-    device_id: "dev-a",
-    channel: "priority",
-    since_cloud_seq: 0,
-    pending_events: [
-      makeMemoryEvent({
-        event_id: "ev-1",
-        base_revision: 0,
-        content: "first memory",
-      }),
-    ],
-  });
-  assert.equal(retry.acked.length, 1);
-  assert.equal(retry.rejected_event_ids.length, 0);
-  assert.equal(harness.getRevision("char-1", "user_long_term"), 1);
-});
-
-test("P0-2: pipelined MemoryUpdated in one batch must not silently overwrite remote cloud write", async () => {
-  const harness = new SqliteD1Harness();
-  const db = harness.asD1();
-
-  // Device B commits MB(base=0) -> cloud advances to revision 1.
-  const syncB = await handleSync(db, {
-    device_id: "dev-b",
-    channel: "priority",
-    since_cloud_seq: 0,
-    pending_events: [
-      makeMemoryEvent({
-        event_id: "ev-b1",
-        device: "dev-b",
-        base_revision: 0,
-        content: "remote B content",
-      }),
-    ],
-  });
   assert.equal(syncB.acked.length, 1);
-  assert.equal(harness.getRevision("char-1", "user_long_term"), 1);
+  assert.equal(harness.getMemoryRevision(charUuid, slotKey), 1);
 
-  // Device A was offline and queued M1(base=0) and M2(base=1), then syncs both in one batch.
-  const syncA = await handleSync(db, {
-    device_id: "dev-a",
-    channel: "priority",
-    since_cloud_seq: 0,
-    pending_events: [
-      makeMemoryEvent({
-        event_id: "ev-a1",
-        device: "dev-a",
-        base_revision: 0,
-        content: "offline A v1",
-      }),
-      makeMemoryEvent({
-        event_id: "ev-a2",
-        device: "dev-a",
-        base_revision: 1,
-        content: "offline A v2",
-      }),
-    ],
-  });
+  // 3. Offline Device A pipelines base=0 and base=1 -> both rejected, zero plaintext conflict written to cloud_events
+  const evAStale0 = makeMem("dev-a", 0, "offline A v1");
+  const evAPipelined1 = makeMem("dev-a", 1, "offline A v2");
+  const syncA = await handleSync(
+    db,
+    verifier,
+    authA,
+    {
+      device_id: "dev-a",
+      channel: "priority",
+      since_cloud_seq: 0,
+      pending_events: [evAStale0, evAPipelined1],
+    },
+    nowMs,
+  );
+  assert.equal(syncA.acked.length, 0);
+  assert.deepEqual(syncA.rejected_event_ids, [evAStale0.event_id, evAPipelined1.event_id]);
+  assert.equal(harness.getMemoryRevision(charUuid, slotKey), 1);
+  assert.equal(harness.listRawCloudEvents().length, 1);
+  assert.ok((syncA.conflicts?.length ?? 0) >= 1);
+  assert.equal(syncA.conflicts![0]!.cloud_revision, 1);
 
-  // Neither M1 nor M2 may overwrite MB.
-  assert.equal(syncA.acked.length, 0, "pipelined M2 must not be acked after M1 conflicted");
-  assert.deepEqual(syncA.rejected_event_ids, ["ev-a1", "ev-a2"]);
-  assert.equal(harness.getRevision("char-1", "user_long_term"), 1);
+  // 4. First Fix resolves conflict_id at base=1 -> revision 2; duplicate resolves_conflict_id at base=2 is rejected
+  const conflictId = crypto.randomUUID();
+  const fix1 = makeMem("dev-a", 1, "merged A+B", conflictId);
+  const resFix1 = await handleSync(
+    db,
+    verifier,
+    authA,
+    { device_id: "dev-a", channel: "priority", since_cloud_seq: 0, pending_events: [fix1] },
+    nowMs,
+  );
+  assert.equal(resFix1.acked.length, 1);
+  assert.equal(harness.getMemoryRevision(charUuid, slotKey), 2);
 
-  const memoryUpdates = harness
-    .listCloudEvents()
-    .filter((e) => e.payload.type === "memory_updated");
-  assert.equal(memoryUpdates.length, 1);
-  assert.equal(memoryUpdates[0]!.event_id, "ev-b1");
+  const fix2 = makeMem("dev-b", 2, "duplicate fix", conflictId);
+  const resFix2 = await handleSync(
+    db,
+    verifier,
+    authB,
+    { device_id: "dev-b", channel: "priority", since_cloud_seq: 0, pending_events: [fix2] },
+    nowMs,
+  );
+  assert.equal(resFix2.acked.length, 0);
+  assert.deepEqual(resFix2.rejected_event_ids, [fix2.event_id]);
+  assert.equal(harness.getMemoryRevision(charUuid, slotKey), 2);
 });
 
-test("P0-1: duplicate resolves_conflict_id resolution is rejected atomically without advancing revision", async () => {
+test("ledger: invalid slot_key, unknown event_type, channel mismatch, and cross-character pull isolation", async () => {
+  const nowMs = 1_765_200_000_000;
   const harness = new SqliteD1Harness();
   const db = harness.asD1();
 
-  // Seed revision 1 via dev-b, then cause conflict via dev-a.
-  await handleSync(db, {
-    device_id: "dev-b",
-    channel: "priority",
-    since_cloud_seq: 0,
-    pending_events: [makeMemoryEvent({ event_id: "ev-b1", device: "dev-b", base_revision: 0, content: "B" })],
+  const owner = keygenUser();
+  const charA = crypto.randomUUID();
+  const charB = crypto.randomUUID();
+  const dekA = crypto.randomBytes(32);
+  const dekB = crypto.randomBytes(32);
+
+  for (const cid of [charA, charB]) {
+    const claim = signClaim({
+      ownerSkB64: owner.sk_b64,
+      characterUuid: cid,
+      policyRevision: 1,
+      activeDekVersion: 1,
+      syncDeviceIds: ["dev-a"],
+      issuedAt: nowMs,
+      expiresAt: nowMs + 86_400_000,
+    });
+    harness.seedCharacterAuth({ characterUuid: cid, ownerPk: owner.pk, claim });
+  }
+  const authCharA = makeAuthCtx({
+    characterUuid: charA,
+    deviceId: "dev-a",
+    ownerUserId: owner.user_id,
+    ownerPkJson: JSON.stringify(owner.pk),
+    syncDeviceIds: ["dev-a"],
   });
-  await handleSync(db, {
-    device_id: "dev-a",
-    channel: "priority",
-    since_cloud_seq: 0,
-    pending_events: [makeMemoryEvent({ event_id: "ev-a1", device: "dev-a", base_revision: 0, content: "A" })],
+  const authCharB = makeAuthCtx({
+    characterUuid: charB,
+    deviceId: "dev-a",
+    ownerUserId: owner.user_id,
+    ownerPkJson: JSON.stringify(owner.pk),
+    syncDeviceIds: ["dev-a"],
   });
 
-  const conflictEv = harness
-    .listCloudEvents()
-    .find((e) => e.payload.type === "conflict_recorded");
-  assert.ok(conflictEv, "expected conflict_recorded event");
-
-  // First Fix resolves conflict at base_revision=1 -> revision 2.
-  const fix1 = await handleSync(db, {
-    device_id: "dev-a",
-    channel: "priority",
-    since_cloud_seq: 0,
-    pending_events: [
-      makeMemoryEvent({
-        event_id: "ev-fix-1",
-        device: "dev-a",
-        base_revision: 1,
-        content: "merged A+B",
-        resolves_conflict_id: conflictEv.event_id,
-      }),
-    ],
+  // Invalid slot_key & unknown event_type & mismatched channel are rejected
+  const badSlot = encryptEventWire({
+    dek: dekA,
+    header: {
+      event_id: crypto.randomUUID(),
+      character_uuid: charA,
+      channel: "priority",
+      event_type: "memory_updated",
+      experience_id: null,
+      slot_key: "user_long_term", // legacy v1 layer name invalid in v2
+      base_revision: 0,
+      resolves_conflict_id: null,
+      occurred_at: nowMs,
+      source_device_id: "dev-a",
+      dek_version: 1,
+    },
+    plaintextPayload: { type: "memory_updated" },
   });
-  assert.equal(fix1.acked.length, 1);
-  assert.equal(harness.getRevision("char-1", "user_long_term"), 2);
-
-  // Second Fix attempting to resolve the same conflict_id at base_revision=2 must be rejected cleanly.
-  const fix2 = await handleSync(db, {
-    device_id: "dev-b",
-    channel: "priority",
-    since_cloud_seq: 0,
-    pending_events: [
-      makeMemoryEvent({
-        event_id: "ev-fix-2",
-        device: "dev-b",
-        base_revision: 2,
-        content: "duplicate fix",
-        resolves_conflict_id: conflictEv.event_id,
-      }),
-    ],
+  const unknownType = encryptEventWire({
+    dek: dekA,
+    header: {
+      event_id: crypto.randomUUID(),
+      character_uuid: charA,
+      channel: "priority",
+      event_type: "totally_unknown_event",
+      experience_id: null,
+      slot_key: null,
+      base_revision: null,
+      resolves_conflict_id: null,
+      occurred_at: nowMs,
+      source_device_id: "dev-a",
+      dek_version: 1,
+    },
+    plaintextPayload: { type: "totally_unknown_event" },
   });
-  assert.equal(fix2.acked.length, 0);
-  assert.deepEqual(fix2.rejected_event_ids, ["ev-fix-2"]);
-  assert.equal(harness.getRevision("char-1", "user_long_term"), 2);
+  const wrongChannel = encryptEventWire({
+    dek: dekA,
+    header: {
+      event_id: crypto.randomUUID(),
+      character_uuid: charA,
+      channel: "stream", // dream_checkpoint_recorded belongs on priority
+      event_type: "dream_checkpoint_recorded",
+      experience_id: crypto.randomUUID(),
+      slot_key: null,
+      base_revision: null,
+      resolves_conflict_id: null,
+      occurred_at: nowMs,
+      source_device_id: "dev-a",
+      dek_version: 1,
+    },
+    plaintextPayload: { type: "dream_checkpoint_recorded" },
+  });
+
+  const badRes = await handleSync(
+    db,
+    verifier,
+    authCharA,
+    {
+      device_id: "dev-a",
+      channel: "priority",
+      since_cloud_seq: 0,
+      pending_events: [badSlot, unknownType, wrongChannel],
+    },
+    nowMs,
+  );
+  assert.equal(badRes.acked.length, 0);
+  assert.deepEqual(badRes.rejected_event_ids, [
+    badSlot.event_id,
+    unknownType.event_id,
+    wrongChannel.event_id,
+  ]);
+  assert.equal(harness.listRawCloudEvents().length, 0);
+
+  // Write one event for charA and one for charB -> remote_events for charA only returns charA!
+  const evA = encryptEventWire({
+    dek: dekA,
+    header: {
+      event_id: crypto.randomUUID(),
+      character_uuid: charA,
+      channel: "priority",
+      event_type: "memory_updated",
+      experience_id: null,
+      slot_key: "soul",
+      base_revision: 0,
+      resolves_conflict_id: null,
+      occurred_at: nowMs,
+      source_device_id: "dev-a",
+      dek_version: 1,
+    },
+    plaintextPayload: { type: "memory_updated", content: "charA soul" },
+  });
+  const evB = encryptEventWire({
+    dek: dekB,
+    header: {
+      event_id: crypto.randomUUID(),
+      character_uuid: charB,
+      channel: "priority",
+      event_type: "memory_updated",
+      experience_id: null,
+      slot_key: "soul",
+      base_revision: 0,
+      resolves_conflict_id: null,
+      occurred_at: nowMs,
+      source_device_id: "dev-a",
+      dek_version: 1,
+    },
+    plaintextPayload: { type: "memory_updated", content: "charB soul" },
+  });
+
+  await handleSync(
+    db,
+    verifier,
+    authCharB,
+    { device_id: "dev-a", channel: "priority", since_cloud_seq: 0, pending_events: [evB] },
+    nowMs,
+  );
+  const pullA = await handleSync(
+    db,
+    verifier,
+    authCharA,
+    { device_id: "dev-a", channel: "priority", since_cloud_seq: 0, pending_events: [evA] },
+    nowMs,
+  );
+  assert.equal(pullA.acked.length, 1);
+  assert.equal(pullA.remote_events.length, 1);
+  assert.equal(pullA.remote_events[0]!.event.character_uuid, charA);
+  assert.equal(pullA.remote_events[0]!.event.event_id, evA.event_id);
 });
 
-test("P0-2: sequential pipelined updates without remote conflict still commit in order", async () => {
+test("ledger: authenticated stream pull paginates encrypted experience events and enforces character scope", async () => {
+  const nowMs = 1_765_200_000_000;
   const harness = new SqliteD1Harness();
-  const db = harness.asD1();
+  const worker = createWorkerHandler({ verifier, nowMs: () => nowMs });
+  const env = makeEnv(harness);
 
-  const res = await handleSync(db, {
-    device_id: "dev-a",
-    channel: "priority",
-    since_cloud_seq: 0,
-    pending_events: [
-      makeMemoryEvent({ event_id: "ev-a1", base_revision: 0, content: "v1" }),
-      makeMemoryEvent({ event_id: "ev-a2", base_revision: 1, content: "v2" }),
-    ],
+  const owner = keygenUser();
+  const charA = crypto.randomUUID();
+  const charB = crypto.randomUUID();
+  const expId = crypto.randomUUID();
+  const dekA = crypto.randomBytes(32);
+
+  const devA = keygenUser();
+  const delA = signDelegation({
+    userSkB64: owner.sk_b64,
+    deviceId: "dev-a",
+    deviceSigSkB64: devA.sk_b64,
+    issuedAt: nowMs - 1_000,
+    expiresAt: nowMs + 86_400_000,
+  });
+  const claimA = signClaim({
+    ownerSkB64: owner.sk_b64,
+    characterUuid: charA,
+    policyRevision: 1,
+    activeDekVersion: 1,
+    syncDeviceIds: ["dev-a"],
+    issuedAt: nowMs - 1_000,
+    expiresAt: nowMs + 86_400_000,
+  });
+  harness.seedCharacterAuth({ characterUuid: charA, ownerPk: owner.pk, claim: claimA });
+
+  const msg1 = encryptEventWire({
+    dek: dekA,
+    header: {
+      event_id: crypto.randomUUID(),
+      character_uuid: charA,
+      channel: "stream",
+      event_type: "input_recorded",
+      experience_id: expId,
+      slot_key: null,
+      base_revision: null,
+      resolves_conflict_id: null,
+      occurred_at: nowMs,
+      source_device_id: "dev-a",
+      dek_version: 1,
+    },
+    plaintextPayload: { type: "input_recorded", content: "secret message 1" },
+  });
+  const msg2 = encryptEventWire({
+    dek: dekA,
+    header: {
+      event_id: crypto.randomUUID(),
+      character_uuid: charA,
+      channel: "stream",
+      event_type: "input_recorded",
+      experience_id: expId,
+      slot_key: null,
+      base_revision: null,
+      resolves_conflict_id: null,
+      occurred_at: nowMs + 1,
+      source_device_id: "dev-a",
+      dek_version: 1,
+    },
+    plaintextPayload: { type: "input_recorded", content: "secret message 2" },
   });
 
-  assert.equal(res.acked.length, 2);
-  assert.equal(res.rejected_event_ids.length, 0);
-  assert.equal(harness.getRevision("char-1", "user_long_term"), 2);
-});
-
-test("P0-1: invalid memory layer is rejected without poisoning cloud_events", async () => {
-  const harness = new SqliteD1Harness();
-  const db = harness.asD1();
-
-  const res = await handleSync(db, {
-    device_id: "dev-a",
-    channel: "priority",
-    since_cloud_seq: 0,
-    pending_events: [
-      makeMemoryEvent({
-        event_id: "ev-bad-layer",
-        layer: "bogus_layer",
-        base_revision: 0,
-        content: "bad",
-      }),
-    ],
-  });
-
-  assert.equal(res.acked.length, 0);
-  assert.deepEqual(res.rejected_event_ids, ["ev-bad-layer"]);
-  assert.equal(harness.listCloudEvents().length, 0);
-});
-
-test("P1-4: retrying a rejected memory_updated does not append duplicate conflict_recorded", async () => {
-  const harness = new SqliteD1Harness();
-  const db = harness.asD1();
-
-  await handleSync(db, {
-    device_id: "dev-b",
-    channel: "priority",
-    since_cloud_seq: 0,
-    pending_events: [makeMemoryEvent({ event_id: "ev-b1", device: "dev-b", base_revision: 0, content: "B" })],
-  });
-
-  const staleEvent = makeMemoryEvent({ event_id: "ev-a-stale", device: "dev-a", base_revision: 0, content: "A" });
-  await handleSync(db, { device_id: "dev-a", channel: "priority", since_cloud_seq: 0, pending_events: [staleEvent] });
-  await handleSync(db, { device_id: "dev-a", channel: "priority", since_cloud_seq: 0, pending_events: [staleEvent] });
-
-  const conflicts = harness
-    .listCloudEvents()
-    .filter((e) => e.payload.type === "conflict_recorded");
-  assert.equal(conflicts.length, 1, "retry must not duplicate conflict_recorded");
-});
-
-test("P1-4: unknown or client-forged event types are rejected", async () => {
-  const harness = new SqliteD1Harness();
-  const db = harness.asD1();
-
-  const res = await handleSync(db, {
-    device_id: "dev-a",
-    channel: "priority",
-    since_cloud_seq: 0,
-    pending_events: [
-      {
-        event_id: "ev-forged-conflict",
-        character_id: "char-1",
-        occurred_at: Date.now(),
-        source_device_id: "dev-a",
-        payload: { type: "conflict_recorded", layer: "user_long_term" },
+  const syncResp = await worker.fetch(
+    buildSignedCloudRequest({
+      method: "POST",
+      pathAndQuery: "/api/v1/sync",
+      characterUuid: charA,
+      deviceId: "dev-a",
+      deviceSigSkB64: devA.sk_b64,
+      delegation: delA,
+      timestampMs: nowMs,
+      body: {
+        device_id: "dev-a",
+        channel: "stream",
+        since_cloud_seq: 0,
+        pending_events: [msg1, msg2],
       },
-      {
-        event_id: "ev-unknown-type",
-        character_id: "char-1",
-        occurred_at: Date.now(),
-        source_device_id: "dev-a",
-        payload: { type: "totally_unknown_event" },
-      },
-    ],
-  });
+    }),
+    env,
+  );
+  assert.equal(syncResp.status, 200);
 
-  assert.equal(res.acked.length, 0);
-  assert.deepEqual(res.rejected_event_ids, ["ev-forged-conflict", "ev-unknown-type"]);
-  assert.equal(harness.listCloudEvents().length, 0);
+  // Page 1 (limit=1)
+  const page1Resp = await worker.fetch(
+    buildSignedCloudRequest({
+      method: "GET",
+      pathAndQuery: `/api/v1/characters/${charA}/experiences/${expId}/stream?limit=1&after_seq=0`,
+      characterUuid: charA,
+      deviceId: "dev-a",
+      deviceSigSkB64: devA.sk_b64,
+      delegation: delA,
+      timestampMs: nowMs,
+    }),
+    env,
+  );
+  assert.equal(page1Resp.status, 200);
+  const page1 = (await page1Resp.json()) as {
+    experience_id: string;
+    events: Array<{ cloud_seq: number; event: EncryptedEventWire }>;
+    next_cursor: number;
+    has_more: boolean;
+  };
+  assert.equal(page1.events.length, 1);
+  assert.equal(page1.has_more, true);
+  const dec1 = decryptEventWire({
+    dek: dekA,
+    header: page1.events[0]!.event,
+    payloadEncB64: page1.events[0]!.event.payload_enc_b64,
+  });
+  assert.equal(dec1.content, "secret message 1");
+
+  // Page 2 (after_seq=next_cursor)
+  const page2Resp = await worker.fetch(
+    buildSignedCloudRequest({
+      method: "GET",
+      pathAndQuery: `/api/v1/characters/${charA}/experiences/${expId}/stream?limit=1&after_seq=${page1.next_cursor}`,
+      characterUuid: charA,
+      deviceId: "dev-a",
+      deviceSigSkB64: devA.sk_b64,
+      delegation: delA,
+      timestampMs: nowMs,
+    }),
+    env,
+  );
+  assert.equal(page2Resp.status, 200);
+  const page2 = (await page2Resp.json()) as typeof page1;
+  assert.equal(page2.events.length, 1);
+  assert.equal(page2.has_more, false);
+  const dec2 = decryptEventWire({
+    dek: dekA,
+    header: page2.events[0]!.event,
+    payloadEncB64: page2.events[0]!.event.payload_enc_b64,
+  });
+  assert.equal(dec2.content, "secret message 2");
+
+  // Path characterUuid mismatch against signed header characterUuid -> 403
+  const crossPathResp = await worker.fetch(
+    buildSignedCloudRequest({
+      method: "GET",
+      pathAndQuery: `/api/v1/characters/${charB}/experiences/${expId}/stream?limit=10&after_seq=0`,
+      characterUuid: charA,
+      deviceId: "dev-a",
+      deviceSigSkB64: devA.sk_b64,
+      delegation: delA,
+      timestampMs: nowMs,
+    }),
+    env,
+  );
+  assert.equal(crossPathResp.status, 403);
 });

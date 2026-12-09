@@ -1,115 +1,330 @@
+import {
+  base64ToBytes,
+  bytesToBase64,
+  extractEventHeader,
+  isUuid,
+  type PqcVerifier,
+} from "./auth.ts";
 import type {
+  AuthContext,
+  CharacterAuthClaim,
   CloudEventRecord,
-  EventEnvelope,
+  EncryptedEventWire,
   LeaseRequest,
   LeaseResponse,
   SyncChannel,
+  SyncConflictInfo,
   SyncedAck,
   SyncRequest,
   SyncResponse,
-} from "./types.js";
+} from "./types.ts";
 
-const PRIORITY_TYPES = new Set([
-  "memory_updated",
-  "conflict_recorded",
+const MIN_AEAD_PAYLOAD_BYTES = 40; // 24-byte XNonce + 16-byte Poly1305 tag
+
+const EVENT_CHANNEL_MAP: Record<string, SyncChannel> = {
+  memory_updated: "priority",
+  conflict_recorded: "priority",
+  experience_created: "priority",
+  experience_updated: "priority",
+  wake_rule_upserted: "priority",
+  wake_rule_deleted: "priority",
+  character_policy_updated: "priority",
+  dream_checkpoint_recorded: "priority",
+  owner_key_rotated: "priority",
+  input_recorded: "stream",
+  agent_step_completed: "stream",
+  compact_checkpoint: "stream",
+  event_revoked: "stream",
+};
+
+const REQUIRES_EXPERIENCE_ID = new Set([
   "experience_created",
   "experience_updated",
-  "wake_rule_upserted",
-  "wake_rule_deleted",
-]);
-
-const ALLOWED_CLIENT_EVENT_TYPES = new Set([
-  "memory_updated",
-  "experience_created",
-  "experience_updated",
-  "wake_rule_upserted",
-  "wake_rule_deleted",
+  "dream_checkpoint_recorded",
   "input_recorded",
   "agent_step_completed",
   "compact_checkpoint",
   "event_revoked",
 ]);
 
-const VALID_MEMORY_LAYERS = new Set([
-  "soul",
-  "user_long_term",
-  "user_recent",
+const REQUIRES_SLOT_KEY = new Set(["memory_updated", "conflict_recorded"]);
+
+const REQUIRES_BASE_REVISION = new Set([
+  "memory_updated",
+  "conflict_recorded",
+  "character_policy_updated",
 ]);
 
-type MemoryCommitResult =
+type CommitResult =
   | { status: "committed"; cloud_seq: number }
   | { status: "conflict" }
   | { status: "already_resolved" };
 
-function channelOf(payloadType: string): SyncChannel {
-  return PRIORITY_TYPES.has(payloadType) ? "priority" : "stream";
+export class ForbiddenLedgerError extends Error {
+  readonly status = 403;
+  constructor(message: string) {
+    super(message);
+  }
 }
 
-function experienceIdOf(payload: Record<string, unknown>): string | null {
-  return typeof payload.experience_id === "string" ? payload.experience_id : null;
+export function isValidSlotKey(key: unknown): key is string {
+  if (typeof key !== "string") return false;
+  if (key === "soul") return true;
+  for (const prefix of ["rel:", "priv_lt:", "priv_rc:"]) {
+    if (key.startsWith(prefix)) {
+      return key.slice(prefix.length).trim().length > 0;
+    }
+  }
+  return false;
+}
+
+export function isLeaseKeyForCharacter(leaseKey: unknown, characterUuid: string): boolean {
+  if (typeof leaseKey !== "string" || leaseKey.trim().length === 0) {
+    return false;
+  }
+  const normalizedTarget = characterUuid.toLowerCase();
+  if (leaseKey.toLowerCase() === normalizedTarget) {
+    return true;
+  }
+  const parts = leaseKey.split(":");
+  return (
+    parts.length >= 2 &&
+    parts[0]!.trim().length > 0 &&
+    parts[1]!.toLowerCase() === normalizedTarget
+  );
+}
+
+function toUint8Array(value: unknown): Uint8Array {
+  if (value instanceof Uint8Array) return value;
+  if (value instanceof ArrayBuffer) return new Uint8Array(value);
+  if (Array.isArray(value)) return new Uint8Array(value);
+  throw new Error("unexpected payload_enc BLOB column type");
+}
+
+function validateEncryptedWireHeader(
+  ev: EncryptedEventWire,
+  expectedCharacterUuid: string,
+): { payloadEnc: Uint8Array } | null {
+  if (
+    !isUuid(ev.event_id) ||
+    !isUuid(ev.character_uuid) ||
+    ev.character_uuid.toLowerCase() !== expectedCharacterUuid ||
+    typeof ev.source_device_id !== "string" ||
+    ev.source_device_id.trim().length === 0 ||
+    !Number.isSafeInteger(ev.occurred_at) ||
+    !Number.isInteger(ev.dek_version) ||
+    ev.dek_version < 1
+  ) {
+    return null;
+  }
+
+  const expectedChannel = EVENT_CHANNEL_MAP[ev.event_type];
+  if (!expectedChannel || ev.channel !== expectedChannel) {
+    return null;
+  }
+
+  if (REQUIRES_EXPERIENCE_ID.has(ev.event_type)) {
+    if (!isUuid(ev.experience_id)) return null;
+  } else if (ev.experience_id !== null && ev.experience_id !== undefined) {
+    return null;
+  }
+
+  if (REQUIRES_SLOT_KEY.has(ev.event_type)) {
+    if (!isValidSlotKey(ev.slot_key)) return null;
+  } else if (ev.slot_key !== null && ev.slot_key !== undefined) {
+    return null;
+  }
+
+  if (REQUIRES_BASE_REVISION.has(ev.event_type)) {
+    if (!Number.isInteger(ev.base_revision) || (ev.base_revision ?? -1) < 0) return null;
+  } else if (ev.base_revision !== null && ev.base_revision !== undefined) {
+    return null;
+  }
+
+  if (ev.event_type === "memory_updated") {
+    if (
+      ev.resolves_conflict_id !== null &&
+      ev.resolves_conflict_id !== undefined &&
+      !isUuid(ev.resolves_conflict_id)
+    ) {
+      return null;
+    }
+  } else if (ev.resolves_conflict_id !== null && ev.resolves_conflict_id !== undefined) {
+    return null;
+  }
+
+  let payloadEnc: Uint8Array;
+  try {
+    payloadEnc = base64ToBytes(ev.payload_enc_b64);
+  } catch {
+    return null;
+  }
+  if (payloadEnc.byteLength < MIN_AEAD_PAYLOAD_BYTES) {
+    return null;
+  }
+
+  return { payloadEnc };
 }
 
 /**
- * Processes one bidirectional sync round against Cloudflare D1:
- * 1. Deduplicates & validates uploaded pending events.
- * 2. Enforces atomic optimistic locking on `memory_updated` and single-use
- *    resolution constraints on `resolves_conflict_id`.
- * 3. Records immutable `conflict_recorded` events on version mismatch.
- * 4. Pulls authoritative events for `channel` strictly after `since_cloud_seq`.
+ * Processes one bidirectional encrypted sync round against Cloudflare D1:
+ * 1. Enforces character scoping, header validation, and idempotent `event_id` deduplication.
+ * 2. Verifies `CharacterPolicyUpdated` owner signatures (`CharacterAuthClaim` +
+ *    `EventHeader || BLAKE3(payload_enc)`) without decrypting `payload_enc` and
+ *    atomically advances `character_policy_revisions` + `character_auth_claims`.
+ * 3. Enforces atomic optimistic locking on `(character_uuid, slot_key)` for `memory_updated`
+ *    and single-resolution constraints on `resolves_conflict_id`, returning conflict metadata
+ *    without ever inserting plaintext into `cloud_events`.
+ * 4. Pulls authoritative encrypted events strictly for `(character_uuid, channel)` after `since_cloud_seq`.
  */
-export async function handleSync(db: D1Database, req: SyncRequest): Promise<SyncResponse> {
+export async function handleSync(
+  db: D1Database,
+  verifier: PqcVerifier,
+  auth: AuthContext,
+  req: SyncRequest,
+  nowMs = Date.now(),
+): Promise<SyncResponse> {
+  if (req.device_id !== auth.deviceId) {
+    throw new ForbiddenLedgerError("request device_id mismatch");
+  }
+  if (req.character_uuid && req.character_uuid.toLowerCase() !== auth.characterUuid) {
+    throw new ForbiddenLedgerError("request character_uuid mismatch");
+  }
+  if (req.channel !== "priority" && req.channel !== "stream") {
+    throw new ForbiddenLedgerError("invalid sync channel");
+  }
+  for (const ev of req.pending_events) {
+    if (!isUuid(ev.character_uuid) || ev.character_uuid.toLowerCase() !== auth.characterUuid) {
+      throw new ForbiddenLedgerError("cross-character event injection forbidden");
+    }
+  }
+
   const acked: SyncedAck[] = [];
   const rejected_event_ids: string[] = [];
-  const conflictedLayers = new Set<string>();
+  const conflicts: SyncConflictInfo[] = [];
+  const conflictedSlots = new Set<string>();
+  const failedPolicyChars = new Set<string>();
+  let allowedDevices = new Set<string>(auth.syncDeviceIds);
+
+  const sinceSeq =
+    Number.isSafeInteger(req.since_cloud_seq) && req.since_cloud_seq >= 0
+      ? req.since_cloud_seq
+      : 0;
   const limit = Math.min(Math.max(req.limit ?? 200, 1), 500);
 
   for (const ev of req.pending_events) {
-    if (
-      !ev.event_id ||
-      !ev.character_id ||
-      !ev.source_device_id ||
-      !ev.payload?.type ||
-      !ALLOWED_CLIENT_EVENT_TYPES.has(ev.payload.type)
-    ) {
+    const validated = validateEncryptedWireHeader(ev, auth.characterUuid);
+    if (!validated) {
       rejected_event_ids.push(ev.event_id ?? "");
       continue;
     }
-
-    // 1. Idempotent dedup: if already committed, return existing cloud_seq.
-    const existing = await db
-      .prepare("SELECT cloud_seq FROM cloud_events WHERE event_id = ?1")
-      .bind(ev.event_id)
-      .first<{ cloud_seq: number }>();
-
-    if (existing) {
-      acked.push({ event_id: ev.event_id, cloud_seq: existing.cloud_seq });
+    if (!allowedDevices.has(auth.deviceId)) {
+      rejected_event_ids.push(ev.event_id);
+      continue;
+    }
+    if (ev.event_type !== "character_policy_updated" && ev.source_device_id !== auth.deviceId) {
+      rejected_event_ids.push(ev.event_id);
       continue;
     }
 
-    const evChannel = channelOf(ev.payload.type);
-    const expId = experienceIdOf(ev.payload);
-    const payloadJson = JSON.stringify(ev.payload);
+    const eventId = ev.event_id.toLowerCase();
+    const charUuid = auth.characterUuid;
+    const { payloadEnc } = validated;
 
-    if (ev.payload.type === "memory_updated") {
-      const layer = typeof ev.payload.layer === "string" ? ev.payload.layer : "";
-      const baseRevision =
-        typeof ev.payload.base_revision === "number" ? ev.payload.base_revision : Number.NaN;
-      const localContent = typeof ev.payload.content === "string" ? ev.payload.content : "";
+    // 1. Idempotent dedup scoped to character_uuid.
+    const existing = await db
+      .prepare("SELECT cloud_seq, character_uuid FROM cloud_events WHERE event_id = ?1")
+      .bind(eventId)
+      .first<{ cloud_seq: number; character_uuid: string }>();
 
-      if (
-        !VALID_MEMORY_LAYERS.has(layer) ||
-        !Number.isInteger(baseRevision) ||
-        baseRevision < 0
-      ) {
+    if (existing) {
+      if (existing.character_uuid === charUuid) {
+        acked.push({ event_id: ev.event_id, cloud_seq: existing.cloud_seq });
+      } else {
+        rejected_event_ids.push(ev.event_id);
+      }
+      continue;
+    }
+
+    // 2. Owner-signed CharacterPolicyUpdated (verified without decrypting payload_enc).
+    if (ev.event_type === "character_policy_updated") {
+      if (failedPolicyChars.has(charUuid) || !ev.auth_claim || !ev.owner_policy_signature) {
+        failedPolicyChars.add(charUuid);
         rejected_event_ids.push(ev.event_id);
         continue;
       }
 
-      const layerKey = `${ev.character_id}\0${layer}`;
-      if (conflictedLayers.has(layerKey)) {
-        // An earlier pipelined update to this (character, layer) already conflicted in this batch.
-        // Reject subsequent derived updates so they cannot accidentally match a remote revision.
-        await recordConflict(db, ev, layer, baseRevision, localContent);
+      if (ev.owner_public_key) {
+        try {
+          const derived = await verifier.computeUserId(JSON.stringify(ev.owner_public_key));
+          if (derived !== auth.ownerUserId) {
+            failedPolicyChars.add(charUuid);
+            rejected_event_ids.push(ev.event_id);
+            continue;
+          }
+        } catch {
+          failedPolicyChars.add(charUuid);
+          rejected_event_ids.push(ev.event_id);
+          continue;
+        }
+      }
+
+      let verifiedClaim: CharacterAuthClaim;
+      try {
+        verifiedClaim = await verifier.verifyPolicyEvent({
+          headerJson: JSON.stringify(extractEventHeader(ev)),
+          payloadEnc,
+          authClaimJson: JSON.stringify(ev.auth_claim),
+          ownerPkJson: auth.ownerPublicKeyJson,
+          ownerEventSigJson: JSON.stringify(ev.owner_policy_signature),
+          nowMs,
+        });
+      } catch {
+        failedPolicyChars.add(charUuid);
+        rejected_event_ids.push(ev.event_id);
+        continue;
+      }
+
+      const policyRes = await commitPolicyUpdate(
+        db,
+        ev,
+        eventId,
+        charUuid,
+        payloadEnc,
+        verifiedClaim,
+        auth.ownerPublicKeyJson,
+        nowMs,
+      );
+      if (policyRes.status === "committed") {
+        acked.push({ event_id: ev.event_id, cloud_seq: policyRes.cloud_seq });
+        allowedDevices = new Set<string>(verifiedClaim.sync_device_ids);
+      } else {
+        failedPolicyChars.add(charUuid);
+        rejected_event_ids.push(ev.event_id);
+      }
+      continue;
+    }
+
+    // 3. Optimistic-concurrency memory_updated keyed on (character_uuid, slot_key).
+    if (ev.event_type === "memory_updated") {
+      const slotKey = ev.slot_key!;
+      const baseRevision = ev.base_revision!;
+      const compoundKey = `${charUuid}\0${slotKey}`;
+
+      if (conflictedSlots.has(compoundKey)) {
+        const revRow = await db
+          .prepare(
+            "SELECT current_revision FROM memory_revisions WHERE character_uuid = ?1 AND slot_key = ?2",
+          )
+          .bind(charUuid, slotKey)
+          .first<{ current_revision: number }>();
+        conflicts.push({
+          rejected_event_id: ev.event_id,
+          character_uuid: charUuid,
+          slot_key: slotKey,
+          base_revision: baseRevision,
+          cloud_revision: revRow?.current_revision ?? 0,
+        });
         rejected_event_ids.push(ev.event_id);
         continue;
       }
@@ -117,80 +332,133 @@ export async function handleSync(db: D1Database, req: SyncRequest): Promise<Sync
       const result = await commitMemoryUpdate(
         db,
         ev,
-        evChannel,
-        payloadJson,
-        layer,
+        eventId,
+        charUuid,
+        payloadEnc,
+        slotKey,
         baseRevision,
-        localContent,
+        nowMs,
       );
       if (result.status === "committed") {
         acked.push({ event_id: ev.event_id, cloud_seq: result.cloud_seq });
       } else {
-        conflictedLayers.add(layerKey);
+        conflictedSlots.add(compoundKey);
         rejected_event_ids.push(ev.event_id);
+        if (result.status === "conflict") {
+          const revRow = await db
+            .prepare(
+              "SELECT current_revision FROM memory_revisions WHERE character_uuid = ?1 AND slot_key = ?2",
+            )
+            .bind(charUuid, slotKey)
+            .first<{ current_revision: number }>();
+          conflicts.push({
+            rejected_event_id: ev.event_id,
+            character_uuid: charUuid,
+            slot_key: slotKey,
+            base_revision: baseRevision,
+            cloud_revision: revRow?.current_revision ?? 0,
+          });
+        }
       }
       continue;
     }
 
-    // Append-only event: insert directly.
-    const inserted = await db
-      .prepare(
-        `INSERT INTO cloud_events (
-          event_id, character_id, channel, experience_id,
-          occurred_at, source_device_id, payload_json
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-        RETURNING cloud_seq`,
-      )
-      .bind(
-        ev.event_id,
-        ev.character_id,
-        evChannel,
-        expId,
-        ev.occurred_at,
-        ev.source_device_id,
-        payloadJson,
-      )
-      .first<{ cloud_seq: number }>();
+    // 4. Append-only encrypted event (including dream_checkpoint_recorded without touching memory_revisions).
+    try {
+      const inserted = await db
+        .prepare(
+          `INSERT INTO cloud_events (
+            event_id, character_uuid, channel, event_type, experience_id,
+            slot_key, base_revision, resolves_conflict_id, occurred_at,
+            source_device_id, dek_version, payload_enc
+          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+          RETURNING cloud_seq`,
+        )
+        .bind(
+          eventId,
+          charUuid,
+          ev.channel,
+          ev.event_type,
+          ev.experience_id ? ev.experience_id.toLowerCase() : null,
+          ev.slot_key ?? null,
+          ev.base_revision ?? null,
+          ev.resolves_conflict_id ? ev.resolves_conflict_id.toLowerCase() : null,
+          ev.occurred_at,
+          ev.source_device_id,
+          ev.dek_version,
+          payloadEnc,
+        )
+        .first<{ cloud_seq: number }>();
 
-    if (inserted) {
-      acked.push({ event_id: ev.event_id, cloud_seq: inserted.cloud_seq });
+      if (inserted) {
+        acked.push({ event_id: ev.event_id, cloud_seq: inserted.cloud_seq });
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/UNIQUE|PRIMARY KEY|constraint/i.test(msg)) {
+        const raceExisting = await db
+          .prepare("SELECT cloud_seq, character_uuid FROM cloud_events WHERE event_id = ?1")
+          .bind(eventId)
+          .first<{ cloud_seq: number; character_uuid: string }>();
+        if (raceExisting && raceExisting.character_uuid === charUuid) {
+          acked.push({ event_id: ev.event_id, cloud_seq: raceExisting.cloud_seq });
+          continue;
+        }
+      }
+      throw err;
     }
   }
 
-  // Pull new authoritative events for this channel only (independent cursor).
+  // Pull authoritative encrypted events strictly for (character_uuid, channel).
   const pulled = await db
     .prepare(
-      `SELECT cloud_seq, event_id, character_id, occurred_at, source_device_id, payload_json
+      `SELECT cloud_seq, event_id, character_uuid, channel, event_type,
+              experience_id, slot_key, base_revision, resolves_conflict_id,
+              occurred_at, source_device_id, dek_version, payload_enc
        FROM cloud_events
-       WHERE channel = ?1 AND cloud_seq > ?2
+       WHERE character_uuid = ?1 AND channel = ?2 AND cloud_seq > ?3
        ORDER BY cloud_seq ASC
-       LIMIT ?3`,
+       LIMIT ?4`,
     )
-    .bind(req.channel, req.since_cloud_seq, limit)
+    .bind(auth.characterUuid, req.channel, sinceSeq, limit)
     .all<{
       cloud_seq: number;
       event_id: string;
-      character_id: string;
+      character_uuid: string;
+      channel: SyncChannel;
+      event_type: string;
+      experience_id: string | null;
+      slot_key: string | null;
+      base_revision: number | null;
+      resolves_conflict_id: string | null;
       occurred_at: number;
       source_device_id: string;
-      payload_json: string;
+      dek_version: number;
+      payload_enc: unknown;
     }>();
 
   const remote_events: CloudEventRecord[] = (pulled.results ?? []).map((row) => ({
     cloud_seq: row.cloud_seq,
     event: {
       event_id: row.event_id,
-      character_id: row.character_id,
+      character_uuid: row.character_uuid,
+      channel: row.channel,
+      event_type: row.event_type,
+      experience_id: row.experience_id,
+      slot_key: row.slot_key,
+      base_revision: row.base_revision,
+      resolves_conflict_id: row.resolves_conflict_id,
       occurred_at: row.occurred_at,
       source_device_id: row.source_device_id,
-      payload: JSON.parse(row.payload_json) as EventEnvelope["payload"],
+      dek_version: row.dek_version,
+      payload_enc_b64: bytesToBase64(toUint8Array(row.payload_enc)),
     },
   }));
 
   const next_cursor =
     remote_events.length > 0
       ? remote_events[remote_events.length - 1]!.cloud_seq
-      : req.since_cloud_seq;
+      : sinceSeq;
 
   return {
     channel: req.channel,
@@ -198,93 +466,121 @@ export async function handleSync(db: D1Database, req: SyncRequest): Promise<Sync
     rejected_event_ids,
     remote_events,
     next_cursor,
+    ...(conflicts.length > 0 ? { conflicts } : {}),
   };
 }
 
-/**
- * Atomic optimistic-concurrency commit for `memory_updated`.
- * Executes revision initialization, optional single-resolution `resolved_conflicts`
- * insert, conditional `cloud_events` insert, and conditional `memory_revisions`
- * advance inside a single `db.batch` transaction so partial state is impossible.
- */
-async function commitMemoryUpdate(
+async function commitPolicyUpdate(
   db: D1Database,
-  ev: EventEnvelope,
-  channel: SyncChannel,
-  payloadJson: string,
-  layer: string,
-  baseRevision: number,
-  localContent: string,
-): Promise<MemoryCommitResult> {
-  const resolvesConflictId =
-    typeof ev.payload.resolves_conflict_id === "string" &&
-    ev.payload.resolves_conflict_id.length > 0
-      ? ev.payload.resolves_conflict_id
-      : null;
+  ev: EncryptedEventWire,
+  eventId: string,
+  charUuid: string,
+  payloadEnc: Uint8Array,
+  claim: CharacterAuthClaim,
+  ownerPkJson: string,
+  nowMs: number,
+): Promise<CommitResult> {
+  const baseRevision = ev.base_revision!;
+  const stmts: D1PreparedStatement[] = [];
 
-  const stmts: D1PreparedStatement[] = [
-    // 1. Ensure row exists with revision 0 inside the same transaction.
-    db
-      .prepare(
-        `INSERT OR IGNORE INTO memory_revisions (character_id, layer, current_revision)
-         VALUES (?1, ?2, 0)`,
-      )
-      .bind(ev.character_id, layer),
-  ];
-
-  // 2. If resolving a conflict, guard single-resolution via PRIMARY KEY only when revision matches.
-  if (resolvesConflictId) {
+  if (baseRevision === 0) {
     stmts.push(
       db
         .prepare(
-          `INSERT INTO resolved_conflicts (conflict_event_id, resolved_by_event_id, resolved_at)
-           SELECT ?1, ?2, ?3
-           WHERE EXISTS (
-             SELECT 1 FROM memory_revisions
-             WHERE character_id = ?4 AND layer = ?5 AND current_revision = ?6
-           )`,
+          `INSERT OR IGNORE INTO character_policy_revisions (character_uuid, current_revision)
+           VALUES (?1, 0)`,
         )
-        .bind(resolvesConflictId, ev.event_id, Date.now(), ev.character_id, layer, baseRevision),
+        .bind(charUuid),
     );
   }
 
-  // 3. Conditionally append the authoritative event only if current_revision == baseRevision.
+  stmts.push(
+    db
+      .prepare(
+        `INSERT INTO character_owners (character_uuid, owner_user_id, owner_public_key_json, updated_at)
+         SELECT ?1, ?2, ?3, ?4
+         WHERE EXISTS (
+           SELECT 1 FROM character_policy_revisions
+           WHERE character_uuid = ?1 AND current_revision = ?5
+         )
+         ON CONFLICT(character_uuid) DO NOTHING`,
+      )
+      .bind(charUuid, claim.owner_user_id, ownerPkJson, nowMs, baseRevision),
+  );
+
+  stmts.push(
+    db
+      .prepare(
+        `INSERT INTO character_auth_claims (
+          character_uuid, policy_revision, active_dek_version, owner_user_id,
+          sync_device_ids, claim_json, issued_at, expires_at, updated_at
+        )
+        SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9
+        WHERE EXISTS (
+          SELECT 1 FROM character_policy_revisions
+          WHERE character_uuid = ?1 AND current_revision = ?10
+        )
+        ON CONFLICT(character_uuid) DO UPDATE SET
+          policy_revision = excluded.policy_revision,
+          active_dek_version = excluded.active_dek_version,
+          owner_user_id = excluded.owner_user_id,
+          sync_device_ids = excluded.sync_device_ids,
+          claim_json = excluded.claim_json,
+          issued_at = excluded.issued_at,
+          expires_at = excluded.expires_at,
+          updated_at = excluded.updated_at`,
+      )
+      .bind(
+        charUuid,
+        claim.policy_revision,
+        claim.active_dek_version,
+        claim.owner_user_id,
+        JSON.stringify(claim.sync_device_ids),
+        JSON.stringify(claim),
+        claim.issued_at,
+        claim.expires_at ?? null,
+        nowMs,
+        baseRevision,
+      ),
+  );
+
   const insertEventIdx = stmts.length;
   stmts.push(
     db
       .prepare(
         `INSERT INTO cloud_events (
-          event_id, character_id, channel, experience_id,
-          occurred_at, source_device_id, payload_json
+          event_id, character_uuid, channel, event_type, experience_id,
+          slot_key, base_revision, resolves_conflict_id, occurred_at,
+          source_device_id, dek_version, payload_enc
         )
-        SELECT ?1, ?2, ?3, NULL, ?4, ?5, ?6
+        SELECT ?1, ?2, ?3, ?4, NULL, NULL, ?5, NULL, ?6, ?7, ?8, ?9
         WHERE EXISTS (
-          SELECT 1 FROM memory_revisions
-          WHERE character_id = ?2 AND layer = ?7 AND current_revision = ?8
+          SELECT 1 FROM character_policy_revisions
+          WHERE character_uuid = ?2 AND current_revision = ?5
         )
         RETURNING cloud_seq`,
       )
       .bind(
-        ev.event_id,
-        ev.character_id,
-        channel,
+        eventId,
+        charUuid,
+        ev.channel,
+        ev.event_type,
+        baseRevision,
         ev.occurred_at,
         ev.source_device_id,
-        payloadJson,
-        layer,
-        baseRevision,
+        ev.dek_version,
+        payloadEnc,
       ),
   );
 
-  // 4. Advance revision in the same atomic batch.
   stmts.push(
     db
       .prepare(
-        `UPDATE memory_revisions
+        `UPDATE character_policy_revisions
          SET current_revision = ?1 + 1
-         WHERE character_id = ?2 AND layer = ?3 AND current_revision = ?1`,
+         WHERE character_uuid = ?2 AND current_revision = ?1`,
       )
-      .bind(baseRevision, ev.character_id, layer),
+      .bind(baseRevision, charUuid),
   );
 
   let results: D1Result[];
@@ -293,16 +589,122 @@ async function commitMemoryUpdate(
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     if (/UNIQUE|PRIMARY KEY|constraint/i.test(msg)) {
-      // Concurrent retry of the same event_id: return existing cloud_seq idempotently.
       const existing = await db
-        .prepare("SELECT cloud_seq FROM cloud_events WHERE event_id = ?1")
-        .bind(ev.event_id)
-        .first<{ cloud_seq: number }>();
-      if (existing) {
+        .prepare("SELECT cloud_seq, character_uuid FROM cloud_events WHERE event_id = ?1")
+        .bind(eventId)
+        .first<{ cloud_seq: number; character_uuid: string }>();
+      if (existing && existing.character_uuid === charUuid) {
+        return { status: "committed", cloud_seq: existing.cloud_seq };
+      }
+    }
+    throw err;
+  }
+
+  const insertResult = results[insertEventIdx];
+  const row = (insertResult?.results?.[0] as { cloud_seq?: number } | undefined) ?? undefined;
+  if (typeof row?.cloud_seq === "number") {
+    return { status: "committed", cloud_seq: row.cloud_seq };
+  }
+  return { status: "conflict" };
+}
+
+/**
+ * Atomic optimistic-concurrency commit for `memory_updated` keyed on `(character_uuid, slot_key)`.
+ */
+async function commitMemoryUpdate(
+  db: D1Database,
+  ev: EncryptedEventWire,
+  eventId: string,
+  charUuid: string,
+  payloadEnc: Uint8Array,
+  slotKey: string,
+  baseRevision: number,
+  nowMs: number,
+): Promise<CommitResult> {
+  const resolvesConflictId =
+    typeof ev.resolves_conflict_id === "string" && ev.resolves_conflict_id.length > 0
+      ? ev.resolves_conflict_id.toLowerCase()
+      : null;
+
+  const stmts: D1PreparedStatement[] = [
+    db
+      .prepare(
+        `INSERT OR IGNORE INTO memory_revisions (character_uuid, slot_key, current_revision)
+         VALUES (?1, ?2, 0)`,
+      )
+      .bind(charUuid, slotKey),
+  ];
+
+  if (resolvesConflictId) {
+    stmts.push(
+      db
+        .prepare(
+          `INSERT INTO resolved_conflicts (conflict_event_id, resolved_by_event_id, resolved_at)
+           SELECT ?1, ?2, ?3
+           WHERE EXISTS (
+             SELECT 1 FROM memory_revisions
+             WHERE character_uuid = ?4 AND slot_key = ?5 AND current_revision = ?6
+           )`,
+        )
+        .bind(resolvesConflictId, eventId, nowMs, charUuid, slotKey, baseRevision),
+    );
+  }
+
+  const insertEventIdx = stmts.length;
+  stmts.push(
+    db
+      .prepare(
+        `INSERT INTO cloud_events (
+          event_id, character_uuid, channel, event_type, experience_id,
+          slot_key, base_revision, resolves_conflict_id, occurred_at,
+          source_device_id, dek_version, payload_enc
+        )
+        SELECT ?1, ?2, ?3, ?4, NULL, ?5, ?6, ?7, ?8, ?9, ?10, ?11
+        WHERE EXISTS (
+          SELECT 1 FROM memory_revisions
+          WHERE character_uuid = ?2 AND slot_key = ?5 AND current_revision = ?6
+        )
+        RETURNING cloud_seq`,
+      )
+      .bind(
+        eventId,
+        charUuid,
+        ev.channel,
+        ev.event_type,
+        slotKey,
+        baseRevision,
+        resolvesConflictId,
+        ev.occurred_at,
+        ev.source_device_id,
+        ev.dek_version,
+        payloadEnc,
+      ),
+  );
+
+  stmts.push(
+    db
+      .prepare(
+        `UPDATE memory_revisions
+         SET current_revision = ?1 + 1
+         WHERE character_uuid = ?2 AND slot_key = ?3 AND current_revision = ?1`,
+      )
+      .bind(baseRevision, charUuid, slotKey),
+  );
+
+  let results: D1Result[];
+  try {
+    results = await db.batch(stmts);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (/UNIQUE|PRIMARY KEY|constraint/i.test(msg)) {
+      const existing = await db
+        .prepare("SELECT cloud_seq, character_uuid FROM cloud_events WHERE event_id = ?1")
+        .bind(eventId)
+        .first<{ cloud_seq: number; character_uuid: string }>();
+      if (existing && existing.character_uuid === charUuid) {
         return { status: "committed", cloud_seq: existing.cloud_seq };
       }
 
-      // Concurrent Fix resolving the same conflict_event_id: transaction rolled back cleanly.
       if (resolvesConflictId) {
         const already = await db
           .prepare("SELECT conflict_event_id FROM resolved_conflicts WHERE conflict_event_id = ?1")
@@ -322,102 +724,59 @@ async function commitMemoryUpdate(
     return { status: "committed", cloud_seq: row.cloud_seq };
   }
 
-  // Version mismatch: none of the conditional writes took effect. Record immutable conflict.
-  await recordConflict(db, ev, layer, baseRevision, localContent);
   return { status: "conflict" };
 }
 
-async function recordConflict(
-  db: D1Database,
-  ev: EventEnvelope,
-  layer: string,
-  baseRevision: number,
-  localContent: string,
-): Promise<void> {
-  // Idempotency guard: if a previous retry already recorded a conflict for this
-  // rejected_event_id, do not append a duplicate conflict_recorded event.
-  const existingConflict = await db
-    .prepare(
-      `SELECT event_id FROM cloud_events
-       WHERE character_id = ?1
-         AND channel = 'priority'
-         AND json_extract(payload_json, '$.type') = 'conflict_recorded'
-         AND json_extract(payload_json, '$.rejected_event_id') = ?2
-       LIMIT 1`,
-    )
-    .bind(ev.character_id, ev.event_id)
-    .first<{ event_id: string }>();
-  if (existingConflict) {
-    return;
-  }
-
-  const current = await db
-    .prepare(
-      `SELECT current_revision FROM memory_revisions
-       WHERE character_id = ?1 AND layer = ?2`,
-    )
-    .bind(ev.character_id, layer)
-    .first<{ current_revision: number }>();
-
-  const conflictPayload = {
-    type: "conflict_recorded",
-    layer,
-    rejected_event_id: ev.event_id,
-    base_revision: baseRevision,
-    cloud_revision: current?.current_revision ?? 0,
-    local_content: localContent,
-  };
-
-  await db
-    .prepare(
-      `INSERT INTO cloud_events (
-        event_id, character_id, channel, experience_id,
-        occurred_at, source_device_id, payload_json
-      ) VALUES (?1, ?2, 'priority', NULL, ?3, ?4, ?5)`,
-    )
-    .bind(
-      crypto.randomUUID(),
-      ev.character_id,
-      Date.now(),
-      ev.source_device_id,
-      JSON.stringify(conflictPayload),
-    )
-    .run();
-}
-
 /**
- * Atomic expiring lease acquisition for globally exclusive background tasks
- * (Dreaming, Heartbeat, scheduled reminders; AGENTS.md §7).
+ * Atomic, idempotent expiring lease acquisition for globally exclusive per-character
+ * background tasks (Dreaming, Heartbeat, Wake triggers).
  */
 export async function handleAcquireLease(
   db: D1Database,
+  auth: AuthContext,
   req: LeaseRequest,
+  nowMs = Date.now(),
 ): Promise<LeaseResponse> {
-  const now = Date.now();
-  const expiresAt = now + Math.max(req.ttl_ms, 1000);
+  if (req.device_id !== auth.deviceId) {
+    throw new ForbiddenLedgerError("lease device_id mismatch");
+  }
+  if (req.character_uuid && req.character_uuid.toLowerCase() !== auth.characterUuid) {
+    throw new ForbiddenLedgerError("lease character_uuid mismatch");
+  }
+  if (!isLeaseKeyForCharacter(req.lease_key, auth.characterUuid)) {
+    throw new ForbiddenLedgerError("lease_key is not scoped to authorized character_uuid");
+  }
+
+  const ttlMs = Number.isFinite(req.ttl_ms)
+    ? Math.min(Math.max(Math.trunc(req.ttl_ms), 1_000), 3_600_000)
+    : 30_000;
+  const expiresAt = nowMs + ttlMs;
 
   await db
     .prepare(
-      `INSERT INTO task_leases (lease_key, holder_device_id, expires_at)
-       VALUES (?1, ?2, ?3)
+      `INSERT INTO task_leases (lease_key, character_uuid, holder_device_id, expires_at)
+       VALUES (?1, ?2, ?3, ?4)
        ON CONFLICT(lease_key) DO UPDATE SET
          holder_device_id = excluded.holder_device_id,
-         expires_at = excluded.expires_at
-       WHERE task_leases.expires_at <= ?4 OR task_leases.holder_device_id = excluded.holder_device_id`,
+         expires_at = MAX(task_leases.expires_at, excluded.expires_at)
+       WHERE task_leases.character_uuid = excluded.character_uuid
+         AND (task_leases.expires_at <= ?5 OR task_leases.holder_device_id = excluded.holder_device_id)`,
     )
-    .bind(req.lease_key, req.device_id, expiresAt, now)
+    .bind(req.lease_key, auth.characterUuid, req.device_id, expiresAt, nowMs)
     .run();
 
   const row = await db
-    .prepare("SELECT holder_device_id, expires_at FROM task_leases WHERE lease_key = ?1")
-    .bind(req.lease_key)
+    .prepare(
+      "SELECT holder_device_id, expires_at FROM task_leases WHERE lease_key = ?1 AND character_uuid = ?2",
+    )
+    .bind(req.lease_key, auth.characterUuid)
     .first<{ holder_device_id: string; expires_at: number }>();
 
   const holder = row?.holder_device_id ?? "";
   const exp = row?.expires_at ?? 0;
 
   return {
-    acquired: holder === req.device_id && exp > now,
+    acquired: holder === req.device_id && exp > nowMs,
     lease_key: req.lease_key,
     holder_device_id: holder,
     expires_at: exp,
@@ -425,12 +784,11 @@ export async function handleAcquireLease(
 }
 
 /**
- * On-demand pull of a single experience's authoritative `stream` events from D1.
- * Used by `experience.open` when the local cache does not yet hold that experience.
+ * On-demand pull of a single experience's authoritative encrypted `stream` events from D1.
  */
 export async function handlePullExperienceStream(
   db: D1Database,
-  characterId: string,
+  characterUuid: string,
   experienceId: string,
   limitRaw?: number,
   afterSeq = 0,
@@ -443,20 +801,29 @@ export async function handlePullExperienceStream(
   const limit = Math.min(Math.max(limitRaw ?? 500, 1), 1000);
   const pulled = await db
     .prepare(
-      `SELECT cloud_seq, event_id, character_id, occurred_at, source_device_id, payload_json
+      `SELECT cloud_seq, event_id, character_uuid, channel, event_type,
+              experience_id, slot_key, base_revision, resolves_conflict_id,
+              occurred_at, source_device_id, dek_version, payload_enc
        FROM cloud_events
-       WHERE character_id = ?1 AND experience_id = ?2 AND channel = 'stream' AND cloud_seq > ?3
+       WHERE character_uuid = ?1 AND experience_id = ?2 AND channel = 'stream' AND cloud_seq > ?3
        ORDER BY cloud_seq ASC
        LIMIT ?4`,
     )
-    .bind(characterId, experienceId, afterSeq, limit + 1)
+    .bind(characterUuid.toLowerCase(), experienceId.toLowerCase(), afterSeq, limit + 1)
     .all<{
       cloud_seq: number;
       event_id: string;
-      character_id: string;
+      character_uuid: string;
+      channel: SyncChannel;
+      event_type: string;
+      experience_id: string | null;
+      slot_key: string | null;
+      base_revision: number | null;
+      resolves_conflict_id: string | null;
       occurred_at: number;
       source_device_id: string;
-      payload_json: string;
+      dek_version: number;
+      payload_enc: unknown;
     }>();
 
   const allRows = pulled.results ?? [];
@@ -467,10 +834,17 @@ export async function handlePullExperienceStream(
     cloud_seq: row.cloud_seq,
     event: {
       event_id: row.event_id,
-      character_id: row.character_id,
+      character_uuid: row.character_uuid,
+      channel: row.channel,
+      event_type: row.event_type,
+      experience_id: row.experience_id,
+      slot_key: row.slot_key,
+      base_revision: row.base_revision,
+      resolves_conflict_id: row.resolves_conflict_id,
       occurred_at: row.occurred_at,
       source_device_id: row.source_device_id,
-      payload: JSON.parse(row.payload_json) as EventEnvelope["payload"],
+      dek_version: row.dek_version,
+      payload_enc_b64: bytesToBase64(toUint8Array(row.payload_enc)),
     },
   }));
 

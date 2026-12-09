@@ -4,8 +4,9 @@ use animus_crypto::{
     CharacterAuthClaim, CryptoError, DEFAULT_AUTH_CLAIM_TTL_MS, DeviceDelegation, DeviceTrustTier,
     EventHeader, HybridSigningKey, HybridVerifyKey, MLDSA65_PK_LEN, MLDSA65_SIG_LEN, PeerScope,
     PqAkeClient, PqAkeServer, SyncChannel, XWING_CT_LEN, XWING_PK_LEN, XWING_SK_LEN,
-    XWingPublicKey, XWingSecretKey, compute_user_id, decrypt_payload, derive_key_argon2id_with_params,
-    encrypt_payload, unwrap_dek, wasm, wrap_dek,
+    XWingPublicKey, XWingSecretKey, cloud_request_signing_bytes, compute_user_id,
+    decrypt_payload, derive_key_argon2id_with_params, encrypt_payload, policy_event_signing_bytes,
+    unwrap_dek, wasm, wrap_dek,
 };
 use uuid::Uuid;
 
@@ -587,4 +588,140 @@ fn test_7_serialization_wasm_verifiers_non_contributory_xwing_and_argon2id() {
     assert_eq!(*k1, *k2);
     assert_ne!(*k1, *k3);
     assert!(derive_key_argon2id_with_params(b"pass", b"short", 1024, 1, 1).is_err());
+}
+
+#[test]
+fn test_8_cloud_request_auth_and_policy_event_verification() {
+    let owner_sk = HybridSigningKey::generate().expect("owner sk");
+    let owner_pk_json = serde_json::to_string(owner_sk.verify_key()).expect("owner pk json");
+    let dev_sig_sk = HybridSigningKey::generate().expect("dev sig sk");
+    let dev_kem_sk = XWingSecretKey::generate().expect("dev kem sk");
+    let now_ms = 1_765_200_000_000i64;
+    let char_uuid = Uuid::new_v4();
+    let device_id = "dev-mac-1";
+
+    let delegation = DeviceDelegation::sign(
+        &owner_sk,
+        device_id,
+        dev_sig_sk.verify_key().clone(),
+        dev_kem_sk.public_key(),
+        DeviceTrustTier::FullTerritory,
+        now_ms - 1_000,
+        Some(now_ms + 3_600_000),
+    )
+    .expect("sign delegation");
+    let del_json = serde_json::to_string(&delegation).expect("del json");
+
+    let body = br#"{"device_id":"dev-mac-1","channel":"priority","since_cloud_seq":0,"pending_events":[]}"#;
+    let req_msg = cloud_request_signing_bytes(
+        "POST",
+        "/api/v1/sync",
+        now_ms - 5_000,
+        char_uuid,
+        device_id,
+        body,
+    )
+    .expect("req signing bytes");
+    let req_sig_json = serde_json::to_string(&dev_sig_sk.sign(&req_msg)).expect("req sig json");
+
+    let meta_ok = serde_json::json!({
+        "method": "POST",
+        "path_and_query": "/api/v1/sync",
+        "timestamp_ms": now_ms - 5_000,
+        "character_uuid": char_uuid,
+        "device_id": device_id,
+        "now_ms": now_ms,
+        "max_skew_ms": 60_000
+    })
+    .to_string();
+    wasm::verify_cloud_request_json(&meta_ok, body, &del_json, &owner_pk_json, &req_sig_json)
+        .expect("valid cloud request auth");
+
+    // Expired timestamp window rejected
+    let meta_expired = serde_json::json!({
+        "method": "POST",
+        "path_and_query": "/api/v1/sync",
+        "timestamp_ms": now_ms - 120_000,
+        "character_uuid": char_uuid,
+        "device_id": device_id,
+        "now_ms": now_ms,
+        "max_skew_ms": 60_000
+    })
+    .to_string();
+    assert!(matches!(
+        wasm::verify_cloud_request_json(&meta_expired, body, &del_json, &owner_pk_json, &req_sig_json),
+        Err(CryptoError::ExpiredClaim { .. })
+    ));
+
+    // Body tampering rejected
+    assert!(
+        wasm::verify_cloud_request_json(
+            &meta_ok,
+            br#"{"tampered":true}"#,
+            &del_json,
+            &owner_pk_json,
+            &req_sig_json,
+        )
+        .is_err()
+    );
+
+    // CharacterPolicyUpdated event verification without decrypting payload_enc
+    let claim = CharacterAuthClaim::sign_with_default_expiry(
+        &owner_sk,
+        char_uuid,
+        1,
+        1,
+        BTreeSet::from([device_id.to_owned()]),
+        BTreeMap::new(),
+        now_ms,
+    )
+    .expect("claim");
+    let header = EventHeader {
+        event_id: Uuid::now_v7(),
+        character_uuid: char_uuid,
+        channel: SyncChannel::Priority,
+        event_type: "character_policy_updated".to_owned(),
+        experience_id: None,
+        slot_key: None,
+        base_revision: Some(0),
+        resolves_conflict_id: None,
+        occurred_at: now_ms,
+        source_device_id: device_id.to_owned(),
+        dek_version: 1,
+    };
+    let dek = [0x99; 32];
+    let payload_enc =
+        encrypt_payload(&dek, &header, br#"{"type":"character_policy_updated"}"#).expect("enc");
+    let policy_msg =
+        policy_event_signing_bytes(&header, &payload_enc, &claim).expect("policy msg");
+    let policy_sig_json =
+        serde_json::to_string(&owner_sk.sign(&policy_msg)).expect("policy sig json");
+    let header_json = serde_json::to_string(&header).expect("header json");
+    let claim_json = serde_json::to_string(&claim).expect("claim json");
+
+    wasm::verify_policy_event_json(
+        &header_json,
+        &payload_enc,
+        &claim_json,
+        &owner_pk_json,
+        &policy_sig_json,
+        now_ms + 100,
+    )
+    .expect("valid policy event");
+
+    let mut tampered_enc = payload_enc.clone();
+    let last = tampered_enc.len() - 1;
+    tampered_enc[last] ^= 0x01;
+    assert!(
+        wasm::verify_policy_event_json(
+            &header_json,
+            &tampered_enc,
+            &claim_json,
+            &owner_pk_json,
+            &policy_sig_json,
+            now_ms + 100,
+        )
+        .is_err(),
+        "tampered payload_enc must fail owner policy signature"
+    );
 }
