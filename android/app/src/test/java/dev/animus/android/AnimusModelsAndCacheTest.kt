@@ -1,0 +1,115 @@
+package dev.animus.android
+
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+import java.nio.file.Files
+
+class AnimusModelsAndCacheTest {
+
+    @Test
+    fun modelsHandleCharacterUuidExperienceKindObserveAndUnknownSpeaker() {
+        val observeChar = CharacterItem(
+            characterId = "cloudra",
+            characterUuid = "01950000-0000-7000-8000-000000000001",
+            ownerUserId = "u1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            accessRole = CharacterAccessRole.parse("observe"),
+            displayName = "Cloudra",
+            model = "gpt-5.2",
+            baseInstructions = "Be direct.",
+        )
+        assertFalse(observeChar.canSendMessage())
+
+        val chatChar = observeChar.copy(accessRole = CharacterAccessRole.parse("chat"))
+        assertTrue(chatChar.canSendMessage())
+
+        val direct = ExperienceKind.parse(
+            JSONObject().put("kind", "direct").put("peer_user_id", "u1:alice")
+        )
+        assertEquals(ExperienceKind.Direct("u1:alice"), direct)
+        val group = ExperienceKind.parse(JSONObject().put("kind", "group"))
+        assertEquals(ExperienceKind.Group, group)
+
+        val legacyMsg = ChatMessage(
+            id = "ev-1",
+            role = "user",
+            content = "legacy message",
+            speakerUserId = null,
+        )
+        assertEquals("历史身份未知", legacyMsg.speakerLabel())
+    }
+
+    @Test
+    fun encryptedChatCacheSeparatesExperiencesAndStoresZeroPlaintextOnDisk() {
+        val tempDir = Files.createTempDirectory("animus-android-cache-test").toFile()
+        try {
+            val key32 = ByteArray(32) { (it + 7).toByte() }
+            val cache = ChatCache(tempDir, Aes256GcmCipher(key32))
+            val hostId = "host-ep-1"
+            val charUuid = "01950000-0000-7000-8000-000000000002"
+            val expA = "01950000-0000-7000-8000-00000000000a"
+            val expB = "01950000-0000-7000-8000-00000000000b"
+
+            val secretA = "SUPER_SECRET_ALICE_PRIVATE_CHAT"
+            val secretB = "GROUP_COLLAB_MESSAGE_BOB"
+
+            cache.saveStream(
+                hostId = hostId,
+                characterUuid = charUuid,
+                experienceId = expA,
+                messages = listOf(
+                    ChatMessage(
+                        id = "m-a1",
+                        role = "user",
+                        content = secretA,
+                        speakerUserId = "u1:alice",
+                        experienceId = expA,
+                    )
+                ),
+                hasMore = false,
+            )
+            cache.saveStream(
+                hostId = hostId,
+                characterUuid = charUuid,
+                experienceId = expB,
+                messages = listOf(
+                    ChatMessage(
+                        id = "m-b1",
+                        role = "user",
+                        content = secretB,
+                        speakerUserId = "u1:bob",
+                        experienceId = expB,
+                    )
+                ),
+                hasMore = true,
+            )
+
+            // Verify raw files on disk contain zero plaintext.
+            val files = tempDir.listFiles().orEmpty()
+            assertTrue(files.size >= 2)
+            for (f: File in files) {
+                val raw = String(f.readBytes(), Charsets.ISO_8859_1)
+                assertFalse("plaintext leaked into ${f.name}", raw.contains(secretA))
+                assertFalse("plaintext leaked into ${f.name}", raw.contains(secretB))
+            }
+
+            // Verify strict isolation between (characterUuid, expA) and (characterUuid, expB).
+            val loadedA = cache.loadStream(hostId, charUuid, expA)
+            val loadedB = cache.loadStream(hostId, charUuid, expB)
+            assertNotNull(loadedA)
+            assertNotNull(loadedB)
+            assertEquals(1, loadedA!!.messages.size)
+            assertEquals(secretA, loadedA.messages[0].content)
+            assertEquals("u1:alice", loadedA.messages[0].speakerUserId)
+            assertEquals(1, loadedB!!.messages.size)
+            assertEquals(secretB, loadedB.messages[0].content)
+            assertTrue(loadedB.hasMore)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+}

@@ -28,8 +28,14 @@ class ChatDeliveryWorker(context: Context, params: WorkerParameters) : Coroutine
                 if (prefs.pendingChat(hostId, character)?.id != id || prefs.accepted(id)) {
                     return@withEndpoint Result.success()
                 }
-                val body = JSONObject().put("character_id", character)
-                    .put("request_id", id).put("content", pending.text)
+                val body = JSONObject()
+                    .put("character_id", character)
+                    .put("character_uuid", character)
+                    .put("request_id", id)
+                    .put("content", pending.text)
+                if (pending.experienceId.isNotBlank()) {
+                    body.put("experience_id", pending.experienceId)
+                }
                 IrohBridge.clientCall(hostId, "accept_mobile_chat", body, host.directAddr).getOrThrow()
                 if (prefs.pendingChat(hostId, character)?.id == id) prefs.markAccepted(id)
                 Result.success()

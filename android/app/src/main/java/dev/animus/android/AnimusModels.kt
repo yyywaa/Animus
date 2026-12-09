@@ -4,6 +4,35 @@ import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
 
+enum class CharacterAccessRole {
+    OWNER,
+    CHAT,
+    OBSERVE;
+
+    companion object {
+        fun parse(raw: String?): CharacterAccessRole = when (raw?.lowercase()) {
+            "observe" -> OBSERVE
+            "chat" -> CHAT
+            else -> OWNER
+        }
+    }
+}
+
+sealed class ExperienceKind {
+    data class Direct(val peerUserId: String) : ExperienceKind()
+    data object Group : ExperienceKind()
+
+    companion object {
+        fun parse(obj: JSONObject?): ExperienceKind {
+            if (obj == null) return Direct("")
+            return when (obj.optString("kind", "").lowercase()) {
+                "group" -> Group
+                else -> Direct(obj.optString("peer_user_id", ""))
+            }
+        }
+    }
+}
+
 data class PairedHost(
     val endpointId: String,
     val label: String,
@@ -17,7 +46,12 @@ data class CharacterItem(
     val model: String,
     val baseInstructions: String,
     val soulPreview: String = "",
-)
+    val characterUuid: String = characterId,
+    val ownerUserId: String = "",
+    val accessRole: CharacterAccessRole = CharacterAccessRole.OWNER,
+) {
+    fun canSendMessage(): Boolean = accessRole != CharacterAccessRole.OBSERVE
+}
 
 data class ChatMessage(
     val id: String,
@@ -26,9 +60,23 @@ data class ChatMessage(
     val reasoning: String = "",
     val occurredAt: Long = 0L,
     val isStreaming: Boolean = false,
-)
+    val speakerUserId: String? = null,
+    val experienceId: String = "",
+) {
+    fun speakerLabel(): String =
+        if (role == "user" && speakerUserId.isNullOrBlank()) "历史身份未知"
+        else speakerUserId.orEmpty()
+}
 
 data class MemoryLayerState(
+    val content: String = "",
+    val revision: Int = 0,
+)
+
+data class MemorySlotItem(
+    val kind: String, // "soul" | "relationship" | "private_long_term" | "private_recent"
+    val userId: String? = null,
+    val slotKey: String,
     val content: String = "",
     val revision: Int = 0,
 )
@@ -37,31 +85,44 @@ data class MemorySnapshot(
     val soul: MemoryLayerState = MemoryLayerState(),
     val userLongTerm: MemoryLayerState = MemoryLayerState(),
     val userRecent: MemoryLayerState = MemoryLayerState(),
+    val slots: List<MemorySlotItem> = emptyList(),
 )
 
-data class PendingChat(val id: String, val text: String)
+data class PendingChat(val id: String, val text: String, val experienceId: String = "")
 data class ChatDestination(val host: String, val character: String)
 
 class NodePrefs(context: Context) {
     private val prefs = context.getSharedPreferences("animus_node_prefs", Context.MODE_PRIVATE)
 
-    private fun pendingKey(host: String, character: String) = "pending_chat:" + JSONArray().put(host).put(character)
+    private fun pendingKey(host: String, character: String) =
+        "pending_chat:" + JSONArray().put(host).put(character)
 
     fun pendingDestinations(): Map<String, ChatDestination> =
         prefs.all.entries.filter { it.key.startsWith("pending_chat:") }.associate {
             val message = JSONObject(it.value as String)
-            message.getString("id") to ChatDestination(message.getString("host"), message.getString("character"))
+            message.getString("id") to ChatDestination(
+                message.getString("host"),
+                message.getString("character"),
+            )
         }
 
     fun pendingChat(host: String, character: String): PendingChat? {
         val raw = prefs.getString(pendingKey(host, character), null) ?: return null
         val json = JSONObject(raw)
-        return PendingChat(json.getString("id"), json.getString("text"))
+        return PendingChat(
+            id = json.getString("id"),
+            text = json.getString("text"),
+            experienceId = json.optString("experience_id", ""),
+        )
     }
 
     fun savePending(host: String, character: String, message: PendingChat): Boolean {
-        val json = JSONObject().put("id", message.id).put("text", message.text)
-            .put("host", host).put("character", character)
+        val json = JSONObject()
+            .put("id", message.id)
+            .put("text", message.text)
+            .put("host", host)
+            .put("character", character)
+            .put("experience_id", message.experienceId)
         return prefs.edit().putString(pendingKey(host, character), json.toString()).commit()
     }
 

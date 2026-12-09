@@ -153,6 +153,7 @@ object IrohBridge {
                 runCatching { JSONObject(line) }.getOrNull()?.let(onEvent)
             }
             unwrapOk(raw, "Chat stream failed")
+            Unit
         }
     }
 
