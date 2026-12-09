@@ -1,16 +1,28 @@
-//! Embedded Iroh P2P transport, persistent device identity, peer authorization
-//! allowlist, and lightweight JSON-over-QUIC RPCs.
+//! Embedded Iroh P2P transport (`animus/rpc/2`) with 3-message PQ-AKE,
+//! `SessionCipher` frame encryption, trusted user book, and bilateral territory trust.
 
 pub mod identity;
 pub mod node;
-pub mod peers;
 pub mod protocol;
 pub mod router;
+pub mod territory;
+pub mod users;
 
-pub use identity::load_or_create_secret_key;
-pub use node::{ClientRpcHandler, IncomingNotification, P2pNode};
-pub use peers::{AuthResult, PeerRecord, PeerScope, PeerStore};
-pub use protocol::{ANIMUS_RPC_ALPN, RpcRequest, RpcResponse};
+pub use animus_crypto::PeerScope;
+pub use identity::{
+    P2pNodeIdentity, bootstrap_owner_trust, load_device_delegation, load_or_create_node_identity,
+    load_or_create_secret_key, save_device_delegation_atomic,
+};
+pub use node::{CallerIdentity, ClientRpcHandler, IncomingNotification, P2pNode};
+pub use protocol::{
+    ANIMUS_RPC_ALPN, MAX_RPC_BYTES, RpcRequest, RpcResponse, ServerHandshakeMessage,
+    participants_update_signing_bytes, policy_update_signing_bytes, read_frame, read_frame_opt,
+    write_frame,
+};
 pub use router::{
     CORE_P2P_PLUGIN_ID, IrohRemoteRouter, attach_p2p_routing, register_plugin_discover_tool,
 };
+pub use territory::{
+    AuthResult, CharacterTarget, KnownDeviceRecord, TerritoryInboundRule, TerritoryPolicyStore,
+};
+pub use users::{TrustedUserRecord, TrustedUserStore};

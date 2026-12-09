@@ -43,9 +43,9 @@ async fn list_plugins(State(state): State<ApiState>) -> Json<Value> {
     })];
 
     if let Some(p2p) = &state.p2p {
-        for peer in p2p.peers().list_peers() {
+        for peer in p2p.territory().list_devices() {
             let target = peer.endpoint_addr.clone().or_else(|| {
-                peer.peer_id
+                peer.device_id
                     .parse::<EndpointId>()
                     .ok()
                     .map(EndpointAddr::from)
@@ -54,7 +54,7 @@ async fn list_plugins(State(state): State<ApiState>) -> Json<Value> {
                 nodes.push(json!({
                     "device_id": peer.label,
                     "label": peer.label,
-                    "peer_id": peer.peer_id,
+                    "peer_id": peer.device_id,
                     "is_self": false,
                     "online": false,
                     "plugins": [],
@@ -99,7 +99,7 @@ async fn list_plugins(State(state): State<ApiState>) -> Json<Value> {
                     nodes.push(json!({
                         "device_id": device_id,
                         "label": peer.label,
-                        "peer_id": peer.peer_id,
+                        "peer_id": peer.device_id,
                         "is_self": false,
                         "online": true,
                         "plugins": mapped,
@@ -109,7 +109,7 @@ async fn list_plugins(State(state): State<ApiState>) -> Json<Value> {
                     nodes.push(json!({
                         "device_id": peer.label,
                         "label": peer.label,
-                        "peer_id": peer.peer_id,
+                        "peer_id": peer.device_id,
                         "is_self": false,
                         "online": false,
                         "plugins": [],

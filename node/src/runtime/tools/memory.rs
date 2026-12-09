@@ -326,7 +326,7 @@ impl HostCapability for ExperienceOpenTool {
                         match node
                             .pull_paired_tail(
                                 source,
-                                &ctx.character_id,
+                                ctx.character_uuid,
                                 exp_id,
                                 stream.last().map(|event| event.event_id),
                             )

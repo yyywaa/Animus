@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
 use std::thread;
 
 use tokio::sync::{mpsc, oneshot};
@@ -10,6 +11,7 @@ use super::sqlite::SqliteStore;
 use super::types::{
     AppendOutcome, PendingExperienceSummary, ReencryptReport, StorageError, StoredEvent, SyncBatch,
 };
+use super::vault::LocalVault;
 
 const CHANNEL_CAPACITY: usize = 256;
 
@@ -68,6 +70,9 @@ enum DbCommand {
     BackupTo {
         dest_path: PathBuf,
         reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+    GetVault {
+        reply: oneshot::Sender<Result<Arc<RwLock<LocalVault>>, StorageError>>,
     },
 }
 
@@ -155,6 +160,9 @@ impl StoreHandle {
                         }
                         DbCommand::BackupTo { dest_path, reply } => {
                             let _ = reply.send(store.backup_to(&dest_path));
+                        }
+                        DbCommand::GetVault { reply } => {
+                            let _ = reply.send(Ok(store.vault()));
                         }
                     }
                 }
@@ -304,6 +312,11 @@ impl StoreHandle {
         let (reply, rx) = oneshot::channel();
         self.send(DbCommand::BackupTo { dest_path, reply }, rx)
             .await
+    }
+
+    pub async fn vault(&self) -> Result<Arc<RwLock<LocalVault>>, StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(DbCommand::GetVault { reply }, rx).await
     }
 
     async fn send<T>(

@@ -5,37 +5,69 @@ use std::pin::Pin;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use animus_crypto::{
+    CharacterAuthClaim, ClientFinish, ClientHello, DeviceTrustTier, PeerScope, PqAkeClient,
+    PqAkeServer, SessionRecvCipher, SessionSendCipher, VerifiedPeer,
+};
 use iroh::dns::{BoxIter, DnsError, DnsResolver, NameserverConfig, Resolver, TxtRecordData};
-use iroh::endpoint::presets;
+use iroh::endpoint::{Connection, RecvStream, SendStream, presets};
 use iroh::{Endpoint, EndpointAddr, RelayMap, RelayMode, RelayUrl};
 use tokio::sync::mpsc;
+use uuid::Uuid;
 
+use crate::core::{CoreState, EventEnvelope, EventPayload};
 use crate::runtime::{BoxFuture, P2pRelayMode, P2pSettings, PluginRegistry, RuntimeStreamEvent};
-use crate::storage::StoreHandle;
+use crate::storage::{LocalVault, StoreHandle};
 
-/// Callback handler mounted by `ApiState` so lightweight mobile/peer clients can
-/// manage characters, inspect memory, and stream chat turns over Iroh QUIC.
+use super::identity::{P2pNodeIdentity, current_unix_ms, load_or_create_secret_key};
+use super::protocol::{
+    ANIMUS_RPC_ALPN, MAX_RPC_BYTES, RpcRequest, RpcResponse, ServerHandshakeMessage, read_frame,
+    read_frame_opt, write_frame,
+};
+use super::territory::{AuthResult, TerritoryPolicyStore};
+use super::users::TrustedUserStore;
+
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+const CLAIM_RENEW_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// Verified identity of the remote peer established via 3-message PQ-AKE.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallerIdentity {
+    pub user_id: String,
+    pub device_id: String,
+    pub tier: DeviceTrustTier,
+}
+
+impl From<&VerifiedPeer> for CallerIdentity {
+    fn from(peer: &VerifiedPeer) -> Self {
+        Self {
+            user_id: peer.user_id.clone(),
+            device_id: peer.device_id.clone(),
+            tier: peer.tier,
+        }
+    }
+}
+
+/// Callback handler mounted by `ApiState` so authenticated lightweight/peer clients
+/// can manage characters, inspect memory, and stream chat turns over Iroh QUIC.
 pub trait ClientRpcHandler: Send + Sync {
     fn handle_call<'a>(
         &'a self,
+        caller: &'a CallerIdentity,
         action: &'a str,
         payload_json: &'a str,
     ) -> BoxFuture<'a, Result<String, String>>;
 
     fn handle_chat_stream<'a>(
         &'a self,
-        character_id: &'a str,
+        caller: &'a CallerIdentity,
+        character_uuid: Uuid,
+        experience_id: Option<Uuid>,
         content: &'a str,
-        request_id: Option<uuid::Uuid>,
+        request_id: Option<Uuid>,
         event_tx: mpsc::Sender<RuntimeStreamEvent>,
     ) -> BoxFuture<'a, Result<(), String>>;
 }
-
-use super::identity::load_or_create_secret_key;
-use super::peers::{AuthResult, PeerScope, PeerStore};
-use super::protocol::{ANIMUS_RPC_ALPN, RpcRequest, RpcResponse};
-
-const MAX_RPC_BYTES: usize = 16 * 1024 * 1024; // 16 MiB (fits base64-encoded 10 MiB images)
 
 /// DNS resolver that delegates A/AAAA lookups to the OS resolver (`getaddrinfo`
 /// via `tokio::net::lookup_host`) so VPN/TUN Fake-IP DNS and Private DNS work
@@ -149,29 +181,39 @@ impl Resolver for SystemDnsResolver {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IncomingNotification {
-    pub from_peer_id: String,
-    pub character_id: String,
-    pub experience_id: Option<uuid::Uuid>,
+    pub from_user_id: String,
+    pub from_device_id: String,
+    pub character_uuid: Uuid,
+    pub experience_id: Option<Uuid>,
     pub message: String,
 }
 
-/// Embedded Iroh P2P node handling authenticated QUIC RPCs between paired devices.
+/// Embedded Iroh P2P node speaking `animus/rpc/2` with 3-message PQ-AKE,
+/// `SessionCipher` frame encryption, and bilateral trust enforcement.
 #[derive(Clone)]
 pub struct P2pNode {
     endpoint: Endpoint,
     device_id: String,
-    peers: PeerStore,
+    identity: P2pNodeIdentity,
+    users: TrustedUserStore,
+    territory: TerritoryPolicyStore,
+    store: Option<StoreHandle>,
+    vault: Option<Arc<RwLock<LocalVault>>>,
     client_handler: Arc<RwLock<Option<Arc<dyn ClientRpcHandler>>>>,
 }
 
 impl P2pNode {
     /// Starts an embedded Iroh endpoint using the persistent key at `key_path`.
     /// When `use_relays` is false (e.g., offline LAN or local tests), skips public relays.
+    #[allow(clippy::too_many_arguments)]
     pub async fn start(
         device_id: impl Into<String>,
         key_path: &Path,
-        peers: PeerStore,
-        store: StoreHandle,
+        identity: P2pNodeIdentity,
+        users: TrustedUserStore,
+        territory: TerritoryPolicyStore,
+        store: Option<StoreHandle>,
+        vault: Option<Arc<RwLock<LocalVault>>>,
         plugins: PluginRegistry,
         notify_tx: Option<mpsc::Sender<IncomingNotification>>,
         use_relays: bool,
@@ -186,24 +228,36 @@ impl P2pNode {
             udp_port: None,
         };
         Self::start_with_settings(
-            device_id, key_path, peers, store, plugins, notify_tx, &settings,
+            device_id, key_path, identity, users, territory, store, vault, plugins, notify_tx,
+            &settings,
         )
         .await
     }
 
     /// Starts an embedded Iroh endpoint honoring full `P2pSettings` (custom
     /// self-hosted VPS relay URL and/or fixed UDP port).
+    #[allow(clippy::too_many_arguments)]
     pub async fn start_with_settings(
         device_id: impl Into<String>,
         key_path: &Path,
-        peers: PeerStore,
-        store: StoreHandle,
+        identity: P2pNodeIdentity,
+        users: TrustedUserStore,
+        territory: TerritoryPolicyStore,
+        store: Option<StoreHandle>,
+        vault: Option<Arc<RwLock<LocalVault>>>,
         plugins: PluginRegistry,
         notify_tx: Option<mpsc::Sender<IncomingNotification>>,
         settings: &P2pSettings,
     ) -> Result<Self, String> {
         let device_id = device_id.into();
         let secret_key = load_or_create_secret_key(key_path)?;
+        let expected_ep_id = secret_key.public().to_string();
+        if identity.delegation.device_id != expected_ep_id {
+            return Err(format!(
+                "DeviceDelegation.device_id `{}` does not match local EndpointId `{expected_ep_id}`",
+                identity.delegation.device_id
+            ));
+        }
 
         let mut builder = match settings.relay_mode {
             P2pRelayMode::Default => Endpoint::builder(presets::N0),
@@ -240,190 +294,31 @@ impl P2pNode {
             .await
             .map_err(|e| format!("failed to bind Iroh endpoint: {e}"))?;
 
-        let accept_endpoint = endpoint.clone();
-        let accept_device_id = device_id.clone();
-        let accept_peers = peers.clone();
         let client_handler: Arc<RwLock<Option<Arc<dyn ClientRpcHandler>>>> =
             Arc::new(RwLock::new(None));
-        let accept_client_handler = Arc::clone(&client_handler);
 
-        tokio::spawn(async move {
-            while let Some(incoming) = accept_endpoint.accept().await {
-                let peers_c = accept_peers.clone();
-                let store_c = store.clone();
-                let plugins_c = plugins.clone();
-                let device_c = accept_device_id.clone();
-                let local_ep_id = accept_endpoint.id().to_string();
-                let notify_c = notify_tx.clone();
-                let handler_c = Arc::clone(&accept_client_handler);
-
-                tokio::spawn(async move {
-                    let Ok(Ok(conn)) =
-                        tokio::time::timeout(Duration::from_secs(15), incoming).await
-                    else {
-                        return;
-                    };
-                    let remote_peer_id = conn.remote_id().to_string();
-                    let Ok(Ok((mut send, mut recv))) =
-                        tokio::time::timeout(Duration::from_secs(15), conn.accept_bi()).await
-                    else {
-                        return;
-                    };
-
-                    let parsed_req = match tokio::time::timeout(
-                        Duration::from_secs(15),
-                        recv.read_to_end(MAX_RPC_BYTES),
-                    )
-                    .await
-                    {
-                        Ok(Ok(raw)) => serde_json::from_slice::<RpcRequest>(&raw).map_err(|e| {
-                            RpcResponse::Error {
-                                code: "bad_request".to_string(),
-                                message: format!("invalid RPC JSON: {e}"),
-                            }
-                        }),
-                        Ok(Err(e)) => Err(RpcResponse::Error {
-                            code: "bad_request".to_string(),
-                            message: format!("failed to read RPC request: {e}"),
-                        }),
-                        Err(_) => Err(RpcResponse::Error {
-                            code: "timeout".to_string(),
-                            message: "RPC request read timed out".to_string(),
-                        }),
-                    };
-
-                    if let Ok(RpcRequest::ClientChatStream {
-                        character_id,
-                        content,
-                        request_id,
-                    }) = &parsed_req
-                    {
-                        match peers_c.check_auth(&remote_peer_id, PeerScope::ClientChat) {
-                            AuthResult::Allowed => {
-                                let mounted = handler_c.read().ok().and_then(|g| g.clone());
-                                if let Some(handler) = mounted {
-                                    let (ev_tx, mut ev_rx) =
-                                        mpsc::channel::<RuntimeStreamEvent>(64);
-                                    let cid = character_id.clone();
-                                    let msg = content.clone();
-                                    let id = *request_id;
-                                    let run_task = tokio::spawn(async move {
-                                        if let Err(err) =
-                                            handler.handle_chat_stream(&cid, &msg, id, ev_tx.clone()).await
-                                        {
-                                            let _ = ev_tx
-                                                .send(RuntimeStreamEvent::Error { message: err })
-                                                .await;
-                                        }
-                                    });
-                                    while let Some(ev) = ev_rx.recv().await {
-                                        if let Ok(mut line) = serde_json::to_string(&ev) {
-                                            line.push('\n');
-                                            if send.write_all(line.as_bytes()).await.is_err() {
-                                                break;
-                                            }
-                                        }
-                                    }
-                                    drop(ev_rx);
-                                    let _ = run_task.await;
-                                    let _ = send.finish();
-                                    let _ = tokio::time::timeout(
-                                        Duration::from_secs(30),
-                                        conn.closed(),
-                                    )
-                                    .await;
-                                    return;
-                                } else {
-                                    let err = RuntimeStreamEvent::Error {
-                                        message: "client chat handler not mounted on this node"
-                                            .to_string(),
-                                    };
-                                    if let Ok(mut line) = serde_json::to_string(&err) {
-                                        line.push('\n');
-                                        let _ = send.write_all(line.as_bytes()).await;
-                                    }
-                                    let _ = send.finish();
-                                    let _ = tokio::time::timeout(
-                                        Duration::from_secs(5),
-                                        conn.closed(),
-                                    )
-                                    .await;
-                                    return;
-                                }
-                            }
-                            AuthResult::UnauthorizedPeer => {
-                                let err = RuntimeStreamEvent::Error {
-                                    message: format!(
-                                        "unauthorized peer `{remote_peer_id}`: pair this device on the host node first"
-                                    ),
-                                };
-                                if let Ok(mut line) = serde_json::to_string(&err) {
-                                    line.push('\n');
-                                    let _ = send.write_all(line.as_bytes()).await;
-                                }
-                                let _ = send.finish();
-                                let _ = tokio::time::timeout(
-                                    Duration::from_secs(5),
-                                    conn.closed(),
-                                )
-                                .await;
-                                return;
-                            }
-                            AuthResult::ForbiddenScope => {
-                                let err = RuntimeStreamEvent::Error {
-                                    message: format!(
-                                        "forbidden: peer `{remote_peer_id}` lacks scope `ClientChat`"
-                                    ),
-                                };
-                                if let Ok(mut line) = serde_json::to_string(&err) {
-                                    line.push('\n');
-                                    let _ = send.write_all(line.as_bytes()).await;
-                                }
-                                let _ = send.finish();
-                                let _ = tokio::time::timeout(
-                                    Duration::from_secs(5),
-                                    conn.closed(),
-                                )
-                                .await;
-                                return;
-                            }
-                        }
-                    }
-
-                    let response = match parsed_req {
-                        Ok(req) => {
-                            let mounted = handler_c.read().ok().and_then(|g| g.clone());
-                            dispatch_request(
-                                &remote_peer_id,
-                                req,
-                                &device_c,
-                                &local_ep_id,
-                                &peers_c,
-                                &store_c,
-                                &plugins_c,
-                                notify_c.as_ref(),
-                                mounted.as_deref(),
-                            )
-                            .await
-                        }
-                        Err(err_resp) => err_resp,
-                    };
-
-                    if let Ok(bytes) = serde_json::to_vec(&response) {
-                        let _ = send.write_all(&bytes).await;
-                    }
-                    let _ = send.finish();
-                    // Match client `call_peer` timeout (30s) so large remote image
-                    // payloads (~13.3 MiB base64) finish draining over relays.
-                    let _ = tokio::time::timeout(Duration::from_secs(30), conn.closed()).await;
-                });
-            }
-        });
+        let accept_ctx = ServerAcceptContext {
+            endpoint: endpoint.clone(),
+            device_id: device_id.clone(),
+            local_endpoint_id: endpoint.id().to_string(),
+            identity: identity.clone(),
+            users: users.clone(),
+            territory: territory.clone(),
+            store: store.clone(),
+            plugins,
+            notify_tx,
+            client_handler: Arc::clone(&client_handler),
+        };
+        tokio::spawn(run_accept_loop(accept_ctx));
 
         Ok(Self {
             endpoint,
             device_id,
-            peers,
+            identity,
+            users,
+            territory,
+            store,
+            vault,
             client_handler,
         })
     }
@@ -446,41 +341,189 @@ impl P2pNode {
         &self.device_id
     }
 
-    pub fn peers(&self) -> &PeerStore {
-        &self.peers
+    pub fn identity(&self) -> &P2pNodeIdentity {
+        &self.identity
     }
 
-    /// Dials a peer by `EndpointAddr` over Iroh QUIC and sends a single RPC.
+    pub fn users(&self) -> &TrustedUserStore {
+        &self.users
+    }
+
+    pub fn territory(&self) -> &TerritoryPolicyStore {
+        &self.territory
+    }
+
+    /// Resolves the latest owner-signed [`CharacterAuthClaim`] for `character_uuid`,
+    /// automatically renewing near-expiry claims if this node holds the owner's root signing key.
+    pub async fn resolve_or_renew_auth_claim(
+        &self,
+        character_uuid: Uuid,
+    ) -> Result<CharacterAuthClaim, String> {
+        let Some(store) = &self.store else {
+            return Err(
+                "forbidden: cannot invoke remote tool without local ledger CharacterAuthClaim"
+                    .to_string(),
+            );
+        };
+        let events = store
+            .load_events(character_uuid)
+            .await
+            .map_err(|e| format!("load character ledger for auth claim: {e}"))?;
+        let core = CoreState::fold(character_uuid, &events);
+        let Some(claim) = core.latest_auth_claim else {
+            return Err(format!(
+                "forbidden: character `{character_uuid}` has no owner-signed CharacterAuthClaim"
+            ));
+        };
+
+        let now_ms = current_unix_ms();
+        let needs_renew = claim
+            .expires_at
+            .is_some_and(|exp| now_ms >= exp.saturating_sub(CLAIM_RENEW_WINDOW_MS));
+        let is_expired = claim.expires_at.is_some_and(|exp| now_ms >= exp);
+        if !needs_renew {
+            return Ok(claim);
+        }
+
+        if let Some(vault_arc) = &self.vault {
+            let user_sk = {
+                let guard = vault_arc
+                    .read()
+                    .map_err(|_| "vault lock poisoned".to_string())?;
+                guard.user_signing_key().cloned()
+            };
+            if let Some(sk) = user_sk
+                && sk.user_id() == core.policy.owner_user_id
+                && core.policy.validate().is_ok()
+            {
+                let next_rev = core.policy_revision.saturating_add(1);
+                let renewed = CharacterAuthClaim::sign_with_default_expiry(
+                    &sk,
+                    character_uuid,
+                    next_rev,
+                    core.policy.active_dek_version,
+                    core.policy.sync_device_ids.clone(),
+                    core.policy.territory_grants.clone(),
+                    now_ms,
+                )
+                .map_err(|e| format!("renew CharacterAuthClaim: {e}"))?;
+                let env = EventEnvelope::new(
+                    Uuid::now_v7(),
+                    character_uuid,
+                    now_ms,
+                    self.endpoint_id(),
+                    EventPayload::CharacterPolicyUpdated {
+                        policy: core.policy,
+                        base_revision: core.policy_revision,
+                        auth_claim: Some(renewed.clone()),
+                    },
+                )
+                .map_err(|e| format!("build renewed CharacterPolicyUpdated: {e}"))?;
+                store
+                    .append_local(env)
+                    .await
+                    .map_err(|e| format!("persist renewed CharacterAuthClaim: {e}"))?;
+                return Ok(renewed);
+            }
+        }
+
+        if is_expired {
+            return Err(format!(
+                "forbidden: CharacterAuthClaim for `{character_uuid}` is expired and no root signing key is available for renewal"
+            ));
+        }
+        Ok(claim)
+    }
+
+    async fn open_authenticated_stream(
+        &self,
+        target: EndpointAddr,
+    ) -> Result<
+        (
+            Connection,
+            SendStream,
+            RecvStream,
+            SessionSendCipher,
+            SessionRecvCipher,
+            VerifiedPeer,
+        ),
+        String,
+    > {
+        let target_endpoint_id = target.id.to_string();
+        let conn = self
+            .endpoint
+            .connect(target, ANIMUS_RPC_ALPN)
+            .await
+            .map_err(|e| format!("failed to connect to peer: {e}"))?;
+
+        let (mut send, mut recv) = conn
+            .open_bi()
+            .await
+            .map_err(|e| format!("failed to open bidirectional QUIC stream: {e}"))?;
+
+        let (ake_client, client_hello) =
+            PqAkeClient::initiate(self.identity.delegation.clone())
+                .map_err(|e| format!("PQ-AKE initiate failed: {e}"))?;
+        let ch_bytes = serde_json::to_vec(&client_hello)
+            .map_err(|e| format!("serialize ClientHello: {e}"))?;
+        write_frame(&mut send, &ch_bytes).await?;
+
+        let sh_bytes = read_frame(&mut recv, MAX_RPC_BYTES).await?;
+        let server_msg: ServerHandshakeMessage = serde_json::from_slice(&sh_bytes)
+            .map_err(|e| format!("parse ServerHandshakeMessage: {e}"))?;
+        let server_hello = match server_msg {
+            ServerHandshakeMessage::ServerHello(sh) => sh,
+            ServerHandshakeMessage::Error { code, message } => {
+                conn.close(0u32.into(), b"handshake rejected");
+                return Err(format!("{code}: {message}"));
+            }
+        };
+
+        let (client_finish, cipher, verified_server) = ake_client
+            .finish(
+                &self.identity.device_sig_key,
+                &target_endpoint_id,
+                &server_hello,
+                current_unix_ms(),
+                |uid| self.users.lookup_verified_key(uid),
+            )
+            .map_err(|e| {
+                conn.close(0u32.into(), b"server verification failed");
+                format!("unauthorized: server PQ-AKE verification failed: {e}")
+            })?;
+
+        let cf_bytes = serde_json::to_vec(&client_finish)
+            .map_err(|e| format!("serialize ClientFinish: {e}"))?;
+        write_frame(&mut send, &cf_bytes).await?;
+
+        let (send_cipher, recv_cipher) = cipher.split();
+        Ok((conn, send, recv, send_cipher, recv_cipher, verified_server))
+    }
+
+    /// Dials a peer by `EndpointAddr` over Iroh QUIC (`animus/rpc/2`), executes the
+    /// 3-message PQ-AKE handshake, and sends a single encrypted RPC frame.
     pub async fn call_peer(
         &self,
         target: EndpointAddr,
         request: RpcRequest,
     ) -> Result<RpcResponse, String> {
         tokio::time::timeout(Duration::from_secs(30), async {
-            let conn = self
-                .endpoint
-                .connect(target, ANIMUS_RPC_ALPN)
-                .await
-                .map_err(|e| format!("failed to connect to peer: {e}"))?;
+            let (conn, mut send, mut recv, mut send_cipher, mut recv_cipher, _) =
+                self.open_authenticated_stream(target).await?;
 
-            let (mut send, mut recv) = conn
-                .open_bi()
-                .await
-                .map_err(|e| format!("failed to open bidirectional QUIC stream: {e}"))?;
-
-            let req_bytes =
-                serde_json::to_vec(&request).map_err(|e| format!("serialize RPC request: {e}"))?;
-            send.write_all(&req_bytes)
-                .await
-                .map_err(|e| format!("write RPC request: {e}"))?;
+            let req_bytes = serde_json::to_vec(&request)
+                .map_err(|e| format!("serialize RPC request: {e}"))?;
+            let enc_req = send_cipher
+                .encrypt_frame(&req_bytes)
+                .map_err(|e| format!("encrypt RPC request frame: {e}"))?;
+            write_frame(&mut send, &enc_req).await?;
             send.finish()
                 .map_err(|e| format!("finish RPC request stream: {e}"))?;
 
-            let resp_bytes = recv
-                .read_to_end(MAX_RPC_BYTES)
-                .await
-                .map_err(|e| format!("read RPC response: {e}"))?;
-
+            let enc_resp = read_frame(&mut recv, MAX_RPC_BYTES).await?;
+            let resp_bytes = recv_cipher
+                .decrypt_frame(&enc_resp)
+                .map_err(|e| format!("decrypt RPC response frame: {e}"))?;
             let resp: RpcResponse = serde_json::from_slice(&resp_bytes)
                 .map_err(|e| format!("parse RPC response: {e}"))?;
 
@@ -491,32 +534,123 @@ impl P2pNode {
         .map_err(|_| "P2P RPC timed out after 30s".to_string())?
     }
 
-    /// Read an unconfirmed tail from a paired device without committing it locally.
+    /// Opens an encrypted streaming chat turn (`RpcRequest::ClientChatStream`) over
+    /// `animus/rpc/2` and yields decrypted [`RuntimeStreamEvent`]s.
+    pub async fn call_chat_stream(
+        &self,
+        target: EndpointAddr,
+        request: RpcRequest,
+    ) -> Result<mpsc::Receiver<RuntimeStreamEvent>, String> {
+        if !matches!(request, RpcRequest::ClientChatStream { .. }) {
+            return Err("call_chat_stream requires RpcRequest::ClientChatStream".to_string());
+        }
+
+        let (conn, mut send, mut recv, mut send_cipher, mut recv_cipher, _) =
+            tokio::time::timeout(Duration::from_secs(30), self.open_authenticated_stream(target))
+                .await
+                .map_err(|_| "P2P chat handshake timed out after 30s".to_string())??;
+
+        let req_bytes = serde_json::to_vec(&request)
+            .map_err(|e| format!("serialize ClientChatStream: {e}"))?;
+        let enc_req = send_cipher
+            .encrypt_frame(&req_bytes)
+            .map_err(|e| format!("encrypt ClientChatStream frame: {e}"))?;
+        write_frame(&mut send, &enc_req).await?;
+        send.finish()
+            .map_err(|e| format!("finish ClientChatStream request: {e}"))?;
+
+        let (tx, rx) = mpsc::channel::<RuntimeStreamEvent>(64);
+        tokio::spawn(async move {
+            loop {
+                match read_frame_opt(&mut recv, MAX_RPC_BYTES).await {
+                    Ok(Some(enc_frame)) => match recv_cipher.decrypt_frame(&enc_frame) {
+                        Ok(pt) => match serde_json::from_slice::<RuntimeStreamEvent>(&pt) {
+                            Ok(ev) => {
+                                if tx.send(ev).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                let _ = tx
+                                    .send(RuntimeStreamEvent::Error {
+                                        message: format!("invalid stream event JSON: {e}"),
+                                    })
+                                    .await;
+                                break;
+                            }
+                        },
+                        Err(e) => {
+                            let _ = tx
+                                .send(RuntimeStreamEvent::Error {
+                                    message: format!("decrypt stream frame failed: {e}"),
+                                })
+                                .await;
+                            break;
+                        }
+                    },
+                    Ok(None) => break,
+                    Err(e) => {
+                        let _ = tx
+                            .send(RuntimeStreamEvent::Error {
+                                message: format!("read stream frame failed: {e}"),
+                            })
+                            .await;
+                        break;
+                    }
+                }
+            }
+            conn.close(0u32.into(), b"done");
+        });
+
+        Ok(rx)
+    }
+
+    /// Reads an unconfirmed provisional experience tail directly from a known device.
     pub async fn pull_paired_tail(
         &self,
         source: &str,
-        character: &str,
-        experience: uuid::Uuid,
-        after_event_id: Option<uuid::Uuid>,
-    ) -> Result<Vec<crate::core::EventEnvelope>, String> {
-        let peer = self.peers.resolve(source).ok_or_else(|| format!("unknown paired device: {source}"))?;
-        let id: iroh::EndpointId = peer.peer_id.parse().map_err(|_| "invalid paired endpoint ID")?;
-        let addr = peer.endpoint_addr.unwrap_or_else(|| EndpointAddr::from(id));
+        character_uuid: Uuid,
+        experience: Uuid,
+        after_event_id: Option<Uuid>,
+    ) -> Result<Vec<EventEnvelope>, String> {
+        let device = self
+            .territory
+            .resolve_device(source)
+            .ok_or_else(|| format!("unknown device: {source}"))?;
+        let id: iroh::EndpointId = device
+            .device_id
+            .parse()
+            .map_err(|_| "invalid paired endpoint ID")?;
+        let addr = device.endpoint_addr.unwrap_or_else(|| EndpointAddr::from(id));
         if addr.id != id {
             return Err("paired address does not match endpoint ID".into());
         }
         let request = RpcRequest::PullExperienceTail {
-            character_id: character.to_owned(),
+            character_uuid,
             experience_id: experience,
             after_event_id,
         };
-        let response = tokio::time::timeout(std::time::Duration::from_secs(10), self.call_peer(addr, request))
-            .await.map_err(|_| format!("source device {source} did not respond"))??;
+        let response = tokio::time::timeout(
+            Duration::from_secs(10),
+            self.call_peer(addr, request),
+        )
+        .await
+        .map_err(|_| format!("source device {source} did not respond"))??;
         match response {
-            RpcResponse::ExperienceTail { character_id, experience_id, events, provisional: true }
-                if character_id == character && experience_id == experience
-                    && events.iter().all(|event| event.character_uuid == crate::legacy_character_uuid(character)
-                        && event.payload.experience_id() == Some(experience)) => Ok(events),
+            RpcResponse::ExperienceTail {
+                character_uuid: resp_cid,
+                experience_id,
+                events,
+                provisional: true,
+            } if resp_cid == character_uuid
+                && experience_id == experience
+                && events.iter().all(|event| {
+                    event.character_uuid == character_uuid
+                        && event.payload.experience_id() == Some(experience)
+                }) =>
+            {
+                Ok(events)
+            }
             RpcResponse::Error { code, message } => Err(format!("{source}: {code}: {message}")),
             _ => Err("unexpected experience tail from source".into()),
         }
@@ -527,89 +661,416 @@ impl P2pNode {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn dispatch_request(
-    remote_peer_id: &str,
-    request: RpcRequest,
-    local_device_id: &str,
-    local_endpoint_id: &str,
-    peers: &PeerStore,
-    store: &StoreHandle,
-    plugins: &PluginRegistry,
-    notify_tx: Option<&mpsc::Sender<IncomingNotification>>,
-    client_handler: Option<&dyn ClientRpcHandler>,
-) -> RpcResponse {
-    match peers.check_auth(remote_peer_id, request.required_scope()) {
-        AuthResult::Allowed => {}
-        AuthResult::UnauthorizedPeer => {
-            return RpcResponse::Error {
-                code: "unauthorized".to_string(),
-                message: format!("peer `{remote_peer_id}` is not paired"),
-            };
+#[derive(Clone)]
+struct ServerAcceptContext {
+    endpoint: Endpoint,
+    device_id: String,
+    local_endpoint_id: String,
+    identity: P2pNodeIdentity,
+    users: TrustedUserStore,
+    territory: TerritoryPolicyStore,
+    store: Option<StoreHandle>,
+    plugins: PluginRegistry,
+    notify_tx: Option<mpsc::Sender<IncomingNotification>>,
+    client_handler: Arc<RwLock<Option<Arc<dyn ClientRpcHandler>>>>,
+}
+
+async fn run_accept_loop(ctx: ServerAcceptContext) {
+    while let Some(incoming) = ctx.endpoint.accept().await {
+        let conn_ctx = ctx.clone();
+        tokio::spawn(async move {
+            handle_incoming_connection(conn_ctx, incoming).await;
+        });
+    }
+}
+
+async fn handle_incoming_connection(ctx: ServerAcceptContext, incoming: iroh::endpoint::Incoming) {
+    let Ok(Ok(conn)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, incoming).await else {
+        return;
+    };
+    let remote_endpoint_id = conn.remote_id().to_string();
+    let Ok(Ok((mut send, mut recv))) = tokio::time::timeout(HANDSHAKE_TIMEOUT, conn.accept_bi()).await
+    else {
+        return;
+    };
+
+    // 1. Read ClientHello and respond with ServerHello (or unauthenticated handshake error).
+    let ch_bytes = match tokio::time::timeout(HANDSHAKE_TIMEOUT, read_frame(&mut recv, MAX_RPC_BYTES)).await {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(e)) => {
+            send_handshake_error(&mut send, &conn, "bad_request", format!("read ClientHello failed: {e}")).await;
+            return;
         }
-        AuthResult::ForbiddenScope => {
-            return RpcResponse::Error {
-                code: "forbidden".to_string(),
-                message: format!(
-                    "peer `{remote_peer_id}` lacks scope `{:?}`",
-                    request.required_scope()
-                ),
-            };
+        Err(_) => {
+            send_handshake_error(&mut send, &conn, "timeout", "ClientHello timed out".into()).await;
+            return;
         }
+    };
+    let client_hello: ClientHello = match serde_json::from_slice(&ch_bytes) {
+        Ok(ch) => ch,
+        Err(e) => {
+            send_handshake_error(&mut send, &conn, "bad_request", format!("invalid ClientHello: {e}")).await;
+            return;
+        }
+    };
+
+    let (ake_server, server_hello) = match PqAkeServer::respond(
+        ctx.identity.delegation.clone(),
+        &ctx.identity.device_sig_key,
+        &remote_endpoint_id,
+        &client_hello,
+        current_unix_ms(),
+        |uid| ctx.users.lookup_verified_key(uid),
+    ) {
+        Ok(pair) => pair,
+        Err(e) => {
+            send_handshake_error(
+                &mut send,
+                &conn,
+                "unauthorized",
+                format!("unauthorized: PQ-AKE rejected peer `{remote_endpoint_id}`: {e}"),
+            )
+            .await;
+            return;
+        }
+    };
+
+    let Ok(sh_bytes) = serde_json::to_vec(&ServerHandshakeMessage::ServerHello(server_hello)) else {
+        return;
+    };
+    if write_frame(&mut send, &sh_bytes).await.is_err() {
+        return;
     }
 
+    // 2. Read ClientFinish, verify key-confirmation MAC + client transcript signature.
+    let Ok(Ok(cf_bytes)) =
+        tokio::time::timeout(HANDSHAKE_TIMEOUT, read_frame(&mut recv, MAX_RPC_BYTES)).await
+    else {
+        return;
+    };
+    let Ok(client_finish) = serde_json::from_slice::<ClientFinish>(&cf_bytes) else {
+        conn.close(1u32.into(), b"invalid ClientFinish");
+        return;
+    };
+    let Ok((server_cipher, verified_peer)) = ake_server.complete(&client_finish) else {
+        conn.close(1u32.into(), b"PQ-AKE ClientFinish verification failed");
+        return;
+    };
+    let (mut send_cipher, mut recv_cipher) = server_cipher.split();
+    let caller = CallerIdentity::from(&verified_peer);
+
+    // 3. Read & decrypt application RPC request frame.
+    let Ok(Ok(enc_req)) =
+        tokio::time::timeout(HANDSHAKE_TIMEOUT, read_frame(&mut recv, MAX_RPC_BYTES)).await
+    else {
+        return;
+    };
+    let Ok(req_bytes) = recv_cipher.decrypt_frame(&enc_req) else {
+        conn.close(1u32.into(), b"invalid encrypted RPC frame");
+        return;
+    };
+
+    let parsed_req = serde_json::from_slice::<RpcRequest>(&req_bytes).map_err(|e| RpcResponse::Error {
+        code: "bad_request".to_string(),
+        message: format!("invalid RPC JSON: {e}"),
+    });
+
+    if let Ok(RpcRequest::ClientChatStream {
+        request_id,
+        character_uuid,
+        experience_id,
+        content,
+    }) = parsed_req
+    {
+        handle_chat_stream_request(
+            &ctx,
+            &caller,
+            character_uuid,
+            experience_id,
+            content,
+            request_id,
+            &mut send,
+            &mut send_cipher,
+            &conn,
+        )
+        .await;
+        return;
+    }
+
+    let response = match parsed_req {
+        Ok(req) => {
+            let mounted = ctx.client_handler.read().ok().and_then(|g| g.clone());
+            dispatch_request(&ctx, &caller, req, mounted.as_deref()).await
+        }
+        Err(err_resp) => err_resp,
+    };
+
+    if let Ok(bytes) = serde_json::to_vec(&response)
+        && let Ok(enc) = send_cipher.encrypt_frame(&bytes)
+    {
+        let _ = write_frame(&mut send, &enc).await;
+    }
+    let _ = send.finish();
+    let _ = tokio::time::timeout(Duration::from_secs(30), conn.closed()).await;
+}
+
+async fn send_handshake_error(
+    send: &mut SendStream,
+    conn: &Connection,
+    code: &str,
+    message: String,
+) {
+    if let Ok(bytes) = serde_json::to_vec(&ServerHandshakeMessage::Error {
+        code: code.to_string(),
+        message,
+    }) {
+        let _ = write_frame(send, &bytes).await;
+    }
+    let _ = send.finish();
+    let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_chat_stream_request(
+    ctx: &ServerAcceptContext,
+    caller: &CallerIdentity,
+    character_uuid: Uuid,
+    experience_id: Option<Uuid>,
+    content: String,
+    request_id: Option<Uuid>,
+    send: &mut SendStream,
+    send_cipher: &mut SessionSendCipher,
+    conn: &Connection,
+) {
+    if ctx.territory.check_character_scope(
+        &caller.user_id,
+        &caller.device_id,
+        character_uuid,
+        PeerScope::ClientChat,
+    ) != AuthResult::Allowed
+    {
+        send_encrypted_stream_error(
+            send,
+            send_cipher,
+            format!(
+                "forbidden: territory policy denies `client_chat` for user `{}` / device `{}` on character `{character_uuid}`",
+                caller.user_id, caller.device_id
+            ),
+        )
+        .await;
+        let _ = send.finish();
+        let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
+        return;
+    }
+
+    let mounted = ctx.client_handler.read().ok().and_then(|g| g.clone());
+    let Some(handler) = mounted else {
+        send_encrypted_stream_error(
+            send,
+            send_cipher,
+            "client chat handler not mounted on this node".to_string(),
+        )
+        .await;
+        let _ = send.finish();
+        let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
+        return;
+    };
+
+    let (ev_tx, mut ev_rx) = mpsc::channel::<RuntimeStreamEvent>(64);
+    let caller_owned = caller.clone();
+    let run_task = tokio::spawn(async move {
+        if let Err(err) = handler
+            .handle_chat_stream(
+                &caller_owned,
+                character_uuid,
+                experience_id,
+                &content,
+                request_id,
+                ev_tx.clone(),
+            )
+            .await
+        {
+            let _ = ev_tx
+                .send(RuntimeStreamEvent::Error { message: err })
+                .await;
+        }
+    });
+
+    while let Some(ev) = ev_rx.recv().await {
+        let Ok(pt) = serde_json::to_vec(&ev) else {
+            continue;
+        };
+        let Ok(enc) = send_cipher.encrypt_frame(&pt) else {
+            break;
+        };
+        if write_frame(send, &enc).await.is_err() {
+            break;
+        }
+    }
+    drop(ev_rx);
+    let _ = run_task.await;
+    let _ = send.finish();
+    let _ = tokio::time::timeout(Duration::from_secs(30), conn.closed()).await;
+}
+
+async fn send_encrypted_stream_error(
+    send: &mut SendStream,
+    send_cipher: &mut SessionSendCipher,
+    message: String,
+) {
+    let ev = RuntimeStreamEvent::Error { message };
+    if let Ok(pt) = serde_json::to_vec(&ev)
+        && let Ok(enc) = send_cipher.encrypt_frame(&pt)
+    {
+        let _ = write_frame(send, &enc).await;
+    }
+}
+
+async fn dispatch_request(
+    ctx: &ServerAcceptContext,
+    caller: &CallerIdentity,
+    request: RpcRequest,
+    client_handler: Option<&dyn ClientRpcHandler>,
+) -> RpcResponse {
     match request {
         RpcRequest::GetCapabilities => {
-            let tools = plugins.list_specs(None).into_iter().map(|s| s.name).collect();
-            let plugin_infos = plugins.list_registered_plugins();
+            if ctx.territory.check_user_device_scope(
+                &caller.user_id,
+                &caller.device_id,
+                PeerScope::Capabilities,
+            ) != AuthResult::Allowed
+            {
+                return forbidden_scope_resp(caller, PeerScope::Capabilities);
+            }
+            let tools = ctx.plugins.list_specs(None).into_iter().map(|s| s.name).collect();
+            let plugin_infos = ctx.plugins.list_registered_plugins();
             RpcResponse::Capabilities {
-                device_id: local_device_id.to_string(),
-                endpoint_id: local_endpoint_id.to_string(),
+                device_id: ctx.device_id.clone(),
+                endpoint_id: ctx.local_endpoint_id.clone(),
                 tools,
                 plugins: plugin_infos,
             }
         }
+
         RpcRequest::PullExperienceTail {
-            character_id,
+            character_uuid,
             experience_id,
             after_event_id,
-        } => match store
-            .load_experience_stream(&character_id, experience_id)
-            .await
-        {
-            Ok(all) => {
-                let events = match after_event_id {
-                    None => all,
-                    Some(anchor) => {
-                        if let Some(pos) = all.iter().position(|e| e.event_id == anchor) {
-                            all.into_iter().skip(pos + 1).collect()
-                        } else {
-                            all
-                        }
-                    }
-                };
-                RpcResponse::ExperienceTail {
-                    character_id,
-                    experience_id,
-                    provisional: true,
-                    events,
-                }
+        } => {
+            if ctx.territory.check_character_scope(
+                &caller.user_id,
+                &caller.device_id,
+                character_uuid,
+                PeerScope::ExperiencePull,
+            ) != AuthResult::Allowed
+            {
+                return forbidden_scope_resp(caller, PeerScope::ExperiencePull);
             }
-            Err(e) => RpcResponse::Error {
-                code: "internal".to_string(),
-                message: format!("failed to load experience stream: {e}"),
-            },
-        },
+
+            let Some(store) = &ctx.store else {
+                return RpcResponse::Error {
+                    code: "unavailable".to_string(),
+                    message: "no ledger mounted on this node".to_string(),
+                };
+            };
+
+            let events = match store.load_events(character_uuid).await {
+                Ok(evs) => evs,
+                Err(e) => {
+                    return RpcResponse::Error {
+                        code: "internal".to_string(),
+                        message: format!("failed to load character ledger: {e}"),
+                    };
+                }
+            };
+            let core = CoreState::fold(character_uuid, &events);
+            let visible = core
+                .experiences
+                .get(&experience_id)
+                .is_some_and(|exp| exp.is_visible_to(&caller.user_id, &core.policy));
+            if !visible {
+                return RpcResponse::Error {
+                    code: "forbidden".to_string(),
+                    message: format!(
+                        "forbidden: experience `{experience_id}` of character `{character_uuid}` is not visible to `{}`",
+                        caller.user_id
+                    ),
+                };
+            }
+
+            match store
+                .load_experience_stream(&character_uuid.to_string(), experience_id)
+                .await
+            {
+                Ok(all) => {
+                    let visible_events: Vec<EventEnvelope> = all
+                        .into_iter()
+                        .filter(|e| !core.revoked_event_ids.contains(&e.event_id))
+                        .collect();
+                    let tail = match after_event_id {
+                        None => visible_events,
+                        Some(anchor) => {
+                            if let Some(pos) =
+                                visible_events.iter().position(|e| e.event_id == anchor)
+                            {
+                                visible_events.into_iter().skip(pos + 1).collect()
+                            } else {
+                                visible_events
+                            }
+                        }
+                    };
+                    RpcResponse::ExperienceTail {
+                        character_uuid,
+                        experience_id,
+                        provisional: true,
+                        events: tail,
+                    }
+                }
+                Err(e) => RpcResponse::Error {
+                    code: "internal".to_string(),
+                    message: format!("failed to load experience stream: {e}"),
+                },
+            }
+        }
+
         RpcRequest::Notify {
-            character_id,
+            character_uuid,
             experience_id,
             message,
         } => {
-            if let Some(tx) = notify_tx {
+            if ctx.territory.check_character_scope(
+                &caller.user_id,
+                &caller.device_id,
+                character_uuid,
+                PeerScope::Notify,
+            ) != AuthResult::Allowed
+            {
+                return forbidden_scope_resp(caller, PeerScope::Notify);
+            }
+
+            if let Some(store) = &ctx.store
+                && let Ok(events) = store.load_events(character_uuid).await
+            {
+                let core = CoreState::fold(character_uuid, &events);
+                if !core.policy.owner_user_id.is_empty()
+                    && !core.policy.is_visible_user(&caller.user_id)
+                {
+                    return RpcResponse::Error {
+                        code: "forbidden".to_string(),
+                        message: format!(
+                            "forbidden: user `{}` cannot notify character `{character_uuid}`",
+                            caller.user_id
+                        ),
+                    };
+                }
+            }
+
+            if let Some(tx) = &ctx.notify_tx {
                 let _ = tx
                     .send(IncomingNotification {
-                        from_peer_id: remote_peer_id.to_string(),
-                        character_id,
+                        from_user_id: caller.user_id.clone(),
+                        from_device_id: caller.device_id.clone(),
+                        character_uuid,
                         experience_id,
                         message,
                     })
@@ -617,83 +1078,269 @@ async fn dispatch_request(
             }
             RpcResponse::Ack { ok: true }
         }
+
         RpcRequest::InvokeTool {
             tool_name,
             arguments_json,
-            character_id,
-        } => {
-            if matches!(
-                tool_name.as_str(),
-                "memory.update_recent" | "experience.create" | "experience.update"
-            ) {
-                return RpcResponse::Error {
-                    code: "forbidden".to_string(),
-                    message: format!("tool `{tool_name}` cannot be invoked remotely over P2P"),
-                };
-            }
+            character_uuid,
+            auth_claim,
+        } => dispatch_invoke_tool(ctx, caller, &tool_name, &arguments_json, character_uuid, auth_claim).await,
 
-            if matches!(tool_name.as_str(), "bash" | "write" | "edit" | "task_kill")
-                && peers.check_auth(remote_peer_id, PeerScope::RpcShell) != AuthResult::Allowed
-            {
-                return RpcResponse::Error {
-                    code: "forbidden".to_string(),
-                    message: format!(
-                        "peer `{remote_peer_id}` lacks elevated scope `RpcShell` for `{tool_name}`"
-                    ),
-                };
-            }
-
-            match serde_json::from_str::<serde_json::Value>(&arguments_json) {
-                Ok(args) => {
-                    let has_device_pivot = args
-                        .as_object()
-                        .and_then(|obj| obj.get("device"))
-                        .and_then(|v| v.as_str())
-                        .is_some_and(|s| !s.trim().is_empty());
-                    if has_device_pivot {
-                        return RpcResponse::Error {
-                            code: "forbidden".to_string(),
-                            message: "multi-hop P2P tool forwarding is not allowed".to_string(),
-                        };
-                    }
-
-                    match plugins.invoke(&tool_name, args, character_id).await {
-                        Ok(val) => RpcResponse::ToolOutput {
-                            output_json: val.to_string(),
-                        },
-                        Err(err) => RpcResponse::Error {
-                            code: "tool_error".to_string(),
-                            message: err,
-                        },
-                    }
-                }
-                Err(e) => RpcResponse::Error {
-                    code: "bad_request".to_string(),
-                    message: format!("invalid arguments_json: {e}"),
-                },
-            }
-        }
         RpcRequest::ClientCall {
             action,
             payload_json,
-        } => {
-            let Some(handler) = client_handler else {
-                return RpcResponse::Error {
-                    code: "unavailable".to_string(),
-                    message: "client RPC handler not mounted on this node".to_string(),
-                };
-            };
-            match handler.handle_call(&action, &payload_json).await {
-                Ok(body_json) => RpcResponse::ClientJson { body_json },
-                Err(message) => RpcResponse::Error {
-                    code: "client_error".to_string(),
-                    message,
-                },
-            }
-        }
+        } => dispatch_client_call(ctx, caller, &action, &payload_json, client_handler).await,
+
         RpcRequest::ClientChatStream { .. } => RpcResponse::Error {
             code: "bad_request".to_string(),
             message: "ClientChatStream must be handled on the streaming path".to_string(),
         },
+    }
+}
+
+async fn dispatch_invoke_tool(
+    ctx: &ServerAcceptContext,
+    caller: &CallerIdentity,
+    tool_name: &str,
+    arguments_json: &str,
+    character_uuid: Uuid,
+    auth_claim: Option<CharacterAuthClaim>,
+) -> RpcResponse {
+    if tool_name.starts_with("memory.")
+        || tool_name.starts_with("experience.")
+        || tool_name.starts_with("wake.")
+        || matches!(
+            tool_name,
+            "plugin.reload" | "devices.list" | "plugins.discover"
+        )
+    {
+        return RpcResponse::Error {
+            code: "forbidden".to_string(),
+            message: format!("forbidden: tool `{tool_name}` cannot be invoked remotely over P2P"),
+        };
+    }
+
+    let Some(claim) = auth_claim else {
+        return RpcResponse::Error {
+            code: "forbidden".to_string(),
+            message: "forbidden: missing CharacterAuthClaim for InvokeTool".to_string(),
+        };
+    };
+
+    if claim.character_uuid != character_uuid {
+        return RpcResponse::Error {
+            code: "forbidden".to_string(),
+            message: format!(
+                "forbidden: CharacterAuthClaim character_uuid `{}` does not match `{character_uuid}`",
+                claim.character_uuid
+            ),
+        };
+    }
+    if claim.owner_user_id != caller.user_id {
+        return RpcResponse::Error {
+            code: "forbidden".to_string(),
+            message: format!(
+                "forbidden: caller user_id `{}` does not match CharacterAuthClaim owner `{}`",
+                caller.user_id, claim.owner_user_id
+            ),
+        };
+    }
+
+    let now_ms = current_unix_ms();
+    if let Err(reason) = ctx.territory.check_bilateral_tool_auth(
+        &ctx.local_endpoint_id,
+        &claim,
+        &caller.device_id,
+        PeerScope::RpcTool,
+        &ctx.users,
+        now_ms,
+    ) {
+        return RpcResponse::Error {
+            code: "forbidden".to_string(),
+            message: reason,
+        };
+    }
+
+    if matches!(tool_name, "bash" | "write" | "edit" | "task_kill")
+        && let Err(reason) = ctx.territory.check_bilateral_tool_auth(
+            &ctx.local_endpoint_id,
+            &claim,
+            &caller.device_id,
+            PeerScope::RpcShell,
+            &ctx.users,
+            now_ms,
+        )
+    {
+        return RpcResponse::Error {
+            code: "forbidden".to_string(),
+            message: reason,
+        };
+    }
+
+    match serde_json::from_str::<serde_json::Value>(arguments_json) {
+        Ok(args) => {
+            let has_device_pivot = args
+                .as_object()
+                .and_then(|obj| obj.get("device"))
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.trim().is_empty());
+            if has_device_pivot {
+                return RpcResponse::Error {
+                    code: "forbidden".to_string(),
+                    message: "forbidden: multi-hop P2P tool forwarding is not allowed".to_string(),
+                };
+            }
+
+            match ctx
+                .plugins
+                .invoke(tool_name, args, Some(character_uuid.to_string()))
+                .await
+            {
+                Ok(val) => RpcResponse::ToolOutput {
+                    output_json: val.to_string(),
+                },
+                Err(err) => RpcResponse::Error {
+                    code: "tool_error".to_string(),
+                    message: err,
+                },
+            }
+        }
+        Err(e) => RpcResponse::Error {
+            code: "bad_request".to_string(),
+            message: format!("invalid arguments_json: {e}"),
+        },
+    }
+}
+
+async fn dispatch_client_call(
+    ctx: &ServerAcceptContext,
+    caller: &CallerIdentity,
+    action: &str,
+    payload_json: &str,
+    client_handler: Option<&dyn ClientRpcHandler>,
+) -> RpcResponse {
+    let required = RpcRequest::ClientCall {
+        action: action.to_string(),
+        payload_json: String::new(),
+    }
+    .required_scope();
+
+    let is_known_read_action = matches!(
+        action,
+        "get_node_info"
+            | "list_characters"
+            | "get_active_stream"
+            | "get_experience_stream"
+            | "list_experiences"
+            | "accept_mobile_chat"
+            | "get_memory"
+    );
+    let is_admin_mutation = matches!(
+        action,
+        "put_memory"
+            | "create_character"
+            | "patch_character"
+            | "delete_character"
+            | "trigger_compact"
+            | "trigger_dream"
+            | "update_character_policy"
+            | "update_policy"
+            | "update_group_members"
+            | "update_participants"
+            | "rotate_dek"
+    );
+
+    if caller.tier != DeviceTrustTier::FullTerritory && (is_admin_mutation || !is_known_read_action)
+    {
+        return RpcResponse::Error {
+            code: "forbidden".to_string(),
+            message: format!(
+                "forbidden: StandardDevice delegation cannot invoke admin or policy action `{action}`"
+            ),
+        };
+    }
+
+    if matches!(
+        action,
+        "get_node_info" | "list_characters" | "create_character"
+    ) {
+        if ctx.territory.check_user_device_scope(&caller.user_id, &caller.device_id, required)
+            != AuthResult::Allowed
+        {
+            return forbidden_scope_resp(caller, required);
+        }
+    } else {
+        let char_uuid = match extract_character_uuid_from_payload(payload_json) {
+            Ok(id) => id,
+            Err(msg) => {
+                return RpcResponse::Error {
+                    code: "bad_request".to_string(),
+                    message: msg,
+                };
+            }
+        };
+        if ctx.territory.check_character_scope(
+            &caller.user_id,
+            &caller.device_id,
+            char_uuid,
+            required,
+        ) != AuthResult::Allowed
+        {
+            return forbidden_scope_resp(caller, required);
+        }
+    }
+
+    let Some(handler) = client_handler else {
+        return RpcResponse::Error {
+            code: "unavailable".to_string(),
+            message: "client RPC handler not mounted on this node".to_string(),
+        };
+    };
+
+    match handler.handle_call(caller, action, payload_json).await {
+        Ok(body_json) => RpcResponse::ClientJson { body_json },
+        Err(message) => {
+            let code = if message.starts_with("forbidden") {
+                "forbidden"
+            } else if message.starts_with("unauthorized") {
+                "unauthorized"
+            } else {
+                "client_error"
+            };
+            RpcResponse::Error {
+                code: code.to_string(),
+                message,
+            }
+        }
+    }
+}
+
+fn extract_character_uuid_from_payload(payload_json: &str) -> Result<Uuid, String> {
+    let val: serde_json::Value = if payload_json.trim().is_empty() {
+        serde_json::json!({})
+    } else {
+        serde_json::from_str(payload_json).map_err(|e| format!("invalid payload_json: {e}"))?
+    };
+    if let Some(raw) = val.get("character_uuid").and_then(serde_json::Value::as_str) {
+        return Uuid::parse_str(raw)
+            .map_err(|e| format!("invalid character_uuid `{raw}`: {e}"));
+    }
+    if let Some(raw) = val.get("character_id").and_then(serde_json::Value::as_str)
+        && !raw.trim().is_empty()
+    {
+        return Ok(Uuid::parse_str(raw).unwrap_or_else(|_| crate::legacy_character_uuid(raw)));
+    }
+    Err("missing character_uuid in payload".to_string())
+}
+
+fn forbidden_scope_resp(caller: &CallerIdentity, required: PeerScope) -> RpcResponse {
+    RpcResponse::Error {
+        code: "forbidden".to_string(),
+        message: format!(
+            "forbidden: user `{}` / device `{}` lacks scope `{}`",
+            caller.user_id,
+            caller.device_id,
+            required.canonical_str()
+        ),
     }
 }

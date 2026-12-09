@@ -77,6 +77,10 @@ impl SqliteStore {
         })
     }
 
+    pub fn vault(&self) -> Arc<RwLock<LocalVault>> {
+        Arc::clone(&self.vault)
+    }
+
     pub fn append_local(&mut self, event: &EventEnvelope) -> Result<AppendOutcome, StorageError> {
         event.validate()?;
         let (header, payload_enc) = self.encrypt_envelope(event)?;

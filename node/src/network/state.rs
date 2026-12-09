@@ -1,24 +1,29 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use animus_crypto::{CharacterAuthClaim, DeviceTrustTier, HybridSignature};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc, watch};
 use uuid::Uuid;
 
 use crate::core::{
-    CompactTrigger, CoreState, EventEnvelope, EventPayload, InputOrigin, MemorySlot,
-    MemoryUpdateSource, ModelOutputItem, SyncChannel, WakeTriggerKind,
+    CharacterPolicy, CompactTrigger, CoreState, EventEnvelope, EventPayload, ExperienceKind,
+    GroupAccessRole, InputOrigin, MemorySlot, MemoryUpdateSource, ModelOutputItem, SyncChannel,
+    WakeTriggerKind,
 };
-use crate::network::p2p::{ClientRpcHandler, P2pNode, PeerStore};
+use crate::network::p2p::{
+    CallerIdentity, ClientRpcHandler, P2pNode, TerritoryPolicyStore, TrustedUserStore,
+    participants_update_signing_bytes, policy_update_signing_bytes,
+};
 use crate::runtime::{
     BackgroundCoordinator, BoxFuture, CharacterConfig, CharacterRuntime, ConflictFixEngine,
     DreamOutcome, DreamingEngine, JsSandbox, LlmProvider, NodeConfig, PendingMeteredPrompt,
     PluginManager, PluginRegistry, ResponsesClient, RuntimeStreamEvent, SecurityGuardrails,
     StreamUploadOutcome, TaskCompletionNotice, execute_readonly_poll_command,
-    register_memory_tools, register_plugin_reload_tool, register_wake_tools,
+    register_memory_tools_for_uuid, register_plugin_reload_tool, register_wake_tools,
 };
 use crate::storage::{DataPaths, StoreHandle};
 
@@ -66,7 +71,8 @@ pub struct ApiState {
     pub plugins: PluginRegistry,
     pub plugin_manager: PluginManager,
     pub config: Arc<RwLock<NodeConfig>>,
-    pub peers: PeerStore,
+    pub users: TrustedUserStore,
+    pub territory: TerritoryPolicyStore,
     pub p2p: Option<P2pNode>,
     pub coordinator: BackgroundCoordinator,
     /// Per-character cached live runtimes so append-only `LocalContext` (Prefix Cache)
@@ -92,8 +98,11 @@ impl ApiState {
         plugins: PluginRegistry,
         config: NodeConfig,
     ) -> Self {
-        let peers = PeerStore::load_or_empty(paths.root().join("peers.json"))
-            .expect("load or initialize peers.json");
+        let users = TrustedUserStore::load_or_empty(paths.root().join("users.json"))
+            .expect("load or initialize users.json");
+        let territory =
+            TerritoryPolicyStore::load_or_empty(paths.root().join("territory_policy.json"))
+                .expect("load or initialize territory_policy.json");
         let guardrails = SecurityGuardrails::default_for_data_dir(
             Some(paths.root()),
             &config.bash.extra_denied_paths,
@@ -115,7 +124,8 @@ impl ApiState {
             plugins,
             plugin_manager,
             config,
-            peers,
+            users,
+            territory,
             p2p: None,
             coordinator,
             runtimes: Arc::new(Mutex::new(HashMap::new())),
@@ -146,7 +156,8 @@ impl ApiState {
     }
 
     pub fn with_p2p(mut self, p2p: P2pNode) -> Self {
-        self.peers = p2p.peers().clone();
+        self.users = p2p.users().clone();
+        self.territory = p2p.territory().clone();
         self.p2p = Some(p2p.clone());
         p2p.set_client_handler(Arc::new(self.clone()));
         self
@@ -922,9 +933,10 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
         // Ensure `get-tool-docs` and this character's memory + wake tools are registered.
         let plugins = self.plugins.clone();
         plugins.register_tool_docs_capability()?;
-        register_memory_tools(
+        register_memory_tools_for_uuid(
             &plugins,
-            character_id,
+            char_cfg.resolved_uuid(),
+            char_cfg.scope_key(),
             &node_cfg.device_id,
             self.store.clone(),
             self.p2p.clone(),
@@ -933,7 +945,7 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
         let wake_coord = self.coordinator.clone();
         register_wake_tools(
             &plugins,
-            character_id,
+            char_cfg.scope_key(),
             &node_cfg.device_id,
             self.store.clone(),
             Some(Arc::new(move || wake_coord.notify_priority_change())),
@@ -955,9 +967,70 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
     }
 }
 
+impl ApiState {
+    fn resolve_character_from_payload(
+        &self,
+        payload: &serde_json::Value,
+    ) -> Result<CharacterConfig, String> {
+        let chars = self.list_characters()?;
+        if let Some(raw_uuid) = payload.get("character_uuid").and_then(|v| v.as_str()) {
+            let uuid = Uuid::parse_str(raw_uuid)
+                .map_err(|e| format!("invalid character_uuid `{raw_uuid}`: {e}"))?;
+            return chars
+                .into_iter()
+                .find(|c| c.resolved_uuid() == uuid)
+                .ok_or_else(|| format!("character `{uuid}` not found"));
+        }
+        if let Some(id) = payload.get("character_id").and_then(|v| v.as_str()) {
+            if let Ok(uuid) = Uuid::parse_str(id)
+                && let Some(found) = chars.iter().find(|c| c.resolved_uuid() == uuid)
+            {
+                return Ok(found.clone());
+            }
+            if let Some(found) = chars.into_iter().find(|c| c.character_id == id) {
+                return Ok(found);
+            }
+            return self.load_character(id);
+        }
+        Err("missing character_uuid".to_string())
+    }
+
+    fn resolve_character_by_uuid(&self, character_uuid: Uuid) -> Result<CharacterConfig, String> {
+        self.list_characters()?
+            .into_iter()
+            .find(|c| c.resolved_uuid() == character_uuid)
+            .ok_or_else(|| format!("forbidden: unknown character `{character_uuid}`"))
+    }
+}
+
+fn require_full_territory(caller: &CallerIdentity, action: &str) -> Result<(), String> {
+    if caller.tier != DeviceTrustTier::FullTerritory {
+        return Err(format!(
+            "forbidden: StandardDevice delegation cannot invoke `{action}`"
+        ));
+    }
+    Ok(())
+}
+
+fn require_owner_full_territory(
+    caller: &CallerIdentity,
+    core: &CoreState,
+    action: &str,
+) -> Result<(), String> {
+    require_full_territory(caller, action)?;
+    if !core.policy.is_owner(&caller.user_id) {
+        return Err(format!(
+            "forbidden: caller `{}` is not the owner of character `{}`",
+            caller.user_id, core.character_uuid
+        ));
+    }
+    Ok(())
+}
+
 impl ClientRpcHandler for ApiState {
     fn handle_call<'a>(
         &'a self,
+        caller: &'a CallerIdentity,
         action: &'a str,
         payload_json: &'a str,
     ) -> BoxFuture<'a, Result<String, String>> {
@@ -973,23 +1046,51 @@ impl ClientRpcHandler for ApiState {
                 "accept_mobile_chat" => {
                     #[derive(Deserialize)]
                     struct Submission {
-                        character_id: String,
+                        #[serde(default)]
+                        character_uuid: Option<Uuid>,
+                        #[serde(default)]
+                        character_id: Option<String>,
+                        #[serde(default)]
+                        experience_id: Option<Uuid>,
                         request_id: Uuid,
                         content: String,
                     }
-                    let submission: Submission = serde_json::from_value(payload).map_err(|e| e.to_string())?;
-                    let (tx, mut rx) = mpsc::channel(1);
+                    let submission: Submission =
+                        serde_json::from_value(payload).map_err(|e| e.to_string())?;
+                    let char_uuid = if let Some(u) = submission.character_uuid {
+                        u
+                    } else if let Some(ref cid) = submission.character_id {
+                        Uuid::parse_str(cid)
+                            .unwrap_or_else(|_| crate::legacy_character_uuid(cid))
+                    } else {
+                        return Err("missing character_uuid".into());
+                    };
+                    let (tx, mut rx) = mpsc::channel(2);
                     let host = self.clone();
+                    let caller_c = caller.clone();
                     tokio::spawn(async move {
-                        host.handle_chat_stream(&submission.character_id, &submission.content,
-                            Some(submission.request_id), tx).await
+                        if let Err(err) = host
+                            .handle_chat_stream(
+                                &caller_c,
+                                char_uuid,
+                                submission.experience_id,
+                                &submission.content,
+                                Some(submission.request_id),
+                                tx.clone(),
+                            )
+                            .await
+                        {
+                            let _ = tx.send(RuntimeStreamEvent::Error { message: err }).await;
+                        }
                     });
                     // Only wait for the durable input receipt. Dropping this receiver
                     // detaches delivery; the host still runs and records the turn.
                     match rx.recv().await {
                         Some(RuntimeStreamEvent::TurnStarted { experience_id, .. })
-                        | Some(RuntimeStreamEvent::InputAlreadyRecorded { experience_id }) =>
-                            serde_json::json!({ "experience_id": experience_id }),
+                        | Some(RuntimeStreamEvent::InputAlreadyRecorded { experience_id }) => {
+                            serde_json::json!({ "experience_id": experience_id })
+                        }
+                        Some(RuntimeStreamEvent::Error { message }) => return Err(message),
                         _ => return Err("host did not acknowledge this input".into()),
                     }
                 }
@@ -1000,12 +1101,12 @@ impl ClientRpcHandler for ApiState {
                         .as_ref()
                         .map(|p| p.endpoint_id())
                         .unwrap_or_default();
-                    let peers = self.peers.list_peers();
+                    let devices = self.territory.list_devices();
                     serde_json::json!({
                         "device_id": cfg.device_id,
                         "endpoint_id": endpoint_id,
                         "default_model": cfg.llm.default_model,
-                        "peer_count": peers.len(),
+                        "peer_count": devices.len(),
                         "recoverable_chat": true,
                     })
                 }
@@ -1013,18 +1114,16 @@ impl ClientRpcHandler for ApiState {
                     let chars = self.list_characters()?;
                     let mut items = Vec::with_capacity(chars.len());
                     for ch in chars {
-                        let soul_preview = match self.store.load_for_fold(&ch.character_id).await {
-                            Ok(events) => {
-                                let core = CoreState::fold(crate::legacy_character_uuid(&ch.character_id), &events);
-                                core.soul()
-                                    .content
-                                    .chars()
-                                    .take(120)
-                                    .collect::<String>()
-                            }
-                            Err(_) => String::new(),
-                        };
+                        let uuid = ch.resolved_uuid();
+                        let events = self.store.load_events(uuid).await.map_err(|e| e.to_string())?;
+                        let core = CoreState::fold(uuid, &events);
+                        if !core.policy.is_visible_user(&caller.user_id) {
+                            continue;
+                        }
+                        let soul_preview =
+                            core.soul().content.chars().take(120).collect::<String>();
                         items.push(serde_json::json!({
+                            "character_uuid": uuid,
                             "character_id": ch.character_id,
                             "display_name": ch.display_name,
                             "model": ch.model,
@@ -1035,14 +1134,31 @@ impl ClientRpcHandler for ApiState {
                     serde_json::json!({ "characters": items })
                 }
                 "create_character" => {
-                    let id = payload
-                        .get("character_id")
-                        .and_then(|v| v.as_str())
-                        .ok_or_else(|| "missing character_id".to_string())?;
+                    require_full_territory(caller, action)?;
+                    let vault_owner = self
+                        .store
+                        .vault()
+                        .await
+                        .ok()
+                        .and_then(|v| v.read().ok().and_then(|g| g.user_id()));
+                    if let Some(expected_owner) = vault_owner
+                        && expected_owner != caller.user_id
+                    {
+                        return Err(format!(
+                            "forbidden: caller `{}` is not node owner `{expected_owner}`",
+                            caller.user_id
+                        ));
+                    }
+                    let char_uuid = match payload.get("character_uuid").and_then(|v| v.as_str()) {
+                        Some(raw) => Uuid::parse_str(raw)
+                            .map_err(|e| format!("invalid character_uuid `{raw}`: {e}"))?,
+                        None => Uuid::now_v7(),
+                    };
                     let display_name = payload
                         .get("display_name")
                         .and_then(|v| v.as_str())
-                        .unwrap_or(id);
+                        .or_else(|| payload.get("character_id").and_then(|v| v.as_str()))
+                        .unwrap_or("New Character");
                     let default_model = self.config_snapshot().llm.default_model;
                     let model = payload
                         .get("model")
@@ -1053,19 +1169,34 @@ impl ClientRpcHandler for ApiState {
                         .get("base_instructions")
                         .and_then(|v| v.as_str())
                         .unwrap_or("Be direct, logical, and concise.");
-                    let cfg = CharacterConfig::new(id, display_name, base_instructions, model);
+                    let mut cfg = CharacterConfig::new_with_uuid(
+                        char_uuid,
+                        display_name,
+                        base_instructions,
+                        model,
+                    );
+                    if let Some(custom_id) = payload
+                        .get("character_id")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        CharacterConfig::validate_id(custom_id)?;
+                        cfg.character_id = custom_id.to_string();
+                    }
                     self.save_character(&cfg)?;
                     self.publish_event(ServerPushEvent::StateChanged {
-                        character_id: Some(id.to_string()),
+                        character_id: Some(cfg.scope_key()),
                     });
                     serde_json::to_value(&cfg).map_err(|e| e.to_string())?
                 }
                 "patch_character" => {
-                    let id = payload
-                        .get("character_id")
-                        .and_then(|v| v.as_str())
-                        .ok_or_else(|| "missing character_id".to_string())?;
-                    let mut cfg = self.load_character(id)?;
+                    require_full_territory(caller, action)?;
+                    let mut cfg = self.resolve_character_from_payload(&payload)?;
+                    let uuid = cfg.resolved_uuid();
+                    let events = self.store.load_events(uuid).await.map_err(|e| e.to_string())?;
+                    let core = CoreState::fold(uuid, &events);
+                    require_owner_full_territory(caller, &core, action)?;
+
                     if let Some(name) = payload.get("display_name").and_then(|v| v.as_str())
                         && !name.trim().is_empty()
                     {
@@ -1080,44 +1211,45 @@ impl ClientRpcHandler for ApiState {
                         cfg.base_instructions = instr.to_string();
                     }
                     self.save_character(&cfg)?;
-                    self.evict_runtime(id);
+                    self.evict_runtime(&cfg.scope_key());
                     self.publish_event(ServerPushEvent::StateChanged {
-                        character_id: Some(id.to_string()),
+                        character_id: Some(cfg.scope_key()),
                     });
                     serde_json::to_value(&cfg).map_err(|e| e.to_string())?
                 }
                 "delete_character" => {
-                    let id = payload
-                        .get("character_id")
-                        .and_then(|v| v.as_str())
-                        .ok_or_else(|| "missing character_id".to_string())?;
-                    let deleted = self.delete_character(id)?;
-                    self.evict_runtime(id);
+                    require_full_territory(caller, action)?;
+                    let cfg = self.resolve_character_from_payload(&payload)?;
+                    let uuid = cfg.resolved_uuid();
+                    let events = self.store.load_events(uuid).await.map_err(|e| e.to_string())?;
+                    let core = CoreState::fold(uuid, &events);
+                    require_owner_full_territory(caller, &core, action)?;
+
+                    let scope = cfg.scope_key();
+                    let deleted = self.delete_character(&scope)?;
+                    self.evict_runtime(&scope);
                     self.publish_event(ServerPushEvent::StateChanged { character_id: None });
-                    serde_json::json!({ "character_id": id, "deleted": deleted })
+                    serde_json::json!({ "character_uuid": uuid, "character_id": scope, "deleted": deleted })
                 }
                 "get_memory" => {
-                    let id = payload
-                        .get("character_id")
-                        .and_then(|v| v.as_str())
-                        .ok_or_else(|| "missing character_id".to_string())?;
-                    let events = self
-                        .store
-                        .load_for_fold(id)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    let core = CoreState::fold(crate::legacy_character_uuid(id), &events);
-                    let owner_uid = if core.policy.owner_user_id.is_empty() {
-                        "owner".to_string()
-                    } else {
-                        core.policy.owner_user_id.clone()
-                    };
+                    let cfg = self.resolve_character_from_payload(&payload)?;
+                    let uuid = cfg.resolved_uuid();
+                    let events = self.store.load_events(uuid).await.map_err(|e| e.to_string())?;
+                    let core = CoreState::fold(uuid, &events);
+                    if !core.policy.is_owner(&caller.user_id) {
+                        return Err(format!(
+                            "forbidden: caller `{}` is not the owner of character `{uuid}`",
+                            caller.user_id
+                        ));
+                    }
+                    let owner_uid = core.policy.owner_user_id.clone();
                     let lt_slot = MemorySlot::PrivateLongTerm {
                         user_id: owner_uid.clone(),
                     };
                     let rc_slot = MemorySlot::PrivateRecent { user_id: owner_uid };
                     serde_json::json!({
-                        "character_id": id,
+                        "character_uuid": uuid,
+                        "character_id": cfg.scope_key(),
                         "soul": {
                             "content": core.memory_content(&MemorySlot::Soul),
                             "revision": core.memory_revision(&MemorySlot::Soul),
@@ -1133,10 +1265,9 @@ impl ClientRpcHandler for ApiState {
                     })
                 }
                 "put_memory" => {
-                    let id = payload
-                        .get("character_id")
-                        .and_then(|v| v.as_str())
-                        .ok_or_else(|| "missing character_id".to_string())?;
+                    require_full_territory(caller, action)?;
+                    let cfg = self.resolve_character_from_payload(&payload)?;
+                    let uuid = cfg.resolved_uuid();
                     let layer_str = payload
                         .get("layer")
                         .and_then(|v| v.as_str())
@@ -1146,17 +1277,11 @@ impl ClientRpcHandler for ApiState {
                         .and_then(|v| v.as_str())
                         .ok_or_else(|| "missing content".to_string())?
                         .to_string();
-                    let events = self
-                        .store
-                        .load_for_fold(id)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    let core = CoreState::fold(crate::legacy_character_uuid(id), &events);
-                    let owner_uid = if core.policy.owner_user_id.is_empty() {
-                        "owner".to_string()
-                    } else {
-                        core.policy.owner_user_id.clone()
-                    };
+                    let events = self.store.load_events(uuid).await.map_err(|e| e.to_string())?;
+                    let core = CoreState::fold(uuid, &events);
+                    require_owner_full_territory(caller, &core, action)?;
+
+                    let owner_uid = core.policy.owner_user_id.clone();
                     let slot = match layer_str {
                         "soul" => MemorySlot::Soul,
                         "user_long_term" => MemorySlot::PrivateLongTerm { user_id: owner_uid },
@@ -1171,7 +1296,7 @@ impl ClientRpcHandler for ApiState {
                     let device_id = self.config_snapshot().device_id;
                     let env = EventEnvelope::new(
                         Uuid::now_v7(),
-                        crate::legacy_character_uuid(id),
+                        uuid,
                         now_ms,
                         device_id,
                         EventPayload::MemoryUpdated {
@@ -1188,34 +1313,247 @@ impl ClientRpcHandler for ApiState {
                         .append_local(env)
                         .await
                         .map_err(|e| e.to_string())?;
-                    self.evict_runtime(id);
+                    self.evict_runtime(&cfg.scope_key());
                     self.coordinator.notify_priority_change();
                     self.publish_event(ServerPushEvent::StateChanged {
-                        character_id: Some(id.to_string()),
+                        character_id: Some(cfg.scope_key()),
                     });
                     serde_json::json!({ "layer": layer_str, "revision": base_revision + 1 })
                 }
-                "get_active_stream" => {
-                    let id = payload
-                        .get("character_id")
-                        .and_then(|v| v.as_str())
-                        .ok_or_else(|| "missing character_id".to_string())?;
-                    let events = self
-                        .store
-                        .load_for_fold(id)
+                "update_character_policy" | "update_policy" => {
+                    require_full_territory(caller, action)?;
+                    let cfg = self.resolve_character_from_payload(&payload)?;
+                    let uuid = cfg.resolved_uuid();
+                    let events = self.store.load_events(uuid).await.map_err(|e| e.to_string())?;
+                    let core = CoreState::fold(uuid, &events);
+                    require_owner_full_territory(caller, &core, action)?;
+
+                    let policy: CharacterPolicy = serde_json::from_value(
+                        payload
+                            .get("policy")
+                            .cloned()
+                            .ok_or_else(|| "missing policy".to_string())?,
+                    )
+                    .map_err(|e| format!("invalid policy: {e}"))?;
+                    let base_revision = payload
+                        .get("base_revision")
+                        .and_then(|v| v.as_u64())
+                        .ok_or_else(|| "missing base_revision".to_string())?;
+                    let auth_claim: CharacterAuthClaim = serde_json::from_value(
+                        payload
+                            .get("auth_claim")
+                            .cloned()
+                            .ok_or_else(|| "forbidden: missing root-signed auth_claim".to_string())?,
+                    )
+                    .map_err(|e| format!("forbidden: invalid auth_claim: {e}"))?;
+                    let policy_signature: HybridSignature = serde_json::from_value(
+                        payload
+                            .get("policy_signature")
+                            .cloned()
+                            .ok_or_else(|| {
+                                "forbidden: missing root-signed policy_signature".to_string()
+                            })?,
+                    )
+                    .map_err(|e| format!("forbidden: invalid policy_signature: {e}"))?;
+
+                    if base_revision != core.policy_revision {
+                        return Err(format!(
+                            "policy base_revision mismatch: expected {}, got {base_revision}",
+                            core.policy_revision
+                        ));
+                    }
+                    if policy.owner_user_id != core.policy.owner_user_id {
+                        return Err(
+                            "forbidden: policy updates cannot silently change owner_user_id"
+                                .to_string(),
+                        );
+                    }
+                    let owner_pk = self
+                        .users
+                        .lookup_verified_key(&core.policy.owner_user_id)
+                        .or_else(|| core.owner_public_key.clone())
+                        .ok_or_else(|| {
+                            "forbidden: owner verifying key is not trusted".to_string()
+                        })?;
+                    let now_ms = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0);
+                    auth_claim
+                        .verify(&owner_pk, now_ms)
+                        .map_err(|e| format!("forbidden: invalid root auth_claim signature: {e}"))?;
+                    let policy_bytes = policy_update_signing_bytes(uuid, base_revision, &policy);
+                    owner_pk
+                        .verify(&policy_bytes, &policy_signature)
+                        .map_err(|e| {
+                            format!("forbidden: invalid root policy_signature: {e}")
+                        })?;
+
+                    let device_id = self.config_snapshot().device_id;
+                    let env = EventEnvelope::new(
+                        Uuid::now_v7(),
+                        uuid,
+                        now_ms,
+                        device_id,
+                        EventPayload::CharacterPolicyUpdated {
+                            policy,
+                            base_revision,
+                            auth_claim: Some(auth_claim),
+                        },
+                    )
+                    .map_err(|e| format!("forbidden: {e}"))?;
+                    core.validate_event(&env)
+                        .map_err(|e| format!("forbidden: {e}"))?;
+                    self.store
+                        .append_local(env)
                         .await
                         .map_err(|e| e.to_string())?;
-                    let core = CoreState::fold(crate::legacy_character_uuid(id), &events);
+                    self.evict_runtime(&cfg.scope_key());
+                    self.coordinator.notify_priority_change();
+                    self.publish_event(ServerPushEvent::StateChanged {
+                        character_id: Some(cfg.scope_key()),
+                    });
+                    serde_json::json!({
+                        "character_uuid": uuid,
+                        "policy_revision": base_revision + 1
+                    })
+                }
+                "update_participants" => {
+                    require_full_territory(caller, action)?;
+                    let cfg = self.resolve_character_from_payload(&payload)?;
+                    let uuid = cfg.resolved_uuid();
+                    let events = self.store.load_events(uuid).await.map_err(|e| e.to_string())?;
+                    let core = CoreState::fold(uuid, &events);
+                    require_owner_full_territory(caller, &core, action)?;
+
+                    let experience_id: Uuid = serde_json::from_value(
+                        payload
+                            .get("experience_id")
+                            .cloned()
+                            .ok_or_else(|| "missing experience_id".to_string())?,
+                    )
+                    .map_err(|e| format!("invalid experience_id: {e}"))?;
+                    let participants: BTreeSet<String> = serde_json::from_value(
+                        payload
+                            .get("participants")
+                            .cloned()
+                            .ok_or_else(|| "missing participants".to_string())?,
+                    )
+                    .map_err(|e| format!("invalid participants: {e}"))?;
+                    let participants_signature: HybridSignature = serde_json::from_value(
+                        payload
+                            .get("participants_signature")
+                            .cloned()
+                            .ok_or_else(|| {
+                                "forbidden: missing root-signed participants_signature".to_string()
+                            })?,
+                    )
+                    .map_err(|e| format!("forbidden: invalid participants_signature: {e}"))?;
+                    let owner_pk = self
+                        .users
+                        .lookup_verified_key(&core.policy.owner_user_id)
+                        .or_else(|| core.owner_public_key.clone())
+                        .ok_or_else(|| {
+                            "forbidden: owner verifying key is not trusted".to_string()
+                        })?;
+                    let sig_bytes =
+                        participants_update_signing_bytes(uuid, experience_id, &participants);
+                    owner_pk
+                        .verify(&sig_bytes, &participants_signature)
+                        .map_err(|e| {
+                            format!("forbidden: invalid root participants_signature: {e}")
+                        })?;
+                    let now_ms = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0);
+
+                    let device_id = self.config_snapshot().device_id;
+                    let env = EventEnvelope::new(
+                        Uuid::now_v7(),
+                        uuid,
+                        now_ms,
+                        device_id,
+                        EventPayload::ExperienceUpdated {
+                            experience_id,
+                            title: None,
+                            status: None,
+                            participants: Some(participants),
+                        },
+                    )
+                    .map_err(|e| format!("forbidden: {e}"))?;
+                    core.validate_event(&env)
+                        .map_err(|e| format!("forbidden: {e}"))?;
+                    self.store
+                        .append_local(env)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    self.evict_runtime(&cfg.scope_key());
+                    self.publish_event(ServerPushEvent::StateChanged {
+                        character_id: Some(cfg.scope_key()),
+                    });
+                    serde_json::json!({ "experience_id": experience_id, "updated": true })
+                }
+                "get_active_stream" | "get_experience_stream" => {
+                    let cfg = self.resolve_character_from_payload(&payload)?;
+                    let uuid = cfg.resolved_uuid();
+                    let events = self.store.load_events(uuid).await.map_err(|e| e.to_string())?;
+                    let core = CoreState::fold(uuid, &events);
+                    if !core.policy.is_visible_user(&caller.user_id) {
+                        return Err(format!(
+                            "forbidden: character `{uuid}` is not visible to `{}`",
+                            caller.user_id
+                        ));
+                    }
                     let device_id = self.config_snapshot().device_id;
                     let exp_id = match payload.get("experience_id").and_then(|v| v.as_str()) {
-                        Some(raw) => Some(Uuid::parse_str(raw).map_err(|e| e.to_string())?),
-                        None => core.resolve_active_experience_for_device(&device_id),
+                        Some(raw) => {
+                            let eid = Uuid::parse_str(raw).map_err(|e| e.to_string())?;
+                            let visible = core
+                                .experiences
+                                .get(&eid)
+                                .is_some_and(|exp| exp.is_visible_to(&caller.user_id, &core.policy));
+                            if !visible {
+                                return Err(format!(
+                                    "forbidden: experience `{eid}` is not visible to `{}`",
+                                    caller.user_id
+                                ));
+                            }
+                            Some(eid)
+                        }
+                        None => {
+                            if core.policy.is_owner(&caller.user_id) {
+                                core.resolve_active_experience_for_device(&device_id)
+                                    .filter(|eid| {
+                                        core.experiences.get(eid).is_some_and(|exp| {
+                                            exp.is_visible_to(&caller.user_id, &core.policy)
+                                        })
+                                    })
+                                    .or_else(|| {
+                                        core.experiences
+                                            .values()
+                                            .filter(|exp| {
+                                                exp.is_visible_to(&caller.user_id, &core.policy)
+                                            })
+                                            .max_by_key(|exp| {
+                                                (exp.last_active_at, exp.experience_id)
+                                            })
+                                            .map(|exp| exp.experience_id)
+                                    })
+                            } else {
+                                core.experiences
+                                    .values()
+                                    .filter(|exp| exp.is_visible_to(&caller.user_id, &core.policy))
+                                    .max_by_key(|exp| (exp.last_active_at, exp.experience_id))
+                                    .map(|exp| exp.experience_id)
+                            }
+                        }
                     };
                     let mut messages = Vec::new();
                     if let Some(eid) = exp_id {
                         let stream = self
                             .store
-                            .load_experience_stream(id, eid)
+                            .load_experience_stream(&uuid.to_string(), eid)
                             .await
                             .map_err(|e| e.to_string())?;
                         for ev in stream {
@@ -1226,12 +1564,14 @@ impl ClientRpcHandler for ApiState {
                                 EventPayload::InputRecorded {
                                     origin: InputOrigin::UserClient,
                                     content,
+                                    speaker_user_id,
                                     ..
                                 } => {
                                     messages.push(serde_json::json!({
                                         "id": ev.event_id,
                                         "role": "user",
                                         "content": content,
+                                        "speaker_user_id": speaker_user_id,
                                         "occurred_at": ev.occurred_at,
                                     }));
                                 }
@@ -1323,7 +1663,8 @@ impl ClientRpcHandler for ApiState {
                     };
 
                     serde_json::json!({
-                        "character_id": id,
+                        "character_uuid": uuid,
+                        "character_id": cfg.scope_key(),
                         "experience_id": exp_id,
                         "messages": page,
                         "has_more": has_more,
@@ -1332,30 +1673,37 @@ impl ClientRpcHandler for ApiState {
                     })
                 }
                 "trigger_compact" => {
-                    let id = payload
-                        .get("character_id")
-                        .and_then(|v| v.as_str())
-                        .ok_or_else(|| "missing character_id".to_string())?;
-                    let rt_arc = self.get_or_load_runtime(id).await?;
+                    require_full_territory(caller, action)?;
+                    let cfg = self.resolve_character_from_payload(&payload)?;
+                    let uuid = cfg.resolved_uuid();
+                    let events = self.store.load_events(uuid).await.map_err(|e| e.to_string())?;
+                    let core = CoreState::fold(uuid, &events);
+                    require_owner_full_territory(caller, &core, action)?;
+
+                    let scope = cfg.scope_key();
+                    let rt_arc = self.get_or_load_runtime(&scope).await?;
                     let mut rt = rt_arc.lock().await;
                     let outcome = rt.compact_now(CompactTrigger::Manual, vec![]).await?;
                     self.publish_event(ServerPushEvent::StateChanged {
-                        character_id: Some(id.to_string()),
+                        character_id: Some(scope),
                     });
                     serde_json::json!({ "outcome": format!("{outcome:?}") })
                 }
                 "trigger_dream" => {
-                    let id = payload
-                        .get("character_id")
-                        .and_then(|v| v.as_str())
-                        .ok_or_else(|| "missing character_id".to_string())?;
-                    let ch = self.load_character(id)?;
+                    require_full_territory(caller, action)?;
+                    let cfg = self.resolve_character_from_payload(&payload)?;
+                    let uuid = cfg.resolved_uuid();
+                    let events = self.store.load_events(uuid).await.map_err(|e| e.to_string())?;
+                    let core = CoreState::fold(uuid, &events);
+                    require_owner_full_territory(caller, &core, action)?;
+
+                    let scope = cfg.scope_key();
                     let device_id = self.config_snapshot().device_id;
                     let llm = self.current_llm();
                     let _lease = if let Some(cloud) = self.coordinator.cloud_client() {
                         match cloud
                             .acquire_lease_with_watchdog(
-                                format!("dream:{id}"),
+                                format!("dream:{uuid}"),
                                 &device_id,
                                 Duration::from_secs(60),
                                 Duration::from_secs(15),
@@ -1372,17 +1720,25 @@ impl ClientRpcHandler for ApiState {
                     } else {
                         None
                     };
-                    let outcome =
-                        DreamingEngine::run_once(id, &device_id, &ch.model, &self.store, &llm)
-                            .await?;
-                    self.evict_runtime(id);
+                    let outcome = DreamingEngine::run_dreaming_for_character(
+                        uuid,
+                        &device_id,
+                        &cfg.model,
+                        &self.store,
+                        &llm,
+                    )
+                    .await?;
+                    self.evict_runtime(&scope);
                     self.coordinator.notify_priority_change();
                     self.publish_event(ServerPushEvent::StateChanged {
-                        character_id: Some(id.to_string()),
+                        character_id: Some(scope),
                     });
                     serde_json::json!({ "outcome": format!("{outcome:?}") })
                 }
-                other => return Err(format!("unknown client action `{other}`")),
+                other => {
+                    require_full_territory(caller, other)?;
+                    return Err(format!("unknown client action `{other}`"));
+                }
             };
 
             Ok(out.to_string())
@@ -1391,16 +1747,116 @@ impl ClientRpcHandler for ApiState {
 
     fn handle_chat_stream<'a>(
         &'a self,
-        character_id: &'a str,
+        caller: &'a CallerIdentity,
+        character_uuid: Uuid,
+        experience_id: Option<Uuid>,
         content: &'a str,
         request_id: Option<Uuid>,
         event_tx: mpsc::Sender<RuntimeStreamEvent>,
     ) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async move {
-            let rt_arc = self.get_or_load_runtime(character_id).await?;
+            let cfg = self.resolve_character_by_uuid(character_uuid)?;
+            let scope_key = cfg.scope_key();
+            let events = self
+                .store
+                .load_events(character_uuid)
+                .await
+                .map_err(|e| e.to_string())?;
+            let core = CoreState::fold(character_uuid, &events);
+
+            if core.policy.owner_user_id.is_empty() {
+                return Err(format!(
+                    "forbidden: character `{character_uuid}` has no configured owner policy"
+                ));
+            }
+
+            let target_exp_id = match experience_id {
+                Some(exp_id) => {
+                    let exp = core.experiences.get(&exp_id).ok_or_else(|| {
+                        format!("forbidden: unknown experience `{exp_id}`")
+                    })?;
+                    let allowed = match &exp.kind {
+                        ExperienceKind::Direct { peer_user_id } => {
+                            core.policy.is_owner(&caller.user_id)
+                                || (caller.user_id == *peer_user_id
+                                    && core.policy.direct_chat_users.contains(&caller.user_id))
+                        }
+                        ExperienceKind::Group => {
+                            core.policy.is_owner(&caller.user_id)
+                                || (exp.participants.contains(&caller.user_id)
+                                    && core.policy.group_members.get(&caller.user_id)
+                                        == Some(&GroupAccessRole::Chat))
+                        }
+                    };
+                    if !allowed {
+                        return Err(format!(
+                            "forbidden: user `{}` is not authorized to speak in experience `{exp_id}`",
+                            caller.user_id
+                        ));
+                    }
+                    Some(exp_id)
+                }
+                None => {
+                    if !core.policy.can_direct_chat(&caller.user_id) {
+                        return Err(format!(
+                            "forbidden: user `{}` is not authorized for direct chat with character `{character_uuid}`",
+                            caller.user_id
+                        ));
+                    }
+                    if core.policy.is_owner(&caller.user_id) {
+                        None
+                    } else {
+                        let existing_direct = core
+                            .experiences
+                            .values()
+                            .filter(|exp| {
+                                matches!(
+                                    &exp.kind,
+                                    ExperienceKind::Direct { peer_user_id }
+                                        if peer_user_id == &caller.user_id
+                                )
+                            })
+                            .max_by_key(|exp| (exp.last_active_at, exp.experience_id))
+                            .map(|exp| exp.experience_id);
+                        match existing_direct {
+                            Some(id) => Some(id),
+                            None => {
+                                let new_id = Uuid::now_v7();
+                                let now_ms = SystemTime::now()
+                                    .duration_since(UNIX_EPOCH)
+                                    .map(|d| d.as_millis() as i64)
+                                    .unwrap_or(0);
+                                let device_id = self.config_snapshot().device_id;
+                                let created = EventEnvelope::new(
+                                    Uuid::now_v7(),
+                                    character_uuid,
+                                    now_ms,
+                                    device_id,
+                                    EventPayload::ExperienceCreated {
+                                        experience_id: new_id,
+                                        title: None,
+                                        kind: ExperienceKind::Direct {
+                                            peer_user_id: caller.user_id.clone(),
+                                        },
+                                        participants: BTreeSet::from([caller.user_id.clone()]),
+                                    },
+                                )
+                                .map_err(|e| e.to_string())?;
+                                self.store
+                                    .append_local(created)
+                                    .await
+                                    .map_err(|e| e.to_string())?;
+                                Some(new_id)
+                            }
+                        }
+                    }
+                }
+            };
+
+            let rt_arc = self.get_or_load_runtime(&scope_key).await?;
             let (tee_tx, mut tee_rx) = mpsc::channel::<RuntimeStreamEvent>(64);
             let forward_state = self.clone();
-            let forward_cid = character_id.to_string();
+            let forward_cid = scope_key.clone();
             let forward_task = tokio::spawn(async move {
                 while let Some(ev) = tee_rx.recv().await {
                     forward_state.publish_event(ServerPushEvent::CharacterStream {
@@ -1413,14 +1869,26 @@ impl ClientRpcHandler for ApiState {
 
             let mut rt = rt_arc.lock().await;
             let _ = rt.refresh_from_ledger().await;
-            let res = match request_id {
-                Some(id) => rt.handle_mobile_input(content.to_owned(), tee_tx, id).await,
-                None => rt.handle_user_input_stream(content, tee_tx).await.map(|_| ()),
+            let res = match target_exp_id {
+                Some(exp_id) => rt
+                    .handle_experience_input_stream(
+                        exp_id,
+                        &caller.user_id,
+                        content,
+                        tee_tx,
+                        request_id,
+                    )
+                    .await
+                    .map(|_| ()),
+                None => match request_id {
+                    Some(id) => rt.handle_mobile_input(content.to_owned(), tee_tx, id).await,
+                    None => rt.handle_user_input_stream(content, tee_tx).await.map(|_| ()),
+                },
             };
             drop(rt);
             let _ = forward_task.await;
             self.publish_event(ServerPushEvent::StateChanged {
-                character_id: Some(character_id.to_string()),
+                character_id: Some(scope_key),
             });
             res
         })

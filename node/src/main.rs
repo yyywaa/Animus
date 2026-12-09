@@ -2,8 +2,11 @@ use std::net::SocketAddr;
 
 use std::sync::Arc;
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use animus_node::network::{
-    ApiState, P2pNode, PeerStore, attach_p2p_routing, build_api_router,
+    ApiState, P2pNode, TerritoryPolicyStore, TrustedUserStore, attach_p2p_routing,
+    bootstrap_owner_trust, build_api_router, load_or_create_node_identity,
     register_plugin_discover_tool,
 };
 use animus_node::runtime::{
@@ -59,8 +62,11 @@ async fn main() {
     )
     .expect("register built-in coding tools");
 
-    let peers = PeerStore::load_or_empty(paths.root().join("peers.json"))
-        .expect("load or initialize peers.json");
+    let users = TrustedUserStore::load_or_empty(paths.root().join("users.json"))
+        .expect("load or initialize users.json");
+    let territory =
+        TerritoryPolicyStore::load_or_empty(paths.root().join("territory_policy.json"))
+            .expect("load or initialize territory_policy.json");
 
     // Start embedded Iroh P2P node; failure never blocks local startup (AGENTS.md §4).
     let mut state = ApiState::new(paths.clone(), store.clone(), plugins.clone(), config.clone());
@@ -127,24 +133,50 @@ async fn main() {
         write_secret_file(&token_path, &token);
         state = state.with_api_token(token);
     }
-    match P2pNode::start_with_settings(
-        &config.device_id,
-        &paths.device_key,
-        peers,
-        store,
-        plugins.clone(),
-        None,
-        &config.p2p,
-    )
-    .await
-    {
-        Ok(p2p) => {
-            println!("iroh p2p ready: endpoint_id={}", p2p.endpoint_id());
-            attach_p2p_routing(&plugins, p2p.clone()).expect("attach P2P tool routing");
-            state = state.with_p2p(p2p);
+    let vault_arc = store.vault().await.expect("access node local vault");
+    let p2p_identity_res = {
+        let vault_guard = vault_arc.read().expect("lock local vault");
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        if let Some(owner_sk) = vault_guard.user_signing_key() {
+            let _ = bootstrap_owner_trust(&users, &territory, owner_sk.verify_key().clone(), now_ms);
+        }
+        load_or_create_node_identity(
+            &paths.device_key,
+            &paths.root().join("device_delegation.json"),
+            &vault_guard,
+        )
+    };
+    match p2p_identity_res {
+        Ok((_, node_identity)) => {
+            match P2pNode::start_with_settings(
+                &config.device_id,
+                &paths.device_key,
+                node_identity,
+                users,
+                territory,
+                Some(store),
+                Some(vault_arc),
+                plugins.clone(),
+                None,
+                &config.p2p,
+            )
+            .await
+            {
+                Ok(p2p) => {
+                    println!("iroh p2p ready: endpoint_id={}", p2p.endpoint_id());
+                    attach_p2p_routing(&plugins, p2p.clone()).expect("attach P2P tool routing");
+                    state = state.with_p2p(p2p);
+                }
+                Err(err) => {
+                    eprintln!("warning: iroh p2p failed to start (continuing offline): {err}");
+                }
+            }
         }
         Err(err) => {
-            eprintln!("warning: iroh p2p failed to start (continuing offline): {err}");
+            eprintln!("warning: iroh p2p identity unavailable (continuing offline): {err}");
         }
     }
 

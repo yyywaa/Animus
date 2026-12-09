@@ -1,5 +1,3 @@
-use std::collections::BTreeSet;
-
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::routing::{delete, get, post};
@@ -8,7 +6,7 @@ use iroh::EndpointAddr;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::p2p::{PeerScope, RpcRequest};
+use super::p2p::RpcRequest;
 use super::state::ApiState;
 
 pub fn router() -> Router<ApiState> {
@@ -27,6 +25,7 @@ async fn get_identity(State(state): State<ApiState>) -> Json<Value> {
             "device_id": device_id,
             "endpoint_id": p2p.endpoint_id(),
             "endpoint_addr": p2p.endpoint_addr(),
+            "user_id": p2p.identity().delegation.user_id,
         })),
         None => Json(json!({
             "enabled": false,
@@ -38,14 +37,15 @@ async fn get_identity(State(state): State<ApiState>) -> Json<Value> {
 }
 
 async fn list_peers(State(state): State<ApiState>) -> Json<Value> {
-    Json(json!({ "peers": state.peers.list_peers() }))
+    Json(json!({ "peers": state.territory.list_devices() }))
 }
 
 #[derive(Debug, Deserialize)]
 struct UpsertPeerBody {
     peer_id: String,
     label: String,
-    scopes: BTreeSet<PeerScope>,
+    #[serde(default)]
+    owner_user_id: Option<String>,
     #[serde(default)]
     endpoint_addr: Option<EndpointAddr>,
 }
@@ -55,8 +55,8 @@ async fn upsert_peer(
     Json(body): Json<UpsertPeerBody>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let rec = state
-        .peers
-        .upsert_peer_with_addr(body.peer_id, body.label, body.scopes, body.endpoint_addr)
+        .territory
+        .upsert_device(body.peer_id, body.label, body.owner_user_id, body.endpoint_addr)
         .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))))?;
     Ok(Json(json!(rec)))
 }
@@ -66,8 +66,8 @@ async fn remove_peer(
     Path(peer_id): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let removed = state
-        .peers
-        .remove_peer(&peer_id)
+        .territory
+        .remove_device(&peer_id)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))))?;
     Ok(Json(json!({ "peer_id": peer_id, "removed": removed })))
 }

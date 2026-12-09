@@ -18,9 +18,11 @@ use serde::Serialize;
 use serde_json::json;
 
 pub use p2p::{
-    ANIMUS_RPC_ALPN, AuthResult, CORE_P2P_PLUGIN_ID, IncomingNotification, IrohRemoteRouter,
-    P2pNode, PeerRecord, PeerScope, PeerStore, RpcRequest, RpcResponse, attach_p2p_routing,
-    register_plugin_discover_tool,
+    ANIMUS_RPC_ALPN, AuthResult, CORE_P2P_PLUGIN_ID, CallerIdentity, CharacterTarget,
+    IncomingNotification, IrohRemoteRouter, KnownDeviceRecord, P2pNode, P2pNodeIdentity,
+    PeerScope, RpcRequest, RpcResponse, TerritoryInboundRule, TerritoryPolicyStore,
+    TrustedUserRecord, TrustedUserStore, attach_p2p_routing, bootstrap_owner_trust,
+    load_or_create_node_identity, register_plugin_discover_tool,
 };
 pub use state::{ApiState, ServerPushEvent};
 

@@ -1,25 +1,114 @@
+use animus_crypto::{CharacterAuthClaim, PeerScope, ServerHello};
+use iroh::endpoint::{ReadExactError, RecvStream, SendStream};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::core::EventEnvelope;
+use crate::core::{CharacterPolicy, EventEnvelope, GroupAccessRole};
 use crate::runtime::RegisteredPluginInfo;
 
-use super::peers::PeerScope;
+pub const ANIMUS_RPC_ALPN: &[u8] = b"animus/rpc/2";
+pub const MAX_RPC_BYTES: usize = 16 * 1024 * 1024; // 16 MiB (fits base64-encoded 10 MiB images)
 
-pub const ANIMUS_RPC_ALPN: &[u8] = b"animus/rpc/1";
+/// Deterministic domain-separated bytes signed by the owner's root `user.key`
+/// when updating a character's full [`CharacterPolicy`].
+pub fn policy_update_signing_bytes(
+    character_uuid: Uuid,
+    base_revision: u64,
+    policy: &CharacterPolicy,
+) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(512);
+    buf.extend_from_slice(b"animus-policy-update-v2:");
+    buf.extend_from_slice(character_uuid.as_bytes());
+    buf.extend_from_slice(&base_revision.to_be_bytes());
+    push_len_str(&mut buf, &policy.owner_user_id);
+
+    push_u32(&mut buf, policy.direct_chat_users.len());
+    for uid in &policy.direct_chat_users {
+        push_len_str(&mut buf, uid);
+    }
+
+    push_u32(&mut buf, policy.group_members.len());
+    for (uid, role) in &policy.group_members {
+        push_len_str(&mut buf, uid);
+        buf.push(match role {
+            GroupAccessRole::Chat => 1,
+            GroupAccessRole::Observe => 0,
+        });
+    }
+
+    buf.push(u8::from(policy.share_owner_private_memory_externally));
+
+    push_u32(&mut buf, policy.sync_device_ids.len());
+    for dev in &policy.sync_device_ids {
+        push_len_str(&mut buf, dev);
+    }
+
+    push_u32(&mut buf, policy.territory_grants.len());
+    for (dev, scopes) in &policy.territory_grants {
+        push_len_str(&mut buf, dev);
+        push_u32(&mut buf, scopes.len());
+        for scope in scopes {
+            push_len_str(&mut buf, scope.canonical_str());
+        }
+    }
+
+    push_u32(&mut buf, policy.revoked_device_ids.len());
+    for dev in &policy.revoked_device_ids {
+        push_len_str(&mut buf, dev);
+    }
+
+    buf.extend_from_slice(&policy.active_dek_version.to_be_bytes());
+    buf
+}
+
+/// Deterministic domain-separated bytes signed by the owner's root `user.key`
+/// when modifying a `Group` experience's `participants`.
+pub fn participants_update_signing_bytes(
+    character_uuid: Uuid,
+    experience_id: Uuid,
+    participants: &std::collections::BTreeSet<String>,
+) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(256);
+    buf.extend_from_slice(b"animus-participants-update-v2:");
+    buf.extend_from_slice(character_uuid.as_bytes());
+    buf.extend_from_slice(experience_id.as_bytes());
+    push_u32(&mut buf, participants.len());
+    for uid in participants {
+        push_len_str(&mut buf, uid);
+    }
+    buf
+}
+
+fn push_u32(buf: &mut Vec<u8>, n: usize) {
+    let len = u32::try_from(n).unwrap_or(u32::MAX);
+    buf.extend_from_slice(&len.to_be_bytes());
+}
+
+fn push_len_str(buf: &mut Vec<u8>, s: &str) {
+    push_u32(buf, s.len());
+    buf.extend_from_slice(s.as_bytes());
+}
+
+/// Server response to [`animus_crypto::ClientHello`] during the 3-message PQ-AKE handshake.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ServerHandshakeMessage {
+    ServerHello(ServerHello),
+    Error { code: String, message: String },
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RpcRequest {
     GetCapabilities,
     PullExperienceTail {
-        character_id: String,
+        character_uuid: Uuid,
         experience_id: Uuid,
         #[serde(default)]
         after_event_id: Option<Uuid>,
     },
     Notify {
-        character_id: String,
+        character_uuid: Uuid,
         #[serde(default)]
         experience_id: Option<Uuid>,
         message: String,
@@ -27,21 +116,24 @@ pub enum RpcRequest {
     InvokeTool {
         tool_name: String,
         arguments_json: String,
-        #[serde(default)]
-        character_id: Option<String>,
+        character_uuid: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auth_claim: Option<CharacterAuthClaim>,
     },
-    /// Lightweight peer client API call (characters, memory, settings, compact/dream).
+    /// Lightweight peer client API call (characters, memory, policy, compact/dream).
     ClientCall {
         action: String,
         #[serde(default)]
         payload_json: String,
     },
-    /// Streaming chat turn over a single Iroh bidirectional QUIC stream (NDJSON lines).
+    /// Streaming chat turn over an encrypted `animus/rpc/2` QUIC stream.
     #[serde(alias = "client_chat_stream_v2")]
     ClientChatStream {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         request_id: Option<Uuid>,
-        character_id: String,
+        character_uuid: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        experience_id: Option<Uuid>,
         content: String,
     },
 }
@@ -53,16 +145,23 @@ impl RpcRequest {
             RpcRequest::ClientChatStream { .. } => PeerScope::ClientChat,
             RpcRequest::ClientCall { action, .. } => match action.as_str() {
                 "get_node_info" => PeerScope::Capabilities,
-                "list_characters" | "get_active_stream" | "accept_mobile_chat" => {
-                    PeerScope::ClientChat
-                }
+                "list_characters"
+                | "get_active_stream"
+                | "get_experience_stream"
+                | "list_experiences"
+                | "accept_mobile_chat" => PeerScope::ClientChat,
                 "get_memory"
                 | "put_memory"
                 | "create_character"
                 | "patch_character"
                 | "delete_character"
                 | "trigger_compact"
-                | "trigger_dream" => PeerScope::ClientAdmin,
+                | "trigger_dream"
+                | "update_character_policy"
+                | "update_policy"
+                | "update_group_members"
+                | "update_participants"
+                | "rotate_dek" => PeerScope::ClientAdmin,
                 // Fail closed: any unknown/future client action requires highest client scope.
                 _ => PeerScope::ClientAdmin,
             },
@@ -86,7 +185,7 @@ pub enum RpcResponse {
     /// Stream events fetched directly from a peer before cloud sync completes.
     /// Explicitly marked `provisional: true` (AGENTS.md §5.2).
     ExperienceTail {
-        character_id: String,
+        character_uuid: Uuid,
         experience_id: Uuid,
         provisional: bool,
         events: Vec<EventEnvelope>,
@@ -104,4 +203,60 @@ pub enum RpcResponse {
         code: String,
         message: String,
     },
+}
+
+/// Writes one `[u32_be len || payload]` frame onto a QUIC `SendStream`.
+pub async fn write_frame(send: &mut SendStream, bytes: &[u8]) -> Result<(), String> {
+    if bytes.is_empty() {
+        return Err("cannot write empty RPC frame".to_string());
+    }
+    if bytes.len() > MAX_RPC_BYTES {
+        return Err(format!(
+            "RPC frame exceeds MAX_RPC_BYTES ({} > {MAX_RPC_BYTES})",
+            bytes.len()
+        ));
+    }
+    let len = u32::try_from(bytes.len())
+        .map_err(|_| "RPC frame length overflows u32".to_string())?;
+    send.write_all(&len.to_be_bytes())
+        .await
+        .map_err(|e| format!("write frame length: {e}"))?;
+    send.write_all(bytes)
+        .await
+        .map_err(|e| format!("write frame payload: {e}"))?;
+    Ok(())
+}
+
+/// Reads one `[u32_be len || payload]` frame from a QUIC `RecvStream`, returning `Ok(None)` on clean EOF.
+pub async fn read_frame_opt(
+    recv: &mut RecvStream,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, String> {
+    let mut len_buf = [0u8; 4];
+    match recv.read_exact(&mut len_buf).await {
+        Ok(()) => {}
+        Err(ReadExactError::FinishedEarly(0)) => return Ok(None),
+        Err(e) => return Err(format!("read frame length: {e}")),
+    }
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len == 0 {
+        return Err("received empty RPC frame".to_string());
+    }
+    if len > max_bytes {
+        return Err(format!(
+            "RPC frame exceeds limit ({len} > {max_bytes})"
+        ));
+    }
+    let mut buf = vec![0u8; len];
+    recv.read_exact(&mut buf)
+        .await
+        .map_err(|e| format!("read frame payload: {e}"))?;
+    Ok(Some(buf))
+}
+
+/// Reads one required `[u32_be len || payload]` frame from a QUIC `RecvStream`.
+pub async fn read_frame(recv: &mut RecvStream, max_bytes: usize) -> Result<Vec<u8>, String> {
+    read_frame_opt(recv, max_bytes)
+        .await?
+        .ok_or_else(|| "unexpected EOF while reading RPC frame".to_string())
 }
