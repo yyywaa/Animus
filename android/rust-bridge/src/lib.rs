@@ -1,29 +1,240 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use animus_crypto::{
+    DEFAULT_AUTH_CLAIM_TTL_MS, DeviceDelegation, DeviceTrustTier, HybridSigningKey,
+    HybridVerifyKey, PqAkeClient, ServerHello, SessionCipher, XWingPublicKey, XWingSecretKey,
+    compute_user_id,
+};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
 use iroh::dns::{BoxIter, DnsError, DnsResolver, NameserverConfig, Resolver, TxtRecordData};
 use iroh::endpoint::presets;
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey};
 use jni::JNIEnv;
 use jni::objects::{GlobalRef, JClass, JObject, JString, JValue};
 use jni::sys::jstring;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::io::AsyncBufReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::runtime::Runtime;
 use tokio::sync::RwLock;
+use uuid::Uuid;
 
-const ANIMUS_RPC_ALPN: &[u8] = b"animus/rpc/1";
-const MAX_RPC_BYTES: usize = 8 * 1024 * 1024;
+pub const ANIMUS_RPC_ALPN: &[u8] = b"animus/rpc/2";
+const MAX_RPC_BYTES: usize = 16 * 1024 * 1024;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ServerHandshakeMessage {
+    ServerHello(ServerHello),
+    Error { code: String, message: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AndroidBridgeIdentity {
+    pub device_id: String,
+    pub device_sig_pk: HybridVerifyKey,
+    pub device_kem_pk: XWingPublicKey,
+    pub has_root_key: bool,
+    pub user_id: Option<String>,
+    pub delegation_tier: Option<DeviceTrustTier>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeTrustedUser {
+    pub user_id: String,
+    pub label: String,
+    pub public_key: HybridVerifyKey,
+    pub added_at: i64,
+    pub verified_at: Option<i64>,
+}
+
+#[derive(Clone)]
+pub struct BridgeIdentityStore {
+    root_dir: PathBuf,
+    iroh_sk: SecretKey,
+    device_id: String,
+    device_sig_sk: HybridSigningKey,
+    device_kem_sk: XWingSecretKey,
+    user_sk: Option<HybridSigningKey>,
+    delegation: Option<DeviceDelegation>,
+    trusted_users: BTreeMap<String, BridgeTrustedUser>,
+}
+
+impl BridgeIdentityStore {
+    pub fn load_or_create(root_dir: &Path) -> Result<Self, String> {
+        fs::create_dir_all(root_dir).map_err(|e| format!("create bridge dir: {e}"))?;
+        let iroh_sk = load_or_create_iroh_key(&root_dir.join("device.key"))?;
+        let device_id = iroh_sk.public().to_string();
+        let device_sig_sk = load_or_create_sig_key(&root_dir.join("device_sig.key"))?;
+        let device_kem_sk = load_or_create_kem_key(&root_dir.join("device_kem.key"))?;
+
+        let user_sk = load_optional_sig_key(&root_dir.join("user.key"))?;
+        let delegation = load_optional_json::<DeviceDelegation>(&root_dir.join("device_delegation.json"))?;
+        let users_list =
+            load_optional_json::<Vec<BridgeTrustedUser>>(&root_dir.join("users.json"))?
+                .unwrap_or_default();
+        let trusted_users = users_list
+            .into_iter()
+            .map(|u| (u.user_id.clone(), u))
+            .collect();
+
+        Ok(Self {
+            root_dir: root_dir.to_path_buf(),
+            iroh_sk,
+            device_id,
+            device_sig_sk,
+            device_kem_sk,
+            user_sk,
+            delegation,
+            trusted_users,
+        })
+    }
+
+    pub fn iroh_secret_key(&self) -> &SecretKey {
+        &self.iroh_sk
+    }
+
+    pub fn device_sig_key(&self) -> &HybridSigningKey {
+        &self.device_sig_sk
+    }
+
+    pub fn device_kem_key(&self) -> &XWingSecretKey {
+        &self.device_kem_sk
+    }
+
+    pub fn delegation(&self) -> Option<&DeviceDelegation> {
+        self.delegation.as_ref()
+    }
+
+    pub fn device_identity(&self) -> AndroidBridgeIdentity {
+        AndroidBridgeIdentity {
+            device_id: self.device_id.clone(),
+            device_sig_pk: self.device_sig_sk.verify_key().clone(),
+            device_kem_pk: self.device_kem_sk.public_key(),
+            has_root_key: self.user_sk.is_some(),
+            user_id: self
+                .delegation
+                .as_ref()
+                .map(|d| d.user_id.clone())
+                .or_else(|| self.user_sk.as_ref().map(|sk| sk.user_id())),
+            delegation_tier: self.delegation.as_ref().map(|d| d.tier),
+        }
+    }
+
+    pub fn lookup_verified_user(&self, user_id: &str) -> Option<HybridVerifyKey> {
+        if let Some(sk) = &self.user_sk
+            && sk.user_id() == user_id
+        {
+            return Some(sk.verify_key().clone());
+        }
+        self.trusted_users
+            .get(user_id)
+            .filter(|u| u.verified_at.is_some())
+            .map(|u| u.public_key.clone())
+    }
+
+    pub fn upsert_trusted_user(
+        &mut self,
+        label: impl Into<String>,
+        public_key: HybridVerifyKey,
+        verified: bool,
+        now_ms: i64,
+    ) -> Result<BridgeTrustedUser, String> {
+        let user_id = compute_user_id(&public_key);
+        let rec = BridgeTrustedUser {
+            user_id: user_id.clone(),
+            label: label.into(),
+            public_key,
+            added_at: now_ms,
+            verified_at: verified.then_some(now_ms),
+        };
+        self.trusted_users.insert(user_id, rec.clone());
+        self.save_users()?;
+        Ok(rec)
+    }
+
+    pub fn import_device_delegation(
+        &mut self,
+        delegation: DeviceDelegation,
+        now_ms: i64,
+    ) -> Result<(), String> {
+        if delegation.device_id != self.device_id {
+            return Err(format!(
+                "delegation device_id `{}` does not match local device `{}`",
+                delegation.device_id, self.device_id
+            ));
+        }
+        if delegation.device_sig_pk != *self.device_sig_sk.verify_key() {
+            return Err("delegation device_sig_pk does not match local device_sig.key".to_string());
+        }
+        if delegation.device_kem_pk != self.device_kem_sk.public_key() {
+            return Err("delegation device_kem_pk does not match local device_kem.key".to_string());
+        }
+        let owner_pk = self
+            .lookup_verified_user(&delegation.user_id)
+            .ok_or_else(|| {
+                format!(
+                    "owner user `{}` must be imported & verified in trusted users before importing delegation",
+                    delegation.user_id
+                )
+            })?;
+        delegation
+            .verify_for_device(&owner_pk, &self.device_id, now_ms)
+            .map_err(|e| format!("invalid device delegation signature: {e}"))?;
+
+        let raw = serde_json::to_vec_pretty(&delegation)
+            .map_err(|e| format!("serialize delegation: {e}"))?;
+        write_file_0600(&self.root_dir.join("device_delegation.json"), &raw)?;
+        self.delegation = Some(delegation);
+        Ok(())
+    }
+
+    pub fn import_user_key_bytes(&mut self, key_bytes: &[u8], now_ms: i64) -> Result<String, String> {
+        let sk = HybridSigningKey::from_slice(key_bytes)
+            .map_err(|e| format!("invalid hybrid user.key bytes: {e}"))?;
+        let user_id = sk.user_id();
+        let owner_pk = sk.verify_key().clone();
+        write_file_0600(&self.root_dir.join("user.key"), key_bytes)?;
+        self.upsert_trusted_user("Self", owner_pk, true, now_ms)?;
+        let del = DeviceDelegation::sign(
+            &sk,
+            &self.device_id,
+            self.device_sig_sk.verify_key().clone(),
+            self.device_kem_sk.public_key(),
+            DeviceTrustTier::FullTerritory,
+            now_ms,
+            Some(now_ms.saturating_add(DEFAULT_AUTH_CLAIM_TTL_MS)),
+        )
+        .map_err(|e| format!("sign local FullTerritory delegation: {e}"))?;
+        let del_raw = serde_json::to_vec_pretty(&del)
+            .map_err(|e| format!("serialize delegation: {e}"))?;
+        write_file_0600(&self.root_dir.join("device_delegation.json"), &del_raw)?;
+        self.user_sk = Some(sk);
+        self.delegation = Some(del);
+        Ok(user_id)
+    }
+
+    fn save_users(&self) -> Result<(), String> {
+        let list: Vec<&BridgeTrustedUser> = self.trusted_users.values().collect();
+        let raw = serde_json::to_vec_pretty(&list).map_err(|e| format!("serialize users: {e}"))?;
+        fs::write(self.root_dir.join("users.json"), raw)
+            .map_err(|e| format!("write users.json: {e}"))
+    }
+}
 
 struct BridgeState {
     rt: Runtime,
     endpoint: RwLock<Option<Endpoint>>,
+    identity_store: RwLock<Option<BridgeIdentityStore>>,
     cached_relays: RwLock<HashMap<EndpointId, RelayUrl>>,
 }
 
@@ -32,100 +243,19 @@ static BRIDGE: OnceLock<Arc<BridgeState>> = OnceLock::new();
 static ANDROID_APP_CTX: OnceLock<GlobalRef> = OnceLock::new();
 
 #[cfg(target_os = "android")]
-mod android_tracing {
-    use std::ffi::{CString, c_char, c_int};
-    use std::fmt;
-    use std::sync::Once;
-    use tracing::field::{Field, Visit};
-    use tracing::span::{Attributes, Id, Record};
-    use tracing::{Event, Level, Metadata, Subscriber};
-
-    #[link(name = "log")]
-    unsafe extern "C" {
-        fn __android_log_write(prio: c_int, tag: *const c_char, text: *const c_char) -> c_int;
-    }
-
-    struct MsgVisitor(String);
-    impl Visit for MsgVisitor {
-        fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
-            if !self.0.is_empty() {
-                self.0.push(' ');
-            }
-            if field.name() == "message" {
-                let _ = fmt::write(&mut self.0, format_args!("{value:?}"));
-            } else {
-                let _ = fmt::write(&mut self.0, format_args!("{}={value:?}", field.name()));
-            }
-        }
-        fn record_str(&mut self, field: &Field, value: &str) {
-            if !self.0.is_empty() {
-                self.0.push(' ');
-            }
-            if field.name() == "message" {
-                self.0.push_str(value);
-            } else {
-                let _ = fmt::write(&mut self.0, format_args!("{}={value}", field.name()));
-            }
-        }
-    }
-
-    struct AndroidLogSubscriber;
-    impl Subscriber for AndroidLogSubscriber {
-        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-            let lvl = *metadata.level();
-            lvl <= Level::WARN
-        }
-        fn new_span(&self, _span: &Attributes<'_>) -> Id {
-            Id::from_u64(1)
-        }
-        fn record(&self, _span: &Id, _values: &Record<'_>) {}
-        fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
-        fn event(&self, event: &Event<'_>) {
-            let meta = event.metadata();
-            let prio: c_int = match *meta.level() {
-                Level::ERROR => 6,
-                Level::WARN => 5,
-                Level::INFO => 4,
-                Level::DEBUG => 3,
-                Level::TRACE => 2,
-            };
-            let mut v = MsgVisitor(String::new());
-            event.record(&mut v);
-            let line = format!("[{}] {}", meta.target(), v.0);
-            if let (Ok(tag), Ok(msg)) = (CString::new("IrohRust"), CString::new(line.replace('\0', " "))) {
-                unsafe {
-                    __android_log_write(prio, tag.as_ptr(), msg.as_ptr());
-                }
-            }
-        }
-        fn enter(&self, _span: &Id) {}
-        fn exit(&self, _span: &Id) {}
-    }
-
-    static INIT: Once = Once::new();
-    pub fn init() {
-        INIT.call_once(|| {
-            let _ = tracing::subscriber::set_global_default(AndroidLogSubscriber);
-        });
-    }
-}
-
-#[cfg(target_os = "android")]
 fn ensure_android_dns_context(env: &JNIEnv, app_context: &JObject) {
-    android_tracing::init();
     if ANDROID_APP_CTX.get().is_some() {
         return;
     }
-    if let (Ok(vm), Ok(global_ctx)) = (env.get_java_vm(), env.new_global_ref(app_context)) {
-        if ANDROID_APP_CTX.set(global_ctx).is_ok() {
-            if let Some(stored) = ANDROID_APP_CTX.get() {
-                unsafe {
-                    iroh::dns::install_android_jni_context(
-                        vm.get_java_vm_pointer() as *mut std::ffi::c_void,
-                        stored.as_raw() as *mut std::ffi::c_void,
-                    );
-                }
-            }
+    if let (Ok(vm), Ok(global_ctx)) = (env.get_java_vm(), env.new_global_ref(app_context))
+        && ANDROID_APP_CTX.set(global_ctx).is_ok()
+        && let Some(stored) = ANDROID_APP_CTX.get()
+    {
+        unsafe {
+            iroh::dns::install_android_jni_context(
+                vm.get_java_vm_pointer() as *mut std::ffi::c_void,
+                stored.as_raw() as *mut std::ffi::c_void,
+            );
         }
     }
 }
@@ -227,40 +357,101 @@ impl Resolver for AndroidSystemResolver {
 }
 
 fn bridge() -> Result<Arc<BridgeState>, String> {
-    if let Some(b) = BRIDGE.get() {
-        return Ok(Arc::clone(b));
+    if let Some(existing) = BRIDGE.get() {
+        return Ok(Arc::clone(existing));
     }
     let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
         .enable_all()
+        .worker_threads(2)
+        .thread_name("animus-iroh")
         .build()
         .map_err(|e| format!("failed to build tokio runtime: {e}"))?;
     let state = Arc::new(BridgeState {
         rt,
         endpoint: RwLock::new(None),
+        identity_store: RwLock::new(None),
         cached_relays: RwLock::new(HashMap::new()),
     });
     let _ = BRIDGE.set(Arc::clone(&state));
-    Ok(BRIDGE.get().cloned().unwrap_or(state))
+    Ok(Arc::clone(BRIDGE.get().unwrap()))
 }
 
-fn load_or_create_key(path: &Path) -> Result<SecretKey, String> {
+fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn write_file_0600(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create dir: {e}"))?;
+    }
+    fs::write(path, bytes).map_err(|e| format!("write {}: {e}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+fn load_or_create_iroh_key(path: &Path) -> Result<SecretKey, String> {
     if path.is_file() {
-        let raw = fs::read(path).map_err(|e| format!("read key: {e}"))?;
+        let raw = fs::read(path).map_err(|e| format!("read device.key: {e}"))?;
         if raw.len() == 32 {
             let mut arr = [0u8; 32];
             arr.copy_from_slice(&raw);
             return Ok(SecretKey::from_bytes(&arr));
         }
     }
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("create key dir: {e}"))?;
-    }
     let mut bytes = [0u8; 32];
     getrandom_fill(&mut bytes)?;
     let key = SecretKey::from_bytes(&bytes);
-    fs::write(path, key.to_bytes()).map_err(|e| format!("write key: {e}"))?;
+    write_file_0600(path, &key.to_bytes())?;
     Ok(key)
+}
+
+fn load_or_create_sig_key(path: &Path) -> Result<HybridSigningKey, String> {
+    if path.is_file() {
+        let raw = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        return HybridSigningKey::from_slice(&raw)
+            .map_err(|e| format!("parse {}: {e}", path.display()));
+    }
+    let sk = HybridSigningKey::generate().map_err(|e| format!("generate sig key: {e}"))?;
+    write_file_0600(path, sk.to_bytes().as_slice())?;
+    Ok(sk)
+}
+
+fn load_optional_sig_key(path: &Path) -> Result<Option<HybridSigningKey>, String> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let raw = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    HybridSigningKey::from_slice(&raw)
+        .map(Some)
+        .map_err(|e| format!("parse {}: {e}", path.display()))
+}
+
+fn load_or_create_kem_key(path: &Path) -> Result<XWingSecretKey, String> {
+    if path.is_file() {
+        let raw = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        return XWingSecretKey::from_slice(&raw)
+            .map_err(|e| format!("parse {}: {e}", path.display()));
+    }
+    let sk = XWingSecretKey::generate().map_err(|e| format!("generate kem key: {e}"))?;
+    write_file_0600(path, sk.to_bytes().as_slice())?;
+    Ok(sk)
+}
+
+fn load_optional_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, String> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let raw = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    serde_json::from_str(&raw)
+        .map(Some)
+        .map_err(|e| format!("parse {}: {e}", path.display()))
 }
 
 fn getrandom_fill(buf: &mut [u8]) -> Result<(), String> {
@@ -269,6 +460,202 @@ fn getrandom_fill(buf: &mut [u8]) -> Result<(), String> {
     f.read_exact(buf)
         .map_err(|e| format!("read /dev/urandom: {e}"))
 }
+
+pub async fn write_frame<W: AsyncWriteExt + Unpin>(writer: &mut W, data: &[u8]) -> Result<(), String> {
+    let len = u32::try_from(data.len()).map_err(|_| "frame too large".to_string())?;
+    writer
+        .write_all(&len.to_be_bytes())
+        .await
+        .map_err(|e| format!("write frame len: {e}"))?;
+    writer
+        .write_all(data)
+        .await
+        .map_err(|e| format!("write frame body: {e}"))?;
+    Ok(())
+}
+
+pub async fn read_frame<R: AsyncReadExt + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    let mut len_buf = [0u8; 4];
+    reader
+        .read_exact(&mut len_buf)
+        .await
+        .map_err(|e| format!("read frame len: {e}"))?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len > max_bytes {
+        return Err(format!("frame size {len} exceeds max {max_bytes}"));
+    }
+    let mut buf = vec![0u8; len];
+    reader
+        .read_exact(&mut buf)
+        .await
+        .map_err(|e| format!("read frame body: {e}"))?;
+    Ok(buf)
+}
+
+async fn run_client_pq_ake(
+    conn: &iroh::endpoint::Connection,
+    store: &BridgeIdentityStore,
+) -> Result<(iroh::endpoint::SendStream, iroh::endpoint::RecvStream, SessionCipher), String> {
+    let delegation = store
+        .delegation()
+        .ok_or_else(|| "no DeviceDelegation imported on this Android device".to_string())?
+        .clone();
+    let remote_id = conn.remote_id().to_string();
+    let (mut send, mut recv) = tokio::time::timeout(HANDSHAKE_TIMEOUT, conn.open_bi())
+        .await
+        .map_err(|_| "open_bi timed out".to_string())?
+        .map_err(|e| format!("open_bi failed: {e}"))?;
+
+    let (ake_client, client_hello) = PqAkeClient::initiate(delegation)
+        .map_err(|e| format!("PQ-AKE initiate failed: {e}"))?;
+    let ch_bytes = serde_json::to_vec(&client_hello)
+        .map_err(|e| format!("serialize ClientHello: {e}"))?;
+    write_frame(&mut send, &ch_bytes).await?;
+
+    let sh_bytes = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_frame(&mut recv, MAX_RPC_BYTES))
+        .await
+        .map_err(|_| "ServerHello timed out".to_string())??;
+    let sh_msg: ServerHandshakeMessage =
+        serde_json::from_slice(&sh_bytes).map_err(|e| format!("decode ServerHello: {e}"))?;
+    let server_hello = match sh_msg {
+        ServerHandshakeMessage::ServerHello(sh) => sh,
+        ServerHandshakeMessage::Error { code, message } => {
+            return Err(format!("{code}: {message}"));
+        }
+    };
+
+    let (client_finish, session_cipher, _verified_host) = ake_client
+        .finish(
+            store.device_sig_key(),
+            &remote_id,
+            &server_hello,
+            now_unix_ms(),
+            |uid| store.lookup_verified_user(uid),
+        )
+        .map_err(|e| format!("PQ-AKE server verification failed: {e}"))?;
+
+    let cf_bytes = serde_json::to_vec(&client_finish)
+        .map_err(|e| format!("serialize ClientFinish: {e}"))?;
+    write_frame(&mut send, &cf_bytes).await?;
+
+    Ok((send, recv, session_cipher))
+}
+
+pub async fn client_call_v2_over_endpoint(
+    ep: &Endpoint,
+    store: &BridgeIdentityStore,
+    addr: EndpointAddr,
+    action: &str,
+    payload: Value,
+) -> Result<Value, String> {
+    let conn = tokio::time::timeout(HANDSHAKE_TIMEOUT, ep.connect(addr, ANIMUS_RPC_ALPN))
+        .await
+        .map_err(|_| "connect timed out".to_string())?
+        .map_err(|e| format!("connect failed: {e:#}"))?;
+    let (mut send, mut recv, cipher) = run_client_pq_ake(&conn, store).await?;
+    let (mut send_c, mut recv_c) = cipher.split();
+
+    let req = json!({
+        "type": "client_call",
+        "action": action,
+        "payload_json": payload.to_string(),
+    });
+    let ct = send_c
+        .encrypt_frame(&serde_json::to_vec(&req).map_err(|e| e.to_string())?)
+        .map_err(|e| format!("encrypt request: {e}"))?;
+    write_frame(&mut send, &ct).await?;
+    let _ = send.finish();
+
+    let resp_ct = read_frame(&mut recv, MAX_RPC_BYTES).await?;
+    let resp_pt = recv_c
+        .decrypt_frame(&resp_ct)
+        .map_err(|e| format!("decrypt response: {e}"))?;
+    let resp: Value = serde_json::from_slice(&resp_pt).map_err(|e| format!("decode resp: {e}"))?;
+    match resp.get("type").and_then(Value::as_str) {
+        Some("client_json") => {
+            let body = resp.get("body_json").and_then(Value::as_str).unwrap_or("{}");
+            serde_json::from_str(body).map_err(|e| format!("decode client_json: {e}"))
+        }
+        Some("error") => {
+            let code = resp.get("code").and_then(Value::as_str).unwrap_or("error");
+            let msg = resp.get("message").and_then(Value::as_str).unwrap_or("rpc error");
+            Err(format!("{code}: {msg}"))
+        }
+        _ => Ok(resp),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn stream_chat_v2_over_endpoint<F>(
+    ep: &Endpoint,
+    store: &BridgeIdentityStore,
+    addr: EndpointAddr,
+    character_uuid: Uuid,
+    experience_id: Option<Uuid>,
+    content: &str,
+    request_id: Option<Uuid>,
+    mut on_event: F,
+) -> Result<(), String>
+where
+    F: FnMut(Value),
+{
+    let conn = tokio::time::timeout(HANDSHAKE_TIMEOUT, ep.connect(addr, ANIMUS_RPC_ALPN))
+        .await
+        .map_err(|_| "connect timed out".to_string())?
+        .map_err(|e| format!("connect failed: {e:#}"))?;
+    let (mut send, mut recv, cipher) = run_client_pq_ake(&conn, store).await?;
+    let (mut send_c, mut recv_c) = cipher.split();
+
+    let req = json!({
+        "type": "client_chat_stream",
+        "request_id": request_id,
+        "character_uuid": character_uuid,
+        "experience_id": experience_id,
+        "content": content,
+    });
+    let ct = send_c
+        .encrypt_frame(&serde_json::to_vec(&req).map_err(|e| e.to_string())?)
+        .map_err(|e| format!("encrypt chat request: {e}"))?;
+    write_frame(&mut send, &ct).await?;
+    let _ = send.finish();
+
+    loop {
+        let mut len_buf = [0u8; 4];
+        match recv.read_exact(&mut len_buf).await {
+            Ok(_) => {}
+            Err(iroh::endpoint::ReadExactError::FinishedEarly(0)) => break,
+            Err(e) => return Err(format!("stream read error: {e}")),
+        }
+        let len = u32::from_be_bytes(len_buf) as usize;
+        if len > MAX_RPC_BYTES {
+            return Err("stream frame exceeds MAX_RPC_BYTES".to_string());
+        }
+        let mut ct_buf = vec![0u8; len];
+        recv.read_exact(&mut ct_buf)
+            .await
+            .map_err(|e| format!("stream body read error: {e}"))?;
+        let pt = recv_c
+            .decrypt_frame(&ct_buf)
+            .map_err(|e| format!("decrypt stream frame: {e}"))?;
+        let val: Value =
+            serde_json::from_slice(&pt).map_err(|e| format!("decode stream event: {e}"))?;
+        if val.get("type").and_then(Value::as_str) == Some("error")
+            && val.get("code").is_some()
+        {
+            let code = val.get("code").and_then(Value::as_str).unwrap_or("error");
+            let msg = val.get("message").and_then(Value::as_str).unwrap_or("stream error");
+            return Err(format!("{code}: {msg}"));
+        }
+        on_event(val);
+    }
+
+    Ok(())
+}
+
+// --- JNI Helpers & Exports ---
 
 fn jstr_to_rust(env: &mut JNIEnv, s: JString) -> Result<String, String> {
     env.get_string(&s)
@@ -331,13 +718,12 @@ fn parse_endpoint_addr(raw: &str, direct_addr: &str) -> Result<EndpointAddr, Str
         if s.is_empty() {
             continue;
         }
-        if let Ok(sock) = s.parse::<std::net::SocketAddr>() {
+        if let Ok(sock) = s.parse::<SocketAddr>() {
             addr = addr.with_ip_addr(sock);
         } else if let Ok(relay) = s.parse::<RelayUrl>() {
             addr = addr.with_relay_url(relay);
         }
     }
-
     Ok(addr)
 }
 
@@ -359,19 +745,33 @@ pub extern "system" fn Java_dev_animus_android_IrohBridge_nativeStart(
         Err(e) => return rust_to_jstr(&mut env, &err_json(e)),
     };
     let relay_url = jstr_to_rust(&mut env, relay_url).unwrap_or_default();
+    let root_dir = Path::new(&key_path)
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from(&key_path));
 
-    let res = (|| -> Result<(String, Value), String> {
+    let res = (|| -> Result<Value, String> {
         let state = bridge()?;
         let state_async = Arc::clone(&state);
         state.rt.block_on(async move {
+            let store = BridgeIdentityStore::load_or_create(&root_dir)?;
+            let dev_id_info = store.device_identity();
+            let secret = store.iroh_secret_key().clone();
+            {
+                let mut id_guard = state_async.identity_store.write().await;
+                *id_guard = Some(store);
+            }
             {
                 let guard = state_async.endpoint.read().await;
                 if let Some(ep) = guard.as_ref() {
                     let local_addr = serde_json::to_value(ep.addr()).unwrap_or(Value::Null);
-                    return Ok((ep.id().to_string(), local_addr));
+                    return Ok(json!({
+                        "endpoint_id": ep.id().to_string(),
+                        "endpoint_addr": local_addr,
+                        "identity": dev_id_info,
+                    }));
                 }
             }
-            let secret = load_or_create_key(Path::new(&key_path))?;
             let builder = if !relay_url.trim().is_empty() {
                 let parsed: RelayUrl = relay_url
                     .trim()
@@ -393,139 +793,173 @@ pub extern "system" fn Java_dev_animus_android_IrohBridge_nativeStart(
             let local_addr = serde_json::to_value(ep.addr()).unwrap_or(Value::Null);
             let mut guard = state_async.endpoint.write().await;
             *guard = Some(ep);
-            Ok((id, local_addr))
+            Ok(json!({
+                "endpoint_id": id,
+                "endpoint_addr": local_addr,
+                "identity": dev_id_info,
+            }))
         })
     })();
 
     let out = match res {
-        Ok((endpoint_id, local_addr)) => ok_json(json!({
-            "endpoint_id": endpoint_id,
-            "endpoint_addr": local_addr,
-        })),
+        Ok(data) => ok_json(data),
         Err(e) => err_json(e),
     };
     rust_to_jstr(&mut env, &out)
 }
 
-const N0_PUBLIC_RELAYS: &[&str] = &[
-    "https://usw1-1.relay.n0.iroh.link./",
-    "https://use1-1.relay.n0.iroh.link./",
-    "https://aps1-1.relay.n0.iroh.link./",
-    "https://euc1-1.relay.n0.iroh.link./",
-];
-
-async fn connect_with_relay_fallback(
-    state: &Arc<BridgeState>,
-    ep: &Endpoint,
-    addr: EndpointAddr,
-) -> Result<iroh::endpoint::Connection, String> {
-    let peer_id = addr.id;
-    let cached_relay = state.cached_relays.read().await.get(&peer_id).cloned();
-
-    // Fast path: if the caller gave an explicit IP or relay (or we have a cached
-    // winning relay for this peer), try it first with a short timeout so LAN
-    // (~17ms) and cached relays (~300ms) connect without extra relay dials.
-    let mut primary = addr.clone();
-    if primary.relay_urls().next().is_none()
-        && let Some(ref r) = cached_relay
-    {
-        primary = primary.with_relay_url(r.clone());
-    }
-    let has_primary_hint =
-        primary.ip_addrs().next().is_some() || primary.relay_urls().next().is_some();
-
-    let mut last_err = String::new();
-    if has_primary_hint {
-        match tokio::time::timeout(
-            Duration::from_secs(5),
-            ep.connect(primary.clone(), ANIMUS_RPC_ALPN),
-        )
-        .await
-        {
-            Ok(Ok(conn)) => return Ok(conn),
-            Ok(Err(e)) => last_err = format!("{e:#}"),
-            Err(_) => last_err = "primary connect timed out".to_string(),
-        }
-    }
-
-    // Fallback: race local home relay + all public n0 relays in parallel so
-    // switching Wi-Fi / 5G / VPN or missing pkarr never blocks cross-network reachability.
-    let mut candidates: Vec<RelayUrl> = Vec::new();
-    let mut push_unique = |url: RelayUrl| {
-        if !candidates.contains(&url) {
-            candidates.push(url);
-        }
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_animus_android_IrohBridge_nativeGetDeviceIdentityJson(
+    mut env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    let res = (|| -> Result<Value, String> {
+        let state = bridge()?;
+        let state_async = Arc::clone(&state);
+        state.rt.block_on(async move {
+            let guard = state_async.identity_store.read().await;
+            let store = guard
+                .as_ref()
+                .ok_or_else(|| "bridge not started".to_string())?;
+            Ok(json!(store.device_identity()))
+        })
+    })();
+    let out = match res {
+        Ok(data) => ok_json(data),
+        Err(e) => err_json(e),
     };
-    for r in ep.addr().relay_urls() {
-        push_unique(r.clone());
-    }
-    for raw in N0_PUBLIC_RELAYS {
-        if let Ok(r) = raw.parse::<RelayUrl>() {
-            push_unique(r);
-        }
-    }
+    rust_to_jstr(&mut env, &out)
+}
 
-    let mut set = tokio::task::JoinSet::new();
-    for relay in candidates {
-        let ep_c = ep.clone();
-        let mut target = EndpointAddr::from(peer_id).with_relay_url(relay.clone());
-        for ip in addr.ip_addrs() {
-            target = target.with_ip_addr(*ip);
-        }
-        set.spawn(async move {
-            let res = ep_c.connect(target, ANIMUS_RPC_ALPN).await;
-            (relay, res)
-        });
-    }
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_animus_android_IrohBridge_nativeImportDeviceDelegationJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    delegation_json: JString,
+) -> jstring {
+    let raw = match jstr_to_rust(&mut env, delegation_json) {
+        Ok(v) => v,
+        Err(e) => return rust_to_jstr(&mut env, &err_json(e)),
+    };
+    let res = (|| -> Result<Value, String> {
+        let delegation: DeviceDelegation =
+            serde_json::from_str(&raw).map_err(|e| format!("invalid delegation JSON: {e}"))?;
+        let state = bridge()?;
+        let state_async = Arc::clone(&state);
+        state.rt.block_on(async move {
+            let mut guard = state_async.identity_store.write().await;
+            let store = guard
+                .as_mut()
+                .ok_or_else(|| "bridge not started".to_string())?;
+            store.import_device_delegation(delegation, now_unix_ms())?;
+            Ok(json!(store.device_identity()))
+        })
+    })();
+    let out = match res {
+        Ok(data) => ok_json(data),
+        Err(e) => err_json(e),
+    };
+    rust_to_jstr(&mut env, &out)
+}
 
-    let race_deadline = tokio::time::Instant::now() + Duration::from_secs(18);
-    while let Ok(Some(joined)) = tokio::time::timeout_at(race_deadline, set.join_next()).await {
-        match joined {
-            Ok((relay, Ok(conn))) => {
-                set.abort_all();
-                state.cached_relays.write().await.insert(peer_id, relay);
-                return Ok(conn);
-            }
-            Ok((_, Err(e))) => {
-                last_err = format!("{e:#}");
-            }
-            Err(_) => {}
-        }
-    }
-    set.abort_all();
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_animus_android_IrohBridge_nativeImportUserKeyJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    user_key_b64: JString,
+) -> jstring {
+    let raw = match jstr_to_rust(&mut env, user_key_b64) {
+        Ok(v) => v,
+        Err(e) => return rust_to_jstr(&mut env, &err_json(e)),
+    };
+    let res = (|| -> Result<Value, String> {
+        let key_bytes = B64
+            .decode(raw.trim())
+            .map_err(|e| format!("invalid base64 user.key: {e}"))?;
+        let state = bridge()?;
+        let state_async = Arc::clone(&state);
+        state.rt.block_on(async move {
+            let mut guard = state_async.identity_store.write().await;
+            let store = guard
+                .as_mut()
+                .ok_or_else(|| "bridge not started".to_string())?;
+            let uid = store.import_user_key_bytes(&key_bytes, now_unix_ms())?;
+            Ok(json!({ "user_id": uid, "identity": store.device_identity() }))
+        })
+    })();
+    let out = match res {
+        Ok(data) => ok_json(data),
+        Err(e) => err_json(e),
+    };
+    rust_to_jstr(&mut env, &out)
+}
 
-    let local_diag = serde_json::to_string(&ep.addr()).unwrap_or_default();
-    let target_diag = serde_json::to_string(&addr).unwrap_or_default();
-    if last_err.is_empty() {
-        last_err = "all relay candidates timed out".to_string();
-    }
-    Err(format!(
-        "connect peer failed: {last_err} | local={local_diag} | target={target_diag}"
-    ))
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_animus_android_IrohBridge_nativeUpsertTrustedUserJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    user_json: JString,
+) -> jstring {
+    let raw = match jstr_to_rust(&mut env, user_json) {
+        Ok(v) => v,
+        Err(e) => return rust_to_jstr(&mut env, &err_json(e)),
+    };
+    let res = (|| -> Result<Value, String> {
+        #[derive(Deserialize)]
+        struct Input {
+            label: String,
+            public_key: HybridVerifyKey,
+            #[serde(default = "default_true")]
+            verified: bool,
+        }
+        fn default_true() -> bool {
+            true
+        }
+        let input: Input =
+            serde_json::from_str(&raw).map_err(|e| format!("invalid trusted user JSON: {e}"))?;
+        let state = bridge()?;
+        let state_async = Arc::clone(&state);
+        state.rt.block_on(async move {
+            let mut guard = state_async.identity_store.write().await;
+            let store = guard
+                .as_mut()
+                .ok_or_else(|| "bridge not started".to_string())?;
+            let rec =
+                store.upsert_trusted_user(input.label, input.public_key, input.verified, now_unix_ms())?;
+            Ok(json!(rec))
+        })
+    })();
+    let out = match res {
+        Ok(data) => ok_json(data),
+        Err(e) => err_json(e),
+    };
+    rust_to_jstr(&mut env, &out)
 }
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_animus_android_IrohBridge_nativeClientCall(
     mut env: JNIEnv,
     _class: JClass,
-    peer_id: JString,
+    peer_endpoint_id: JString,
     direct_addr: JString,
     action: JString,
     payload_json: JString,
 ) -> jstring {
-    let peer_id = match jstr_to_rust(&mut env, peer_id) {
+    let peer = match jstr_to_rust(&mut env, peer_endpoint_id) {
         Ok(v) => v,
         Err(e) => return rust_to_jstr(&mut env, &err_json(e)),
     };
-    let direct_addr = jstr_to_rust(&mut env, direct_addr).unwrap_or_default();
+    let direct = jstr_to_rust(&mut env, direct_addr).unwrap_or_default();
     let action = match jstr_to_rust(&mut env, action) {
         Ok(v) => v,
         Err(e) => return rust_to_jstr(&mut env, &err_json(e)),
     };
-    let payload_json = jstr_to_rust(&mut env, payload_json).unwrap_or_else(|_| "{}".to_string());
+    let payload_str = jstr_to_rust(&mut env, payload_json).unwrap_or_else(|_| "{}".to_string());
 
     let res = (|| -> Result<Value, String> {
-        let addr = parse_endpoint_addr(&peer_id, &direct_addr)?;
+        let addr = parse_endpoint_addr(&peer, &direct)?;
+        let payload: Value = serde_json::from_str(&payload_str)
+            .map_err(|e| format!("invalid payload_json: {e}"))?;
         let state = bridge()?;
         let state_async = Arc::clone(&state);
         state.rt.block_on(async move {
@@ -534,59 +968,14 @@ pub extern "system" fn Java_dev_animus_android_IrohBridge_nativeClientCall(
                 .read()
                 .await
                 .clone()
-                .ok_or_else(|| "Iroh node is not started yet".to_string())?;
-
-            let req = json!({
-                "type": "client_call",
-                "action": action,
-                "payload_json": payload_json,
-            });
-            let req_bytes = serde_json::to_vec(&req).map_err(|e| e.to_string())?;
-
-            tokio::time::timeout(Duration::from_secs(25), async {
-                let conn = connect_with_relay_fallback(&state_async, &ep, addr).await?;
-                let (mut send, mut recv) = conn
-                    .open_bi()
-                    .await
-                    .map_err(|e| format!("open stream failed: {e}"))?;
-                send.write_all(&req_bytes)
-                    .await
-                    .map_err(|e| format!("write request failed: {e}"))?;
-                send.finish().map_err(|e| format!("finish failed: {e}"))?;
-
-                let raw = recv
-                    .read_to_end(MAX_RPC_BYTES)
-                    .await
-                    .map_err(|e| format!("read response failed: {e}"))?;
-                conn.close(0u32.into(), b"done");
-
-                let resp: Value = serde_json::from_slice(&raw)
-                    .map_err(|e| format!("parse response JSON failed: {e}"))?;
-                match resp.get("type").and_then(Value::as_str) {
-                    Some("client_json") => {
-                        let body = resp
-                            .get("body_json")
-                            .and_then(Value::as_str)
-                            .unwrap_or("{}");
-                        serde_json::from_str::<Value>(body)
-                            .map_err(|e| format!("parse client_json body: {e}"))
-                    }
-                    Some("error") => {
-                        let code = resp
-                            .get("code")
-                            .and_then(Value::as_str)
-                            .unwrap_or("error");
-                        let msg = resp
-                            .get("message")
-                            .and_then(Value::as_str)
-                            .unwrap_or("unknown peer error");
-                        Err(format!("{code}: {msg}"))
-                    }
-                    _ => Err(format!("unexpected RPC response: {resp}")),
-                }
-            })
-            .await
-            .map_err(|_| "P2P request timed out after 25s".to_string())?
+                .ok_or_else(|| "endpoint not started".to_string())?;
+            let store = state_async
+                .identity_store
+                .read()
+                .await
+                .clone()
+                .ok_or_else(|| "identity store not started".to_string())?;
+            client_call_v2_over_endpoint(&ep, &store, addr, &action, payload).await
         })
     })();
 
@@ -601,99 +990,94 @@ pub extern "system" fn Java_dev_animus_android_IrohBridge_nativeClientCall(
 pub extern "system" fn Java_dev_animus_android_IrohBridge_nativeChatStream(
     mut env: JNIEnv,
     _class: JClass,
-    peer_id: JString,
+    peer_endpoint_id: JString,
     direct_addr: JString,
-    character_id: JString,
+    character_uuid_str: JString,
+    experience_id_str: JString,
     content: JString,
-    request_id: JString,
+    request_id_str: JString,
     callback: JObject,
 ) -> jstring {
-    let peer_id = match jstr_to_rust(&mut env, peer_id) {
+    let peer = match jstr_to_rust(&mut env, peer_endpoint_id) {
         Ok(v) => v,
         Err(e) => return rust_to_jstr(&mut env, &err_json(e)),
     };
-    let direct_addr = jstr_to_rust(&mut env, direct_addr).unwrap_or_default();
-    let character_id = match jstr_to_rust(&mut env, character_id) {
+    let direct = jstr_to_rust(&mut env, direct_addr).unwrap_or_default();
+    let char_str = match jstr_to_rust(&mut env, character_uuid_str) {
         Ok(v) => v,
         Err(e) => return rust_to_jstr(&mut env, &err_json(e)),
     };
+    let exp_str = jstr_to_rust(&mut env, experience_id_str).unwrap_or_default();
     let content = match jstr_to_rust(&mut env, content) {
         Ok(v) => v,
         Err(e) => return rust_to_jstr(&mut env, &err_json(e)),
     };
+    let req_str = jstr_to_rust(&mut env, request_id_str).unwrap_or_default();
 
-    let request_id = match jstr_to_rust(&mut env, request_id) {
-        Ok(id) => id,
-        Err(e) => return rust_to_jstr(&mut env, &err_json(e)),
-    };
     let res = (|| -> Result<(), String> {
-        let addr = parse_endpoint_addr(&peer_id, &direct_addr)?;
+        let addr = parse_endpoint_addr(&peer, &direct)?;
+        let character_uuid = Uuid::parse_str(char_str.trim())
+            .map_err(|e| format!("invalid character_uuid `{char_str}`: {e}"))?;
+        let experience_id = if exp_str.trim().is_empty() {
+            None
+        } else {
+            Some(
+                Uuid::parse_str(exp_str.trim())
+                    .map_err(|e| format!("invalid experience_id `{exp_str}`: {e}"))?,
+            )
+        };
+        let request_id = if req_str.trim().is_empty() {
+            None
+        } else {
+            Some(
+                Uuid::parse_str(req_str.trim())
+                    .map_err(|e| format!("invalid request_id `{req_str}`: {e}"))?,
+            )
+        };
+
+        let vm = env.get_java_vm().map_err(|e| format!("get_java_vm: {e}"))?;
+        let cb_ref: GlobalRef = env
+            .new_global_ref(callback)
+            .map_err(|e| format!("new_global_ref: {e}"))?;
+
         let state = bridge()?;
-        let ep = state
-            .rt
-            .block_on(async { state.endpoint.read().await.clone() })
-            .ok_or_else(|| "Iroh node is not started yet".to_string())?;
-
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(64);
-        let mut req = json!({
-            "type": "client_chat_stream",
-            "character_id": character_id,
-            "content": content,
-        });
-        if !request_id.is_empty() {
-            // Older hosts reject the versioned type instead of silently ignoring the ID.
-            req["type"] = json!("client_chat_stream_v2");
-            req["request_id"] = json!(request_id);
-        }
-        let req_bytes = serde_json::to_vec(&req).map_err(|e| e.to_string())?;
-
-        let state_worker = Arc::clone(&state);
-        let worker = state.rt.spawn(async move {
-            let conn = connect_with_relay_fallback(&state_worker, &ep, addr).await?;
-
-            let (mut send, recv) = conn
-                .open_bi()
+        let state_async = Arc::clone(&state);
+        state.rt.block_on(async move {
+            let ep = state_async
+                .endpoint
+                .read()
                 .await
-                .map_err(|e| format!("open stream failed: {e}"))?;
-            send.write_all(&req_bytes)
+                .clone()
+                .ok_or_else(|| "endpoint not started".to_string())?;
+            let store = state_async
+                .identity_store
+                .read()
                 .await
-                .map_err(|e| format!("write chat request failed: {e}"))?;
-            send.finish().map_err(|e| format!("finish failed: {e}"))?;
-
-            let mut reader = tokio::io::BufReader::new(recv);
-            let mut line = String::new();
-            loop {
-                line.clear();
-                let n = tokio::time::timeout(Duration::from_secs(120), reader.read_line(&mut line))
-                    .await
-                    .map_err(|_| "chat stream idle timeout".to_string())?
-                    .map_err(|e| format!("read stream line failed: {e}"))?;
-                if n == 0 {
-                    break;
-                }
-                let trimmed = line.trim();
-                if !trimmed.is_empty() && tx.send(trimmed.to_string()).await.is_err() {
-                    break;
-                }
-            }
-            conn.close(0u32.into(), b"done");
-            Ok::<(), String>(())
-        });
-
-        while let Some(ev_line) = rx.blocking_recv() {
-            if let Ok(jline) = env.new_string(&ev_line) {
-                let _ = env.call_method(
-                    &callback,
-                    "onEvent",
-                    "(Ljava/lang/String;)V",
-                    &[JValue::Object(&jline)],
-                );
-            }
-        }
-
-        state
-            .rt
-            .block_on(async { worker.await.map_err(|e| format!("stream task panicked: {e}"))? })
+                .clone()
+                .ok_or_else(|| "identity store not started".to_string())?;
+            stream_chat_v2_over_endpoint(
+                &ep,
+                &store,
+                addr,
+                character_uuid,
+                experience_id,
+                &content,
+                request_id,
+                |ev| {
+                    if let Ok(mut jenv) = vm.attach_current_thread()
+                        && let Ok(jstr) = jenv.new_string(ev.to_string())
+                    {
+                        let _ = jenv.call_method(
+                            &cb_ref,
+                            "onEvent",
+                            "(Ljava/lang/String;)V",
+                            &[JValue::Object(&jstr)],
+                        );
+                    }
+                },
+            )
+            .await
+        })
     })();
 
     let out = match res {
@@ -709,10 +1093,13 @@ pub extern "system" fn Java_dev_animus_android_IrohBridge_nativeShutdown(
     _class: JClass,
 ) {
     if let Some(state) = BRIDGE.get() {
-        state.rt.block_on(async {
-            if let Some(ep) = state.endpoint.write().await.take() {
+        let state_async = Arc::clone(state);
+        state.rt.block_on(async move {
+            let ep = state_async.endpoint.write().await.take();
+            if let Some(ep) = ep {
                 ep.close().await;
             }
+            state_async.cached_relays.write().await.clear();
         });
     }
 }
