@@ -1,6 +1,10 @@
-use std::time::{Duration, Instant};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use animus_crypto::{CharacterAuthClaim, EventHeader};
+use animus_crypto::{
+    CharacterAuthClaim, DeviceDelegation, EventHeader, HybridSignature, HybridVerifyKey,
+    cloud_request_signing_bytes, policy_event_signing_bytes,
+};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use serde::{Deserialize, Serialize};
@@ -12,6 +16,7 @@ use crate::core::{EventPayload, SyncChannel};
 
 use super::handle::StoreHandle;
 use super::types::{EncryptedEventRecord, StoredEvent, SyncBatch, SyncedAck};
+use super::vault::LocalVault;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncRoundReport {
@@ -41,6 +46,10 @@ pub struct EncryptedEventWire {
     pub payload_enc_b64: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_claim: Option<CharacterAuthClaim>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_policy_signature: Option<HybridSignature>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_public_key: Option<HybridVerifyKey>,
 }
 
 impl EncryptedEventWire {
@@ -53,7 +62,26 @@ impl EncryptedEventWire {
             header: stored.header.clone(),
             payload_enc_b64: B64.encode(&stored.payload_enc),
             auth_claim,
+            owner_policy_signature: None,
+            owner_public_key: None,
         }
+    }
+
+    pub fn from_stored_with_vault(
+        stored: &StoredEvent,
+        vault: Option<&Arc<RwLock<LocalVault>>>,
+    ) -> Self {
+        let mut wire = Self::from_stored(stored);
+        if let (Some(claim), Some(v)) = (&wire.auth_claim, vault)
+            && let Ok(guard) = v.read()
+            && let Some(sk) = guard.user_signing_key()
+            && sk.user_id() == claim.owner_user_id
+            && let Ok(msg) = policy_event_signing_bytes(&stored.header, &stored.payload_enc, claim)
+        {
+            wire.owner_policy_signature = Some(sk.sign(&msg));
+            wire.owner_public_key = Some(sk.verify_key().clone());
+        }
+        wire
     }
 
     pub fn into_record(self) -> Result<EncryptedEventRecord, String> {
@@ -108,6 +136,12 @@ struct LeaseRequestWire<'a> {
     ttl_ms: u64,
 }
 
+#[derive(Clone)]
+struct CloudPqcAuth {
+    vault: Arc<RwLock<LocalVault>>,
+    delegation: DeviceDelegation,
+}
+
 /// HTTP client for the Cloudflare Workers + D1 authoritative encrypted ledger.
 /// All sync mutations apply to local SQLite atomically via `StoreHandle`.
 #[derive(Clone)]
@@ -115,6 +149,7 @@ pub struct CloudSyncClient {
     http: reqwest::Client,
     base_url: String,
     token: Option<String>,
+    pqc_auth: Option<CloudPqcAuth>,
 }
 
 impl std::fmt::Debug for CloudSyncClient {
@@ -129,6 +164,7 @@ impl std::fmt::Debug for CloudSyncClient {
                     "<none>"
                 },
             )
+            .field("pqc_auth_enabled", &self.pqc_auth.is_some())
             .finish()
     }
 }
@@ -157,7 +193,64 @@ impl CloudSyncClient {
             http,
             base_url: base_url.into().trim_end_matches('/').to_string(),
             token: token.filter(|t| !t.trim().is_empty()),
+            pqc_auth: None,
         }
+    }
+
+    pub fn with_pqc_auth(
+        mut self,
+        vault: Arc<RwLock<LocalVault>>,
+        delegation: DeviceDelegation,
+    ) -> Self {
+        self.pqc_auth = Some(CloudPqcAuth { vault, delegation });
+        self
+    }
+
+    fn apply_auth_headers(
+        &self,
+        mut req: reqwest::RequestBuilder,
+        method: &str,
+        path_and_query: &str,
+        character_uuid: Option<Uuid>,
+        body_bytes: &[u8],
+    ) -> Result<reqwest::RequestBuilder, String> {
+        if let Some(auth) = &self.pqc_auth {
+            let char_uuid = character_uuid.unwrap_or_else(Uuid::nil);
+            let ts_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            let msg = cloud_request_signing_bytes(
+                method,
+                path_and_query,
+                ts_ms,
+                char_uuid,
+                &auth.delegation.device_id,
+                body_bytes,
+            )
+            .map_err(|e| format!("encode cloud request signing bytes: {e}"))?;
+            let sig = {
+                let guard = auth.vault.read().unwrap();
+                guard.device_sig_key().sign(&msg)
+            };
+            let sig_b64 = B64.encode(
+                serde_json::to_vec(&sig)
+                    .map_err(|e| format!("serialize request signature: {e}"))?,
+            );
+            let del_b64 = B64.encode(
+                serde_json::to_vec(&auth.delegation)
+                    .map_err(|e| format!("serialize device delegation: {e}"))?,
+            );
+            req = req
+                .header("x-animus-device-id", &auth.delegation.device_id)
+                .header("x-animus-character-uuid", char_uuid.to_string())
+                .header("x-animus-timestamp", ts_ms.to_string())
+                .header("x-animus-signature", sig_b64)
+                .header("x-animus-device-delegation", del_b64);
+        } else if let Some(tok) = &self.token {
+            req = req.bearer_auth(tok);
+        }
+        Ok(req)
     }
 
     /// Executes one full bidirectional encrypted sync round on a single channel:
@@ -184,11 +277,13 @@ impl CloudSyncClient {
             .await
             .map_err(|e| format!("failed to read sync cursor: {e}"))?;
 
+        let vault_opt = store.vault().await.ok();
         let wire_events: Vec<EncryptedEventWire> = pending
             .iter()
-            .map(EncryptedEventWire::from_stored)
+            .map(|ev| EncryptedEventWire::from_stored_with_vault(ev, vault_opt.as_ref()))
             .collect();
         let pushed_count = wire_events.len();
+        let char_uuid = wire_events.first().map(|ev| ev.header.character_uuid);
 
         let payload = SyncRequestWire {
             device_id,
@@ -197,12 +292,17 @@ impl CloudSyncClient {
             limit,
             pending_events: &wire_events,
         };
+        let body_bytes =
+            serde_json::to_vec(&payload).map_err(|e| format!("serialize sync payload: {e}"))?;
 
-        let url = format!("{}/api/v1/sync", self.base_url);
-        let mut req = self.http.post(&url).json(&payload);
-        if let Some(tok) = &self.token {
-            req = req.bearer_auth(tok);
-        }
+        let path = "/api/v1/sync";
+        let url = format!("{}{}", self.base_url, path);
+        let req = self
+            .http
+            .post(&url)
+            .header("content-type", "application/json")
+            .body(body_bytes.clone());
+        let req = self.apply_auth_headers(req, "POST", path, char_uuid, &body_bytes)?;
 
         let resp = req
             .send()
@@ -295,11 +395,13 @@ impl CloudSyncClient {
             .await
             .map_err(|e| format!("failed to read stream cursor: {e}"))?;
 
+        let vault_opt = store.vault().await.ok();
         let wire_events: Vec<EncryptedEventWire> = pending
             .iter()
-            .map(EncryptedEventWire::from_stored)
+            .map(|ev| EncryptedEventWire::from_stored_with_vault(ev, vault_opt.as_ref()))
             .collect();
         let pushed_count = wire_events.len();
+        let char_uuid = wire_events.first().map(|ev| ev.header.character_uuid);
 
         let payload = SyncRequestWire {
             device_id,
@@ -308,12 +410,17 @@ impl CloudSyncClient {
             limit,
             pending_events: &wire_events,
         };
+        let body_bytes =
+            serde_json::to_vec(&payload).map_err(|e| format!("serialize sync payload: {e}"))?;
 
-        let url = format!("{}/api/v1/sync", self.base_url);
-        let mut req = self.http.post(&url).json(&payload);
-        if let Some(tok) = &self.token {
-            req = req.bearer_auth(tok);
-        }
+        let path = "/api/v1/sync";
+        let url = format!("{}{}", self.base_url, path);
+        let req = self
+            .http
+            .post(&url)
+            .header("content-type", "application/json")
+            .body(body_bytes.clone());
+        let req = self.apply_auth_headers(req, "POST", path, char_uuid, &body_bytes)?;
 
         let resp = req
             .send()
@@ -387,14 +494,14 @@ impl CloudSyncClient {
         let mut total_pulled = 0usize;
 
         for _ in 0..20 {
-            let url = format!(
-                "{}/api/v1/characters/{}/experiences/{}/stream?limit={}&after_seq={}",
-                self.base_url, encoded_cid, experience_id, page_limit, after_seq
+            let path_and_query = format!(
+                "/api/v1/characters/{}/experiences/{}/stream?limit={}&after_seq={}",
+                encoded_cid, experience_id, page_limit, after_seq
             );
-            let mut req = self.http.get(&url);
-            if let Some(tok) = &self.token {
-                req = req.bearer_auth(tok);
-            }
+            let url = format!("{}{}", self.base_url, path_and_query);
+            let char_uuid = Uuid::parse_str(character_id).ok();
+            let req = self.http.get(&url);
+            let req = self.apply_auth_headers(req, "GET", &path_and_query, char_uuid, &[])?;
 
             let resp = req
                 .send()
@@ -456,15 +563,23 @@ impl CloudSyncClient {
         device_id: &str,
         ttl_ms: u64,
     ) -> Result<LeaseStatus, String> {
-        let url = format!("{}/api/v1/leases/acquire", self.base_url);
-        let mut req = self.http.post(&url).json(&LeaseRequestWire {
+        let path = "/api/v1/leases/acquire";
+        let url = format!("{}{}", self.base_url, path);
+        let body_bytes = serde_json::to_vec(&LeaseRequestWire {
             lease_key,
             device_id,
             ttl_ms,
-        });
-        if let Some(tok) = &self.token {
-            req = req.bearer_auth(tok);
-        }
+        })
+        .map_err(|e| format!("serialize lease payload: {e}"))?;
+        let char_uuid = lease_key
+            .split_once(':')
+            .and_then(|(_, cid)| Uuid::parse_str(cid).ok());
+        let req = self
+            .http
+            .post(&url)
+            .header("content-type", "application/json")
+            .body(body_bytes.clone());
+        let req = self.apply_auth_headers(req, "POST", path, char_uuid, &body_bytes)?;
 
         let resp = req
             .send()

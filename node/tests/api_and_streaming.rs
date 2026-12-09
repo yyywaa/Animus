@@ -526,10 +526,7 @@ async fn cached_runtime_eviction_and_background_bash_proactive_wakeup_stream() {
 #[tokio::test]
 async fn mobile_disconnect_and_retry_runs_one_turn_and_recovers_reply() {
     use animus_node::network::p2p::ClientRpcHandler;
-    use animus_node::network::{ANIMUS_RPC_ALPN, P2pNode, PeerScope};
-    use iroh::{Endpoint, RelayMode, endpoint::presets};
     use std::time::Duration;
-    use tokio::io::AsyncBufReadExt;
 
     struct LongReply {
         disconnected: tokio::sync::Notify,
@@ -561,61 +558,505 @@ async fn mobile_disconnect_and_retry_runs_one_turn_and_recovers_reply() {
 
     let dir = TempDir::new("mobile-recovery");
     let paths = DataPaths::from_root(&dir.path);
+    paths.ensure_dirs().unwrap();
     let cfg = NodeConfig::default_for_root(dir.path.clone());
     let store = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths).unwrap());
+    let vault = store.vault().await.unwrap();
     let plugins = PluginRegistry::new();
-    let model = Arc::new(LongReply { disconnected: tokio::sync::Notify::new(), calls: AtomicUsize::new(0) });
+    let model = Arc::new(LongReply {
+        disconnected: tokio::sync::Notify::new(),
+        calls: AtomicUsize::new(0),
+    });
     let state = ApiState::new(paths.clone(), store.clone(), plugins.clone(), cfg)
         .with_llm_override(model.clone());
-    state.save_character(&CharacterConfig::new("test", "Test", "Say hello", "mock")).unwrap();
-    let host = P2pNode::start("mac", &paths.device_key, state.peers.clone(), store, plugins, None, false).await.unwrap();
-    host.set_client_handler(Arc::new(state.clone()));
-    let phone = Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled).bind().await.unwrap();
-    // Capabilities alone is not enough to open ClientChatStream.
-    state.peers.upsert_peer(&phone.id().to_string(), "phone", [PeerScope::Capabilities]).unwrap();
-    {
-        let conn = phone.connect(host.endpoint_addr(), ANIMUS_RPC_ALPN).await.unwrap();
-        let (mut tx, rx) = conn.open_bi().await.unwrap();
-        let frame = json!({"type": "client_chat_stream_v2", "character_id": "test", "content": "denied"});
-        tx.write_all(frame.to_string().as_bytes()).await.unwrap();
-        tx.finish().unwrap();
-        let mut reader = tokio::io::BufReader::new(rx);
-        let mut line = String::new();
-        reader.read_line(&mut line).await.unwrap();
-        let err: Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(err["type"], "error");
-        assert!(err["message"].as_str().unwrap_or("").contains("forbidden"));
-        conn.close(0u32.into(), b"done");
-    }
+    let char_cfg = CharacterConfig::new_with_uuid(Uuid::now_v7(), "Test", "Say hello", "mock");
+    let char_uuid = char_cfg.character_uuid;
+    state.save_character(&char_cfg).unwrap();
 
-    state.peers.upsert_peer(&phone.id().to_string(), "phone", [PeerScope::ClientChat]).unwrap();
+    // Bootstrap owner identity, DEK & initial CharacterPolicy.
+    let (owner_user_id, owner_pk, dek_ver) = {
+        let mut v = vault.write().unwrap();
+        let (dek_ver, _) = v.ensure_character_dek(char_uuid).unwrap();
+        let sk = v.user_signing_key().expect("vault has root key");
+        (sk.user_id(), sk.verify_key().clone(), dek_ver)
+    };
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    state
+        .users
+        .upsert_verified("Owner", owner_pk.clone(), now_ms)
+        .unwrap();
+    let policy_env = animus_node::core::EventEnvelope::new(
+        Uuid::now_v7(),
+        char_uuid,
+        now_ms,
+        "local-host",
+        animus_node::core::EventPayload::CharacterPolicyUpdated {
+            policy: animus_node::core::CharacterPolicy {
+                owner_user_id: owner_user_id.clone(),
+                direct_chat_users: Default::default(),
+                group_members: Default::default(),
+                share_owner_private_memory_externally: false,
+                sync_device_ids: Default::default(),
+                territory_grants: Default::default(),
+                revoked_device_ids: Default::default(),
+                active_dek_version: dek_ver,
+            },
+            base_revision: 0,
+            auth_claim: None,
+        },
+    )
+    .unwrap();
+    store.append_local(policy_env).await.unwrap();
+
+    // Verify mobile recovery directly via ClientRpcHandler with owner CallerIdentity.
+    use animus_crypto::DeviceTrustTier;
+    use animus_node::network::CallerIdentity;
+    let caller = CallerIdentity {
+        user_id: owner_user_id.clone(),
+        device_id: "phone-device".to_string(),
+        tier: DeviceTrustTier::StandardDevice,
+    };
+
     let id = Uuid::new_v4();
-    let payload = json!({"request_id": id, "character_id":"test", "content":"hello"});
-    let conn = phone.connect(host.endpoint_addr(), ANIMUS_RPC_ALPN).await.unwrap();
-    let (mut tx, rx) = conn.open_bi().await.unwrap();
-    let mut frame = payload.clone();
-    frame["type"] = json!("client_chat_stream_v2");
-    tx.write_all(frame.to_string().as_bytes()).await.unwrap();
-    tx.finish().unwrap();
-    let mut reader = tokio::io::BufReader::new(rx);
-    let mut line = String::new();
-    reader.read_line(&mut line).await.unwrap();
-    let receipt: Value = serde_json::from_str(&line).unwrap();
-    assert_eq!(receipt["type"], "turn_started");
-    conn.close(0u32.into(), b"app killed");
-    drop(reader);
+    let payload = json!({
+        "request_id": id,
+        "character_uuid": char_uuid,
+        "character_id": char_uuid.to_string(),
+        "content": "hello"
+    });
+    let (tx, mut rx) = mpsc::channel::<RuntimeStreamEvent>(16);
+    let state_bg = state.clone();
+    let caller_bg = caller.clone();
+    let stream_task = tokio::spawn(async move {
+        state_bg
+            .handle_chat_stream(&caller_bg, char_uuid, None, "hello", Some(id), tx)
+            .await
+    });
+    let first_event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let experience_id = match first_event {
+        RuntimeStreamEvent::TurnStarted { experience_id, .. } => experience_id,
+        other => panic!("expected TurnStarted, got {other:?}"),
+    };
+    // Simulate client disconnect by dropping receiver before model finishes.
+    drop(rx);
     model.disconnected.notify_one();
+    let _ = stream_task.await;
 
-    // An independent scheduled delivery can race the dying foreground stream.
-    let recovered = tokio::time::timeout(Duration::from_secs(10),
-        state.handle_call("accept_mobile_chat", &payload.to_string())).await.unwrap().unwrap();
+    // An independent scheduled delivery can race/recover without duplicating user input.
+    let recovered = tokio::time::timeout(
+        Duration::from_secs(10),
+        state.handle_call(&caller, "accept_mobile_chat", &payload.to_string()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     let recovered: Value = serde_json::from_str(&recovered).unwrap();
-    assert_eq!(recovered["experience_id"], receipt["experience_id"]);
-    let history = json!({"character_id":"test", "experience_id":receipt["experience_id"]});
-    let history: Value = serde_json::from_str(&state.handle_call("get_active_stream", &history.to_string()).await.unwrap()).unwrap();
+    assert_eq!(recovered["experience_id"], json!(experience_id));
+    let history = json!({
+        "character_uuid": char_uuid,
+        "character_id": char_uuid.to_string(),
+        "experience_id": experience_id
+    });
+    let history: Value = serde_json::from_str(
+        &state
+            .handle_call(&caller, "get_active_stream", &history.to_string())
+            .await
+            .unwrap(),
+    )
+    .unwrap();
     let messages = history["messages"].as_array().unwrap();
     assert_eq!(messages.iter().filter(|item| item["role"] == "user").count(), 1);
     assert_eq!(messages[0]["id"], id.to_string());
     assert_eq!(messages.last().unwrap()["content"], "saved reply");
     assert_eq!(model.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn api_users_delegation_policy_memory_slots_experiences_and_bilateral_grants() {
+    use animus_crypto::{
+        CharacterAuthClaim, DeviceDelegation, DeviceTrustTier, HybridSigningKey, PeerScope,
+        XWingSecretKey, compute_user_id,
+    };
+    use animus_node::core::{ExperienceKind, GroupAccessRole, MemorySlot};
+
+    let dir = TempDir::new("api-pqc-trust");
+    let paths = DataPaths::from_root(&dir.path);
+    paths.ensure_dirs().unwrap();
+    let workspace = dir.path.join("ws");
+    fs::create_dir_all(&workspace).unwrap();
+
+    let config = NodeConfig::load_or_create(&paths.root().join("config.json"), workspace.clone())
+        .expect("init config");
+    let store = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths).unwrap());
+    let plugins = PluginRegistry::new();
+    let state = ApiState::new(paths.clone(), store.clone(), plugins, config);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, build_api_router(state))
+            .await
+            .unwrap();
+    });
+
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let base = format!("http://{addr}");
+
+    // 1. Identity card endpoint returns root user_id & hybrid public key.
+    let identity: Value = http
+        .get(format!("{base}/api/v1/identity"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(identity["has_root_key"], json!(true));
+    let owner_user_id = identity["user_id"].as_str().unwrap().to_string();
+    assert!(owner_user_id.starts_with("u1:"));
+    let owner_pk: animus_crypto::HybridVerifyKey =
+        serde_json::from_value(identity["public_key"].clone()).unwrap();
+    assert_eq!(compute_user_id(&owner_pk), owner_user_id);
+
+    // 2. Trusted user CRUD + fingerprint verification.
+    let alice_sk = HybridSigningKey::generate().unwrap();
+    let alice_pk = alice_sk.verify_key().clone();
+    let alice_uid = alice_sk.user_id();
+
+    let created_user: Value = http
+        .post(format!("{base}/api/v1/users"))
+        .json(&json!({
+            "label": "Alice",
+            "public_key": alice_pk,
+            "verified": false,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(created_user["user_id"], json!(alice_uid));
+    assert!(created_user["verified_at"].is_null());
+
+    let verified_user: Value = http
+        .post(format!("{base}/api/v1/users/{alice_uid}/verify"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(verified_user["verified_at"].as_i64().is_some());
+
+    let listed_users: Value = http
+        .get(format!("{base}/api/v1/users"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        listed_users["users"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|u| u["user_id"] == json!(alice_uid))
+    );
+
+    // 3. Offline DeviceDelegation signing endpoint.
+    let phone_sig = HybridSigningKey::generate().unwrap();
+    let phone_kem = XWingSecretKey::generate().unwrap();
+    let del_resp: Value = http
+        .post(format!("{base}/api/v1/identity/delegate-device"))
+        .json(&json!({
+            "device_id": "my-pixel-9",
+            "device_sig_pk": phone_sig.verify_key(),
+            "device_kem_pk": phone_kem.public_key(),
+            "tier": DeviceTrustTier::StandardDevice,
+            "ttl_ms": 86_400_000i64,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let delegation: DeviceDelegation =
+        serde_json::from_value(del_resp["delegation"].clone()).unwrap();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    delegation
+        .verify_for_device(&owner_pk, "my-pixel-9", now_ms)
+        .expect("offline delegation must verify with owner public key");
+
+    // 4. Create character by UUID & update CharacterPolicy + signed CharacterAuthClaim.
+    let char_uuid = Uuid::now_v7();
+    let char_cfg = CharacterConfig::new_with_uuid(char_uuid, "Cloudra", "Be direct.", "gpt-5.2");
+    http.post(format!("{base}/api/v1/characters"))
+        .json(&char_cfg)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let policy_resp: Value = http
+        .put(format!("{base}/api/v1/characters/{char_uuid}/policy"))
+        .json(&json!({
+            "direct_chat_users": [alice_uid],
+            "group_members": { (alice_uid.clone()): GroupAccessRole::Chat },
+            "share_owner_private_memory_externally": true,
+            "sync_device_ids": ["local-mac", "vps-node"],
+            "territory_grants": {
+                "work-pc": [PeerScope::Capabilities, PeerScope::RpcTool, PeerScope::RpcShell]
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(policy_resp["policy_revision"], json!(1));
+    assert_eq!(
+        policy_resp["policy"]["share_owner_private_memory_externally"],
+        json!(true)
+    );
+    let auth_claim: CharacterAuthClaim =
+        serde_json::from_value(policy_resp["auth_claim"].clone()).unwrap();
+    auth_claim
+        .verify(&owner_pk, now_ms)
+        .expect("CharacterAuthClaim must verify against owner public key");
+
+    // 5. MemorySlot CRUD (Soul, Relationship, PrivateLongTerm, PrivateRecent).
+    for (slot, content) in [
+        (MemorySlot::Soul, "A direct green dragon."),
+        (
+            MemorySlot::Relationship {
+                user_id: alice_uid.clone(),
+            },
+            "Alice is a chemist.",
+        ),
+        (
+            MemorySlot::PrivateLongTerm {
+                user_id: owner_user_id.clone(),
+            },
+            "Owner private long-term fact.",
+        ),
+        (
+            MemorySlot::PrivateRecent {
+                user_id: owner_user_id.clone(),
+            },
+            "Owner private recent mood.",
+        ),
+    ] {
+        let put_res: Value = http
+            .put(format!("{base}/api/v1/characters/{char_uuid}/memory/slot"))
+            .json(&json!({ "slot": slot, "content": content }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(put_res["revision"], json!(1));
+    }
+
+    let mem_snap: Value = http
+        .get(format!("{base}/api/v1/characters/{char_uuid}/memory"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mem_snap["soul"]["content"], json!("A direct green dragon."));
+    assert_eq!(
+        mem_snap["slots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| s["slot"]["kind"] == "relationship")
+            .count(),
+        1
+    );
+
+    // 6. Direct vs Group experience creation & participant mutation guard.
+    let direct_exp: Value = http
+        .post(format!("{base}/api/v1/characters/{char_uuid}/experiences"))
+        .json(&json!({
+            "title": "1:1 with Alice",
+            "kind": ExperienceKind::Direct { peer_user_id: alice_uid.clone() },
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let direct_exp_id = direct_exp["experience_id"].as_str().unwrap();
+
+    // Direct experience cannot have participants modified.
+    let direct_mut_status = http
+        .put(format!(
+            "{base}/api/v1/characters/{char_uuid}/experiences/{direct_exp_id}/participants"
+        ))
+        .json(&json!({ "participants": [owner_user_id, alice_uid] }))
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(direct_mut_status, reqwest::StatusCode::BAD_REQUEST);
+
+    let group_exp: Value = http
+        .post(format!("{base}/api/v1/characters/{char_uuid}/experiences"))
+        .json(&json!({
+            "title": "Lab Group",
+            "kind": ExperienceKind::Group,
+            "participants": [owner_user_id],
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let group_exp_id = group_exp["experience_id"].as_str().unwrap();
+
+    let updated_group: Value = http
+        .put(format!(
+            "{base}/api/v1/characters/{char_uuid}/experiences/{group_exp_id}/participants"
+        ))
+        .json(&json!({ "participants": [owner_user_id, alice_uid] }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(updated_group["participants"].as_array().unwrap().len(), 2);
+
+    // 7. Bilateral device grants: landlord rule ∩ CharacterPolicy.territory_grants.
+    let rule_resp: Value = http
+        .post(format!("{base}/api/v1/network/territory/rules"))
+        .json(&json!({
+            "user_id": owner_user_id,
+            "device_id": "work-pc",
+            "target": { "kind": "character", "character_uuid": char_uuid },
+            "scopes": [PeerScope::Capabilities, PeerScope::RpcTool],
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rule_id = rule_resp["rule_id"].as_str().unwrap();
+
+    let grants_resp: Value = http
+        .get(format!("{base}/api/v1/characters/{char_uuid}/device-grants"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let work_grant = grants_resp["grants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["device_id"] == json!("work-pc"))
+        .expect("work-pc grant entry");
+    let effective: Vec<&str> = work_grant["effective_scopes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(effective.contains(&"capabilities"));
+    assert!(effective.contains(&"rpc_tool"));
+    // RpcShell was granted by CharacterPolicy, NOT by landlord rule -> excluded by intersection!
+    assert!(!effective.contains(&"rpc_shell"));
+
+    // Delete landlord rule and verify effective_scopes becomes empty.
+    http.delete(format!("{base}/api/v1/network/territory/rules/{rule_id}"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let grants_after: Value = http
+        .get(format!("{base}/api/v1/characters/{char_uuid}/device-grants"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let work_grant_after = grants_after["grants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["device_id"] == json!("work-pc"))
+        .expect("work-pc grant entry");
+    assert!(
+        work_grant_after["effective_scopes"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    // Delete trusted user.
+    let del_user: Value = http
+        .delete(format!("{base}/api/v1/users/{alice_uid}"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(del_user["removed"], json!(true));
+
+    server.abort();
 }

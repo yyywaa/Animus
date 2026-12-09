@@ -14,6 +14,8 @@ import {
   type PluginPatch,
   type PluginsOverviewResponse,
   type PublicNodeConfig,
+  type RootIdentityResponse,
+  type TrustedUserRecord,
 } from "@animus/client";
 import { createElectronApiFetch } from "./ipcFetch";
 import { ActivitySpaceModal } from "./components/ActivitySpaceModal";
@@ -97,6 +99,8 @@ export const App: React.FC = () => {
   const [nodeOnline, setNodeOnline] = useState(false);
   const [nodeConfig, setNodeConfig] = useState<PublicNodeConfig | null>(null);
   const [identity, setIdentity] = useState<NetworkIdentity | null>(null);
+  const [rootIdentity, setRootIdentity] = useState<RootIdentityResponse | null>(null);
+  const [trustedUsers, setTrustedUsers] = useState<TrustedUserRecord[]>([]);
   const [peers, setPeers] = useState<PeerRecord[]>([]);
   const [syncStatus, setSyncStatus] = useState<BackupSyncStatus | null>(null);
 
@@ -194,17 +198,21 @@ export const App: React.FC = () => {
 
   const refreshGlobal = useCallback(async () => {
     try {
-      const [cfg, chars, id, peerList, sync] = await Promise.all([
+      const [cfg, chars, id, peerList, sync, rootId, usersList] = await Promise.all([
         client.getConfig(),
         client.listCharacters(),
         client.getNetworkIdentity(),
         client.listPeers(),
         client.getSyncStatus(),
+        client.getRootIdentity().catch(() => null),
+        client.listUsers().catch(() => []),
       ]);
       setNodeOnline(true);
       setNodeConfig(cfg);
       setCharacters(chars);
       setIdentity(id);
+      setRootIdentity(rootId);
+      setTrustedUsers(usersList);
       setPeers(peerList);
       setSyncStatus(sync);
       setSelectedCharId((prev) => {
@@ -611,17 +619,45 @@ export const App: React.FC = () => {
           t={t}
           characterName={selectedChar?.display_name || "Animus"}
           identity={identity}
+          rootIdentity={rootIdentity}
           peers={peers}
+          trustedUsers={trustedUsers}
           onClose={() => setActivityModalOpen(false)}
           onAddPeer={async (peerId: string, label: string, scopes: PeerScope[]) => {
             await runWithErrorSurface(async () => {
               await client.pairPeer(peerId, label, scopes);
+              if (rootIdentity?.user_id && scopes.length > 0) {
+                await client.upsertTerritoryRule({
+                  user_id: rootIdentity.user_id,
+                  device_id: peerId,
+                  target: { kind: "any_of_owner" },
+                  scopes,
+                });
+              }
               await refreshGlobal();
             });
           }}
           onRemovePeer={async (peerId: string) => {
             await runWithErrorSurface(async () => {
               await client.unpairPeer(peerId);
+              await refreshGlobal();
+            });
+          }}
+          onAddTrustedUser={async (label, publicKey) => {
+            await runWithErrorSurface(async () => {
+              await client.upsertUser({ label, public_key: publicKey, verified: false });
+              await refreshGlobal();
+            });
+          }}
+          onVerifyTrustedUser={async (userId) => {
+            await runWithErrorSurface(async () => {
+              await client.verifyUser(userId);
+              await refreshGlobal();
+            });
+          }}
+          onRemoveTrustedUser={async (userId) => {
+            await runWithErrorSurface(async () => {
+              await client.removeUser(userId);
               await refreshGlobal();
             });
           }}

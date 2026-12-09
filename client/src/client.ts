@@ -1,14 +1,22 @@
 import type {
   ActiveStreamResponse,
   BackupSyncStatus,
+  BilateralDeviceGrant,
   CharacterConfig,
   CharacterMemorySnapshot,
   CharacterPatch,
+  CharacterPolicyResponse,
+  CharacterTarget,
   CompactOutcome,
   CompactReference,
+  DeviceTrustTier,
+  ExperienceKind,
   ExperienceSummary,
   FullBackupOutcome,
+  GroupAccessRole,
+  HybridVerifyKey,
   MemoryLayerName,
+  MemorySlot,
   MeteredDecision,
   NetworkIdentity,
   NodeConfigPatch,
@@ -21,11 +29,15 @@ import type {
   PrioritySyncResponse,
   PublicNodeConfig,
   RevokeEventsResponse,
+  RootIdentityResponse,
   RuntimeStreamEvent,
   ServerPushEvent,
   StreamUploadOutcome,
+  TerritoryInboundRule,
   ToolSpec,
+  TrustedUserRecord,
   TurnOutcome,
+  XWingPublicKey,
 } from "./types.js";
 
 export interface AnimusClientOptions {
@@ -80,6 +92,139 @@ export class AnimusClient {
 
   async unregisterPlugin(pluginId: string): Promise<{ plugin_id: string; removed_tools: string[] }> {
     return this.jsonRequest("DELETE", `/api/v1/plugins/${encodeURIComponent(pluginId)}`);
+  }
+
+  // --- PQC Identity, Trusted Users & Bilateral Territory Rules ---
+
+  async getRootIdentity(): Promise<RootIdentityResponse> {
+    return this.jsonRequest("GET", "/api/v1/identity");
+  }
+
+  async delegateDeviceOffline(params: {
+    device_id: string;
+    device_sig_pk: HybridVerifyKey;
+    device_kem_pk: XWingPublicKey;
+    tier?: DeviceTrustTier;
+    ttl_ms?: number;
+  }): Promise<{ delegation: Record<string, unknown> }> {
+    return this.jsonRequest("POST", "/api/v1/identity/delegate-device", params);
+  }
+
+  async listUsers(): Promise<TrustedUserRecord[]> {
+    const res = await this.jsonRequest<{ users: TrustedUserRecord[] }>("GET", "/api/v1/users");
+    return res.users;
+  }
+
+  async upsertUser(params: {
+    label: string;
+    public_key: HybridVerifyKey;
+    verified?: boolean;
+  }): Promise<TrustedUserRecord> {
+    return this.jsonRequest("POST", "/api/v1/users", params);
+  }
+
+  async verifyUser(userId: string): Promise<TrustedUserRecord> {
+    return this.jsonRequest("POST", `/api/v1/users/${encodeURIComponent(userId)}/verify`);
+  }
+
+  async removeUser(userId: string): Promise<{ user_id: string; removed: boolean }> {
+    return this.jsonRequest("DELETE", `/api/v1/users/${encodeURIComponent(userId)}`);
+  }
+
+  async listTerritoryRules(): Promise<TerritoryInboundRule[]> {
+    const res = await this.jsonRequest<{ rules: TerritoryInboundRule[] }>(
+      "GET",
+      "/api/v1/network/territory/rules",
+    );
+    return res.rules;
+  }
+
+  async upsertTerritoryRule(params: {
+    user_id: string;
+    device_id?: string | null;
+    target: CharacterTarget;
+    scopes: PeerScope[];
+  }): Promise<TerritoryInboundRule> {
+    return this.jsonRequest("POST", "/api/v1/network/territory/rules", params);
+  }
+
+  async removeTerritoryRule(ruleId: string): Promise<{ rule_id: string; removed: boolean }> {
+    return this.jsonRequest(
+      "DELETE",
+      `/api/v1/network/territory/rules/${encodeURIComponent(ruleId)}`,
+    );
+  }
+
+  async getCharacterPolicy(characterId: string): Promise<CharacterPolicyResponse> {
+    return this.jsonRequest(
+      "GET",
+      `/api/v1/characters/${encodeURIComponent(characterId)}/policy`,
+    );
+  }
+
+  async putCharacterPolicy(
+    characterId: string,
+    policy: {
+      direct_chat_users?: string[];
+      group_members?: Record<string, GroupAccessRole>;
+      share_owner_private_memory_externally?: boolean;
+      sync_device_ids?: string[];
+      territory_grants?: Record<string, PeerScope[]>;
+      revoked_device_ids?: string[];
+    },
+  ): Promise<CharacterPolicyResponse> {
+    return this.jsonRequest(
+      "PUT",
+      `/api/v1/characters/${encodeURIComponent(characterId)}/policy`,
+      policy,
+    );
+  }
+
+  async getCharacterDeviceGrants(characterId: string): Promise<{
+    character_uuid: string;
+    owner_user_id: string;
+    grants: BilateralDeviceGrant[];
+    inbound_rules: TerritoryInboundRule[];
+  }> {
+    return this.jsonRequest(
+      "GET",
+      `/api/v1/characters/${encodeURIComponent(characterId)}/device-grants`,
+    );
+  }
+
+  async putMemorySlot(
+    characterId: string,
+    slot: MemorySlot,
+    content: string,
+  ): Promise<{ character_uuid: string; slot: MemorySlot; slot_key: string; content: string; revision: number }> {
+    return this.jsonRequest(
+      "PUT",
+      `/api/v1/characters/${encodeURIComponent(characterId)}/memory/slot`,
+      { slot, content },
+    );
+  }
+
+  async createExperience(
+    characterId: string,
+    params: { title?: string; kind: ExperienceKind; participants?: string[] },
+  ): Promise<{ experience_id: string; title: string | null; kind: ExperienceKind; participants: string[] }> {
+    return this.jsonRequest(
+      "POST",
+      `/api/v1/characters/${encodeURIComponent(characterId)}/experiences`,
+      params,
+    );
+  }
+
+  async updateExperienceParticipants(
+    characterId: string,
+    experienceId: string,
+    participants: string[],
+  ): Promise<{ experience_id: string; participants: string[] }> {
+    return this.jsonRequest(
+      "PUT",
+      `/api/v1/characters/${encodeURIComponent(characterId)}/experiences/${encodeURIComponent(experienceId)}/participants`,
+      { participants },
+    );
   }
 
   // --- P2P Network & Peer Pairing ---

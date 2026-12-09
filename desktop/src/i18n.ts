@@ -97,6 +97,14 @@ export interface Messages {
   scopePresetWork: string;
   scopePresetMobile: string;
   scopePresetOwn: string;
+  trustedUsersHeading: string;
+  userPublicKeyPlaceholder: string;
+  userLabelPlaceholder: string;
+  verifyFingerprint: string;
+  verifiedBadge: string;
+  unverifiedBadge: string;
+  addTrustedUser: string;
+  rootUserIdLabel: string;
   noInboundScopes: string;
   pairing: string;
   addDevice: string;
@@ -212,6 +220,14 @@ export const MESSAGES: Record<Locale, Messages> = {
     scopePresetWork: "工作设备（无入站权限）",
     scopePresetMobile: "手机轻量端",
     scopePresetOwn: "我的完整设备",
+    trustedUsersHeading: "信任用户（公钥互信）",
+    userPublicKeyPlaceholder: "粘贴对方的混合公钥 JSON（Ed25519 + ML-DSA-65）",
+    userLabelPlaceholder: "对方称呼（如 Alice）",
+    verifyFingerprint: "核验指纹",
+    verifiedBadge: "已核验",
+    unverifiedBadge: "待核验",
+    addTrustedUser: "添加信任用户",
+    rootUserIdLabel: "我的用户指纹",
     noInboundScopes: "无入站权限（仅单向寻址）",
     pairing: "连接中…",
     addDevice: "添加设备",
@@ -338,6 +354,14 @@ export const MESSAGES: Record<Locale, Messages> = {
     scopePresetWork: "仕事用PC（受信権限なし）",
     scopePresetMobile: "スマホ軽量端末",
     scopePresetOwn: "自分のフル端末",
+    trustedUsersHeading: "信頼済みユーザー（公開鍵）",
+    userPublicKeyPlaceholder: "相手のハイブリッド公開鍵 JSON（Ed25519 + ML-DSA-65）",
+    userLabelPlaceholder: "表示名（例: Alice）",
+    verifyFingerprint: "指紋を確認",
+    verifiedBadge: "確認済み",
+    unverifiedBadge: "未確認",
+    addTrustedUser: "ユーザーを追加",
+    rootUserIdLabel: "自分のユーザー指紋",
     noInboundScopes: "受信権限なし（片方向アドレスのみ）",
     pairing: "接続中…",
     addDevice: "デバイスを追加",
@@ -464,6 +488,14 @@ export const MESSAGES: Record<Locale, Messages> = {
     scopePresetWork: "Work PC (no inbound)",
     scopePresetMobile: "Phone client",
     scopePresetOwn: "My full device",
+    trustedUsersHeading: "Trusted Users (Public Keys)",
+    userPublicKeyPlaceholder: "Paste hybrid public key JSON (Ed25519 + ML-DSA-65)",
+    userLabelPlaceholder: "Display name (e.g. Alice)",
+    verifyFingerprint: "Verify fingerprint",
+    verifiedBadge: "Verified",
+    unverifiedBadge: "Unverified",
+    addTrustedUser: "Add trusted user",
+    rootUserIdLabel: "My User ID",
     noInboundScopes: "No inbound permissions (outbound only)",
     pairing: "Linking…",
     addDevice: "Link device",

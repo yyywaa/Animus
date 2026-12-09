@@ -1,5 +1,12 @@
 import React, { useState } from "react";
-import type { NetworkIdentity, PeerRecord, PeerScope } from "@animus/client";
+import type {
+  HybridVerifyKey,
+  NetworkIdentity,
+  PeerRecord,
+  PeerScope,
+  RootIdentityResponse,
+  TrustedUserRecord,
+} from "@animus/client";
 import type { Messages } from "../i18n";
 import { CloseIcon, TrashIcon } from "./Icons";
 
@@ -7,10 +14,15 @@ interface ActivitySpaceModalProps {
   t: Messages;
   characterName: string;
   identity: NetworkIdentity | null;
+  rootIdentity?: RootIdentityResponse | null;
   peers: PeerRecord[];
+  trustedUsers?: TrustedUserRecord[];
   onClose: () => void;
   onAddPeer: (peerId: string, label: string, scopes: PeerScope[]) => Promise<void>;
   onRemovePeer: (peerId: string) => Promise<void>;
+  onAddTrustedUser?: (label: string, publicKey: HybridVerifyKey) => Promise<void>;
+  onVerifyTrustedUser?: (userId: string) => Promise<void>;
+  onRemoveTrustedUser?: (userId: string) => Promise<void>;
 }
 
 const ALL_SCOPES: PeerScope[] = [
@@ -31,15 +43,23 @@ export const ActivitySpaceModal: React.FC<ActivitySpaceModalProps> = ({
   t,
   characterName,
   identity,
+  rootIdentity,
   peers,
+  trustedUsers = [],
   onClose,
   onAddPeer,
   onRemovePeer,
+  onAddTrustedUser,
+  onVerifyTrustedUser,
+  onRemoveTrustedUser,
 }) => {
   const [selectedPeerId, setSelectedPeerId] = useState<string | "local">("local");
   const [newPeerId, setNewPeerId] = useState("");
   const [newLabel, setNewLabel] = useState("");
   const [selectedScopes, setSelectedScopes] = useState<PeerScope[]>([]);
+  const [newUserLabel, setNewUserLabel] = useState("");
+  const [newUserPkJson, setNewUserPkJson] = useState("");
+  const [userError, setUserError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   const cx = 240;
@@ -335,6 +355,99 @@ export const ActivitySpaceModal: React.FC<ActivitySpaceModalProps> = ({
               {busy ? t.pairing : t.addDevice}
             </button>
           </form>
+        </div>
+
+        {/* PQC Identity & Trusted Users */}
+        <div className="p-4 border-t border-[var(--border)] space-y-3 text-xs max-h-[220px] overflow-y-auto">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] font-mono uppercase tracking-wider text-[var(--fg-muted)]">
+              {t.trustedUsersHeading}
+            </span>
+            {rootIdentity?.user_id && (
+              <span className="text-[10px] font-mono text-[var(--fg-muted)] truncate max-w-[340px]">
+                {t.rootUserIdLabel}: {rootIdentity.user_id}
+              </span>
+            )}
+          </div>
+          {trustedUsers.length > 0 && (
+            <div className="space-y-1">
+              {trustedUsers.map((u) => (
+                <div
+                  key={u.user_id}
+                  className="flex items-center justify-between gap-2 px-2 py-1 rounded border border-[var(--border)] bg-[var(--bg)]"
+                >
+                  <div className="min-w-0">
+                    <div className="font-medium text-[var(--fg)] truncate">{u.label}</div>
+                    <div className="text-[10px] font-mono text-[var(--fg-muted)] truncate">
+                      {u.user_id}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {u.verified_at ? (
+                      <span className="px-1.5 py-0.5 rounded bg-[var(--accent-soft)] text-[10px] text-[var(--fg)]">
+                        {t.verifiedBadge}
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => onVerifyTrustedUser?.(u.user_id)}
+                        className="px-1.5 py-0.5 rounded border border-[var(--accent-border)] text-[10px] text-[var(--fg)] hover:bg-[var(--accent-soft)] cursor-pointer"
+                      >
+                        {t.verifyFingerprint}
+                      </button>
+                    )}
+                    {onRemoveTrustedUser && (
+                      <button
+                        type="button"
+                        onClick={() => onRemoveTrustedUser(u.user_id)}
+                        className="p-1 text-[var(--fg-muted)] hover:text-red-500 cursor-pointer"
+                      >
+                        <TrashIcon />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+          {onAddTrustedUser && (
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-1.5">
+              <input
+                value={newUserLabel}
+                onChange={(e) => setNewUserLabel(e.target.value)}
+                placeholder={t.userLabelPlaceholder}
+                className="px-2 py-1 text-xs rounded border border-[var(--border)] bg-[var(--bg)] text-[var(--fg)]"
+              />
+              <input
+                value={newUserPkJson}
+                onChange={(e) => setNewUserPkJson(e.target.value)}
+                placeholder={t.userPublicKeyPlaceholder}
+                className="px-2 py-1 text-xs font-mono rounded border border-[var(--border)] bg-[var(--bg)] text-[var(--fg)]"
+              />
+              <button
+                type="button"
+                disabled={busy || !newUserLabel.trim() || !newUserPkJson.trim()}
+                onClick={async () => {
+                  setUserError(null);
+                  try {
+                    const pk = JSON.parse(newUserPkJson.trim()) as HybridVerifyKey;
+                    setBusy(true);
+                    await onAddTrustedUser(newUserLabel.trim(), pk);
+                    setNewUserLabel("");
+                    setNewUserPkJson("");
+                  } catch (err) {
+                    setUserError(String(err));
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+                className="px-2 py-1 rounded border border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--fg)] disabled:opacity-40 cursor-pointer"
+              >
+                {t.addTrustedUser}
+              </button>
+            </div>
+          )}
+          {userError && <div className="text-[10px] text-red-500">{userError}</div>}
         </div>
       </div>
     </div>

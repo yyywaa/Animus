@@ -74,6 +74,7 @@ export interface NodeConfigPatch {
 
 export interface CharacterConfig {
   character_id: string;
+  character_uuid?: string;
   display_name: string;
   base_instructions: string;
   model: string;
@@ -91,11 +92,26 @@ export interface CharacterPatch {
 
 export type MemoryLayerName = "soul" | "user_long_term" | "user_recent";
 
+export type MemorySlot =
+  | { kind: "soul" }
+  | { kind: "relationship"; user_id: string }
+  | { kind: "private_long_term"; user_id: string }
+  | { kind: "private_recent"; user_id: string };
+
+export interface MemorySlotEntry {
+  slot: MemorySlot;
+  slot_key: string;
+  content: string;
+  revision: number;
+}
+
 export interface CharacterMemorySnapshot {
   character_id: string;
+  character_uuid?: string;
   soul: { content: string; revision: number };
   user_long_term: { content: string; revision: number };
   user_recent: { content: string; revision: number };
+  slots?: MemorySlotEntry[];
 }
 
 export interface PendingExperienceSummary {
@@ -178,14 +194,92 @@ export interface RevokeEventsResponse {
   revoked_count: number;
 }
 
+export type ExperienceKind =
+  | { kind: "direct"; peer_user_id: string }
+  | { kind: "group" };
+
 export interface ExperienceSummary {
   experience_id: string;
   title: string | null;
+  kind?: ExperienceKind;
+  participants?: string[];
   status: "active" | "completed";
   source_device_id: string;
   created_at: number;
   last_active_at: number;
   latest_checkpoint_id: string | null;
+}
+
+export type DeviceTrustTier = "standard_device" | "full_territory";
+
+export interface HybridVerifyKey {
+  ed25519: string;
+  mldsa65: string;
+}
+
+export interface XWingPublicKey {
+  bytes: string;
+}
+
+export interface RootIdentityResponse {
+  has_root_key: boolean;
+  user_id: string | null;
+  public_key: HybridVerifyKey | null;
+  device_id: string;
+  device_sig_pk: HybridVerifyKey;
+  device_kem_pk: XWingPublicKey;
+  p2p_enabled: boolean;
+  endpoint_id: string | null;
+  endpoint_addr: unknown;
+}
+
+export interface TrustedUserRecord {
+  user_id: string;
+  label: string;
+  public_key: HybridVerifyKey;
+  added_at: number;
+  verified_at: number | null;
+}
+
+export type CharacterTarget =
+  | { kind: "character"; character_uuid: string }
+  | { kind: "any_of_owner" }
+  | { kind: "any_character" };
+
+export interface TerritoryInboundRule {
+  rule_id: string;
+  user_id: string;
+  device_id: string | null;
+  target: CharacterTarget;
+  scopes: PeerScope[];
+  updated_at: number;
+}
+
+export type GroupAccessRole = "chat" | "observe";
+
+export interface CharacterPolicy {
+  owner_user_id: string;
+  direct_chat_users: string[];
+  group_members: Record<string, GroupAccessRole>;
+  share_owner_private_memory_externally: boolean;
+  sync_device_ids: string[];
+  territory_grants: Record<string, PeerScope[]>;
+  revoked_device_ids: string[];
+  active_dek_version: number;
+}
+
+export interface CharacterPolicyResponse {
+  character_uuid: string;
+  policy_revision: number;
+  policy: CharacterPolicy;
+  auth_claim: Record<string, unknown> | null;
+}
+
+export interface BilateralDeviceGrant {
+  device_id: string;
+  character_scopes: PeerScope[];
+  landlord_scopes: PeerScope[];
+  effective_scopes: PeerScope[];
 }
 
 export type PeerScope =
