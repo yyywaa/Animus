@@ -11,6 +11,7 @@ import {
   keygenUser,
   NativeBridgePqcVerifier,
   signClaim,
+  signCloudRequest,
   signDelegation,
 } from "./helpers/pqc_bridge.ts";
 import { SqliteD1Harness } from "./helpers/sqlite_d1.ts";
@@ -740,6 +741,10 @@ test("auth: WasmPqcVerifier linear-memory ABI marshalling passes UTF-8, bytes, B
   assert.equal(digest[0], 4); // probe writes input length in byte 0
   const uid = await wasmVerifier.computeUserId('{"ed25519":"a"}');
   assert.equal(uid, "u1:" + "0".repeat(64));
+  await assert.rejects(
+    () => wasmVerifier.computeUserId("invalid-key-json"),
+    /computeUserId failed \(code -4\)/,
+  );
   await wasmVerifier.verifyCharacterAuthClaim("{}", "{}", 1_765_200_000_000);
   await wasmVerifier.verifyDeviceDelegation("{}", "{}", 1_765_200_000_000);
   await wasmVerifier.verifyHybridSignature("{}", new Uint8Array([1, 2]), "{}");
@@ -764,6 +769,540 @@ test("auth: WasmPqcVerifier linear-memory ABI marshalling passes UTF-8, bytes, B
     nowMs: 1_765_200_000_000,
     maxSkewMs: 300_000,
   });
+});
+
+test("auth: losing concurrent bootstrap batch [bootstrap_policy, memory_updated] fails with 403 and writes/leaks zero events", async () => {
+  const nowMs = 1_765_200_000_000;
+  const harness = new SqliteD1Harness();
+  const worker = createWorkerHandler({ verifier, nowMs: () => nowMs });
+  const env = makeEnv(harness);
+
+  const charUuid = crypto.randomUUID();
+  const ownerA = keygenUser();
+  const ownerB = keygenUser();
+  const devB = keygenUser();
+  const dekA = crypto.randomBytes(32);
+  const dekB = crypto.randomBytes(32);
+
+  const delB = signDelegation({
+    userSkB64: ownerB.sk_b64,
+    deviceId: "dev-b",
+    deviceSigSkB64: devB.sk_b64,
+    issuedAt: nowMs - 1_000,
+    expiresAt: nowMs + 86_400_000,
+  });
+
+  const claimA = signClaim({
+    ownerSkB64: ownerA.sk_b64,
+    characterUuid: charUuid,
+    policyRevision: 1,
+    activeDekVersion: 1,
+    syncDeviceIds: ["dev-a"],
+    issuedAt: nowMs,
+    expiresAt: nowMs + 86_400_000,
+  });
+  const claimB = signClaim({
+    ownerSkB64: ownerB.sk_b64,
+    characterUuid: charUuid,
+    policyRevision: 1,
+    activeDekVersion: 1,
+    syncDeviceIds: ["dev-b"],
+    issuedAt: nowMs,
+    expiresAt: nowMs + 86_400_000,
+  });
+
+  const evAPolicy = encryptEventWire({
+    dek: dekA,
+    header: {
+      event_id: crypto.randomUUID(),
+      character_uuid: charUuid,
+      channel: "priority",
+      event_type: "character_policy_updated",
+      experience_id: null,
+      slot_key: null,
+      base_revision: 0,
+      resolves_conflict_id: null,
+      occurred_at: nowMs,
+      source_device_id: "dev-a",
+      dek_version: 1,
+    },
+    plaintextPayload: { type: "character_policy_updated", secret: "ownerA secret" },
+    ownerSkB64: ownerA.sk_b64,
+    authClaim: claimA,
+    ownerPk: ownerA.pk,
+  });
+
+  const evBPolicy = encryptEventWire({
+    dek: dekB,
+    header: {
+      event_id: crypto.randomUUID(),
+      character_uuid: charUuid,
+      channel: "priority",
+      event_type: "character_policy_updated",
+      experience_id: null,
+      slot_key: null,
+      base_revision: 0,
+      resolves_conflict_id: null,
+      occurred_at: nowMs,
+      source_device_id: "dev-b",
+      dek_version: 1,
+    },
+    plaintextPayload: { type: "character_policy_updated", secret: "ownerB" },
+    ownerSkB64: ownerB.sk_b64,
+    authClaim: claimB,
+    ownerPk: ownerB.pk,
+  });
+  const evBMem = encryptEventWire({
+    dek: dekB,
+    header: {
+      event_id: crypto.randomUUID(),
+      character_uuid: charUuid,
+      channel: "priority",
+      event_type: "memory_updated",
+      experience_id: null,
+      slot_key: "soul",
+      base_revision: 0,
+      resolves_conflict_id: null,
+      occurred_at: nowMs + 1,
+      source_device_id: "dev-b",
+      dek_version: 1,
+    },
+    plaintextPayload: { type: "memory_updated", content: "rogue injection" },
+  });
+
+  // Simulate Owner A committing bootstrap right after Owner B's initial owner lookup sees empty DB.
+  harness.afterFirstMatchHook = {
+    match: /FROM character_owners o/i,
+    fn: () => {
+      harness.seedCharacterAuth({
+        characterUuid: charUuid,
+        ownerPk: ownerA.pk,
+        claim: claimA,
+        policyRevision: 1,
+      });
+      harness.raw
+        .prepare(
+          `INSERT INTO cloud_events (
+            event_id, character_uuid, channel, event_type, experience_id,
+            slot_key, base_revision, resolves_conflict_id, occurred_at,
+            source_device_id, dek_version, payload_enc
+          ) VALUES (?1, ?2, 'priority', 'character_policy_updated', NULL, NULL, 0, NULL, ?3, 'dev-a', 1, ?4)`,
+        )
+        .run(
+          evAPolicy.event_id,
+          charUuid,
+          nowMs,
+          Buffer.from(evAPolicy.payload_enc_b64, "base64"),
+        );
+    },
+  };
+
+  const losingResp = await worker.fetch(
+    buildSignedCloudRequest({
+      method: "POST",
+      pathAndQuery: "/api/v1/sync",
+      characterUuid: charUuid,
+      deviceId: "dev-b",
+      deviceSigSkB64: devB.sk_b64,
+      delegation: delB,
+      timestampMs: nowMs,
+      body: {
+        device_id: "dev-b",
+        channel: "priority",
+        since_cloud_seq: 0,
+        pending_events: [evBPolicy, evBMem],
+      },
+    }),
+    env,
+  );
+  assert.equal(losingResp.status, 403);
+
+  // Zero Owner B events written, Owner A's event untouched, memory_revisions untouched.
+  const events = harness.listRawCloudEvents();
+  assert.equal(events.length, 1);
+  assert.equal(events[0]!.event_id, evAPolicy.event_id);
+  assert.equal(harness.getMemoryRevision(charUuid, "soul"), null);
+  assert.equal(harness.getPolicyRevision(charUuid), 1);
+  assert.equal(harness.getAuthClaimRow(charUuid)?.owner_user_id, ownerA.user_id);
+});
+
+test("auth: expired stored CharacterAuthClaim keeps /lease, /stream, normal /sync at 403 while owner-signed renewal restores access", async () => {
+  let nowMs = 1_765_200_000_000;
+  const harness = new SqliteD1Harness();
+  const worker = createWorkerHandler({ verifier, nowMs: () => nowMs });
+  const env = makeEnv(harness);
+
+  const owner = keygenUser();
+  const charUuid = crypto.randomUUID();
+  const dek = crypto.randomBytes(32);
+  const devMac = keygenUser();
+  const delMac = signDelegation({
+    userSkB64: owner.sk_b64,
+    deviceId: "dev-mac",
+    deviceSigSkB64: devMac.sk_b64,
+    issuedAt: nowMs - 1_000,
+    expiresAt: nowMs + 86_400_000,
+  });
+  const shortClaim = signClaim({
+    ownerSkB64: owner.sk_b64,
+    characterUuid: charUuid,
+    policyRevision: 1,
+    activeDekVersion: 1,
+    syncDeviceIds: ["dev-mac"],
+    issuedAt: nowMs - 10_000,
+    expiresAt: nowMs + 1_000,
+  });
+  harness.seedCharacterAuth({ characterUuid: charUuid, ownerPk: owner.pk, claim: shortClaim });
+
+  // Advance past CharacterAuthClaim expiry (while DeviceDelegation remains valid).
+  nowMs += 5_000;
+
+  // Normal /sync, /lease, and /stream are all blocked with 403.
+  const normalSyncAfterExpiry = await worker.fetch(
+    buildSignedCloudRequest({
+      method: "POST",
+      pathAndQuery: "/api/v1/sync",
+      characterUuid: charUuid,
+      deviceId: "dev-mac",
+      deviceSigSkB64: devMac.sk_b64,
+      delegation: delMac,
+      timestampMs: nowMs,
+      body: {
+        device_id: "dev-mac",
+        channel: "priority",
+        since_cloud_seq: 0,
+        pending_events: [],
+      },
+    }),
+    env,
+  );
+  assert.equal(normalSyncAfterExpiry.status, 403);
+
+  const leaseAfterExpiry = await worker.fetch(
+    buildSignedCloudRequest({
+      method: "POST",
+      pathAndQuery: "/api/v1/leases/acquire",
+      characterUuid: charUuid,
+      deviceId: "dev-mac",
+      deviceSigSkB64: devMac.sk_b64,
+      delegation: delMac,
+      timestampMs: nowMs,
+      body: { lease_key: `dream:${charUuid}`, device_id: "dev-mac", ttl_ms: 30_000 },
+    }),
+    env,
+  );
+  assert.equal(leaseAfterExpiry.status, 403);
+
+  const streamAfterExpiry = await worker.fetch(
+    buildSignedCloudRequest({
+      method: "GET",
+      pathAndQuery: `/api/v1/characters/${charUuid}/experiences/${crypto.randomUUID()}/stream`,
+      characterUuid: charUuid,
+      deviceId: "dev-mac",
+      deviceSigSkB64: devMac.sk_b64,
+      delegation: delMac,
+      timestampMs: nowMs,
+    }),
+    env,
+  );
+  assert.equal(streamAfterExpiry.status, 403);
+
+  // Renewal with a STILL-EXPIRED claim or wrong base_revision must still get 403.
+  const staleRenewal = encryptEventWire({
+    dek,
+    header: {
+      event_id: crypto.randomUUID(),
+      character_uuid: charUuid,
+      channel: "priority",
+      event_type: "character_policy_updated",
+      experience_id: null,
+      slot_key: null,
+      base_revision: 1,
+      resolves_conflict_id: null,
+      occurred_at: nowMs,
+      source_device_id: "dev-mac",
+      dek_version: 1,
+    },
+    plaintextPayload: { type: "character_policy_updated" },
+    ownerSkB64: owner.sk_b64,
+    authClaim: signClaim({
+      ownerSkB64: owner.sk_b64,
+      characterUuid: charUuid,
+      policyRevision: 2,
+      activeDekVersion: 1,
+      syncDeviceIds: ["dev-mac"],
+      issuedAt: nowMs - 5_000,
+      expiresAt: nowMs - 1,
+    }),
+  });
+  const expiredRenewalResp = await worker.fetch(
+    buildSignedCloudRequest({
+      method: "POST",
+      pathAndQuery: "/api/v1/sync",
+      characterUuid: charUuid,
+      deviceId: "dev-mac",
+      deviceSigSkB64: devMac.sk_b64,
+      delegation: delMac,
+      timestampMs: nowMs,
+      body: {
+        device_id: "dev-mac",
+        channel: "priority",
+        since_cloud_seq: 0,
+        pending_events: [staleRenewal],
+      },
+    }),
+    env,
+  );
+  assert.equal(expiredRenewalResp.status, 403);
+
+  const freshClaim = signClaim({
+    ownerSkB64: owner.sk_b64,
+    characterUuid: charUuid,
+    policyRevision: 2,
+    activeDekVersion: 1,
+    syncDeviceIds: ["dev-mac"],
+    issuedAt: nowMs,
+    expiresAt: nowMs + 86_400_000,
+  });
+
+  // Losing concurrent renewal race (another renewal commits first) must return 403 without writing memEv2
+  const lostRenewEv = encryptEventWire({
+    dek,
+    header: {
+      event_id: crypto.randomUUID(),
+      character_uuid: charUuid,
+      channel: "priority",
+      event_type: "character_policy_updated",
+      experience_id: null,
+      slot_key: null,
+      base_revision: 1,
+      resolves_conflict_id: null,
+      occurred_at: nowMs,
+      source_device_id: "dev-mac",
+      dek_version: 1,
+    },
+    plaintextPayload: { type: "character_policy_updated", base_revision: 1 },
+    ownerSkB64: owner.sk_b64,
+    authClaim: freshClaim,
+  });
+  const memBeforeRenew = encryptEventWire({
+    dek,
+    header: {
+      event_id: crypto.randomUUID(),
+      character_uuid: charUuid,
+      channel: "priority",
+      event_type: "memory_updated",
+      experience_id: null,
+      slot_key: "soul",
+      base_revision: 0,
+      resolves_conflict_id: null,
+      occurred_at: nowMs + 1,
+      source_device_id: "dev-mac",
+      dek_version: 1,
+    },
+    plaintextPayload: { type: "memory_updated", content: "must not commit on lost renewal" },
+  });
+  harness.afterFirstMatchHook = {
+    match: /FROM character_owners o/i,
+    fn: () => {
+      harness.raw
+        .prepare("UPDATE character_policy_revisions SET current_revision = 2 WHERE character_uuid = ?1")
+        .run(charUuid);
+    },
+  };
+  const lostRenewResp = await worker.fetch(
+    buildSignedCloudRequest({
+      method: "POST",
+      pathAndQuery: "/api/v1/sync",
+      characterUuid: charUuid,
+      deviceId: "dev-mac",
+      deviceSigSkB64: devMac.sk_b64,
+      delegation: delMac,
+      timestampMs: nowMs,
+      body: {
+        device_id: "dev-mac",
+        channel: "priority",
+        since_cloud_seq: 0,
+        pending_events: [lostRenewEv, memBeforeRenew],
+      },
+    }),
+    env,
+  );
+  assert.equal(lostRenewResp.status, 403);
+  assert.equal(harness.listRawCloudEvents().length, 0);
+  assert.equal(harness.getMemoryRevision(charUuid, "soul"), null);
+
+  // Restore DB policy_revision back to 1 so the genuine renewal can commit cleanly.
+  harness.raw
+    .prepare("UPDATE character_policy_revisions SET current_revision = 1 WHERE character_uuid = ?1")
+    .run(charUuid);
+
+  // Valid owner-signed renewal CharacterPolicyUpdated as pending_events[0] restores access.
+  const renewalEv = encryptEventWire({
+    dek,
+    header: {
+      event_id: crypto.randomUUID(),
+      character_uuid: charUuid,
+      channel: "priority",
+      event_type: "character_policy_updated",
+      experience_id: null,
+      slot_key: null,
+      base_revision: 1,
+      resolves_conflict_id: null,
+      occurred_at: nowMs,
+      source_device_id: "dev-mac",
+      dek_version: 1,
+    },
+    plaintextPayload: { type: "character_policy_updated", base_revision: 1 },
+    ownerSkB64: owner.sk_b64,
+    authClaim: freshClaim,
+  });
+  const memEv = encryptEventWire({
+    dek,
+    header: {
+      event_id: crypto.randomUUID(),
+      character_uuid: charUuid,
+      channel: "priority",
+      event_type: "memory_updated",
+      experience_id: null,
+      slot_key: "soul",
+      base_revision: 0,
+      resolves_conflict_id: null,
+      occurred_at: nowMs + 1,
+      source_device_id: "dev-mac",
+      dek_version: 1,
+    },
+    plaintextPayload: { type: "memory_updated", content: "renewed memory" },
+  });
+
+  const renewResp = await worker.fetch(
+    buildSignedCloudRequest({
+      method: "POST",
+      pathAndQuery: "/api/v1/sync",
+      characterUuid: charUuid,
+      deviceId: "dev-mac",
+      deviceSigSkB64: devMac.sk_b64,
+      delegation: delMac,
+      timestampMs: nowMs,
+      body: {
+        device_id: "dev-mac",
+        channel: "priority",
+        since_cloud_seq: 0,
+        pending_events: [renewalEv, memEv],
+      },
+    }),
+    env,
+  );
+  assert.equal(renewResp.status, 200);
+  const renewJson = (await renewResp.json()) as SyncResponse;
+  assert.equal(renewJson.acked.length, 2);
+  assert.equal(harness.getPolicyRevision(charUuid), 2);
+  assert.equal(harness.getMemoryRevision(charUuid, "soul"), 1);
+
+  // Subsequent normal /sync and /lease now succeed with 200.
+  const leaseRestored = await worker.fetch(
+    buildSignedCloudRequest({
+      method: "POST",
+      pathAndQuery: "/api/v1/leases/acquire",
+      characterUuid: charUuid,
+      deviceId: "dev-mac",
+      deviceSigSkB64: devMac.sk_b64,
+      delegation: delMac,
+      timestampMs: nowMs + 100,
+      body: { lease_key: `dream:${charUuid}`, device_id: "dev-mac", ttl_ms: 30_000 },
+    }),
+    env,
+  );
+  assert.equal(leaseRestored.status, 200);
+});
+
+test("auth: malformed JSON bodies on /sync and /leases/acquire return 400 instead of 500", async () => {
+  const nowMs = 1_765_200_000_000;
+  const harness = new SqliteD1Harness();
+  const worker = createWorkerHandler({ verifier, nowMs: () => nowMs });
+  const env = makeEnv(harness);
+
+  const owner = keygenUser();
+  const charUuid = crypto.randomUUID();
+  const devMac = keygenUser();
+  const delMac = signDelegation({
+    userSkB64: owner.sk_b64,
+    deviceId: "dev-mac",
+    deviceSigSkB64: devMac.sk_b64,
+    issuedAt: nowMs - 1_000,
+    expiresAt: nowMs + 86_400_000,
+  });
+  const claim = signClaim({
+    ownerSkB64: owner.sk_b64,
+    characterUuid: charUuid,
+    policyRevision: 1,
+    activeDekVersion: 1,
+    syncDeviceIds: ["dev-mac"],
+    issuedAt: nowMs - 1_000,
+    expiresAt: nowMs + 86_400_000,
+  });
+  harness.seedCharacterAuth({ characterUuid: charUuid, ownerPk: owner.pk, claim });
+
+  const sendRawSigned = async (pathAndQuery: string, rawBody: string) => {
+    const bodyBytes = new TextEncoder().encode(rawBody);
+    const sig = signCloudRequest({
+      deviceSigSkB64: devMac.sk_b64,
+      method: "POST",
+      pathAndQuery,
+      timestampMs: nowMs,
+      characterUuid: charUuid,
+      deviceId: "dev-mac",
+      bodyBytes,
+    });
+    return worker.fetch(
+      new Request(`https://animus-cloud.test${pathAndQuery}`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-animus-device-id": "dev-mac",
+          "x-animus-character-uuid": charUuid,
+          "x-animus-timestamp": String(nowMs),
+          "x-animus-signature": JSON.stringify(sig),
+          "x-animus-device-delegation": JSON.stringify(delMac),
+        },
+        body: rawBody,
+      }),
+      env,
+    );
+  };
+
+  for (const badSyncBody of [
+    "null",
+    "[]",
+    "{}",
+    "{invalid",
+    JSON.stringify({
+      device_id: "dev-mac",
+      channel: "priority",
+      since_cloud_seq: 0,
+      pending_events: "not-an-array",
+    }),
+    JSON.stringify({
+      device_id: "dev-mac",
+      channel: "priority",
+      since_cloud_seq: 0,
+      pending_events: [null],
+    }),
+  ]) {
+    const resp = await sendRawSigned("/api/v1/sync", badSyncBody);
+    assert.equal(resp.status, 400, `expected 400 for sync body: ${badSyncBody}`);
+  }
+
+  for (const badLeaseBody of [
+    "null",
+    "[]",
+    "{}",
+    "{invalid",
+    JSON.stringify({ lease_key: 123, device_id: "dev-mac", ttl_ms: 1000 }),
+  ]) {
+    const resp = await sendRawSigned("/api/v1/leases/acquire", badLeaseBody);
+    assert.equal(resp.status, 400, `expected 400 for lease body: ${badLeaseBody}`);
+  }
 });
 
 function buildAbiProbeWasmModule(): Uint8Array {
@@ -906,8 +1445,17 @@ function buildAbiProbeWasmModule(): Uint8Array {
       0x41, 0x00, // i32.const 0
     ],
   );
-  // compute_user_id(pk_ptr, pk_len, out_ptr, out_cap): writes "u1:" + 64 '0's, returns 67
+  // compute_user_id(pk_ptr, pk_len, out_ptr, out_cap):
+  // returns -4 if first byte != '{', otherwise writes "u1:" + 64 '0's and returns 67.
   const writeBytesAtOut = [
+    0x20, 0x00,             // local.get 0 (pk_ptr)
+    0x2d, 0x00, 0x00,       // i32.load8_u
+    0x41, ...encS32(0x7b),  // i32.const '{'
+    0x47,                   // i32.ne
+    0x04, 0x40,             // if void
+    0x41, ...encS32(-4),    // i32.const -4
+    0x0f,                   // return
+    0x0b,                   // end
     0x20, 0x02, 0x41, ...encS32(0x75), 0x3a, 0x00, 0x00, // 'u'
     0x20, 0x02, 0x41, ...encS32(0x31), 0x3a, 0x00, 0x01, // '1'
     0x20, 0x02, 0x41, ...encS32(0x3a), 0x3a, 0x00, 0x02, // ':'

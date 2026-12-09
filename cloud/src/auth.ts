@@ -15,9 +15,65 @@ export const HEADER_DEVICE_DELEGATION = "x-animus-device-delegation";
 export const DEFAULT_AUTH_WINDOW_MS = 300_000;
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const USER_ID_RE = /^u1:[0-9a-f]{64}$/;
 
 export function isUuid(value: unknown): value is string {
   return typeof value === "string" && UUID_RE.test(value);
+}
+
+export function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export function validateSyncRequestBody(raw: unknown): string | null {
+  if (!isPlainObject(raw)) {
+    return "body must be a JSON object";
+  }
+  if (typeof raw.device_id !== "string" || raw.device_id.trim().length === 0) {
+    return "invalid device_id";
+  }
+  if (raw.character_uuid !== undefined && typeof raw.character_uuid !== "string") {
+    return "invalid character_uuid";
+  }
+  if (raw.channel !== "priority" && raw.channel !== "stream") {
+    return "invalid channel";
+  }
+  if (
+    typeof raw.since_cloud_seq !== "number" ||
+    !Number.isSafeInteger(raw.since_cloud_seq) ||
+    raw.since_cloud_seq < 0
+  ) {
+    return "invalid since_cloud_seq";
+  }
+  if (raw.limit !== undefined && (typeof raw.limit !== "number" || !Number.isFinite(raw.limit))) {
+    return "invalid limit";
+  }
+  if (!Array.isArray(raw.pending_events)) {
+    return "pending_events must be an array";
+  }
+  if (!raw.pending_events.every(isPlainObject)) {
+    return "pending_events entries must be objects";
+  }
+  return null;
+}
+
+export function validateLeaseRequestBody(raw: unknown): string | null {
+  if (!isPlainObject(raw)) {
+    return "body must be a JSON object";
+  }
+  if (typeof raw.lease_key !== "string" || raw.lease_key.trim().length === 0) {
+    return "invalid lease_key";
+  }
+  if (typeof raw.device_id !== "string" || raw.device_id.trim().length === 0) {
+    return "invalid device_id";
+  }
+  if (typeof raw.ttl_ms !== "number" || !Number.isFinite(raw.ttl_ms)) {
+    return "invalid ttl_ms";
+  }
+  if (raw.character_uuid !== undefined && typeof raw.character_uuid !== "string") {
+    return "invalid character_uuid";
+  }
+  return null;
 }
 
 export function base64ToBytes(b64: string): Uint8Array {
@@ -302,11 +358,15 @@ export class WasmPqcVerifier implements PqcVerifier {
   async computeUserId(pkJson: string): Promise<string> {
     return this.#withBuffers([TEXT_ENCODER.encode(pkJson)], [128], ([p], [out]) => {
       const written = this.#exports.animus_compute_user_id(p!.ptr, p!.len, out!.ptr, out!.cap);
-      if (written <= 0) {
+      if (written <= 0 || written > out!.cap) {
         throw new Error(`computeUserId failed (code ${written})`);
       }
       const slice = new Uint8Array(this.#exports.memory.buffer, out!.ptr, written);
-      return TEXT_DECODER.decode(slice);
+      const uid = TEXT_DECODER.decode(slice);
+      if (!USER_ID_RE.test(uid)) {
+        throw new Error(`computeUserId returned malformed user_id (len ${uid.length})`);
+      }
+      return uid;
     });
   }
 
@@ -442,6 +502,196 @@ function forbid(error: string): AuthFailure {
   return { ok: false, status: 403, error };
 }
 
+async function resolveAndVerifyRequestDelegation(
+  db: D1Database,
+  verifier: PqcVerifier,
+  params: {
+    ownerUserId: string;
+    ownerPkJson: string;
+    deviceId: string;
+    headerDelegationJson: string | null;
+    method: string;
+    pathAndQuery: string;
+    timestampMs: number;
+    characterUuid: string;
+    body: Uint8Array;
+    sigJson: string;
+    nowMs: number;
+    maxSkewMs: number;
+  },
+): Promise<{ ok: true } | AuthFailure> {
+  let delegationJson = params.headerDelegationJson;
+  if (!delegationJson) {
+    const cached = await db
+      .prepare(
+        `SELECT delegation_json
+         FROM device_delegations
+         WHERE user_id = ?1 AND device_id = ?2`,
+      )
+      .bind(params.ownerUserId, params.deviceId)
+      .first<{ delegation_json: string }>();
+    delegationJson = cached?.delegation_json ?? null;
+  }
+
+  if (!delegationJson) {
+    return forbid("missing_device_delegation");
+  }
+
+  let verifiedDelegation: DeviceDelegation;
+  try {
+    verifiedDelegation = await verifier.verifyCloudRequest({
+      method: params.method,
+      pathAndQuery: params.pathAndQuery,
+      timestampMs: params.timestampMs,
+      characterUuid: params.characterUuid,
+      deviceId: params.deviceId,
+      body: params.body,
+      delegationJson,
+      ownerPkJson: params.ownerPkJson,
+      sigJson: params.sigJson,
+      nowMs: params.nowMs,
+      maxSkewMs: params.maxSkewMs,
+    });
+  } catch {
+    return forbid("invalid_device_signature_or_delegation");
+  }
+
+  if (params.headerDelegationJson) {
+    await cacheVerifiedDelegation(
+      db,
+      verifiedDelegation,
+      params.headerDelegationJson,
+      params.nowMs,
+    );
+  }
+  return { ok: true };
+}
+
+async function verifyOwnerPolicyHeadSync(
+  verifier: PqcVerifier,
+  params: {
+    bodyBytes: Uint8Array;
+    characterUuid: string;
+    deviceId: string;
+    expectedBaseRevision: number;
+    ownerUserId: string | null;
+    ownerPkJson: string | null;
+    nowMs: number;
+  },
+): Promise<
+  | {
+      ok: true;
+      ownerUserId: string;
+      ownerPkJson: string;
+      syncDeviceIds: string[];
+      activeDekVersion: number;
+    }
+  | AuthFailure
+> {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(TEXT_DECODER.decode(params.bodyBytes));
+  } catch {
+    return forbid("invalid_policy_head_payload");
+  }
+
+  if (validateSyncRequestBody(parsed) !== null) {
+    return forbid("invalid_policy_head_request");
+  }
+  const syncReq = parsed as SyncRequest;
+
+  if (
+    syncReq.device_id !== params.deviceId ||
+    (syncReq.character_uuid && syncReq.character_uuid.toLowerCase() !== params.characterUuid) ||
+    syncReq.pending_events.length === 0
+  ) {
+    return forbid("missing_required_policy_head_event");
+  }
+
+  const first = syncReq.pending_events[0];
+  if (
+    !first ||
+    first.event_type !== "character_policy_updated" ||
+    first.channel !== "priority" ||
+    typeof first.source_device_id !== "string" ||
+    first.source_device_id.trim().length === 0 ||
+    !isUuid(first.character_uuid) ||
+    first.character_uuid.toLowerCase() !== params.characterUuid ||
+    first.base_revision !== params.expectedBaseRevision ||
+    !isPlainObject(first.auth_claim) ||
+    !isPlainObject(first.owner_policy_signature)
+  ) {
+    return forbid("invalid_required_policy_head_event");
+  }
+
+  if (
+    !isUuid(first.auth_claim.character_uuid) ||
+    first.auth_claim.character_uuid.toLowerCase() !== params.characterUuid ||
+    first.auth_claim.policy_revision !== params.expectedBaseRevision + 1 ||
+    !Array.isArray(first.auth_claim.sync_device_ids) ||
+    !first.auth_claim.sync_device_ids.includes(params.deviceId)
+  ) {
+    return forbid("policy_head_claim_mismatch");
+  }
+
+  let ownerPkJson = params.ownerPkJson;
+  let ownerUserId = params.ownerUserId;
+
+  if (!ownerPkJson) {
+    if (!isPlainObject(first.owner_public_key)) {
+      return forbid("missing_bootstrap_owner_public_key");
+    }
+    ownerPkJson = JSON.stringify(first.owner_public_key);
+    try {
+      ownerUserId = await verifier.computeUserId(ownerPkJson);
+    } catch {
+      return forbid("invalid_bootstrap_owner_public_key");
+    }
+  } else if (isPlainObject(first.owner_public_key)) {
+    try {
+      const derived = await verifier.computeUserId(JSON.stringify(first.owner_public_key));
+      if (derived !== ownerUserId) {
+        return forbid("owner_public_key_mismatch");
+      }
+    } catch {
+      return forbid("invalid_owner_public_key");
+    }
+  }
+
+  if (!ownerUserId || first.auth_claim.owner_user_id !== ownerUserId) {
+    return forbid("policy_head_owner_user_id_mismatch");
+  }
+
+  let payloadEnc: Uint8Array;
+  try {
+    payloadEnc = base64ToBytes(first.payload_enc_b64);
+  } catch {
+    return forbid("invalid_policy_head_ciphertext");
+  }
+
+  let verifiedClaim: CharacterAuthClaim;
+  try {
+    verifiedClaim = await verifier.verifyPolicyEvent({
+      headerJson: JSON.stringify(extractEventHeader(first)),
+      payloadEnc,
+      authClaimJson: JSON.stringify(first.auth_claim),
+      ownerPkJson,
+      ownerEventSigJson: JSON.stringify(first.owner_policy_signature),
+      nowMs: params.nowMs,
+    });
+  } catch {
+    return forbid("policy_head_signature_failed");
+  }
+
+  return {
+    ok: true,
+    ownerUserId,
+    ownerPkJson,
+    syncDeviceIds: verifiedClaim.sync_device_ids,
+    activeDekVersion: verifiedClaim.active_dek_version,
+  };
+}
+
 /**
  * Authenticates an incoming Cloudflare Worker request using per-`character_uuid`
  * device hybrid-signature headers (`Ed25519 + ML-DSA-65`) verified against
@@ -515,6 +765,7 @@ export async function authenticateCloudRequest(
       return forbid("device_not_whitelisted");
     }
 
+    let storedClaimValid = true;
     try {
       await verifier.verifyCharacterAuthClaim(
         row.claim_json,
@@ -522,47 +773,80 @@ export async function authenticateCloudRequest(
         nowMs,
       );
     } catch {
-      return forbid("character_auth_claim_invalid_or_expired");
+      storedClaimValid = false;
     }
 
-    let delegationJson = headerDelegationJson;
-    if (!delegationJson) {
-      const cached = await db
-        .prepare(
-          `SELECT delegation_json
-           FROM device_delegations
-           WHERE user_id = ?1 AND device_id = ?2`,
-        )
-        .bind(row.owner_user_id, deviceId)
-        .first<{ delegation_json: string }>();
-      delegationJson = cached?.delegation_json ?? null;
-    }
-
-    if (!delegationJson) {
-      return forbid("missing_device_delegation");
-    }
-
-    let verifiedDelegation: DeviceDelegation;
-    try {
-      verifiedDelegation = await verifier.verifyCloudRequest({
+    if (storedClaimValid) {
+      const reqAuth = await resolveAndVerifyRequestDelegation(db, verifier, {
+        ownerUserId: row.owner_user_id,
+        ownerPkJson: row.owner_public_key_json,
+        deviceId,
+        headerDelegationJson,
         method: request.method.toUpperCase(),
         pathAndQuery,
         timestampMs,
         characterUuid,
-        deviceId,
         body: bodyBytes,
-        delegationJson,
-        ownerPkJson: row.owner_public_key_json,
         sigJson,
         nowMs,
         maxSkewMs,
       });
-    } catch {
-      return forbid("invalid_device_signature_or_delegation");
+      if (!reqAuth.ok) {
+        return reqAuth;
+      }
+
+      return {
+        ok: true,
+        auth: {
+          characterUuid,
+          deviceId,
+          ownerUserId: row.owner_user_id,
+          ownerPublicKeyJson: row.owner_public_key_json,
+          syncDeviceIds,
+          policyRevision: row.policy_revision,
+          activeDekVersion: row.active_dek_version,
+          isBootstrap: false,
+          requiresPolicyHeadCommit: false,
+        },
+      };
     }
 
-    if (headerDelegationJson) {
-      await cacheVerifiedDelegation(db, verifiedDelegation, headerDelegationJson, nowMs);
+    // Stored CharacterAuthClaim is expired/invalid: reject /lease, /stream, and normal /sync
+    // with 403, EXCEPT when POST /api/v1/sync carries a valid owner-signed renewal
+    // CharacterPolicyUpdated as pending_events[0].
+    if (request.method.toUpperCase() !== "POST" || url.pathname !== "/api/v1/sync") {
+      return forbid("character_auth_claim_invalid_or_expired");
+    }
+
+    const renewal = await verifyOwnerPolicyHeadSync(verifier, {
+      bodyBytes,
+      characterUuid,
+      deviceId,
+      expectedBaseRevision: row.policy_revision,
+      ownerUserId: row.owner_user_id,
+      ownerPkJson: row.owner_public_key_json,
+      nowMs,
+    });
+    if (!renewal.ok) {
+      return forbid("character_auth_claim_invalid_or_expired");
+    }
+
+    const reqAuth = await resolveAndVerifyRequestDelegation(db, verifier, {
+      ownerUserId: row.owner_user_id,
+      ownerPkJson: row.owner_public_key_json,
+      deviceId,
+      headerDelegationJson,
+      method: request.method.toUpperCase(),
+      pathAndQuery,
+      timestampMs,
+      characterUuid,
+      body: bodyBytes,
+      sigJson,
+      nowMs,
+      maxSkewMs,
+    });
+    if (!reqAuth.ok) {
+      return reqAuth;
     }
 
     return {
@@ -576,6 +860,7 @@ export async function authenticateCloudRequest(
         policyRevision: row.policy_revision,
         activeDekVersion: row.active_dek_version,
         isBootstrap: false,
+        requiresPolicyHeadCommit: true,
       },
     };
   }
@@ -590,113 +875,49 @@ export async function authenticateCloudRequest(
     return forbid("unknown_character_or_unauthenticated");
   }
 
-  let syncReq: SyncRequest;
-  try {
-    syncReq = JSON.parse(TEXT_DECODER.decode(bodyBytes)) as SyncRequest;
-  } catch {
-    return forbid("invalid_bootstrap_payload");
+  const bootstrap = await verifyOwnerPolicyHeadSync(verifier, {
+    bodyBytes,
+    characterUuid,
+    deviceId,
+    expectedBaseRevision: 0,
+    ownerUserId: null,
+    ownerPkJson: null,
+    nowMs,
+  });
+  if (!bootstrap.ok) {
+    return bootstrap;
   }
 
-  if (
-    !syncReq ||
-    syncReq.device_id !== deviceId ||
-    (syncReq.character_uuid && syncReq.character_uuid.toLowerCase() !== characterUuid) ||
-    !Array.isArray(syncReq.pending_events) ||
-    syncReq.pending_events.length === 0
-  ) {
-    return forbid("unknown_character_without_bootstrap_policy");
+  const reqAuth = await resolveAndVerifyRequestDelegation(db, verifier, {
+    ownerUserId: bootstrap.ownerUserId,
+    ownerPkJson: bootstrap.ownerPkJson,
+    deviceId,
+    headerDelegationJson,
+    method: request.method.toUpperCase(),
+    pathAndQuery,
+    timestampMs,
+    characterUuid,
+    body: bodyBytes,
+    sigJson,
+    nowMs,
+    maxSkewMs,
+  });
+  if (!reqAuth.ok) {
+    return reqAuth;
   }
-
-  const first = syncReq.pending_events[0];
-  if (
-    !first ||
-    first.event_type !== "character_policy_updated" ||
-    first.channel !== "priority" ||
-    typeof first.source_device_id !== "string" ||
-    first.source_device_id.trim().length === 0 ||
-    !isUuid(first.character_uuid) ||
-    first.character_uuid.toLowerCase() !== characterUuid ||
-    first.base_revision !== 0 ||
-    !first.auth_claim ||
-    !first.owner_policy_signature ||
-    !first.owner_public_key
-  ) {
-    return forbid("invalid_bootstrap_character_policy");
-  }
-
-  if (
-    !isUuid(first.auth_claim.character_uuid) ||
-    first.auth_claim.character_uuid.toLowerCase() !== characterUuid ||
-    first.auth_claim.policy_revision !== 1 ||
-    !Array.isArray(first.auth_claim.sync_device_ids) ||
-    !first.auth_claim.sync_device_ids.includes(deviceId)
-  ) {
-    return forbid("bootstrap_device_not_in_claim");
-  }
-
-  const ownerPkJson = JSON.stringify(first.owner_public_key);
-  let derivedOwnerUserId: string;
-  try {
-    derivedOwnerUserId = await verifier.computeUserId(ownerPkJson);
-  } catch {
-    return forbid("invalid_bootstrap_owner_public_key");
-  }
-  if (derivedOwnerUserId !== first.auth_claim.owner_user_id) {
-    return forbid("bootstrap_owner_user_id_mismatch");
-  }
-
-  let verifiedDelegation: DeviceDelegation;
-  try {
-    verifiedDelegation = await verifier.verifyCloudRequest({
-      method: request.method.toUpperCase(),
-      pathAndQuery,
-      timestampMs,
-      characterUuid,
-      deviceId,
-      body: bodyBytes,
-      delegationJson: headerDelegationJson,
-      ownerPkJson,
-      sigJson,
-      nowMs,
-      maxSkewMs,
-    });
-  } catch {
-    return forbid("bootstrap_device_signature_failed");
-  }
-
-  let payloadEnc: Uint8Array;
-  try {
-    payloadEnc = base64ToBytes(first.payload_enc_b64);
-  } catch {
-    return forbid("invalid_bootstrap_ciphertext");
-  }
-
-  try {
-    await verifier.verifyPolicyEvent({
-      headerJson: JSON.stringify(extractEventHeader(first)),
-      payloadEnc,
-      authClaimJson: JSON.stringify(first.auth_claim),
-      ownerPkJson,
-      ownerEventSigJson: JSON.stringify(first.owner_policy_signature),
-      nowMs,
-    });
-  } catch {
-    return forbid("bootstrap_policy_signature_failed");
-  }
-
-  await cacheVerifiedDelegation(db, verifiedDelegation, headerDelegationJson, nowMs);
 
   return {
     ok: true,
     auth: {
       characterUuid,
       deviceId,
-      ownerUserId: derivedOwnerUserId,
-      ownerPublicKeyJson: ownerPkJson,
-      syncDeviceIds: first.auth_claim.sync_device_ids,
+      ownerUserId: bootstrap.ownerUserId,
+      ownerPublicKeyJson: bootstrap.ownerPkJson,
+      syncDeviceIds: bootstrap.syncDeviceIds,
       policyRevision: 0,
-      activeDekVersion: first.auth_claim.active_dek_version,
+      activeDekVersion: bootstrap.activeDekVersion,
       isBootstrap: true,
+      requiresPolicyHeadCommit: true,
     },
   };
 }

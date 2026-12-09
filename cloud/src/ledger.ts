@@ -3,6 +3,8 @@ import {
   bytesToBase64,
   extractEventHeader,
   isUuid,
+  validateLeaseRequestBody,
+  validateSyncRequestBody,
   type PqcVerifier,
 } from "./auth.ts";
 import type {
@@ -62,6 +64,13 @@ type CommitResult =
 
 export class ForbiddenLedgerError extends Error {
   readonly status = 403;
+  constructor(message: string) {
+    super(message);
+  }
+}
+
+export class BadRequestLedgerError extends Error {
+  readonly status = 400;
   constructor(message: string) {
     super(message);
   }
@@ -184,18 +193,31 @@ export async function handleSync(
   req: SyncRequest,
   nowMs = Date.now(),
 ): Promise<SyncResponse> {
+  const bodyErr = validateSyncRequestBody(req);
+  if (bodyErr) {
+    throw new BadRequestLedgerError(bodyErr);
+  }
   if (req.device_id !== auth.deviceId) {
     throw new ForbiddenLedgerError("request device_id mismatch");
   }
   if (req.character_uuid && req.character_uuid.toLowerCase() !== auth.characterUuid) {
     throw new ForbiddenLedgerError("request character_uuid mismatch");
   }
-  if (req.channel !== "priority" && req.channel !== "stream") {
-    throw new ForbiddenLedgerError("invalid sync channel");
-  }
   for (const ev of req.pending_events) {
     if (!isUuid(ev.character_uuid) || ev.character_uuid.toLowerCase() !== auth.characterUuid) {
       throw new ForbiddenLedgerError("cross-character event injection forbidden");
+    }
+  }
+
+  const mustCommitHeadPolicy = Boolean(auth.isBootstrap || auth.requiresPolicyHeadCommit);
+  if (mustCommitHeadPolicy) {
+    const head = req.pending_events[0];
+    if (!head || head.event_type !== "character_policy_updated") {
+      throw new ForbiddenLedgerError("policy_head_required");
+    }
+    const expectedBaseRev = auth.isBootstrap ? 0 : auth.policyRevision;
+    if (head.base_revision !== expectedBaseRev) {
+      throw new ForbiddenLedgerError("policy_head_base_revision_mismatch");
     }
   }
 
@@ -212,13 +234,21 @@ export async function handleSync(
       : 0;
   const limit = Math.min(Math.max(req.limit ?? 200, 1), 500);
 
-  for (const ev of req.pending_events) {
+  for (let idx = 0; idx < req.pending_events.length; idx++) {
+    const ev = req.pending_events[idx]!;
+    const isRequiredHeadPolicy = mustCommitHeadPolicy && idx === 0;
     const validated = validateEncryptedWireHeader(ev, auth.characterUuid);
     if (!validated) {
+      if (isRequiredHeadPolicy) {
+        throw new ForbiddenLedgerError("invalid_required_policy_head");
+      }
       rejected_event_ids.push(ev.event_id ?? "");
       continue;
     }
     if (!allowedDevices.has(auth.deviceId)) {
+      if (isRequiredHeadPolicy) {
+        throw new ForbiddenLedgerError("device_not_whitelisted_for_policy_head");
+      }
       rejected_event_ids.push(ev.event_id);
       continue;
     }
@@ -238,6 +268,9 @@ export async function handleSync(
       .first<{ cloud_seq: number; character_uuid: string }>();
 
     if (existing) {
+      if (isRequiredHeadPolicy) {
+        throw new ForbiddenLedgerError("policy_head_conflict");
+      }
       if (existing.character_uuid === charUuid) {
         acked.push({ event_id: ev.event_id, cloud_seq: existing.cloud_seq });
       } else {
@@ -249,6 +282,9 @@ export async function handleSync(
     // 2. Owner-signed CharacterPolicyUpdated (verified without decrypting payload_enc).
     if (ev.event_type === "character_policy_updated") {
       if (failedPolicyChars.has(charUuid) || !ev.auth_claim || !ev.owner_policy_signature) {
+        if (isRequiredHeadPolicy) {
+          throw new ForbiddenLedgerError("policy_head_missing_claim_or_signature");
+        }
         failedPolicyChars.add(charUuid);
         rejected_event_ids.push(ev.event_id);
         continue;
@@ -258,11 +294,18 @@ export async function handleSync(
         try {
           const derived = await verifier.computeUserId(JSON.stringify(ev.owner_public_key));
           if (derived !== auth.ownerUserId) {
+            if (isRequiredHeadPolicy) {
+              throw new ForbiddenLedgerError("policy_head_owner_mismatch");
+            }
             failedPolicyChars.add(charUuid);
             rejected_event_ids.push(ev.event_id);
             continue;
           }
-        } catch {
+        } catch (err) {
+          if (err instanceof ForbiddenLedgerError) throw err;
+          if (isRequiredHeadPolicy) {
+            throw new ForbiddenLedgerError("policy_head_invalid_owner_key");
+          }
           failedPolicyChars.add(charUuid);
           rejected_event_ids.push(ev.event_id);
           continue;
@@ -280,6 +323,9 @@ export async function handleSync(
           nowMs,
         });
       } catch {
+        if (isRequiredHeadPolicy) {
+          throw new ForbiddenLedgerError("policy_head_signature_failed");
+        }
         failedPolicyChars.add(charUuid);
         rejected_event_ids.push(ev.event_id);
         continue;
@@ -299,6 +345,9 @@ export async function handleSync(
         acked.push({ event_id: ev.event_id, cloud_seq: policyRes.cloud_seq });
         allowedDevices = new Set<string>(verifiedClaim.sync_device_ids);
       } else {
+        if (isRequiredHeadPolicy) {
+          throw new ForbiddenLedgerError("policy_head_not_committed");
+        }
         failedPolicyChars.add(charUuid);
         rejected_event_ids.push(ev.event_id);
       }
@@ -737,6 +786,10 @@ export async function handleAcquireLease(
   req: LeaseRequest,
   nowMs = Date.now(),
 ): Promise<LeaseResponse> {
+  const bodyErr = validateLeaseRequestBody(req);
+  if (bodyErr) {
+    throw new BadRequestLedgerError(bodyErr);
+  }
   if (req.device_id !== auth.deviceId) {
     throw new ForbiddenLedgerError("lease device_id mismatch");
   }

@@ -23,6 +23,7 @@ interface StatementOp {
 export class SqliteD1Harness {
   readonly raw: DatabaseSync;
   failBatchOnMatch: RegExp | null = null;
+  afterFirstMatchHook: { match: RegExp; fn: () => void } | null = null;
 
   constructor(applyV1First = true) {
     this.raw = new DatabaseSync(":memory:");
@@ -44,6 +45,11 @@ export class SqliteD1Harness {
         async first<T = Record<string, unknown>>() {
           const stmt = self.raw.prepare(sql);
           const row = stmt.get(...(params as never[]));
+          if (self.afterFirstMatchHook && self.afterFirstMatchHook.match.test(sql)) {
+            const hook = self.afterFirstMatchHook;
+            self.afterFirstMatchHook = null;
+            hook.fn();
+          }
           return (row as T | undefined) ?? null;
         },
         async all<T = Record<string, unknown>>() {

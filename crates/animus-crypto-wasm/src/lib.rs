@@ -137,7 +137,7 @@ pub mod abi {
             return -1;
         }
         let Ok(uid) = compute_user_id_from_json(pk_json) else {
-            return 1;
+            return -4;
         };
         let bytes = uid.as_bytes();
         if bytes.len() > out_cap {

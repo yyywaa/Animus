@@ -3,9 +3,12 @@ import {
   DEFAULT_AUTH_WINDOW_MS,
   getDefaultProductionVerifier,
   isUuid,
+  validateLeaseRequestBody,
+  validateSyncRequestBody,
   type PqcVerifier,
 } from "./auth.ts";
 import {
+  BadRequestLedgerError,
   ForbiddenLedgerError,
   handleAcquireLease,
   handlePullExperienceStream,
@@ -70,36 +73,44 @@ export function createWorkerHandler(deps: WorkerDeps = {}): ExportedHandler<Env>
       const auth = authOutcome.auth;
 
       if (request.method === "POST" && url.pathname === "/api/v1/sync") {
-        let body: SyncRequest;
+        let parsed: unknown;
         try {
-          body = JSON.parse(TEXT_DECODER.decode(bodyBytes)) as SyncRequest;
+          parsed = JSON.parse(TEXT_DECODER.decode(bodyBytes));
         } catch {
           return Response.json({ error: "invalid_json" }, { status: 400 });
         }
+        const syncErr = validateSyncRequestBody(parsed);
+        if (syncErr) {
+          return Response.json({ error: "invalid_sync_request", detail: syncErr }, { status: 400 });
+        }
         try {
-          const res = await handleSync(env.DB, verifier, auth, body, nowMs);
+          const res = await handleSync(env.DB, verifier, auth, parsed as SyncRequest, nowMs);
           return Response.json(res);
         } catch (err) {
-          if (err instanceof ForbiddenLedgerError) {
-            return Response.json({ error: err.message }, { status: 403 });
+          if (err instanceof BadRequestLedgerError || err instanceof ForbiddenLedgerError) {
+            return Response.json({ error: err.message }, { status: err.status });
           }
           throw err;
         }
       }
 
       if (request.method === "POST" && url.pathname === "/api/v1/leases/acquire") {
-        let body: LeaseRequest;
+        let parsed: unknown;
         try {
-          body = JSON.parse(TEXT_DECODER.decode(bodyBytes)) as LeaseRequest;
+          parsed = JSON.parse(TEXT_DECODER.decode(bodyBytes));
         } catch {
           return Response.json({ error: "invalid_json" }, { status: 400 });
         }
+        const leaseErr = validateLeaseRequestBody(parsed);
+        if (leaseErr) {
+          return Response.json({ error: "invalid_lease_request", detail: leaseErr }, { status: 400 });
+        }
         try {
-          const res = await handleAcquireLease(env.DB, auth, body, nowMs);
+          const res = await handleAcquireLease(env.DB, auth, parsed as LeaseRequest, nowMs);
           return Response.json(res);
         } catch (err) {
-          if (err instanceof ForbiddenLedgerError) {
-            return Response.json({ error: err.message }, { status: 403 });
+          if (err instanceof BadRequestLedgerError || err instanceof ForbiddenLedgerError) {
+            return Response.json({ error: err.message }, { status: err.status });
           }
           throw err;
         }

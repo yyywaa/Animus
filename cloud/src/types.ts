@@ -117,4 +117,5 @@ export interface AuthContext {
   policyRevision: number;
   activeDekVersion: number;
   isBootstrap: boolean;
+  requiresPolicyHeadCommit?: boolean;
 }

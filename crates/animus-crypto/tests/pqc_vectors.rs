@@ -511,6 +511,10 @@ fn test_7_serialization_wasm_verifiers_non_contributory_xwing_and_argon2id() {
         wasm::compute_user_id_from_json(&pk_json).expect("wasm uid"),
         sk.user_id()
     );
+    assert!(
+        wasm::compute_user_id_from_json(r#"{"ed25519":"bad","mldsa65":"bad"}"#).is_err(),
+        "invalid public key JSON must return error"
+    );
     wasm::verify_hybrid_signature_json(&pk_json, b"wasm-check-msg", &sig_json)
         .expect("wasm verify hybrid sig");
     assert!(wasm::verify_hybrid_signature_json(&pk_json, b"wrong", &sig_json).is_err());
