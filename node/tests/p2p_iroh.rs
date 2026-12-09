@@ -15,8 +15,8 @@ use animus_node::core::{
 };
 use animus_node::network::p2p::{
     CharacterTarget, P2pNodeIdentity, ServerHandshakeMessage, TerritoryPolicyStore,
-    TrustedUserStore, load_or_create_secret_key, policy_update_signing_bytes, read_frame,
-    write_frame,
+    TrustedUserStore, load_or_create_secret_key, participants_update_signing_bytes,
+    policy_update_signing_bytes, read_frame, write_frame,
 };
 use animus_node::network::{
     ANIMUS_RPC_ALPN, ApiState, IncomingNotification, P2pNode, PeerScope, RpcRequest, RpcResponse,
@@ -25,9 +25,9 @@ use animus_node::network::{
 use animus_node::runtime::tools::fs::encode_image_data_url;
 use animus_node::runtime::{
     BoxFuture, CapabilitySpec, CharacterConfig, CharacterRuntime, HostCapability, JsSandbox,
-    LlmProvider, ModelRequest, NodeConfig, PluginRegistry, RUN_JS_TOOL_NAME, RuntimeStreamEvent,
-    SandboxConfig, StreamDelta, StreamDeltaField, register_coding_tools,
-    register_memory_tools_for_uuid,
+    LlmProvider, ModelRequest, NodeConfig, PluginManager, PluginRegistry, RUN_JS_TOOL_NAME,
+    RuntimeStreamEvent, SandboxConfig, SecurityGuardrails, StreamDelta, StreamDeltaField,
+    register_coding_tools, register_memory_tools_for_uuid, register_plugin_reload_tool,
 };
 use animus_node::storage::{
     DataPaths, KekProvider, LocalVault, SqliteStore, StorageError, StoreHandle, VaultUnlockMode,
@@ -343,7 +343,7 @@ async fn verified_peer_completes_pq_ake_and_exchanges_encrypted_rpc_frames() {
         .set_inbound_rule(
             bob_user.user_id(),
             None,
-            CharacterTarget::AnyOfOwner,
+            CharacterTarget::AnyCharacter,
             [PeerScope::Capabilities, PeerScope::Notify],
         )
         .unwrap();
@@ -1304,7 +1304,7 @@ async fn observe_group_member_pulls_stream_but_cannot_chat_and_stranger_hidden_f
             .set_inbound_rule(
                 uid,
                 None,
-                CharacterTarget::AnyOfOwner,
+                CharacterTarget::AnyCharacter,
                 [
                     PeerScope::Capabilities,
                     PeerScope::ClientChat,
@@ -1973,4 +1973,1045 @@ async fn p2p_remote_read_image_and_provisional_tail_work_over_animus_rpc_2() {
 
     node_b.shutdown().await;
     node_a.shutdown().await;
+}
+
+#[tokio::test]
+async fn rpc_tool_only_rejects_task_kill_and_plugins_reload_blocked_over_p2p() {
+    let dir_alice = TempDir::new("t7-alice");
+    let dir_work = TempDir::new("t7-work");
+    let paths_alice = DataPaths::from_root(&dir_alice.path);
+    let paths_work = DataPaths::from_root(&dir_work.path);
+    let ws_work = dir_work.path.join("ws");
+    fs::create_dir_all(&ws_work).unwrap();
+
+    let (vault_alice, store_alice) = open_test_vault_and_store(&paths_alice, 0x77);
+    let alice_user = vault_alice
+        .read()
+        .unwrap()
+        .user_signing_key()
+        .unwrap()
+        .clone();
+    let bob_user = HybridSigningKey::generate().unwrap();
+
+    let id_alice = make_identity(&paths_alice.device_key, &alice_user, DeviceTrustTier::FullTerritory);
+    let id_work = make_identity(&paths_work.device_key, &bob_user, DeviceTrustTier::FullTerritory);
+
+    let ts = now_ms();
+    let users_alice = TrustedUserStore::load_or_empty(paths_alice.root().join("users.json")).unwrap();
+    users_alice
+        .upsert_verified("bob", bob_user.verify_key().clone(), ts)
+        .unwrap();
+    let users_work = TrustedUserStore::load_or_empty(paths_work.root().join("users.json")).unwrap();
+    users_work
+        .upsert_verified("alice", alice_user.verify_key().clone(), ts)
+        .unwrap();
+
+    let terr_alice =
+        TerritoryPolicyStore::load_or_empty(paths_alice.root().join("territory_policy.json")).unwrap();
+    let terr_work =
+        TerritoryPolicyStore::load_or_empty(paths_work.root().join("territory_policy.json")).unwrap();
+
+    let plugins_work = PluginRegistry::new();
+    plugins_work
+        .register_plugin("work-demo", None, vec![Arc::new(EchoTool { tag: "work" })])
+        .unwrap();
+    register_coding_tools(&plugins_work, ws_work, paths_work.blobs_dir.clone(), None).unwrap();
+    let guardrails = SecurityGuardrails::default_for_data_dir(
+        Some(paths_work.root()),
+        &[],
+        None,
+        false,
+    );
+    let plugin_mgr = PluginManager::new(paths_work.root(), plugins_work.clone(), guardrails);
+    register_plugin_reload_tool(&plugins_work, plugin_mgr).unwrap();
+
+    let node_alice = P2pNode::start(
+        "alice-mac",
+        &paths_alice.device_key,
+        id_alice,
+        users_alice,
+        terr_alice,
+        Some(store_alice),
+        Some(Arc::clone(&vault_alice)),
+        PluginRegistry::new(),
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    let node_work = P2pNode::start(
+        "bob-work",
+        &paths_work.device_key,
+        id_work,
+        users_work,
+        terr_work.clone(),
+        None,
+        None,
+        plugins_work,
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+
+    let char_uuid = Uuid::now_v7();
+    let sync_devices = BTreeSet::from([node_alice.endpoint_id()]);
+
+    // Phase 1: Both sides grant ONLY [Capabilities, RpcTool] (no RpcShell).
+    terr_work
+        .set_inbound_rule(
+            alice_user.user_id(),
+            None,
+            CharacterTarget::AnyOfOwner,
+            [PeerScope::Capabilities, PeerScope::RpcTool],
+        )
+        .unwrap();
+    let claim_tool_only = CharacterAuthClaim::sign_with_default_expiry(
+        &alice_user,
+        char_uuid,
+        1,
+        1,
+        sync_devices.clone(),
+        BTreeMap::from([(
+            node_work.endpoint_id(),
+            BTreeSet::from([PeerScope::Capabilities, PeerScope::RpcTool]),
+        )]),
+        ts,
+    )
+    .unwrap();
+
+    let echo_ok = node_alice
+        .call_peer(
+            node_work.endpoint_addr(),
+            RpcRequest::InvokeTool {
+                tool_name: "remote.echo".into(),
+                arguments_json: r#"{"text":"hi"}"#.into(),
+                character_uuid: char_uuid,
+                auth_claim: Some(claim_tool_only.clone()),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(echo_ok, RpcResponse::ToolOutput { .. }), "got {echo_ok:?}");
+
+    for tool_name in ["task.kill", "plugins.reload", "bash", "write", "edit"] {
+        let resp = node_alice
+            .call_peer(
+                node_work.endpoint_addr(),
+                RpcRequest::InvokeTool {
+                    tool_name: tool_name.into(),
+                    arguments_json: r#"{"task_id":"nonexistent"}"#.into(),
+                    character_uuid: char_uuid,
+                    auth_claim: Some(claim_tool_only.clone()),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(resp, RpcResponse::Error { ref code, .. } if code == "forbidden"),
+            "RpcTool-only peer must reject `{tool_name}` with forbidden, got {resp:?}"
+        );
+    }
+
+    // Phase 2: Grant RpcShell on both sides -> `task.kill` reaches tool execution (`tool_error`),
+    // while `plugins.reload` remains blocked (`forbidden`) on the remote P2P control-plane guard.
+    terr_work
+        .set_inbound_rule(
+            alice_user.user_id(),
+            None,
+            CharacterTarget::AnyOfOwner,
+            [PeerScope::Capabilities, PeerScope::RpcTool, PeerScope::RpcShell],
+        )
+        .unwrap();
+    let claim_with_shell = CharacterAuthClaim::sign_with_default_expiry(
+        &alice_user,
+        char_uuid,
+        2,
+        1,
+        sync_devices,
+        BTreeMap::from([(
+            node_work.endpoint_id(),
+            BTreeSet::from([PeerScope::Capabilities, PeerScope::RpcTool, PeerScope::RpcShell]),
+        )]),
+        ts + 10,
+    )
+    .unwrap();
+
+    let reload_still_blocked = node_alice
+        .call_peer(
+            node_work.endpoint_addr(),
+            RpcRequest::InvokeTool {
+                tool_name: "plugins.reload".into(),
+                arguments_json: "{}".into(),
+                character_uuid: char_uuid,
+                auth_claim: Some(claim_with_shell.clone()),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(reload_still_blocked, RpcResponse::Error { ref code, .. } if code == "forbidden"),
+        "plugins.reload must always be forbidden over P2P even with RpcShell, got {reload_still_blocked:?}"
+    );
+
+    let task_kill_with_shell = node_alice
+        .call_peer(
+            node_work.endpoint_addr(),
+            RpcRequest::InvokeTool {
+                tool_name: "task.kill".into(),
+                arguments_json: r#"{"task_id":"nonexistent"}"#.into(),
+                character_uuid: char_uuid,
+                auth_claim: Some(claim_with_shell),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(task_kill_with_shell, RpcResponse::Error { ref code, .. } if code == "tool_error"),
+        "task.kill should pass RpcShell guard into tool invocation, got {task_kill_with_shell:?}"
+    );
+
+    node_work.shutdown().await;
+    node_alice.shutdown().await;
+}
+
+#[tokio::test]
+async fn territory_character_target_filters_list_characters_and_any_of_owner_enforces_ownership() {
+    let dir_host = TempDir::new("t8-host");
+    let dir_bob = TempDir::new("t8-bob");
+    let dir_dave = TempDir::new("t8-dave");
+    let paths_host = DataPaths::from_root(&dir_host.path);
+    let paths_bob = DataPaths::from_root(&dir_bob.path);
+    let paths_dave = DataPaths::from_root(&dir_dave.path);
+
+    let (vault_host, store_host) = open_test_vault_and_store(&paths_host, 0x81);
+    let alice_user = vault_host
+        .read()
+        .unwrap()
+        .user_signing_key()
+        .unwrap()
+        .clone();
+    let bob_user = HybridSigningKey::generate().unwrap();
+    let dave_user = HybridSigningKey::generate().unwrap();
+
+    let id_host = make_identity(&paths_host.device_key, &alice_user, DeviceTrustTier::FullTerritory);
+    let id_bob = make_identity(&paths_bob.device_key, &bob_user, DeviceTrustTier::FullTerritory);
+    let id_dave = make_identity(&paths_dave.device_key, &dave_user, DeviceTrustTier::FullTerritory);
+
+    let ts = now_ms();
+    let users_host = TrustedUserStore::load_or_empty(paths_host.root().join("users.json")).unwrap();
+    users_host.upsert_verified("alice", alice_user.verify_key().clone(), ts).unwrap();
+    users_host.upsert_verified("bob", bob_user.verify_key().clone(), ts).unwrap();
+    users_host.upsert_verified("dave", dave_user.verify_key().clone(), ts).unwrap();
+
+    let users_bob = TrustedUserStore::load_or_empty(paths_bob.root().join("users.json")).unwrap();
+    users_bob.upsert_verified("alice", alice_user.verify_key().clone(), ts).unwrap();
+    let users_dave = TrustedUserStore::load_or_empty(paths_dave.root().join("users.json")).unwrap();
+    users_dave.upsert_verified("alice", alice_user.verify_key().clone(), ts).unwrap();
+
+    let terr_host =
+        TerritoryPolicyStore::load_or_empty(paths_host.root().join("territory_policy.json")).unwrap();
+    let terr_bob =
+        TerritoryPolicyStore::load_or_empty(paths_bob.root().join("territory_policy.json")).unwrap();
+    let terr_dave =
+        TerritoryPolicyStore::load_or_empty(paths_dave.root().join("territory_policy.json")).unwrap();
+
+    let plugins_host = PluginRegistry::new();
+    let node_host = P2pNode::start(
+        "mac-host",
+        &paths_host.device_key,
+        id_host,
+        users_host,
+        terr_host.clone(),
+        Some(store_host.clone()),
+        Some(Arc::clone(&vault_host)),
+        plugins_host.clone(),
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    let node_bob = P2pNode::start(
+        "bob-client",
+        &paths_bob.device_key,
+        id_bob,
+        users_bob,
+        terr_bob,
+        None,
+        None,
+        PluginRegistry::new(),
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    let node_dave = P2pNode::start(
+        "dave-client",
+        &paths_dave.device_key,
+        id_dave,
+        users_dave,
+        terr_dave,
+        None,
+        None,
+        PluginRegistry::new(),
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+
+    let cfg_host = NodeConfig::default_for_root(dir_host.path.clone());
+    let api_host = ApiState::new(paths_host, store_host.clone(), plugins_host, cfg_host)
+        .with_llm_override(Arc::new(EchoLlm))
+        .with_p2p(node_host.clone());
+
+    let char_a = Uuid::now_v7();
+    let char_b = Uuid::now_v7();
+    let char_c = Uuid::now_v7();
+    {
+        let mut guard = vault_host.write().unwrap();
+        guard.put_dek(char_a, 1, [0xa1; 32]).unwrap();
+        guard.put_dek(char_b, 1, [0xb1; 32]).unwrap();
+        guard.put_dek(char_c, 1, [0xc1; 32]).unwrap();
+    }
+    api_host
+        .save_character(&CharacterConfig::new_with_uuid(char_a, "Alpha", "A", "mock-model"))
+        .unwrap();
+    api_host
+        .save_character(&CharacterConfig::new_with_uuid(char_b, "Beta", "B", "mock-model"))
+        .unwrap();
+    api_host
+        .save_character(&CharacterConfig::new_with_uuid(char_c, "Gamma", "C", "mock-model"))
+        .unwrap();
+
+    // Policy on char_a (owned by Alice): Bob is allowed in CharacterPolicy.
+    // Policy on char_b (owned by Alice): BOTH Bob and Dave are allowed in CharacterPolicy!
+    // Policy on char_c (owned by Dave): Dave owns it, Bob is allowed in CharacterPolicy.
+    for (uuid, owner, directs) in [
+        (char_a, alice_user.user_id(), BTreeSet::from([bob_user.user_id()])),
+        (
+            char_b,
+            alice_user.user_id(),
+            BTreeSet::from([bob_user.user_id(), dave_user.user_id()]),
+        ),
+        (char_c, dave_user.user_id(), BTreeSet::from([bob_user.user_id()])),
+    ] {
+        store_host
+            .append_local(
+                EventEnvelope::new(
+                    Uuid::now_v7(),
+                    uuid,
+                    ts,
+                    "mac-host",
+                    EventPayload::CharacterPolicyUpdated {
+                        policy: CharacterPolicy {
+                            owner_user_id: owner,
+                            direct_chat_users: directs,
+                            sync_device_ids: BTreeSet::from([node_host.endpoint_id()]),
+                            active_dek_version: 1,
+                            ..CharacterPolicy::default()
+                        },
+                        base_revision: 0,
+                        auth_claim: None,
+                    },
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+    }
+
+    // Bob's territory rule is scoped STRICTLY to char_a.
+    terr_host
+        .set_inbound_rule(
+            bob_user.user_id(),
+            None,
+            CharacterTarget::Character {
+                character_uuid: char_a,
+            },
+            [PeerScope::ClientChat],
+        )
+        .unwrap();
+
+    // Dave's territory rule is AnyOfOwner: MUST match char_c (owned by Dave) and NOT char_a / char_b (owned by Alice).
+    terr_host
+        .set_inbound_rule(
+            dave_user.user_id(),
+            None,
+            CharacterTarget::AnyOfOwner,
+            [PeerScope::ClientChat],
+        )
+        .unwrap();
+
+    // 1. Bob sees ONLY char_a in list_characters (char_b and char_c filtered out by TerritoryPolicyStore).
+    let bob_list = node_bob
+        .call_peer(
+            node_host.endpoint_addr(),
+            RpcRequest::ClientCall {
+                action: "list_characters".into(),
+                payload_json: "{}".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let RpcResponse::ClientJson { body_json: bob_body } = bob_list else {
+        panic!("expected ClientJson for bob list_characters, got {bob_list:?}");
+    };
+    let bob_parsed: Value = serde_json::from_str(&bob_body).unwrap();
+    let bob_chars = bob_parsed["characters"].as_array().unwrap();
+    assert_eq!(bob_chars.len(), 1, "bob should only see char_a: {bob_parsed}");
+    assert_eq!(bob_chars[0]["character_uuid"], char_a.to_string());
+
+    // Bob cannot query or chat with char_b even though char_b's CharacterPolicy includes Bob.
+    let bob_char_b = node_bob
+        .call_peer(
+            node_host.endpoint_addr(),
+            RpcRequest::ClientCall {
+                action: "get_active_stream".into(),
+                payload_json: json!({ "character_uuid": char_b }).to_string(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(bob_char_b, RpcResponse::Error { ref code, .. } if code == "forbidden"),
+        "territory CharacterTarget::Character must block char_b for bob, got {bob_char_b:?}"
+    );
+
+    // 2. Dave's AnyOfOwner sees ONLY char_c (owned by Dave), NOT char_b (owned by Alice even though CharacterPolicy allows Dave).
+    let dave_list = node_dave
+        .call_peer(
+            node_host.endpoint_addr(),
+            RpcRequest::ClientCall {
+                action: "list_characters".into(),
+                payload_json: "{}".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let RpcResponse::ClientJson {
+        body_json: dave_body,
+    } = dave_list
+    else {
+        panic!("expected ClientJson for dave list_characters, got {dave_list:?}");
+    };
+    let dave_parsed: Value = serde_json::from_str(&dave_body).unwrap();
+    let dave_chars = dave_parsed["characters"].as_array().unwrap();
+    assert_eq!(dave_chars.len(), 1, "dave AnyOfOwner must only see own char_c: {dave_parsed}");
+    assert_eq!(dave_chars[0]["character_uuid"], char_c.to_string());
+
+    let dave_char_b = node_dave
+        .call_peer(
+            node_host.endpoint_addr(),
+            RpcRequest::ClientCall {
+                action: "get_active_stream".into(),
+                payload_json: json!({ "character_uuid": char_b }).to_string(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(dave_char_b, RpcResponse::Error { ref code, .. } if code == "forbidden"),
+        "AnyOfOwner must deny Dave access to Alice-owned char_b, got {dave_char_b:?}"
+    );
+
+    node_dave.shutdown().await;
+    node_bob.shutdown().await;
+    node_host.shutdown().await;
+}
+
+#[tokio::test]
+async fn create_character_bootstraps_dek_and_policy_and_resolves_custom_slug_without_legacy_uuid() {
+    let dir_host = TempDir::new("t9-host");
+    let dir_pc = TempDir::new("t9-pc");
+    let dir_phone = TempDir::new("t9-phone");
+    let dir_friend = TempDir::new("t9-friend");
+    let paths_host = DataPaths::from_root(&dir_host.path);
+    let paths_pc = DataPaths::from_root(&dir_pc.path);
+    let paths_phone = DataPaths::from_root(&dir_phone.path);
+    let paths_friend = DataPaths::from_root(&dir_friend.path);
+
+    let (vault_host, store_host) = open_test_vault_and_store(&paths_host, 0x91);
+    let owner_user = vault_host
+        .read()
+        .unwrap()
+        .user_signing_key()
+        .unwrap()
+        .clone();
+    let friend_user = HybridSigningKey::generate().unwrap();
+
+    let id_host = make_identity(&paths_host.device_key, &owner_user, DeviceTrustTier::FullTerritory);
+    let id_pc = make_identity(&paths_pc.device_key, &owner_user, DeviceTrustTier::FullTerritory);
+    let id_phone = make_identity(&paths_phone.device_key, &owner_user, DeviceTrustTier::StandardDevice);
+    let id_friend = make_identity(&paths_friend.device_key, &friend_user, DeviceTrustTier::FullTerritory);
+
+    let ts = now_ms();
+    let users_host = TrustedUserStore::load_or_empty(paths_host.root().join("users.json")).unwrap();
+    users_host.upsert_verified("owner", owner_user.verify_key().clone(), ts).unwrap();
+    users_host.upsert_verified("friend", friend_user.verify_key().clone(), ts).unwrap();
+    let users_pc = TrustedUserStore::load_or_empty(paths_pc.root().join("users.json")).unwrap();
+    users_pc.upsert_verified("owner", owner_user.verify_key().clone(), ts).unwrap();
+    let users_phone = TrustedUserStore::load_or_empty(paths_phone.root().join("users.json")).unwrap();
+    users_phone.upsert_verified("owner", owner_user.verify_key().clone(), ts).unwrap();
+    let users_friend = TrustedUserStore::load_or_empty(paths_friend.root().join("users.json")).unwrap();
+    users_friend.upsert_verified("owner", owner_user.verify_key().clone(), ts).unwrap();
+
+    let terr_host =
+        TerritoryPolicyStore::load_or_empty(paths_host.root().join("territory_policy.json")).unwrap();
+    terr_host
+        .set_inbound_rule(
+            owner_user.user_id(),
+            None,
+            CharacterTarget::AnyOfOwner,
+            [PeerScope::Capabilities, PeerScope::ClientChat, PeerScope::ClientAdmin],
+        )
+        .unwrap();
+    terr_host
+        .set_inbound_rule(
+            friend_user.user_id(),
+            None,
+            CharacterTarget::AnyCharacter,
+            [PeerScope::Capabilities, PeerScope::ClientChat, PeerScope::ClientAdmin],
+        )
+        .unwrap();
+    let terr_pc =
+        TerritoryPolicyStore::load_or_empty(paths_pc.root().join("territory_policy.json")).unwrap();
+    terr_pc
+        .set_inbound_rule(
+            owner_user.user_id(),
+            None,
+            CharacterTarget::AnyOfOwner,
+            [PeerScope::Capabilities, PeerScope::RpcTool],
+        )
+        .unwrap();
+    let terr_phone =
+        TerritoryPolicyStore::load_or_empty(paths_phone.root().join("territory_policy.json")).unwrap();
+    let terr_friend =
+        TerritoryPolicyStore::load_or_empty(paths_friend.root().join("territory_policy.json")).unwrap();
+
+    let plugins_host = PluginRegistry::new();
+    let plugins_pc = PluginRegistry::new();
+    plugins_pc
+        .register_plugin("pc-echo", None, vec![Arc::new(EchoTool { tag: "pc" })])
+        .unwrap();
+
+    let node_host = P2pNode::start(
+        "mac-host",
+        &paths_host.device_key,
+        id_host,
+        users_host,
+        terr_host.clone(),
+        Some(store_host.clone()),
+        Some(Arc::clone(&vault_host)),
+        plugins_host.clone(),
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    let node_pc = P2pNode::start(
+        "pc-full",
+        &paths_pc.device_key,
+        id_pc,
+        users_pc,
+        terr_pc,
+        None,
+        None,
+        plugins_pc,
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    let node_phone = P2pNode::start(
+        "phone-std",
+        &paths_phone.device_key,
+        id_phone,
+        users_phone,
+        terr_phone,
+        None,
+        None,
+        PluginRegistry::new(),
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    let node_friend = P2pNode::start(
+        "friend-full",
+        &paths_friend.device_key,
+        id_friend,
+        users_friend,
+        terr_friend,
+        None,
+        None,
+        PluginRegistry::new(),
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+
+    terr_host
+        .upsert_device(
+            node_pc.endpoint_id(),
+            "pc-full",
+            Some(owner_user.user_id()),
+            Some(node_pc.endpoint_addr()),
+        )
+        .unwrap();
+    attach_p2p_routing(&plugins_host, node_host.clone()).unwrap();
+
+    let cfg_host = NodeConfig::default_for_root(dir_host.path.clone());
+    let _api_host = ApiState::new(paths_host, store_host.clone(), plugins_host.clone(), cfg_host)
+        .with_llm_override(Arc::new(EchoLlm))
+        .with_p2p(node_host.clone());
+
+    let slug_uuid = Uuid::now_v7();
+    let slug_id = "cloudra-dragon";
+
+    // 1. StandardDevice and non-owner FullTerritory peer MUST fail closed on create_character.
+    for (label, peer) in [("StandardDevice", &node_phone), ("non-owner FullTerritory", &node_friend)] {
+        let denied = peer
+            .call_peer(
+                node_host.endpoint_addr(),
+                RpcRequest::ClientCall {
+                    action: "create_character".into(),
+                    payload_json: json!({
+                        "character_id": slug_id,
+                        "character_uuid": slug_uuid,
+                        "display_name": "Cloudra"
+                    })
+                    .to_string(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(denied, RpcResponse::Error { ref code, .. } if code == "forbidden"),
+            "{label} must be rejected on create_character, got {denied:?}"
+        );
+    }
+
+    // 2. Owner FullTerritory creates custom-slug character -> DEK + initial policy bootstrapped immediately.
+    let created = node_pc
+        .call_peer(
+            node_host.endpoint_addr(),
+            RpcRequest::ClientCall {
+                action: "create_character".into(),
+                payload_json: json!({
+                    "character_id": slug_id,
+                    "character_uuid": slug_uuid,
+                    "display_name": "Cloudra"
+                })
+                .to_string(),
+            },
+        )
+        .await
+        .unwrap();
+    let RpcResponse::ClientJson {
+        body_json: created_body,
+    } = created
+    else {
+        panic!("expected ClientJson for create_character, got {created:?}");
+    };
+    let created_val: Value = serde_json::from_str(&created_body).unwrap();
+    assert_eq!(created_val["character_uuid"], slug_uuid.to_string());
+    assert_eq!(created_val["character_id"], slug_id);
+    assert!(
+        vault_host.read().unwrap().active_dek(slug_uuid).is_ok(),
+        "create_character must provision initial CharacterDek"
+    );
+
+    // 3. Immediately visible in list_characters.
+    let list_resp = node_pc
+        .call_peer(
+            node_host.endpoint_addr(),
+            RpcRequest::ClientCall {
+                action: "list_characters".into(),
+                payload_json: "{}".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let RpcResponse::ClientJson {
+        body_json: list_body,
+    } = list_resp
+    else {
+        panic!("expected ClientJson for list_characters");
+    };
+    let list_val: Value = serde_json::from_str(&list_body).unwrap();
+    let chars = list_val["characters"].as_array().unwrap();
+    assert_eq!(chars.len(), 1);
+    assert_eq!(chars[0]["character_uuid"], slug_uuid.to_string());
+    assert_eq!(chars[0]["character_id"], slug_id);
+
+    // 4. Immediately chat-capable via accept_mobile_chat using the custom slug `character_id` (not UUID).
+    let mobile_ack = node_pc
+        .call_peer(
+            node_host.endpoint_addr(),
+            RpcRequest::ClientCall {
+                action: "accept_mobile_chat".into(),
+                payload_json: json!({
+                    "character_id": slug_id,
+                    "request_id": Uuid::now_v7(),
+                    "content": "hello custom slug"
+                })
+                .to_string(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(mobile_ack, RpcResponse::ClientJson { .. }),
+        "accept_mobile_chat with custom slug should immediately succeed, got {mobile_ack:?}"
+    );
+
+    // 5. P2pNode slug resolution succeeds for `cloudra-dragon` and fails closed for unknown slugs.
+    assert_eq!(node_host.resolve_character_uuid(slug_id).unwrap(), slug_uuid);
+    assert!(
+        node_host
+            .resolve_character_uuid("nonexistent-slug")
+            .unwrap_err()
+            .contains("forbidden")
+    );
+
+    // 6. Grant node_pc RpcTool on slug_uuid and invoke remote tool via IrohRemoteRouter with slug scope_key.
+    let policy_with_pc_tool = CharacterPolicy {
+        owner_user_id: owner_user.user_id(),
+        sync_device_ids: BTreeSet::from([node_host.endpoint_id(), node_pc.endpoint_id()]),
+        territory_grants: BTreeMap::from([(
+            node_pc.endpoint_id(),
+            BTreeSet::from([PeerScope::Capabilities, PeerScope::RpcTool]),
+        )]),
+        active_dek_version: 1,
+        ..CharacterPolicy::default()
+    };
+    let claim_with_pc_tool = CharacterAuthClaim::sign_with_default_expiry(
+        &owner_user,
+        slug_uuid,
+        2,
+        1,
+        policy_with_pc_tool.sync_device_ids.clone(),
+        policy_with_pc_tool.territory_grants.clone(),
+        ts + 10,
+    )
+    .unwrap();
+    let policy_sig = owner_user.sign(&policy_update_signing_bytes(
+        slug_uuid,
+        1,
+        &policy_with_pc_tool,
+    ));
+    let pol_res = node_pc
+        .call_peer(
+            node_host.endpoint_addr(),
+            RpcRequest::ClientCall {
+                action: "update_character_policy".into(),
+                payload_json: json!({
+                    "character_id": slug_id,
+                    "base_revision": 1,
+                    "policy": policy_with_pc_tool,
+                    "auth_claim": claim_with_pc_tool,
+                    "policy_signature": policy_sig,
+                })
+                .to_string(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(pol_res, RpcResponse::ClientJson { .. }),
+        "update_character_policy with slug failed: {pol_res:?}"
+    );
+
+    let remote_res = plugins_host
+        .invoke(
+            "remote.echo",
+            json!({ "device": "pc-full", "text": "slug-route" }),
+            Some(slug_id.into()),
+        )
+        .await
+        .expect("IrohRemoteRouter must resolve custom slug to real character_uuid");
+    assert_eq!(remote_res["echoed"], "pc:slug-route");
+
+    node_friend.shutdown().await;
+    node_phone.shutdown().await;
+    node_pc.shutdown().await;
+    node_host.shutdown().await;
+}
+
+#[tokio::test]
+async fn update_participants_requires_monotonic_seq_and_fresh_root_signature() {
+    let dir_host = TempDir::new("t10-host");
+    let dir_pc = TempDir::new("t10-pc");
+    let paths_host = DataPaths::from_root(&dir_host.path);
+    let paths_pc = DataPaths::from_root(&dir_pc.path);
+
+    let (vault_host, store_host) = open_test_vault_and_store(&paths_host, 0xa1);
+    let owner_user = vault_host
+        .read()
+        .unwrap()
+        .user_signing_key()
+        .unwrap()
+        .clone();
+
+    let id_host = make_identity(&paths_host.device_key, &owner_user, DeviceTrustTier::FullTerritory);
+    let id_pc = make_identity(&paths_pc.device_key, &owner_user, DeviceTrustTier::FullTerritory);
+
+    let ts = now_ms();
+    let users_host = TrustedUserStore::load_or_empty(paths_host.root().join("users.json")).unwrap();
+    users_host.upsert_verified("owner", owner_user.verify_key().clone(), ts).unwrap();
+    let users_pc = TrustedUserStore::load_or_empty(paths_pc.root().join("users.json")).unwrap();
+    users_pc.upsert_verified("owner", owner_user.verify_key().clone(), ts).unwrap();
+
+    let terr_host =
+        TerritoryPolicyStore::load_or_empty(paths_host.root().join("territory_policy.json")).unwrap();
+    terr_host
+        .set_inbound_rule(
+            owner_user.user_id(),
+            None,
+            CharacterTarget::AnyOfOwner,
+            [PeerScope::ClientAdmin],
+        )
+        .unwrap();
+    let terr_pc =
+        TerritoryPolicyStore::load_or_empty(paths_pc.root().join("territory_policy.json")).unwrap();
+
+    let plugins_host = PluginRegistry::new();
+    let node_host = P2pNode::start(
+        "mac-host",
+        &paths_host.device_key,
+        id_host,
+        users_host,
+        terr_host,
+        Some(store_host.clone()),
+        Some(Arc::clone(&vault_host)),
+        plugins_host.clone(),
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    let node_pc = P2pNode::start(
+        "pc-full",
+        &paths_pc.device_key,
+        id_pc,
+        users_pc,
+        terr_pc,
+        None,
+        None,
+        PluginRegistry::new(),
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+
+    let cfg_host = NodeConfig::default_for_root(dir_host.path.clone());
+    let api_host = ApiState::new(paths_host, store_host.clone(), plugins_host, cfg_host)
+        .with_p2p(node_host.clone());
+
+    let char_uuid = Uuid::now_v7();
+    let exp_group = Uuid::now_v7();
+    vault_host.write().unwrap().put_dek(char_uuid, 1, [0xaa; 32]).unwrap();
+    api_host
+        .save_character(&CharacterConfig::new_with_uuid(
+            char_uuid,
+            "GroupOwner",
+            "Group char",
+            "mock-model",
+        ))
+        .unwrap();
+
+    let initial_set = BTreeSet::from([owner_user.user_id(), "u1:bob".to_string()]);
+    store_host
+        .append_local_batch(vec![
+            EventEnvelope::new(
+                Uuid::now_v7(),
+                char_uuid,
+                ts,
+                "mac-host",
+                EventPayload::CharacterPolicyUpdated {
+                    policy: CharacterPolicy {
+                        owner_user_id: owner_user.user_id(),
+                        group_members: BTreeMap::from([
+                            ("u1:bob".into(), GroupAccessRole::Chat),
+                            ("u1:charlie".into(), GroupAccessRole::Chat),
+                        ]),
+                        sync_device_ids: BTreeSet::from([node_host.endpoint_id()]),
+                        active_dek_version: 1,
+                        ..CharacterPolicy::default()
+                    },
+                    base_revision: 0,
+                    auth_claim: None,
+                },
+            )
+            .unwrap(),
+            EventEnvelope::new(
+                Uuid::now_v7(),
+                char_uuid,
+                ts + 1,
+                "mac-host",
+                EventPayload::ExperienceCreated {
+                    experience_id: exp_group,
+                    title: Some("Council".into()),
+                    kind: ExperienceKind::Group,
+                    participants: initial_set.clone(),
+                },
+            )
+            .unwrap(),
+        ])
+        .await
+        .unwrap();
+
+    // 1. Add charlie at base_seq = 0 (initial_set -> with_charlie). Save payload for replay attempt.
+    let with_charlie = BTreeSet::from([
+        owner_user.user_id(),
+        "u1:bob".to_string(),
+        "u1:charlie".to_string(),
+    ]);
+    let expires_ok = Some(ts + 600_000);
+    let sig_add_charlie = owner_user.sign(&participants_update_signing_bytes(
+        char_uuid,
+        exp_group,
+        0,
+        &initial_set,
+        &with_charlie,
+        ts,
+        expires_ok,
+    ));
+    let add_charlie_payload = json!({
+        "character_uuid": char_uuid,
+        "experience_id": exp_group,
+        "base_seq": 0,
+        "issued_at": ts,
+        "expires_at": expires_ok,
+        "participants": with_charlie,
+        "participants_signature": sig_add_charlie,
+    });
+    let res1 = node_pc
+        .call_peer(
+            node_host.endpoint_addr(),
+            RpcRequest::ClientCall {
+                action: "update_participants".into(),
+                payload_json: add_charlie_payload.to_string(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(res1, RpcResponse::ClientJson { ref body_json } if body_json.contains(r#""participants_seq":1"#)),
+        "expected seq 1 update to succeed, got {res1:?}"
+    );
+
+    // 2. Remove charlie at base_seq = 1 (with_charlie -> initial_set).
+    let sig_remove_charlie = owner_user.sign(&participants_update_signing_bytes(
+        char_uuid,
+        exp_group,
+        1,
+        &with_charlie,
+        &initial_set,
+        ts + 5,
+        expires_ok,
+    ));
+    let res2 = node_pc
+        .call_peer(
+            node_host.endpoint_addr(),
+            RpcRequest::ClientCall {
+                action: "update_participants".into(),
+                payload_json: json!({
+                    "character_uuid": char_uuid,
+                    "experience_id": exp_group,
+                    "base_seq": 1,
+                    "issued_at": ts + 5,
+                    "expires_at": expires_ok,
+                    "participants": initial_set,
+                    "participants_signature": sig_remove_charlie,
+                })
+                .to_string(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(res2, RpcResponse::ClientJson { ref body_json } if body_json.contains(r#""participants_seq":2"#)),
+        "expected seq 2 update to succeed, got {res2:?}"
+    );
+
+    // 3. Replaying old `add_charlie_payload` (seq 0) MUST fail even though participants returned to `initial_set`.
+    let replay_seq0 = node_pc
+        .call_peer(
+            node_host.endpoint_addr(),
+            RpcRequest::ClientCall {
+                action: "update_participants".into(),
+                payload_json: add_charlie_payload.to_string(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(replay_seq0, RpcResponse::Error { ref code, .. } if code == "forbidden"),
+        "replaying old participants_signature (seq 0) must be forbidden, got {replay_seq0:?}"
+    );
+
+    // 4. Bumping `base_seq` to 2 with old seq-0 signature MUST fail signature verification.
+    let mut bumped_payload = add_charlie_payload.clone();
+    bumped_payload["base_seq"] = json!(2);
+    let replay_bumped = node_pc
+        .call_peer(
+            node_host.endpoint_addr(),
+            RpcRequest::ClientCall {
+                action: "update_participants".into(),
+                payload_json: bumped_payload.to_string(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(replay_bumped, RpcResponse::Error { ref code, .. } if code == "forbidden"),
+        "reusing seq-0 signature with bumped base_seq must fail, got {replay_bumped:?}"
+    );
+
+    // 5. Expired signature with valid base_seq = 2 MUST be rejected.
+    let expired_ts = ts - 10_000;
+    let sig_expired = owner_user.sign(&participants_update_signing_bytes(
+        char_uuid,
+        exp_group,
+        2,
+        &initial_set,
+        &with_charlie,
+        expired_ts - 60_000,
+        Some(expired_ts),
+    ));
+    let expired_res = node_pc
+        .call_peer(
+            node_host.endpoint_addr(),
+            RpcRequest::ClientCall {
+                action: "update_participants".into(),
+                payload_json: json!({
+                    "character_uuid": char_uuid,
+                    "experience_id": exp_group,
+                    "base_seq": 2,
+                    "issued_at": expired_ts - 60_000,
+                    "expires_at": Some(expired_ts),
+                    "participants": with_charlie,
+                    "participants_signature": sig_expired,
+                })
+                .to_string(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(expired_res, RpcResponse::Error { ref code, .. } if code == "forbidden"),
+        "expired participants_signature must be forbidden, got {expired_res:?}"
+    );
+
+    // 6. Verify ledger still excludes removed `u1:charlie`.
+    let events = store_host.load_events(char_uuid).await.unwrap();
+    let folded = animus_node::core::CoreState::fold(char_uuid, &events);
+    assert_eq!(folded.experiences[&exp_group].participants, initial_set);
+
+    node_pc.shutdown().await;
+    node_host.shutdown().await;
 }

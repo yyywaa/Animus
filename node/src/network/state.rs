@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
@@ -15,8 +15,8 @@ use crate::core::{
     WakeTriggerKind,
 };
 use crate::network::p2p::{
-    CallerIdentity, ClientRpcHandler, P2pNode, TerritoryPolicyStore, TrustedUserStore,
-    participants_update_signing_bytes, policy_update_signing_bytes,
+    AuthResult, CallerIdentity, ClientRpcHandler, P2pNode, PeerScope, TerritoryPolicyStore,
+    TrustedUserStore, participants_update_signing_bytes, policy_update_signing_bytes,
 };
 use crate::runtime::{
     BackgroundCoordinator, BoxFuture, CharacterConfig, CharacterRuntime, ConflictFixEngine,
@@ -979,9 +979,11 @@ impl ApiState {
             return chars
                 .into_iter()
                 .find(|c| c.resolved_uuid() == uuid)
-                .ok_or_else(|| format!("character `{uuid}` not found"));
+                .ok_or_else(|| format!("forbidden: unknown character `{uuid}`"));
         }
-        if let Some(id) = payload.get("character_id").and_then(|v| v.as_str()) {
+        if let Some(id) = payload.get("character_id").and_then(|v| v.as_str())
+            && !id.trim().is_empty()
+        {
             if let Ok(uuid) = Uuid::parse_str(id)
                 && let Some(found) = chars.iter().find(|c| c.resolved_uuid() == uuid)
             {
@@ -990,7 +992,7 @@ impl ApiState {
             if let Some(found) = chars.into_iter().find(|c| c.character_id == id) {
                 return Ok(found);
             }
-            return self.load_character(id);
+            return Err(format!("forbidden: unknown character `{id}`"));
         }
         Err("missing character_uuid".to_string())
     }
@@ -1028,6 +1030,19 @@ fn require_owner_full_territory(
 }
 
 impl ClientRpcHandler for ApiState {
+    fn resolve_character_uuid(&self, character_id: &str) -> Option<Uuid> {
+        if let Ok(uuid) = Uuid::parse_str(character_id) {
+            return Some(uuid);
+        }
+        self.list_characters()
+            .ok()?
+            .into_iter()
+            .find(|c| {
+                c.character_id == character_id || c.resolved_uuid().to_string() == character_id
+            })
+            .map(|c| c.resolved_uuid())
+    }
+
     fn handle_call<'a>(
         &'a self,
         caller: &'a CallerIdentity,
@@ -1060,8 +1075,8 @@ impl ClientRpcHandler for ApiState {
                     let char_uuid = if let Some(u) = submission.character_uuid {
                         u
                     } else if let Some(ref cid) = submission.character_id {
-                        Uuid::parse_str(cid)
-                            .unwrap_or_else(|_| crate::legacy_character_uuid(cid))
+                        self.resolve_character_uuid(cid)
+                            .ok_or_else(|| format!("forbidden: unknown character `{cid}`"))?
                     } else {
                         return Err("missing character_uuid".into());
                     };
@@ -1120,6 +1135,18 @@ impl ClientRpcHandler for ApiState {
                         if !core.policy.is_visible_user(&caller.user_id) {
                             continue;
                         }
+                        let owner_uid = (!core.policy.owner_user_id.is_empty())
+                            .then_some(core.policy.owner_user_id.as_str());
+                        if self.territory.check_character_scope(
+                            &caller.user_id,
+                            &caller.device_id,
+                            uuid,
+                            owner_uid,
+                            PeerScope::ClientChat,
+                        ) != AuthResult::Allowed
+                        {
+                            continue;
+                        }
                         let soul_preview =
                             core.soul().content.chars().take(120).collect::<String>();
                         items.push(serde_json::json!({
@@ -1135,18 +1162,24 @@ impl ClientRpcHandler for ApiState {
                 }
                 "create_character" => {
                     require_full_territory(caller, action)?;
-                    let vault_owner = self
+                    let vault_arc = self
                         .store
                         .vault()
                         .await
-                        .ok()
-                        .and_then(|v| v.read().ok().and_then(|g| g.user_id()));
-                    if let Some(expected_owner) = vault_owner
-                        && expected_owner != caller.user_id
-                    {
+                        .map_err(|e| format!("forbidden: node vault unavailable: {e}"))?;
+                    let owner_sk = {
+                        let guard = vault_arc
+                            .read()
+                            .map_err(|_| "vault lock poisoned".to_string())?;
+                        guard.user_signing_key().cloned().ok_or_else(|| {
+                            "forbidden: node vault has no owner user_signing_key".to_string()
+                        })?
+                    };
+                    if owner_sk.user_id() != caller.user_id {
                         return Err(format!(
-                            "forbidden: caller `{}` is not node owner `{expected_owner}`",
-                            caller.user_id
+                            "forbidden: caller `{}` is not node owner `{}`",
+                            caller.user_id,
+                            owner_sk.user_id()
                         ));
                     }
                     let char_uuid = match payload.get("character_uuid").and_then(|v| v.as_str()) {
@@ -1154,6 +1187,9 @@ impl ClientRpcHandler for ApiState {
                             .map_err(|e| format!("invalid character_uuid `{raw}`: {e}"))?,
                         None => Uuid::now_v7(),
                     };
+                    if char_uuid.is_nil() {
+                        return Err("invalid character_uuid: must not be nil".to_string());
+                    }
                     let display_name = payload
                         .get("display_name")
                         .and_then(|v| v.as_str())
@@ -1183,7 +1219,92 @@ impl ClientRpcHandler for ApiState {
                         CharacterConfig::validate_id(custom_id)?;
                         cfg.character_id = custom_id.to_string();
                     }
+
+                    let existing = self.list_characters()?;
+                    if existing.iter().any(|c| {
+                        c.resolved_uuid() == char_uuid || c.character_id == cfg.character_id
+                    }) {
+                        return Err(format!(
+                            "character `{}` (`{char_uuid}`) already exists",
+                            cfg.character_id
+                        ));
+                    }
+                    let existing_events = self
+                        .store
+                        .load_events(char_uuid)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let folded = CoreState::fold(char_uuid, &existing_events);
+                    if folded.policy_revision > 0 {
+                        return Err(format!(
+                            "forbidden: character `{char_uuid}` ledger policy already initialized"
+                        ));
+                    }
+
+                    let (dek_version, _) = {
+                        let mut guard = vault_arc
+                            .write()
+                            .map_err(|_| "vault lock poisoned".to_string())?;
+                        guard
+                            .ensure_character_dek(char_uuid)
+                            .map_err(|e| format!("failed to provision CharacterDek: {e}"))?
+                    };
+
+                    let mut sync_device_ids = BTreeSet::new();
+                    if let Some(ref p2p) = self.p2p {
+                        sync_device_ids.insert(p2p.endpoint_id());
+                    }
+                    if !caller.device_id.trim().is_empty() {
+                        sync_device_ids.insert(caller.device_id.clone());
+                    }
+                    let node_device_id = self.config_snapshot().device_id;
+                    if !node_device_id.trim().is_empty() {
+                        sync_device_ids.insert(node_device_id.clone());
+                    }
+
+                    let mut policy = CharacterPolicy::new(owner_sk.user_id());
+                    policy.sync_device_ids = sync_device_ids.clone();
+                    policy.active_dek_version = dek_version;
+
+                    let now_ms = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0);
+                    let auth_claim = CharacterAuthClaim::sign_with_default_expiry(
+                        &owner_sk,
+                        char_uuid,
+                        1,
+                        dek_version,
+                        sync_device_ids,
+                        BTreeMap::new(),
+                        now_ms,
+                    )
+                    .map_err(|e| format!("sign initial CharacterAuthClaim: {e}"))?;
+
+                    let env_device_id = self
+                        .p2p
+                        .as_ref()
+                        .map(|p| p.endpoint_id())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(node_device_id);
+                    let env = EventEnvelope::new(
+                        Uuid::now_v7(),
+                        char_uuid,
+                        now_ms,
+                        env_device_id,
+                        EventPayload::CharacterPolicyUpdated {
+                            policy,
+                            base_revision: 0,
+                            auth_claim: Some(auth_claim),
+                        },
+                    )
+                    .map_err(|e| e.to_string())?;
+                    self.store
+                        .append_local(env)
+                        .await
+                        .map_err(|e| e.to_string())?;
                     self.save_character(&cfg)?;
+                    self.coordinator.notify_priority_change();
                     self.publish_event(ServerPushEvent::StateChanged {
                         character_id: Some(cfg.scope_key()),
                     });
@@ -1433,6 +1554,21 @@ impl ClientRpcHandler for ApiState {
                             .ok_or_else(|| "missing experience_id".to_string())?,
                     )
                     .map_err(|e| format!("invalid experience_id: {e}"))?;
+                    let base_seq = payload
+                        .get("base_seq")
+                        .and_then(|v| v.as_u64())
+                        .ok_or_else(|| "forbidden: missing participants base_seq".to_string())?;
+                    let issued_at = payload
+                        .get("issued_at")
+                        .and_then(|v| v.as_i64())
+                        .ok_or_else(|| "forbidden: missing participants issued_at".to_string())?;
+                    let expires_at = match payload.get("expires_at") {
+                        None | Some(serde_json::Value::Null) => None,
+                        Some(v) => Some(
+                            v.as_i64()
+                                .ok_or_else(|| "invalid expires_at".to_string())?,
+                        ),
+                    };
                     let participants: BTreeSet<String> = serde_json::from_value(
                         payload
                             .get("participants")
@@ -1449,6 +1585,59 @@ impl ClientRpcHandler for ApiState {
                             })?,
                     )
                     .map_err(|e| format!("forbidden: invalid participants_signature: {e}"))?;
+
+                    let exp = core
+                        .experiences
+                        .get(&experience_id)
+                        .ok_or_else(|| format!("experience `{experience_id}` not found"))?;
+                    if !matches!(exp.kind, ExperienceKind::Group) {
+                        return Err(format!(
+                            "forbidden: cannot modify participants of non-group experience `{experience_id}`"
+                        ));
+                    }
+
+                    let current_seq = events
+                        .iter()
+                        .filter(|ev| {
+                            !core.revoked_event_ids.contains(&ev.event_id)
+                                && matches!(
+                                    &ev.payload,
+                                    EventPayload::ExperienceUpdated {
+                                        experience_id: eid,
+                                        participants: Some(_),
+                                        ..
+                                    } if *eid == experience_id
+                                )
+                        })
+                        .count() as u64;
+                    if base_seq != current_seq {
+                        return Err(format!(
+                            "forbidden: participants base_seq mismatch (expected {current_seq}, got {base_seq})"
+                        ));
+                    }
+
+                    let now_ms = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0);
+                    if issued_at > now_ms + 300_000 {
+                        return Err(
+                            "forbidden: participants_signature issued_at is in the future"
+                                .to_string(),
+                        );
+                    }
+                    if let Some(exp_ts) = expires_at {
+                        if exp_ts <= issued_at {
+                            return Err(
+                                "forbidden: participants_signature expires_at <= issued_at"
+                                    .to_string(),
+                            );
+                        }
+                        if now_ms >= exp_ts {
+                            return Err("forbidden: participants_signature has expired".to_string());
+                        }
+                    }
+
                     let owner_pk = self
                         .users
                         .lookup_verified_key(&core.policy.owner_user_id)
@@ -1456,17 +1645,20 @@ impl ClientRpcHandler for ApiState {
                         .ok_or_else(|| {
                             "forbidden: owner verifying key is not trusted".to_string()
                         })?;
-                    let sig_bytes =
-                        participants_update_signing_bytes(uuid, experience_id, &participants);
+                    let sig_bytes = participants_update_signing_bytes(
+                        uuid,
+                        experience_id,
+                        current_seq,
+                        &exp.participants,
+                        &participants,
+                        issued_at,
+                        expires_at,
+                    );
                     owner_pk
                         .verify(&sig_bytes, &participants_signature)
                         .map_err(|e| {
                             format!("forbidden: invalid root participants_signature: {e}")
                         })?;
-                    let now_ms = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map(|d| d.as_millis() as i64)
-                        .unwrap_or(0);
 
                     let device_id = self.config_snapshot().device_id;
                     let env = EventEnvelope::new(
@@ -1492,7 +1684,11 @@ impl ClientRpcHandler for ApiState {
                     self.publish_event(ServerPushEvent::StateChanged {
                         character_id: Some(cfg.scope_key()),
                     });
-                    serde_json::json!({ "experience_id": experience_id, "updated": true })
+                    serde_json::json!({
+                        "experience_id": experience_id,
+                        "participants_seq": current_seq + 1,
+                        "updated": true
+                    })
                 }
                 "get_active_stream" | "get_experience_stream" => {
                     let cfg = self.resolve_character_from_payload(&payload)?;

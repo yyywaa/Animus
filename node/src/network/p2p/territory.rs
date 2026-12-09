@@ -28,8 +28,10 @@ pub struct KnownDeviceRecord {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CharacterTarget {
-    /// Any character owned by `rule.user_id`.
+    /// Any character whose owner matches `rule.user_id`.
     AnyOfOwner,
+    /// Any character hosted on this territory (still gated by each character's `CharacterPolicy`).
+    AnyCharacter,
     /// Only the exact character identified by `character_uuid`.
     Character { character_uuid: Uuid },
 }
@@ -274,12 +276,13 @@ impl TerritoryPolicyStore {
     }
 
     /// Checks whether this territory allows `(user_id, device_id)` to access `required`
-    /// scope for `character_uuid`.
+    /// scope for `character_uuid` (owned by `character_owner_user_id` when known).
     pub fn check_character_scope(
         &self,
         user_id: &str,
         device_id: &str,
         character_uuid: Uuid,
+        character_owner_user_id: Option<&str>,
         required: PeerScope,
     ) -> AuthResult {
         let guard = self.state.read().unwrap();
@@ -291,7 +294,10 @@ impl TerritoryPolicyStore {
                 return false;
             }
             let target_matches = match &rule.target {
-                CharacterTarget::AnyOfOwner => true,
+                CharacterTarget::AnyOfOwner => {
+                    character_owner_user_id.is_some_and(|owner| owner == rule.user_id)
+                }
+                CharacterTarget::AnyCharacter => true,
                 CharacterTarget::Character {
                     character_uuid: cid,
                 } => *cid == character_uuid,
@@ -346,6 +352,7 @@ impl TerritoryPolicyStore {
             &claim.owner_user_id,
             remote_device_id,
             claim.character_uuid,
+            Some(&claim.owner_user_id),
             scope,
         ) != AuthResult::Allowed
         {

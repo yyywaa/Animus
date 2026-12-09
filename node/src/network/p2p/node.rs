@@ -1,6 +1,7 @@
+use std::fs;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -16,7 +17,9 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::core::{CoreState, EventEnvelope, EventPayload};
-use crate::runtime::{BoxFuture, P2pRelayMode, P2pSettings, PluginRegistry, RuntimeStreamEvent};
+use crate::runtime::{
+    BoxFuture, CharacterConfig, P2pRelayMode, P2pSettings, PluginRegistry, RuntimeStreamEvent,
+};
 use crate::storage::{LocalVault, StoreHandle};
 
 use super::identity::{P2pNodeIdentity, current_unix_ms, load_or_create_secret_key};
@@ -51,6 +54,10 @@ impl From<&VerifiedPeer> for CallerIdentity {
 /// Callback handler mounted by `ApiState` so authenticated lightweight/peer clients
 /// can manage characters, inspect memory, and stream chat turns over Iroh QUIC.
 pub trait ClientRpcHandler: Send + Sync {
+    fn resolve_character_uuid(&self, character_id: &str) -> Option<Uuid> {
+        Uuid::parse_str(character_id).ok()
+    }
+
     fn handle_call<'a>(
         &'a self,
         caller: &'a CallerIdentity,
@@ -199,6 +206,7 @@ pub struct P2pNode {
     territory: TerritoryPolicyStore,
     store: Option<StoreHandle>,
     vault: Option<Arc<RwLock<LocalVault>>>,
+    characters_dir: Option<PathBuf>,
     client_handler: Arc<RwLock<Option<Arc<dyn ClientRpcHandler>>>>,
 }
 
@@ -294,6 +302,7 @@ impl P2pNode {
             .await
             .map_err(|e| format!("failed to bind Iroh endpoint: {e}"))?;
 
+        let characters_dir = key_path.parent().map(|p| p.join("characters"));
         let client_handler: Arc<RwLock<Option<Arc<dyn ClientRpcHandler>>>> =
             Arc::new(RwLock::new(None));
 
@@ -305,6 +314,7 @@ impl P2pNode {
             users: users.clone(),
             territory: territory.clone(),
             store: store.clone(),
+            characters_dir: characters_dir.clone(),
             plugins,
             notify_tx,
             client_handler: Arc::clone(&client_handler),
@@ -319,6 +329,7 @@ impl P2pNode {
             territory,
             store,
             vault,
+            characters_dir,
             client_handler,
         })
     }
@@ -351,6 +362,14 @@ impl P2pNode {
 
     pub fn territory(&self) -> &TerritoryPolicyStore {
         &self.territory
+    }
+
+    /// Resolves a character reference (`character_uuid` or `character_id` slug)
+    /// against UUID syntax, mounted `ClientRpcHandler`, or `<data_dir>/characters/*.json`
+    /// without fabricating a `legacy_character_uuid` hash on slug mismatch.
+    pub fn resolve_character_uuid(&self, raw: &str) -> Result<Uuid, String> {
+        let handler = self.client_handler.read().ok().and_then(|g| g.clone());
+        resolve_character_uuid_from_sources(raw, handler.as_deref(), self.characters_dir.as_deref())
     }
 
     /// Resolves the latest owner-signed [`CharacterAuthClaim`] for `character_uuid`,
@@ -670,6 +689,7 @@ struct ServerAcceptContext {
     users: TrustedUserStore,
     territory: TerritoryPolicyStore,
     store: Option<StoreHandle>,
+    characters_dir: Option<PathBuf>,
     plugins: PluginRegistry,
     notify_tx: Option<mpsc::Sender<IncomingNotification>>,
     client_handler: Arc<RwLock<Option<Arc<dyn ClientRpcHandler>>>>,
@@ -842,10 +862,12 @@ async fn handle_chat_stream_request(
     send_cipher: &mut SessionSendCipher,
     conn: &Connection,
 ) {
+    let owner_uid = resolve_character_owner(ctx.store.as_ref(), character_uuid).await;
     if ctx.territory.check_character_scope(
         &caller.user_id,
         &caller.device_id,
         character_uuid,
+        owner_uid.as_deref(),
         PeerScope::ClientChat,
     ) != AuthResult::Allowed
     {
@@ -957,16 +979,6 @@ async fn dispatch_request(
             experience_id,
             after_event_id,
         } => {
-            if ctx.territory.check_character_scope(
-                &caller.user_id,
-                &caller.device_id,
-                character_uuid,
-                PeerScope::ExperiencePull,
-            ) != AuthResult::Allowed
-            {
-                return forbidden_scope_resp(caller, PeerScope::ExperiencePull);
-            }
-
             let Some(store) = &ctx.store else {
                 return RpcResponse::Error {
                     code: "unavailable".to_string(),
@@ -984,6 +996,18 @@ async fn dispatch_request(
                 }
             };
             let core = CoreState::fold(character_uuid, &events);
+            let owner_uid = (!core.policy.owner_user_id.is_empty())
+                .then_some(core.policy.owner_user_id.as_str());
+            if ctx.territory.check_character_scope(
+                &caller.user_id,
+                &caller.device_id,
+                character_uuid,
+                owner_uid,
+                PeerScope::ExperiencePull,
+            ) != AuthResult::Allowed
+            {
+                return forbidden_scope_resp(caller, PeerScope::ExperiencePull);
+            }
             let visible = core
                 .experiences
                 .get(&experience_id)
@@ -1038,31 +1062,37 @@ async fn dispatch_request(
             experience_id,
             message,
         } => {
+            let mut owner_uid: Option<String> = None;
+            let mut visible_to_caller = true;
+            if let Some(store) = &ctx.store
+                && let Ok(events) = store.load_events(character_uuid).await
+            {
+                let core = CoreState::fold(character_uuid, &events);
+                if !core.policy.owner_user_id.is_empty() {
+                    owner_uid = Some(core.policy.owner_user_id.clone());
+                    visible_to_caller = core.policy.is_visible_user(&caller.user_id);
+                }
+            }
+
             if ctx.territory.check_character_scope(
                 &caller.user_id,
                 &caller.device_id,
                 character_uuid,
+                owner_uid.as_deref(),
                 PeerScope::Notify,
             ) != AuthResult::Allowed
             {
                 return forbidden_scope_resp(caller, PeerScope::Notify);
             }
 
-            if let Some(store) = &ctx.store
-                && let Ok(events) = store.load_events(character_uuid).await
-            {
-                let core = CoreState::fold(character_uuid, &events);
-                if !core.policy.owner_user_id.is_empty()
-                    && !core.policy.is_visible_user(&caller.user_id)
-                {
-                    return RpcResponse::Error {
-                        code: "forbidden".to_string(),
-                        message: format!(
-                            "forbidden: user `{}` cannot notify character `{character_uuid}`",
-                            caller.user_id
-                        ),
-                    };
-                }
+            if !visible_to_caller {
+                return RpcResponse::Error {
+                    code: "forbidden".to_string(),
+                    message: format!(
+                        "forbidden: user `{}` cannot notify character `{character_uuid}`",
+                        caller.user_id
+                    ),
+                };
             }
 
             if let Some(tx) = &ctx.notify_tx {
@@ -1111,7 +1141,7 @@ async fn dispatch_invoke_tool(
         || tool_name.starts_with("wake.")
         || matches!(
             tool_name,
-            "plugin.reload" | "devices.list" | "plugins.discover"
+            "plugins.reload" | "devices.list" | "plugins.discover"
         )
     {
         return RpcResponse::Error {
@@ -1161,7 +1191,7 @@ async fn dispatch_invoke_tool(
         };
     }
 
-    if matches!(tool_name, "bash" | "write" | "edit" | "task_kill")
+    if matches!(tool_name, "bash" | "write" | "edit" | "task.kill")
         && let Err(reason) = ctx.territory.check_bilateral_tool_auth(
             &ctx.local_endpoint_id,
             &claim,
@@ -1270,19 +1300,31 @@ async fn dispatch_client_call(
             return forbidden_scope_resp(caller, required);
         }
     } else {
-        let char_uuid = match extract_character_uuid_from_payload(payload_json) {
+        let char_uuid = match extract_character_uuid_from_payload(
+            payload_json,
+            client_handler,
+            ctx.characters_dir.as_deref(),
+        ) {
             Ok(id) => id,
-            Err(msg) => {
+            Err(PayloadUuidError::BadRequest(msg)) => {
                 return RpcResponse::Error {
                     code: "bad_request".to_string(),
                     message: msg,
                 };
             }
+            Err(PayloadUuidError::UnknownCharacter(msg)) => {
+                return RpcResponse::Error {
+                    code: "forbidden".to_string(),
+                    message: msg,
+                };
+            }
         };
+        let owner_uid = resolve_character_owner(ctx.store.as_ref(), char_uuid).await;
         if ctx.territory.check_character_scope(
             &caller.user_id,
             &caller.device_id,
             char_uuid,
+            owner_uid.as_deref(),
             required,
         ) != AuthResult::Allowed
         {
@@ -1315,22 +1357,76 @@ async fn dispatch_client_call(
     }
 }
 
-fn extract_character_uuid_from_payload(payload_json: &str) -> Result<Uuid, String> {
+enum PayloadUuidError {
+    BadRequest(String),
+    UnknownCharacter(String),
+}
+
+fn extract_character_uuid_from_payload(
+    payload_json: &str,
+    handler: Option<&dyn ClientRpcHandler>,
+    characters_dir: Option<&Path>,
+) -> Result<Uuid, PayloadUuidError> {
     let val: serde_json::Value = if payload_json.trim().is_empty() {
         serde_json::json!({})
     } else {
-        serde_json::from_str(payload_json).map_err(|e| format!("invalid payload_json: {e}"))?
+        serde_json::from_str(payload_json)
+            .map_err(|e| PayloadUuidError::BadRequest(format!("invalid payload_json: {e}")))?
     };
     if let Some(raw) = val.get("character_uuid").and_then(serde_json::Value::as_str) {
-        return Uuid::parse_str(raw)
-            .map_err(|e| format!("invalid character_uuid `{raw}`: {e}"));
+        return Uuid::parse_str(raw).map_err(|e| {
+            PayloadUuidError::BadRequest(format!("invalid character_uuid `{raw}`: {e}"))
+        });
     }
     if let Some(raw) = val.get("character_id").and_then(serde_json::Value::as_str)
         && !raw.trim().is_empty()
     {
-        return Ok(Uuid::parse_str(raw).unwrap_or_else(|_| crate::legacy_character_uuid(raw)));
+        return resolve_character_uuid_from_sources(raw, handler, characters_dir)
+            .map_err(PayloadUuidError::UnknownCharacter);
     }
-    Err("missing character_uuid in payload".to_string())
+    Err(PayloadUuidError::BadRequest(
+        "missing character_uuid in payload".to_string(),
+    ))
+}
+
+fn resolve_character_uuid_from_sources(
+    raw: &str,
+    handler: Option<&dyn ClientRpcHandler>,
+    characters_dir: Option<&Path>,
+) -> Result<Uuid, String> {
+    if let Ok(uuid) = Uuid::parse_str(raw) {
+        return Ok(uuid);
+    }
+    if let Some(h) = handler
+        && let Some(uuid) = h.resolve_character_uuid(raw)
+    {
+        return Ok(uuid);
+    }
+    if let Some(dir) = characters_dir
+        && dir.is_dir()
+        && let Ok(entries) = fs::read_dir(dir)
+    {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) == Some("json")
+                && let Ok(cfg) = CharacterConfig::load_from_file(&path)
+                && (cfg.character_id == raw || cfg.resolved_uuid().to_string() == raw)
+            {
+                return Ok(cfg.resolved_uuid());
+            }
+        }
+    }
+    Err(format!("forbidden: unknown character `{raw}`"))
+}
+
+async fn resolve_character_owner(
+    store: Option<&StoreHandle>,
+    character_uuid: Uuid,
+) -> Option<String> {
+    let store = store?;
+    let events = store.load_events(character_uuid).await.ok()?;
+    let core = CoreState::fold(character_uuid, &events);
+    (!core.policy.owner_user_id.is_empty()).then_some(core.policy.owner_user_id)
 }
 
 fn forbidden_scope_resp(caller: &CallerIdentity, required: PeerScope) -> RpcResponse {

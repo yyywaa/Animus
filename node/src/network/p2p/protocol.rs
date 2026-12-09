@@ -62,19 +62,37 @@ pub fn policy_update_signing_bytes(
 }
 
 /// Deterministic domain-separated bytes signed by the owner's root `user.key`
-/// when modifying a `Group` experience's `participants`.
+/// when modifying a `Group` experience's `participants`, bound to monotonic
+/// `expected_seq`, `expected_previous_participants`, and freshness window to prevent replay.
 pub fn participants_update_signing_bytes(
     character_uuid: Uuid,
     experience_id: Uuid,
+    expected_seq: u64,
+    expected_previous_participants: &std::collections::BTreeSet<String>,
     participants: &std::collections::BTreeSet<String>,
+    issued_at: i64,
+    expires_at: Option<i64>,
 ) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(256);
+    let mut buf = Vec::with_capacity(320);
     buf.extend_from_slice(b"animus-participants-update-v2:");
     buf.extend_from_slice(character_uuid.as_bytes());
     buf.extend_from_slice(experience_id.as_bytes());
+    buf.extend_from_slice(&expected_seq.to_be_bytes());
+    push_u32(&mut buf, expected_previous_participants.len());
+    for uid in expected_previous_participants {
+        push_len_str(&mut buf, uid);
+    }
     push_u32(&mut buf, participants.len());
     for uid in participants {
         push_len_str(&mut buf, uid);
+    }
+    buf.extend_from_slice(&issued_at.to_be_bytes());
+    match expires_at {
+        Some(ts) => {
+            buf.push(1);
+            buf.extend_from_slice(&ts.to_be_bytes());
+        }
+        None => buf.push(0),
     }
     buf
 }

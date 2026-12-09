@@ -2,7 +2,6 @@ use std::sync::Arc;
 
 use iroh::{EndpointAddr, EndpointId};
 use serde_json::{Value, json};
-use uuid::Uuid;
 
 use crate::runtime::{
     BoxFuture, CapabilitySpec, HostCapability, PluginRegistry, RemoteToolRouter,
@@ -58,8 +57,7 @@ impl RemoteToolRouter for IrohRemoteRouter {
                 "forbidden: remote tool invocation requires character_uuid and CharacterAuthClaim"
                     .to_string()
             })?;
-            let character_uuid =
-                Uuid::parse_str(&cid_str).unwrap_or_else(|_| crate::legacy_character_uuid(&cid_str));
+            let character_uuid = node.resolve_character_uuid(&cid_str)?;
             let auth_claim = node.resolve_or_renew_auth_claim(character_uuid).await?;
 
             let target = resolve_target_addr(&node, &device_ref)?;
