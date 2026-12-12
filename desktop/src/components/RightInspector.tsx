@@ -25,6 +25,7 @@ interface RightInspectorProps {
   appearance: AppearanceSettings;
   onChangeAppearance: (next: AppearanceSettings) => void;
   sections: InspectorSectionsState;
+  usagePanel: React.ReactNode;
   onChangeSections: (patch: Partial<InspectorSectionsState>) => void;
   uiPlugins: UiPluginDefinition[];
   activePlugin: UiPluginDefinition | null;
@@ -48,6 +49,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   appearance,
   onChangeAppearance,
   sections,
+  usagePanel,
   onChangeSections,
   uiPlugins,
   activePlugin,
@@ -213,6 +215,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
             </div>
           </button>
 
+          {usagePanel}
           {providerOpen && (
             <div className="space-y-2 pt-0.5">
               <label className="block space-y-1">

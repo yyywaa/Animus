@@ -41,6 +41,7 @@ export interface AnimusShellProps {
   appearance: AppearanceSettings;
   onChangeAppearance: (next: AppearanceSettings) => void;
   sections: InspectorSectionsState;
+  usagePanel: React.ReactNode;
   onChangeSections: (patch: Partial<InspectorSectionsState>) => void;
   nodeOnline: boolean;
   nodeConfig: PublicNodeConfig | null;

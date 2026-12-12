@@ -11,6 +11,8 @@ use super::tools::DEFAULT_BASH_WAIT_MS;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LlmSettings {
+    #[serde(default)]
+    pub policy: super::usage::ModelPolicy,
     pub base_url: String,
     pub api_key: String,
     pub default_model: String,
@@ -19,6 +21,7 @@ pub struct LlmSettings {
 impl Default for LlmSettings {
     fn default() -> Self {
         Self {
+            policy: Default::default(),
             base_url: "https://api.openai.com/v1".to_string(),
             api_key: String::new(),
             default_model: "gpt-5".to_string(),
@@ -234,6 +237,9 @@ impl NodeConfig {
             self.workspace_root = workspace_root;
         }
         if let Some(llm) = patch.llm {
+            if let Some(policy) = llm.policy {
+                self.llm.policy = policy;
+            }
             if let Some(v) = llm.base_url {
                 self.llm.base_url = v;
             }
@@ -307,6 +313,7 @@ impl NodeConfig {
             device_id: self.device_id.clone(),
             workspace_root: self.workspace_root.clone(),
             llm: PublicLlmSettings {
+                policy: self.llm.policy.clone(),
                 base_url: self.llm.base_url.clone(),
                 api_key_set: !self.llm.api_key.trim().is_empty(),
                 default_model: self.llm.default_model.clone(),
@@ -352,6 +359,8 @@ pub struct PublicCloudSettings {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublicLlmSettings {
+    #[serde(default)]
+    pub policy: super::usage::ModelPolicy,
     pub base_url: String,
     pub api_key_set: bool,
     pub default_model: String,
@@ -386,6 +395,7 @@ pub struct P2pSettingsPatch {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct LlmSettingsPatch {
+    pub policy: Option<super::usage::ModelPolicy>,
     pub base_url: Option<String>,
     pub api_key: Option<String>,
     pub default_model: Option<String>,

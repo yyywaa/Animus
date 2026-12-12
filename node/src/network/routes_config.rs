@@ -11,12 +11,18 @@ use super::state::ApiState;
 
 pub fn router() -> Router<ApiState> {
     Router::new()
+        .route("/api/v1/usage", get(usage))
         .route("/api/v1/config", get(get_config).patch(patch_config))
         .route("/api/v1/tools", get(list_tools))
 }
 
 async fn get_config(State(state): State<ApiState>) -> Json<PublicNodeConfig> {
     Json(state.config_snapshot().to_public())
+}
+
+async fn usage(State(state): State<ApiState>) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let rows = state.config_snapshot().llm.policy.totals(&state.store).await.map_err(internal_err)?;
+    Ok(Json(json!(rows)))
 }
 
 async fn patch_config(

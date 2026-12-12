@@ -12,6 +12,7 @@ export type {
   ExperienceSummary,
   FullBackupOutcome,
   MemoryLayerName,
+  ModelPolicy,
   MeteredDecision,
   MeteredPromptScope,
   MeteredStreamPolicy,

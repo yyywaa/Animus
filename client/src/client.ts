@@ -63,6 +63,13 @@ export class AnimusClient {
 
   // --- Node Configuration ---
 
+  async modelUsage() {
+    return this.jsonRequest<Array<{
+      model: string; calls: number; redirected: number; input: number; cached: number;
+      output: number; cost_nanos: number; unreported: number; unpriced: number;
+    }>>("GET", "/api/v1/usage");
+  }
+
   async getConfig(): Promise<PublicNodeConfig> {
     return this.jsonRequest("GET", "/api/v1/config");
   }

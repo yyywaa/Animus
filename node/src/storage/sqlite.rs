@@ -349,6 +349,38 @@ impl SqliteStore {
         Ok(out)
     }
 
+    pub(super) fn usage(&self, entry: Option<crate::runtime::usage::Usage>)
+        -> Result<Vec<crate::runtime::usage::Totals>, StorageError>
+    {
+        use crate::runtime::usage::Totals;
+        if let Some(row) = entry {
+            let as_sql = |n: Option<u64>| n.map(|v| v.min(i64::MAX as u64) as i64);
+            self.conn.execute(
+                "INSERT INTO model_usage(requested,model,input,cached,output,cost_nanos)
+                 VALUES (?1,?2,?3,?4,?5,?6)",
+                params![row.requested, row.model, as_sql(row.input), as_sql(row.cached), as_sql(row.output), as_sql(row.cost_nanos)],
+            )?;
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT model, count(*), sum(requested!=model), coalesce(sum(input),0),
+                    coalesce(sum(cached),0), coalesce(sum(output),0),
+                    coalesce(sum(cost_nanos),0), sum(input IS NULL), sum(cost_nanos IS NULL),
+                    coalesce(sum(input) FILTER (WHERE cost_nanos IS NULL),0),
+                    coalesce(sum(cached) FILTER (WHERE cost_nanos IS NULL),0),
+                    coalesce(sum(output) FILTER (WHERE cost_nanos IS NULL),0)
+             FROM model_usage WHERE month=strftime('%Y-%m','now') GROUP BY model ORDER BY model",
+        )?;
+        let rows = stmt.query_map([], |r| Ok(Totals {
+            model: r.get(0)?, calls: r.get::<_, i64>(1)? as u64, redirected: r.get::<_, i64>(2)? as u64,
+            input: r.get::<_, i64>(3)? as u64, cached: r.get::<_, i64>(4)? as u64, output: r.get::<_, i64>(5)? as u64,
+            cost_nanos: r.get::<_, i64>(6)? as u64,
+            unreported: r.get::<_, i64>(7)? as u64, unpriced: r.get::<_, i64>(8)? as u64,
+            outstanding: [r.get::<_, i64>(9)? as u64, r.get::<_, i64>(10)? as u64, r.get::<_, i64>(11)? as u64],
+        }))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     /// Lists local pending `stream` events belonging exclusively to the requested
     /// `experience_ids` set, preserving local chronological order.
     pub fn list_pending_stream_for_experiences(

@@ -14,6 +14,7 @@ pub mod plugin_loader;
 pub mod sandbox;
 pub mod scheduler;
 pub mod tools;
+pub mod usage;
 
 pub use character::CharacterConfig;
 pub use compact::{CompactEngine, CompactOutcome};

@@ -23,6 +23,7 @@ export const CaffeineRoomShell: React.FC<AnimusShellProps> = ({
   appearance,
   onChangeAppearance,
   sections,
+  usagePanel,
   onChangeSections,
   nodeOnline,
   nodeConfig,
@@ -834,6 +835,7 @@ export const CaffeineRoomShell: React.FC<AnimusShellProps> = ({
                   {nodeConfig?.llm.api_key_set ? t.configured : t.notSet}
                 </span>
               </button>
+              {usagePanel}
               {providerOpen && (
                 <div className="space-y-1.5">
                   <label className="block space-y-0.5">

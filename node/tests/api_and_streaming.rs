@@ -619,3 +619,82 @@ async fn mobile_disconnect_and_retry_runs_one_turn_and_recovers_reply() {
     assert_eq!(messages.last().unwrap()["content"], "saved reply");
     assert_eq!(model.calls.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn model_routes_account_for_streams_cache_and_prevent_concurrent_budget_overrun() {
+    use animus_node::runtime::usage::{ModelPolicy, Rates};
+    let dir = TempDir::new("rates");
+    let paths = DataPaths::from_root(&dir.path);
+    let store = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths).unwrap());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let app = Router::new().route("/responses", post(move |axum::Json(body): axum::Json<Value>| {
+        count.fetch_add(1, Ordering::SeqCst);
+        async move {
+            if body["model"] == "main" {
+                return axum::http::StatusCode::TOO_MANY_REQUESTS.into_response();
+            }
+            let data = json!({"output":[], "usage":{
+                "input_tokens":100, "input_tokens_details":{"cached_tokens":60}, "output_tokens":5
+            }});
+            if body["stream"] == true {
+                assert_eq!(body["model"], "fallback");
+                let frame = json!({"type":"response.completed", "response":data});
+                format!("data: {frame}\n\n").into_response()
+            } else {
+                assert_eq!(body["model"], "small");
+                axum::Json(data).into_response()
+            }
+        }
+    }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let rates = Rates { input: 1000, cached: 100, output: 2000 };
+    let policy = ModelPolicy {
+        background: "small".into(), fallback: "fallback".into(),
+        monthly_budget_nanos: 112_000, monthly_tokens: 0,
+        rates: ["main", "fallback", "small"].into_iter().map(|s| (s.into(), rates.clone())).collect(),
+    };
+    let client = ResponsesClient::with_http_client(
+        reqwest::Client::builder().no_proxy().build().unwrap(), base, "test",
+    ).metered(policy, store.clone(), Arc::default());
+    let chat = || ModelRequest { model:"main", input:&[], prompt_cache_key:Some("node:user") };
+    let background = || ModelRequest { model:"main", input:&[], prompt_cache_key:None };
+    let (tx, _rx) = mpsc::channel(2);
+    client.complete_stream(chat(), tx).await.unwrap();
+    let (a, b) = tokio::join!(client.complete(background()), client.complete(background()));
+    assert_ne!(a.is_ok(), b.is_ok());
+    assert!(client.complete(background()).await.unwrap_err().contains("budget"));
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    let reopened = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths).unwrap());
+    let totals = reopened.usage(None).await.unwrap();
+    assert_eq!(totals.len(), 2);
+    for model in totals {
+        assert_eq!(model.calls, 1);
+        assert_eq!(model.redirected, 1);
+        assert_eq!(model.cached, 60);
+        assert_eq!(model.cost_nanos, 56_000);
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn adding_a_rate_fills_missing_prices_but_does_not_reprice_old_calls() {
+    use animus_node::runtime::usage::{ModelPolicy, Rates, Usage};
+    let dir = TempDir::new("pricing");
+    let paths = DataPaths::from_root(&dir.path);
+    let store = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths).unwrap());
+    for cost in [Some(71), None] {
+        store.usage(Some(Usage {
+            model: "standard".into(), requested: "standard".into(),
+            input: Some(20), cached: Some(10), output: Some(5), cost_nanos: cost,
+        })).await.unwrap();
+    }
+    let mut policy = ModelPolicy::default();
+    assert_eq!(policy.totals(&store).await.unwrap()[0].unpriced, 1);
+    policy.rates.insert("standard".into(), Rates { input: 2, cached: 1, output: 3 });
+    let rows = policy.totals(&store).await.unwrap();
+    assert_eq!(rows[0].cost_nanos, 71 + 20 + 10 + 15);
+    assert_eq!(rows[0].unpriced, 0);
+}

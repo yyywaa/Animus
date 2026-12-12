@@ -1,4 +1,13 @@
+export interface ModelPolicy {
+  background: string;
+  fallback: string;
+  monthly_budget_nanos: number;
+  monthly_tokens: number;
+  rates: Record<string, { input: number; cached: number; output: number }>;
+}
+
 export interface PublicLlmSettings {
+  policy: ModelPolicy;
   base_url: string;
   api_key_set: boolean;
   default_model: string;
@@ -46,6 +55,7 @@ export interface NodeConfigPatch {
   device_id?: string;
   workspace_root?: string;
   llm?: {
+    policy?: ModelPolicy;
     base_url?: string;
     api_key?: string;
     default_model?: string;

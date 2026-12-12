@@ -115,8 +115,14 @@ async fn main() {
                 .clone()
                 .filter(|m| !m.trim().is_empty())
                 .unwrap_or_else(|| cfg.llm.default_model.clone());
-            let client: Arc<dyn LlmProvider> =
-                Arc::new(ResponsesClient::new(cfg.llm.base_url, cfg.llm.api_key));
+            // Guard decisions must not be rerouted to another model.
+            let mut policy = cfg.llm.policy;
+            policy.fallback.clear();
+            policy.background.clear();
+            let client: Arc<dyn LlmProvider> = Arc::new(
+                ResponsesClient::new(cfg.llm.base_url, cfg.llm.api_key)
+                    .metered(policy, state_for_resolver.store.clone(), state_for_resolver.budget_gate.clone())
+            );
             Some((client, model))
         });
         bash_manager.set_guard(Some(Arc::new(ConfigAwareBashGuard {

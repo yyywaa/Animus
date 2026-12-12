@@ -66,6 +66,7 @@ pub struct ApiState {
     pub plugins: PluginRegistry,
     pub plugin_manager: PluginManager,
     pub config: Arc<RwLock<NodeConfig>>,
+    pub budget_gate: Arc<AsyncMutex<()>>,
     pub peers: PeerStore,
     pub p2p: Option<P2pNode>,
     pub coordinator: BackgroundCoordinator,
@@ -132,6 +133,7 @@ impl ApiState {
             store,
             plugins,
             plugin_manager,
+            budget_gate: Arc::default(),
             config,
             peers,
             p2p: None,
@@ -867,7 +869,8 @@ impl ApiState {
             return Arc::clone(custom);
         }
         let cfg = self.config_snapshot();
-        Arc::new(ResponsesClient::new(cfg.llm.base_url, cfg.llm.api_key))
+        Arc::new(ResponsesClient::new(cfg.llm.base_url, cfg.llm.api_key)
+            .metered(cfg.llm.policy, self.store.clone(), self.budget_gate.clone()))
     }
 
     pub fn list_characters(&self) -> Result<Vec<CharacterConfig>, String> {
