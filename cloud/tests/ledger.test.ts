@@ -402,6 +402,22 @@ test("P1-4: unknown or client-forged event types are rejected", async () => {
   assert.equal(harness.listCloudEvents().length, 0);
 });
 
+test("latest activity wins, stale clients cannot clear another desktop and expired devices fall back", async () => {
+  const db = new SqliteD1Harness();
+  const env: Env = { DB: db.asD1(), SYNC_TOKEN:"test" };
+  async function heartbeat(device: string, action: string) {
+    const response = await callWorker(env, "test", "presence", {device,action});
+    assert.equal(response.status,200);
+    return (await response.json()).active?.device ?? null;
+  }
+  assert.equal(await heartbeat("mac","active"),"mac");
+  assert.equal(await heartbeat("pc","active"),"pc");
+  assert.equal(await heartbeat("mac","away"),"pc");
+  db.raw.exec("UPDATE task_leases SET expires_at=0");
+  assert.equal(await heartbeat("mac","check"),null);
+  assert.equal((await callWorker(env,"wrong","presence",{device:"x",action:"active"})).status,401);
+});
+
 function callWorker(env: Env, token: string, route: string, body?: unknown) {
   return worker.fetch(new Request("https://sync.example/api/v1/" + route, {
     method: body === undefined ? "GET" : "POST",

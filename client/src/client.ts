@@ -88,6 +88,12 @@ export class AnimusClient {
     return this.jsonRequest("GET", "/api/v1/network/identity");
   }
 
+  async presence(action: "active" | "away" | "check") {
+    return this.jsonRequest<{ here: string; active: {device: string; expires_at: number} | null }>(
+      "POST", "/api/v1/network/presence", { action },
+    );
+  }
+
   async listPeers(): Promise<PeerRecord[]> {
     const res = await this.jsonRequest<{ peers: PeerRecord[] }>("GET", "/api/v1/network/peers");
     return res.peers;
