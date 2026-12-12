@@ -8,6 +8,8 @@ pub mod routes_plugins;
 pub mod routes_sync;
 pub mod routes_webhooks;
 pub mod state;
+#[cfg(unix)]
+pub mod shared;
 
 use axum::extract::{Request, State};
 use axum::http::{StatusCode, header};

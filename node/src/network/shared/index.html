@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="data:,">
+<title>Animus · 共享工作站</title>
+<style>
+:root { color-scheme: light dark; font: 1rem/1.5 system-ui, sans-serif; }
+body { max-width: 44rem; margin: 6vh auto; padding: 1rem; }
+header { display:flex; align-items:center; justify-content:space-between; }
+label { display:block; margin-block:1rem; }
+input,textarea,button,select { font:inherit; padding:.45rem .7rem; }
+input,textarea { display:block; box-sizing:border-box; width:100%; }
+article { white-space:pre-wrap; overflow-wrap:anywhere; border-inline-start:2px solid #888; padding-inline:1rem; margin-block:1rem; }
+button { cursor:pointer; }
+</style>
+<header><h1>Animus</h1><button id="logout" hidden>退出账号</button></header>
+<form id="login" autocomplete="off">
+<label>用户名<input id="account" required maxlength="48" autocapitalize="none" spellcheck="false"></label>
+<label>个人登录密钥<input id="key" type="password" required autocomplete="off"></label>
+<button>登录</button>
+</form>
+<main id="workspace" hidden>
+<label>角色 <select id="characters"></select></label>
+<section id="history" aria-label="聊天记录"></section>
+<form id="compose"><label>消息<textarea id="message" rows="3" required></textarea></label><button>发送</button></form>
+</main>
+<p id="status" role="status"></p>
+<script src="/shared.js" defer></script>
+</html>

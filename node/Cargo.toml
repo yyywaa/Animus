@@ -8,6 +8,7 @@ description = "Animus — A ghost wandering across your devices."
 [dependencies]
 animus-crypto = { path = "../crates/animus-crypto" }
 argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
+tower = { version = "0.5", features = ["util"] }
 axum = "0.8"
 base64 = "0.22"
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }

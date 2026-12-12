@@ -23,6 +23,17 @@ use crate::runtime::{CharacterConfig, DreamingEngine, RuntimeStreamEvent};
 use super::p2p::{AuthResult, CharacterTarget};
 use super::state::ApiState;
 
+/// Character operations available to authenticated shared-workstation sessions.
+#[cfg(unix)]
+pub(super) fn shared_router() -> Router<ApiState> {
+    Router::new()
+        .route("/api/v1/characters", get(list_characters))
+        .route("/api/v1/characters/{id}/memory", get(get_memory))
+        .route("/api/v1/characters/{id}/memory/{layer}", put(put_memory_layer))
+        .route("/api/v1/characters/{id}/active-stream", get(get_active_stream))
+        .route("/api/v1/characters/{id}/messages", post(send_message))
+}
+
 pub fn router() -> Router<ApiState> {
     Router::new()
         .route(
@@ -522,6 +533,13 @@ async fn put_memory_layer(
     Json(body): Json<PutMemoryBody>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let char_uuid = resolve_character_uuid(&state, &id);
+    if let Ok(vault) = state.store.vault().await {
+        vault
+            .write()
+            .unwrap()
+            .ensure_character_dek(char_uuid)
+            .map_err(|e| internal_err(e.to_string()))?;
+    }
     let store_key = char_uuid.to_string();
     let events = state
         .store

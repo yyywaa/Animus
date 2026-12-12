@@ -18,6 +18,19 @@ use tokio::net::TcpListener;
 
 #[tokio::main]
 async fn main() {
+    #[cfg(unix)]
+    if std::env::args().nth(1).as_deref() == Some("shared") {
+        if let Err(e) = animus_node::network::shared::run(std::env::args().skip(2).collect()).await {
+            eprintln!("shared node: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    #[cfg(not(unix))]
+    if std::env::args().nth(1).as_deref() == Some("shared") {
+        eprintln!("Shared hosting requires a Unix service account.");
+        std::process::exit(1);
+    }
     let addr: SocketAddr = std::env::var("ANIMUS_ADDR")
         .unwrap_or_else(|_| "127.0.0.1:8787".to_string())
         .parse()
