@@ -559,7 +559,8 @@ fn append_payload_items(
         | EventPayload::CharacterPolicyUpdated { .. }
         | EventPayload::DreamCheckpointRecorded { .. }
         | EventPayload::OwnerKeyRotated { .. }
-        | EventPayload::JobChanged { .. } => {}
+        | EventPayload::JobChanged { .. }
+        | EventPayload::InboxReceipt { .. } => {}
     }
 }
 

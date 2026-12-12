@@ -233,6 +233,7 @@ export const MESSAGES: Record<Locale, Messages> = {
     addDevice: "添加设备",
     scopeLabels: {
       capabilities: "查看设备能力",
+      client_inbox: "查看主动消息与标记已读",
       client_chat: "发消息与看聊天",
       client_admin: "管理角色与记忆",
       experience_pull: "拉取近期经历",
@@ -367,6 +368,7 @@ export const MESSAGES: Record<Locale, Messages> = {
     addDevice: "デバイスを追加",
     scopeLabels: {
       capabilities: "デバイス能力の参照",
+      client_inbox: "受信箱の閲覧と既読",
       client_chat: "チャット送受信",
       client_admin: "キャラ・記憶の管理",
       experience_pull: "最近の履歴を取得",
@@ -501,6 +503,7 @@ export const MESSAGES: Record<Locale, Messages> = {
     addDevice: "Link device",
     scopeLabels: {
       capabilities: "Inspect device capabilities",
+      client_inbox: "Read inbox & mark read",
       client_chat: "Chat & read stream",
       client_admin: "Manage characters & memory",
       experience_pull: "Pull recent history",

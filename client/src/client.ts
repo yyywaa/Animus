@@ -344,6 +344,21 @@ export class AnimusClient {
 
   // --- Characters ---
 
+  async listInbox() {
+    return this.jsonRequest<Array<{
+      id: string;
+      character: string;
+      character_uuid: string;
+      time: number;
+      read: boolean;
+      text: string;
+    }>>("GET", "/api/v1/inbox");
+  }
+
+  async markInboxRead(id: string): Promise<boolean> {
+    return this.jsonRequest("PUT", `/api/v1/inbox/${encodeURIComponent(id)}/read`);
+  }
+
   async listCharacters(): Promise<CharacterConfig[]> {
     const res = await this.jsonRequest<{ characters: CharacterConfig[] }>(
       "GET",

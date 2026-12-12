@@ -365,6 +365,7 @@ impl ApiState {
             text
         };
 
+        let proactive = job.from_timer || step_idx + 1 == job.steps.len();
         let outcome = self
             .run_job_step(
                 character,
@@ -372,6 +373,7 @@ impl ApiState {
                 job.title.clone(),
                 prompt,
                 job.allow_tools,
+                proactive,
                 effects,
             )
             .await?;

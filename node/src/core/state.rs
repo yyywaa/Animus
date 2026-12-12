@@ -425,6 +425,8 @@ impl CoreState {
                 self.wake_rules.remove(rule_id);
             }
 
+            EventPayload::InboxReceipt { .. } => {}
+
             EventPayload::CharacterPolicyUpdated {
                 policy,
                 base_revision,

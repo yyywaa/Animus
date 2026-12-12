@@ -41,6 +41,7 @@ impl DeviceTrustTier {
 #[serde(rename_all = "snake_case")]
 pub enum PeerScope {
     Capabilities,
+    ClientInbox,
     ClientChat,
     ClientAdmin,
     ExperiencePull,
@@ -55,6 +56,7 @@ impl PeerScope {
     pub fn canonical_str(self) -> &'static str {
         match self {
             PeerScope::Capabilities => "capabilities",
+            PeerScope::ClientInbox => "client_inbox",
             PeerScope::ClientChat => "client_chat",
             PeerScope::ClientAdmin => "client_admin",
             PeerScope::ExperiencePull => "experience_pull",

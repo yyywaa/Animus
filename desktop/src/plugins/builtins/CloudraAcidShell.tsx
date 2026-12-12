@@ -75,6 +75,7 @@ export const CloudraAcidShell: React.FC<AnimusShellProps> = ({
   isStreaming,
   errorBanner,
   onDismissError,
+  inbox,
   onSelectCharacter,
   onCreateCharacter,
   onSend,
@@ -360,6 +361,7 @@ export const CloudraAcidShell: React.FC<AnimusShellProps> = ({
           >
             {t.charactersHeading}
           </div>
+          {inbox}
           {characters.length === 0 ? (
             <div className="px-2.5 py-3 text-xs" style={{ color: ACID.fgMuted }}>
               {t.noCharactersHint}

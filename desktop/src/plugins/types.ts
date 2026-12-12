@@ -54,6 +54,7 @@ export interface AnimusShellProps {
   isStreaming: boolean;
   errorBanner: string | null;
   onDismissError: () => void;
+  inbox: React.ReactNode;
   onSelectCharacter: (id: string) => void;
   onCreateCharacter: (id: string, displayName: string) => Promise<void>;
   onDeleteCharacter: (id: string) => Promise<void>;

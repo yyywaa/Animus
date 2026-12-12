@@ -36,6 +36,7 @@ export const CaffeineRoomShell: React.FC<AnimusShellProps> = ({
   isStreaming,
   errorBanner,
   onDismissError,
+  inbox,
   onSelectCharacter,
   onCreateCharacter,
   onSend,
@@ -384,6 +385,7 @@ export const CaffeineRoomShell: React.FC<AnimusShellProps> = ({
             <div className="px-1.5 py-0.5 text-[12px]" style={{ color: p.comment }}>
               * {t.charactersHeading}
             </div>
+            {inbox}
             {characters.length === 0 ? (
               <div className="px-1.5 py-2 text-[12px]" style={{ color: p.comment }}>
                 {t.noCharactersHint}
