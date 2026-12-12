@@ -8,6 +8,7 @@ pub mod config;
 pub mod dreaming;
 pub mod engine;
 pub mod fix;
+pub mod health;
 pub mod llm;
 pub mod plugin;
 pub mod plugin_loader;

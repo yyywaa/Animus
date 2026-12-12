@@ -57,6 +57,23 @@ export class AnimusClient {
     };
   }
 
+  async diagnostics() {
+    return this.jsonRequest<{
+      alerts: string[];
+      active: number;
+      longest: number;
+      calls: number;
+      errors: number;
+      per_minute: number;
+      tasks: [string, number, number][];
+      history: Array<{ kind: string; time: number }>;
+      storage: {
+        pending: number;
+        usage: null | { calls: number; tokens: number; cost_nanos: number; unknown: number };
+      };
+    }>("GET", "/api/v1/diagnostics");
+  }
+
   async health(): Promise<{ status: string; service: string }> {
     return this.jsonRequest("GET", "/health");
   }

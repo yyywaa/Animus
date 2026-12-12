@@ -52,6 +52,7 @@ enum DbCommand {
         limit: usize,
         reply: oneshot::Sender<Result<Vec<StoredEvent>, StorageError>>,
     },
+    Diagnostics { rates: String, reply: oneshot::Sender<Result<serde_json::Value, StorageError>> },
     GetCursor {
         channel: SyncChannel,
         reply: oneshot::Sender<Result<u64, StorageError>>,
@@ -122,6 +123,9 @@ impl StoreHandle {
                             let _ = reply.send(
                                 store.list_pending_stream_for_experiences(&experience_ids, limit),
                             );
+                        }
+                        DbCommand::Diagnostics { rates, reply } => {
+                            let _ = reply.send(store.diagnostics(&rates));
                         }
                         DbCommand::GetCursor { channel, reply } => {
                             let _ = reply.send(store.get_cursor(channel));
@@ -234,6 +238,11 @@ impl StoreHandle {
             rx,
         )
         .await
+    }
+
+    pub async fn diagnostics(&self, rates: String) -> Result<serde_json::Value, StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(DbCommand::Diagnostics { rates, reply }, rx).await
     }
 
     pub async fn get_cursor(&self, channel: SyncChannel) -> Result<u64, StorageError> {

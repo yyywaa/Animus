@@ -74,6 +74,8 @@ pub struct ApiState {
     runtimes: Arc<Mutex<HashMap<String, Arc<AsyncMutex<CharacterRuntime>>>>>,
     /// Characters marked for reload on next serialized acquisition (never drops the mutex).
     stale_runtimes: Arc<Mutex<HashSet<String>>>,
+    pub health: crate::runtime::health::Monitor,
+    pub shell_observer: crate::runtime::tools::tasks::ShellObserver,
     events_tx: broadcast::Sender<ServerPushEvent>,
     /// Optional custom provider (used by tests or custom backends).
     pub llm_override: Option<Arc<dyn LlmProvider>>,
@@ -138,6 +140,8 @@ impl ApiState {
             coordinator,
             runtimes: Arc::new(Mutex::new(HashMap::new())),
             stale_runtimes: Arc::new(Mutex::new(HashSet::new())),
+            health: Default::default(),
+            shell_observer: Default::default(),
             events_tx,
             llm_override: None,
             api_token: None,
@@ -485,8 +489,12 @@ impl ApiState {
                     break;
                 }
                 match prio_state.sync_priority_and_fix_once().await {
-                    Ok(_) => backoff_secs = 5,
+                    Ok(_) => {
+                        prio_state.health.service("sync", true);
+                        backoff_secs = 5;
+                    }
                     Err(_) => {
+                        prio_state.health.service("sync", false);
                         tokio::select! {
                             _ = prio_shutdown.changed() => break,
                             _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
@@ -511,12 +519,14 @@ impl ApiState {
                 if *bk_shutdown.borrow() {
                     break;
                 }
-                if bk_state.coordinator.is_full_backup_due()
-                    && let Ok(out) = bk_state.coordinator.run_full_backup(false, false).await
-                    && let StreamUploadOutcome::AwaitingMeteredConfirmation { prompt } =
-                        out.stream_upload
-                {
-                    bk_state.publish_event(ServerPushEvent::MeteredPromptPending { prompt });
+                if bk_state.coordinator.is_full_backup_due() {
+                    let result = bk_state.coordinator.run_full_backup(false, false).await;
+                    bk_state.health.service("backup", result.is_ok());
+                    if let Ok(out) = result
+                        && let StreamUploadOutcome::AwaitingMeteredConfirmation { prompt } = out.stream_upload
+                    {
+                        bk_state.publish_event(ServerPushEvent::MeteredPromptPending { prompt });
+                    }
                 }
             }
         });
@@ -535,7 +545,8 @@ impl ApiState {
                 if *dream_shutdown.borrow() {
                     break;
                 }
-                let _ = dream_state.run_scheduled_dreaming_once().await;
+                let result = dream_state.run_scheduled_dreaming_once().await;
+                dream_state.health.service("dreaming", result.is_ok());
             }
         });
 
@@ -863,6 +874,10 @@ impl ApiState {
     }
 
     pub fn current_llm(&self) -> Arc<dyn LlmProvider> {
+        self.health.track(self.raw_llm())
+    }
+
+    fn raw_llm(&self) -> Arc<dyn LlmProvider> {
         if let Some(custom) = &self.llm_override {
             return Arc::clone(custom);
         }

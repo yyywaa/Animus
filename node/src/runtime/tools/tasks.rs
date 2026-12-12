@@ -338,6 +338,10 @@ impl BackgroundTaskManager {
         }
     }
 
+    pub fn observe(&self) -> ShellObserver {
+        ShellObserver(Arc::downgrade(&self.tasks))
+    }
+
     pub fn status(&self, task_id: &str) -> Result<Value, String> {
         let guard = self.tasks.lock().unwrap();
         let rec = guard
@@ -425,6 +429,25 @@ impl HostCapability for BashTool {
                 .run_bash(command, cwd, wait_ms, background, character_id)
                 .await
         })
+    }
+}
+
+/// The observer never retains commands, output or the live process handle.
+#[derive(Clone, Default)]
+pub struct ShellObserver(std::sync::Weak<Mutex<HashMap<String, TaskRecord>>>);
+
+impl ShellObserver {
+    pub fn running(&self) -> Vec<(String, u64, u64)> {
+        let Some(tasks) = self.0.upgrade() else { return vec![] };
+        let live: Vec<_> = tasks.lock().unwrap().iter()
+            .filter(|(_, rec)| rec.state == TaskState::Running)
+            .map(|(id, rec)| (id.clone(), rec.started_at.elapsed().as_secs(), rec.log_path.clone()))
+            .collect();
+        live.into_iter().map(|(id, elapsed, path)| {
+            let quiet = fs::metadata(path).and_then(|m| m.modified()).ok()
+                .and_then(|t| t.elapsed().ok()).map(|d| d.as_secs()).unwrap_or(elapsed);
+            (id, elapsed, quiet.min(elapsed))
+        }).collect()
     }
 }
 

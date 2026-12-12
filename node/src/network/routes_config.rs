@@ -12,6 +12,7 @@ use super::state::ApiState;
 pub fn router() -> Router<ApiState> {
     Router::new()
         .route("/api/v1/config", get(get_config).patch(patch_config))
+        .route("/api/v1/diagnostics", get(diagnostics))
         .route("/api/v1/tools", get(list_tools))
 }
 
@@ -35,6 +36,14 @@ async fn patch_config(
     state.evict_all_runtimes();
 
     Ok(Json(updated.to_public()))
+}
+
+async fn diagnostics(State(state): State<ApiState>) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let settings = serde_json::to_value(state.config_snapshot().to_public()).map_err(|e| internal_err(e.to_string()))?;
+    let policy = &settings["llm"]["policy"];
+    let db = state.store.diagnostics(policy["rates"].to_string())
+        .await.map_err(|e| internal_err(e.to_string()))?;
+    Ok(Json(state.health.report(db, policy, state.shell_observer.running())))
 }
 
 #[derive(Debug, Default, Deserialize)]

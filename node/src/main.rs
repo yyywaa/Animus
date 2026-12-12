@@ -124,6 +124,7 @@ async fn main() {
             inner: LlmBashGuard::new(resolver, Some(store_for_guard)),
         })));
     }
+    state.shell_observer = bash_manager.observe();
     if std::env::var("ANIMUS_DISABLE_API_AUTH").as_deref() != Ok("1") {
         let token = std::env::var("ANIMUS_API_TOKEN")
             .ok()

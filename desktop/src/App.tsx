@@ -24,6 +24,7 @@ import { LeftSidebar } from "./components/LeftSidebar";
 import { RightInspector } from "./components/RightInspector";
 import { MESSAGES } from "./i18n";
 import { applyActivePluginStyle, mergeUiPlugins } from "./plugins/registry";
+import { NodeHealth } from "./components/NodeHealth";
 import type {
   InspectorSectionsState,
   UiPluginContext,
@@ -512,6 +513,7 @@ export const App: React.FC = () => {
     onOpenActivitySpace: () => setActivityModalOpen(true),
     onOpenBackup: () => setBackupModalOpen(true),
     onOpenPlugins: handleOpenPlugins,
+    healthPanel: <NodeHealth client={client} locale={appearance.locale} online={nodeOnline} />,
     uiPlugins,
     onImportUiPlugin: async () => {
       await runWithErrorSurface(async () => {
@@ -554,6 +556,7 @@ export const App: React.FC = () => {
             nodeOnline={nodeOnline}
             onOpenBackup={() => setBackupModalOpen(true)}
             onOpenPlugins={handleOpenPlugins}
+            healthPanel={shellProps.healthPanel}
             activePlugin={activePlugin}
             pluginCtx={pluginCtx}
           />

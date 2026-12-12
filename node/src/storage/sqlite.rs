@@ -427,6 +427,36 @@ impl SqliteStore {
     pub fn backup_to(&self, dest_path: &Path) -> Result<(), StorageError> {
         backup_connection_to(&self.conn, dest_path)
     }
+
+    pub(super) fn diagnostics(&self, rates: &str) -> Result<serde_json::Value, StorageError> {
+        let pending = self.conn.query_row(
+            "SELECT count(*) FROM events WHERE sync_state='pending'", [], |row| row.get::<_,i64>(0),
+        )?;
+        let metered = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='model_usage')",
+            [], |r| r.get::<_,bool>(0),
+        )?;
+        let usage = if metered {
+            self.conn.query_row(
+                "WITH priced AS (
+                   SELECT m.input + m.output AS tokens,
+                     coalesce(m.cost_nanos,
+                       (m.input - m.cached)*json_extract(rate.value,'$.input') +
+                       m.cached*json_extract(rate.value,'$.cached') +
+                       m.output*json_extract(rate.value,'$.output')) AS estimate
+                   FROM model_usage m LEFT JOIN json_each(?1) rate ON rate.key=m.model
+                   WHERE m.month=strftime('%Y-%m','now')
+                 )
+                 SELECT count(*), coalesce(sum(tokens),0), coalesce(sum(estimate),0),
+                        coalesce(sum(estimate IS NULL),0) FROM priced",
+                [rates], |r| Ok(serde_json::json!({
+                    "calls":r.get::<_,i64>(0)?, "tokens":r.get::<_,i64>(1)?,
+                    "cost_nanos":r.get::<_,i64>(2)?, "unknown":r.get::<_,i64>(3)?,
+                })),
+            )?
+        } else { serde_json::Value::Null };
+        Ok(serde_json::json!({"pending":pending,"usage":usage}))
+    }
 }
 
 fn to_sqlite_seq(seq: u64) -> Result<i64, StorageError> {
