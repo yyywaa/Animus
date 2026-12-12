@@ -33,6 +33,7 @@ const EVENT_CHANNEL_MAP: Record<string, SyncChannel> = {
   character_policy_updated: "priority",
   dream_checkpoint_recorded: "priority",
   owner_key_rotated: "priority",
+  job_changed: "priority",
   input_recorded: "stream",
   agent_step_completed: "stream",
   compact_checkpoint: "stream",
@@ -47,14 +48,16 @@ const REQUIRES_EXPERIENCE_ID = new Set([
   "agent_step_completed",
   "compact_checkpoint",
   "event_revoked",
+  "job_changed",
 ]);
 
-const REQUIRES_SLOT_KEY = new Set(["memory_updated", "conflict_recorded"]);
+const REQUIRES_SLOT_KEY = new Set(["memory_updated", "conflict_recorded", "job_changed"]);
 
 const REQUIRES_BASE_REVISION = new Set([
   "memory_updated",
   "conflict_recorded",
   "character_policy_updated",
+  "job_changed",
 ]);
 
 type CommitResult =
@@ -85,6 +88,10 @@ export function isValidSlotKey(key: unknown): key is string {
     }
   }
   return false;
+}
+
+export function isValidJobSlotKey(key: unknown): key is string {
+  return typeof key === "string" && key.startsWith("job:") && isUuid(key.slice(4));
 }
 
 export function isLeaseKeyForCharacter(leaseKey: unknown, characterUuid: string): boolean {
@@ -138,7 +145,9 @@ function validateEncryptedWireHeader(
     return null;
   }
 
-  if (REQUIRES_SLOT_KEY.has(ev.event_type)) {
+  if (ev.event_type === "job_changed") {
+    if (!isValidJobSlotKey(ev.slot_key)) return null;
+  } else if (REQUIRES_SLOT_KEY.has(ev.event_type)) {
     if (!isValidSlotKey(ev.slot_key)) return null;
   } else if (ev.slot_key !== null && ev.slot_key !== undefined) {
     return null;
@@ -408,6 +417,34 @@ export async function handleSync(
             cloud_revision: revRow?.current_revision ?? 0,
           });
         }
+      }
+      continue;
+    }
+
+    // 3b. Optimistic-concurrency job_changed keyed on (character_uuid, slot_key = "job:<uuid>").
+    if (ev.event_type === "job_changed") {
+      const slotKey = ev.slot_key!;
+      const baseRevision = ev.base_revision!;
+      const compoundKey = `${charUuid}\0${slotKey}`;
+      if (conflictedSlots.has(compoundKey)) {
+        rejected_event_ids.push(ev.event_id);
+        continue;
+      }
+      const result = await commitMemoryUpdate(
+        db,
+        ev,
+        eventId,
+        charUuid,
+        payloadEnc,
+        slotKey,
+        baseRevision,
+        nowMs,
+      );
+      if (result.status === "committed") {
+        acked.push({ event_id: ev.event_id, cloud_seq: result.cloud_seq });
+      } else {
+        conflictedSlots.add(compoundKey);
+        rejected_event_ids.push(ev.event_id);
       }
       continue;
     }
@@ -699,6 +736,11 @@ async function commitMemoryUpdate(
     );
   }
 
+  const experienceId =
+    typeof ev.experience_id === "string" && ev.experience_id.length > 0
+      ? ev.experience_id.toLowerCase()
+      : null;
+
   const insertEventIdx = stmts.length;
   stmts.push(
     db
@@ -708,10 +750,10 @@ async function commitMemoryUpdate(
           slot_key, base_revision, resolves_conflict_id, occurred_at,
           source_device_id, dek_version, payload_enc
         )
-        SELECT ?1, ?2, ?3, ?4, NULL, ?5, ?6, ?7, ?8, ?9, ?10, ?11
+        SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12
         WHERE EXISTS (
           SELECT 1 FROM memory_revisions
-          WHERE character_uuid = ?2 AND slot_key = ?5 AND current_revision = ?6
+          WHERE character_uuid = ?2 AND slot_key = ?6 AND current_revision = ?7
         )
         RETURNING cloud_seq`,
       )
@@ -720,6 +762,7 @@ async function commitMemoryUpdate(
         charUuid,
         ev.channel,
         ev.event_type,
+        experienceId,
         slotKey,
         baseRevision,
         resolvesConflictId,

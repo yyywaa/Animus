@@ -69,6 +69,10 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(), StorageError> {
             finished INTEGER NOT NULL DEFAULT (CAST(unixepoch('subsec') * 1000 AS INTEGER))
         );
 
+        CREATE TABLE IF NOT EXISTS local_tool_grants (
+            event_id TEXT PRIMARY KEY
+        );
+
         CREATE TABLE IF NOT EXISTS sync_cursors (
             channel        TEXT    PRIMARY KEY CHECK (channel IN ('priority', 'stream')),
             last_cloud_seq INTEGER NOT NULL

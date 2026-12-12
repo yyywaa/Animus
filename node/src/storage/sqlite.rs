@@ -44,6 +44,15 @@ struct RawEventRow {
     sync_state: String,
 }
 
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct JobHead {
+    pub revision: u64,
+    pub event_id: Uuid,
+    pub synced: bool,
+    pub local_grant: bool,
+    pub job: crate::core::jobs::Job,
+}
+
 /// Node-local process metadata. Never enqueue commands for cloud sync or replay.
 #[derive(serde::Serialize, Debug)]
 pub struct TaskSummary {
@@ -57,6 +66,88 @@ pub struct TaskSummary {
 }
 
 impl SqliteStore {
+    pub(super) fn jobs(&self, character_uuid: Uuid) -> Result<Vec<JobHead>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT e.local_seq, e.event_id, e.character_uuid, e.channel, e.event_type,
+                    e.experience_id, e.slot_key, e.base_revision, e.resolves_conflict_id,
+                    e.occurred_at, e.source_device_id, e.dek_version, e.payload_enc,
+                    e.cloud_seq, e.sync_state,
+                    EXISTS(SELECT 1 FROM local_tool_grants g WHERE g.event_id = e.event_id)
+             FROM events e
+             WHERE e.character_uuid = ?1
+               AND e.event_type = 'job_changed'
+               AND e.sync_state != 'rejected'
+             ORDER BY (e.sync_state = 'pending') DESC, e.cloud_seq DESC, e.local_seq DESC",
+        )?;
+        let mut rows = stmt.query(params![character_uuid.to_string()])?;
+        let mut result = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        while let Some(row) = rows.next()? {
+            let raw = read_raw_event_row(row)?;
+            let local_grant: bool = row.get(15)?;
+            let stored = self.decrypt_raw_row(raw)?;
+            if let EventPayload::JobChanged { base_revision, job } = stored.envelope.payload
+                && seen.insert(job.id)
+            {
+                result.push(JobHead {
+                    revision: base_revision.saturating_add(1),
+                    event_id: stored.envelope.event_id,
+                    synced: stored.sync_state == SyncState::Synced,
+                    local_grant,
+                    job: *job,
+                });
+            }
+        }
+        Ok(result)
+    }
+
+    pub(super) fn change_job(&mut self, event: &EventEnvelope) -> Result<bool, StorageError> {
+        event.validate()?;
+        let EventPayload::JobChanged { base_revision, job } = &event.payload else {
+            return Ok(false);
+        };
+        let (header, payload_enc) = self.encrypt_envelope(event)?;
+        let slot_key = job.slot_key();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let latest_base: Option<i64> = tx
+            .query_row(
+                "SELECT base_revision FROM events
+                 WHERE character_uuid = ?1
+                   AND event_type = 'job_changed'
+                   AND slot_key = ?2
+                   AND sync_state != 'rejected'
+                 ORDER BY (sync_state = 'pending') DESC, cloud_seq DESC, local_seq DESC
+                 LIMIT 1",
+                params![event.character_uuid.to_string(), slot_key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let expected_base = match latest_base {
+            None => 0u64,
+            Some(v) => u64::try_from(v)
+                .map_err(|_| StorageError::CorruptData(format!("negative job base_revision {v}")))?
+                .saturating_add(1),
+        };
+        if expected_base != *base_revision {
+            return Ok(false);
+        }
+        let outcome = insert_encrypted_row(&tx, &header, &payload_enc)?;
+        if outcome == AppendOutcome::AlreadyExists {
+            return Ok(false);
+        }
+        // A cloud event alone never authorizes tool execution on this device.
+        if job.allow_tools && job.phase == crate::core::jobs::Phase::Ready {
+            tx.execute(
+                "INSERT OR IGNORE INTO local_tool_grants(event_id) VALUES (?1)",
+                params![event.event_id.to_string()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
     pub(super) fn task_start(&self, id: String, character: Option<String>, command: String) -> Result<(), StorageError> {
         self.conn.execute(
             "INSERT INTO task_starts(id,character,command) VALUES (?1,?2,?3)",
@@ -698,6 +789,7 @@ pub fn payload_event_type(payload: &EventPayload) -> &'static str {
         EventPayload::CharacterPolicyUpdated { .. } => "character_policy_updated",
         EventPayload::DreamCheckpointRecorded { .. } => "dream_checkpoint_recorded",
         EventPayload::OwnerKeyRotated { .. } => "owner_key_rotated",
+        EventPayload::JobChanged { .. } => "job_changed",
     }
 }
 
@@ -705,7 +797,8 @@ pub fn event_header_for_envelope(event: &EventEnvelope, dek_version: u32) -> Eve
     let base_revision = match &event.payload {
         EventPayload::MemoryUpdated { base_revision, .. }
         | EventPayload::ConflictRecorded { base_revision, .. }
-        | EventPayload::CharacterPolicyUpdated { base_revision, .. } => Some(*base_revision),
+        | EventPayload::CharacterPolicyUpdated { base_revision, .. }
+        | EventPayload::JobChanged { base_revision, .. } => Some(*base_revision),
         _ => None,
     };
     let resolves_conflict_id = match &event.payload {

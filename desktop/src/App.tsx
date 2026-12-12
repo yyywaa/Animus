@@ -519,7 +519,7 @@ export const App: React.FC = () => {
       });
     },
     onOpenActivitySpace: () => setActivityModalOpen(true),
-    taskCenter: <TaskCenter client={client} locale={appearance.locale} />,
+    taskCenter: <TaskCenter client={client} locale={appearance.locale} selected={selectedCharId} />,
     onOpenBackup: () => setBackupModalOpen(true),
     onOpenPlugins: handleOpenPlugins,
     uiPlugins,

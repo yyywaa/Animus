@@ -100,6 +100,8 @@ pub struct CoreState {
     pub experiences: BTreeMap<Uuid, ExperienceSummary>,
     pub checkpoints: BTreeMap<Uuid, CheckpointRecord>,
     pub wake_rules: BTreeMap<Uuid, WakeRule>,
+    pub jobs: BTreeMap<Uuid, crate::core::jobs::Job>,
+    pub job_revisions: BTreeMap<Uuid, u64>,
     pub revoked_event_ids: BTreeSet<Uuid>,
     pub dream_digested_event_ids: BTreeSet<Uuid>,
     pub seen_event_ids: BTreeSet<Uuid>,
@@ -121,6 +123,8 @@ impl CoreState {
             experiences: BTreeMap::new(),
             checkpoints: BTreeMap::new(),
             wake_rules: BTreeMap::new(),
+            jobs: BTreeMap::new(),
+            job_revisions: BTreeMap::new(),
             revoked_event_ids: BTreeSet::new(),
             dream_digested_event_ids: BTreeSet::new(),
             seen_event_ids: BTreeSet::new(),
@@ -444,6 +448,15 @@ impl CoreState {
                     self.last_dreamed_at
                         .map_or(event.occurred_at, |prev| prev.max(event.occurred_at)),
                 );
+            }
+
+            EventPayload::JobChanged { base_revision, job } => {
+                if job.from_timer {
+                    self.wake_rules.remove(&job.id);
+                }
+                self.job_revisions
+                    .insert(job.id, base_revision.saturating_add(1));
+                self.jobs.insert(job.id, (**job).clone());
             }
 
             EventPayload::OwnerKeyRotated {

@@ -842,3 +842,98 @@ test("ledger: authenticated stream pull paginates encrypted experience events an
   );
   assert.equal(crossPathResp.status, 403);
 });
+
+test("ledger: job_changed locks atomically on (character_uuid, job:<uuid>) and requires experience_id", async () => {
+  const harness = new SqliteD1Harness();
+  const env = makeEnv(harness);
+  const nowMs = 1_750_000_000_000;
+  const worker = createWorkerHandler({ verifier, nowMs: () => nowMs });
+
+  const owner = keygenUser();
+  const devA = keygenUser();
+  const charA = crypto.randomUUID();
+  const jobId = crypto.randomUUID();
+  const expId = crypto.randomUUID();
+  const dekA = crypto.randomBytes(32);
+
+  const delA = signDelegation({
+    userSkB64: owner.sk_b64,
+    deviceId: "dev-a",
+    deviceSigSkB64: devA.sk_b64,
+    issuedAt: nowMs - 1_000,
+    expiresAt: nowMs + 86_400_000,
+  });
+  const claimA = signClaim({
+    ownerSkB64: owner.sk_b64,
+    characterUuid: charA,
+    policyRevision: 1,
+    activeDekVersion: 1,
+    syncDeviceIds: ["dev-a"],
+    issuedAt: nowMs - 1_000,
+    expiresAt: nowMs + 86_400_000,
+  });
+  harness.seedCharacterAuth({ characterUuid: charA, ownerPk: owner.pk, claim: claimA });
+
+  const makeJobEv = (baseRevision: number, phase: string) =>
+    encryptEventWire({
+      dek: dekA,
+      header: {
+        event_id: crypto.randomUUID(),
+        character_uuid: charA,
+        channel: "priority",
+        event_type: "job_changed",
+        experience_id: expId,
+        slot_key: `job:${jobId}`,
+        base_revision: baseRevision,
+        resolves_conflict_id: null,
+        occurred_at: nowMs + baseRevision,
+        source_device_id: "dev-a",
+        dek_version: 1,
+      },
+      plaintextPayload: { type: "job_changed", base_revision: baseRevision, phase },
+    });
+
+  const first = makeJobEv(0, "ready");
+  const stale = makeJobEv(0, "running");
+  const next = makeJobEv(1, "done");
+
+  const sync = async (pending: EncryptedEventWire[]) => {
+    const resp = await worker.fetch(
+      buildSignedCloudRequest({
+        method: "POST",
+        pathAndQuery: "/api/v1/sync",
+        characterUuid: charA,
+        deviceId: "dev-a",
+        deviceSigSkB64: devA.sk_b64,
+        delegation: delA,
+        timestampMs: nowMs,
+        body: {
+          device_id: "dev-a",
+          channel: "priority",
+          since_cloud_seq: 0,
+          pending_events: pending,
+        },
+      }),
+      env,
+    );
+    assert.equal(resp.status, 200);
+    return (await resp.json()) as {
+      acked: Array<{ event_id: string; cloud_seq: number }>;
+      rejected_event_ids: string[];
+      conflicts?: unknown[];
+    };
+  };
+
+  const r1 = await sync([first]);
+  assert.equal(r1.acked.length, 1);
+  assert.equal(r1.rejected_event_ids.length, 0);
+
+  const r2 = await sync([stale]);
+  assert.equal(r2.acked.length, 0);
+  assert.deepEqual(r2.rejected_event_ids, [stale.event_id]);
+  assert.equal(r2.conflicts?.length ?? 0, 0);
+
+  const r3 = await sync([next]);
+  assert.equal(r3.acked.length, 1);
+  assert.equal(r3.rejected_event_ids.length, 0);
+});

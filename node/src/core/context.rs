@@ -558,7 +558,8 @@ fn append_payload_items(
         | EventPayload::WakeRuleDeleted { .. }
         | EventPayload::CharacterPolicyUpdated { .. }
         | EventPayload::DreamCheckpointRecorded { .. }
-        | EventPayload::OwnerKeyRotated { .. } => {}
+        | EventPayload::OwnerKeyRotated { .. }
+        | EventPayload::JobChanged { .. } => {}
     }
 }
 

@@ -612,8 +612,16 @@ impl CloudSyncClient {
         let ttl_ms = ttl.as_millis().clamp(1_000, 3_600_000) as u64;
         let effective_ttl = Duration::from_millis(ttl_ms);
 
-        let status = self.acquire_lease(&lease_key, &device_id, ttl_ms).await?;
-        if !status.acquired {
+        // Count network latency against the grant. A delayed reply is never
+        // permission to keep executing past the last known safe deadline.
+        let acquired_at = Instant::now();
+        let status = tokio::time::timeout(
+            effective_ttl,
+            self.acquire_lease(&lease_key, &device_id, ttl_ms),
+        )
+        .await
+        .map_err(|_| "Lease acquisition timed out".to_string())??;
+        if !status.acquired || acquired_at.elapsed() >= effective_ttl {
             return Ok(None);
         }
 
@@ -624,21 +632,34 @@ impl CloudSyncClient {
             .max(Duration::from_millis(50));
 
         let task = tokio::spawn(async move {
-            let mut deadline = Instant::now() + effective_ttl;
+            let mut deadline = acquired_at + effective_ttl;
             let mut ticker = tokio::time::interval(interval);
             // Consume the immediate first tick so we wait one full interval before renewing.
             ticker.tick().await;
 
             loop {
-                ticker.tick().await;
-                if Instant::now() >= deadline {
+                if tokio::time::timeout_at(deadline.into(), ticker.tick())
+                    .await
+                    .is_err()
+                    || Instant::now() >= deadline
+                {
                     let _ = cancel_tx.send(true);
                     break;
                 }
 
-                match client.acquire_lease(&lease_key, &device_id, ttl_ms).await {
-                    Ok(resp) if resp.acquired => {
-                        deadline = Instant::now() + effective_ttl;
+                let started = Instant::now();
+                let renewed = tokio::time::timeout_at(
+                    deadline.into(),
+                    client.acquire_lease(&lease_key, &device_id, ttl_ms),
+                )
+                .await;
+                let Ok(result) = renewed else {
+                    let _ = cancel_tx.send(true);
+                    break;
+                };
+                match result {
+                    Ok(resp) if resp.acquired && Instant::now() < deadline => {
+                        deadline = started + effective_ttl;
                     }
                     Ok(_) => {
                         // Another device legitimately holds the lease now.
