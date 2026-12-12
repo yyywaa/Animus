@@ -645,6 +645,12 @@ async fn dispatch_request(
 
             match serde_json::from_str::<serde_json::Value>(&arguments_json) {
                 Ok(args) => {
+                    if tool_name.starts_with("skill.") {
+                        return RpcResponse::Error {
+                            code: "forbidden".into(),
+                            message: "Skills are character-local".into(),
+                        };
+                    }
                     let has_device_pivot = args
                         .as_object()
                         .and_then(|obj| obj.get("device"))

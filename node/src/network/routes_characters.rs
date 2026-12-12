@@ -33,6 +33,7 @@ pub(super) fn shared_router() -> Router<ApiState> {
 
 pub fn router() -> Router<ApiState> {
     Router::new()
+        .merge(super::skills::router())
         .route(
             "/api/v1/characters",
             get(list_characters).post(upsert_character),

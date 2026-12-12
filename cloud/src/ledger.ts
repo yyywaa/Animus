@@ -13,6 +13,8 @@ const PRIORITY_TYPES = new Set([
   "memory_updated",
   "conflict_recorded",
   "experience_created",
+  "skill_saved",
+  "skill_retired",
   "experience_updated",
   "wake_rule_upserted",
   "wake_rule_deleted",
@@ -21,6 +23,8 @@ const PRIORITY_TYPES = new Set([
 const ALLOWED_CLIENT_EVENT_TYPES = new Set([
   "memory_updated",
   "experience_created",
+  "skill_saved",
+  "skill_retired",
   "experience_updated",
   "wake_rule_upserted",
   "wake_rule_deleted",

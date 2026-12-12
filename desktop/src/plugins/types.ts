@@ -64,6 +64,7 @@ export interface AnimusShellProps {
   onPickFiles: () => Promise<void>;
   onAddAttachedFiles: (paths: string[]) => void;
   onRemoveAttachedFile: (filePath: string) => void;
+  skills: React.ReactNode;
   onSaveCharacter: (patch: CharacterPatch) => Promise<void>;
   onSaveConfig: (patch: NodeConfigPatch) => Promise<void>;
   onTriggerCompact: () => Promise<void>;

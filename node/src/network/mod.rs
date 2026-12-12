@@ -8,6 +8,7 @@ pub mod routes_plugins;
 pub mod routes_sync;
 pub mod routes_webhooks;
 pub mod state;
+mod skills;
 #[cfg(unix)]
 pub mod shared;
 

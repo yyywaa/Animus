@@ -928,6 +928,9 @@ impl ApiState {
         // Ensure `get-tool-docs` and this character's memory + wake tools are registered.
         let plugins = self.plugins.clone();
         plugins.register_tool_docs_capability()?;
+        if self.personal_node {
+            super::skills::register(&plugins, self.store.clone(), character_id)?;
+        }
         register_memory_tools(
             &plugins,
             character_id,

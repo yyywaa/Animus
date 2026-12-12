@@ -350,6 +350,8 @@ fn append_payload_items(items: &mut Vec<ContextItem>, event: &EventEnvelope) {
         | EventPayload::ConflictRecorded { .. }
         | EventPayload::ExperienceCreated { .. }
         | EventPayload::ExperienceUpdated { .. }
+        | EventPayload::SkillSaved { .. }
+        | EventPayload::SkillRetired { .. }
         | EventPayload::CompactCheckpoint { .. }
         | EventPayload::EventRevoked { .. }
         | EventPayload::WakeRuleUpserted { .. }

@@ -163,6 +163,29 @@ export class AnimusClient {
     );
   }
 
+  async listSkills(character: string) {
+    return this.jsonRequest<Array<{ id: string; source: string; title: string; guide: string; created: number }>>(
+      "GET", `/api/v1/characters/${encodeURIComponent(character)}/skills`,
+    );
+  }
+
+  async learnSkill(character: string, source: string) {
+    return this.jsonRequest<{ title: string; guide: string }>(
+      "POST", `/api/v1/characters/${encodeURIComponent(character)}/skills/learn`, { source },
+    );
+  }
+
+  async saveSkill(character: string, source: string, title: string, guide: string) {
+    return this.jsonRequest<{ id: string }>(
+      "POST", `/api/v1/characters/${encodeURIComponent(character)}/skills`, { source, title, guide },
+    );
+  }
+
+  async retireSkill(character: string, id: string) {
+    return this.jsonRequest<{ id: string }>("DELETE",
+      `/api/v1/characters/${encodeURIComponent(character)}/skills/${encodeURIComponent(id)}`);
+  }
+
   async listExperiences(characterId: string): Promise<ExperienceSummary[]> {
     const res = await this.jsonRequest<{ experiences: ExperienceSummary[] }>(
       "GET",

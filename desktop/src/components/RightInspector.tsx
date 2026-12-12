@@ -31,6 +31,7 @@ interface RightInspectorProps {
   pluginCtx: UiPluginContext;
   onImportUiPlugin: () => Promise<void>;
   onRemoveUiPlugin: (id: string) => Promise<void>;
+  skills: React.ReactNode;
   onSaveCharacter: (patch: CharacterPatch) => Promise<void>;
   onDeleteCharacter: (id: string) => Promise<void>;
   onSaveConfig: (patch: NodeConfigPatch) => Promise<void>;
@@ -54,6 +55,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   pluginCtx,
   onImportUiPlugin,
   onRemoveUiPlugin,
+  skills,
   onSaveCharacter,
   onDeleteCharacter,
   onSaveConfig,
@@ -178,6 +180,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                   <ChevronIcon open={instructionsOpen} />
                 </div>
               </button>
+              {skills}
               {instructionsOpen && (
                 <textarea
                   rows={5}
