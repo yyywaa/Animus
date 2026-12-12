@@ -456,6 +456,30 @@ export class AnimusClient {
     return res.experiences;
   }
 
+  async searchExperiences(
+    characterId: string,
+    query: {
+      query: string;
+      source_device_id?: string;
+      experience_id?: string;
+      since?: number;
+      until?: number;
+      before?: [number, number];
+      limit?: number;
+    },
+  ) {
+    return this.jsonRequest<
+      Array<{
+        event_id: string;
+        experience_id: string;
+        source_device_id: string;
+        kind: string;
+        text: string;
+        cursor: [number, number];
+      }>
+    >("POST", `/api/v1/characters/${encodeURIComponent(characterId)}/experiences/search`, query);
+  }
+
   async getExperienceStream(
     characterId: string,
     experienceId: string,

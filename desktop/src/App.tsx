@@ -23,6 +23,7 @@ import { createElectronApiFetch } from "./ipcFetch";
 import { ActivitySpaceModal } from "./components/ActivitySpaceModal";
 import { BackupModal } from "./components/BackupModal";
 import { PluginManagerModal } from "./components/PluginManagerModal";
+import { ExperienceSearch } from "./components/ExperienceSearch";
 import { ChatPane, type ChatTurnItem } from "./components/ChatPane";
 import { LeftSidebar } from "./components/LeftSidebar";
 import { RightInspector } from "./components/RightInspector";
@@ -488,6 +489,14 @@ export const App: React.FC = () => {
     onDeleteCharacter: handleDeleteCharacter,
     onSend: (text: string) => void handleSend(text),
     onStop: handleStop,
+    search: (
+      <ExperienceSearch
+        client={client}
+        characters={characters}
+        locale={appearance.locale}
+        selected={selectedCharId}
+      />
+    ),
     onRevoke: (ids: string[]) => void handleRevoke(ids),
     attachedFiles,
     onPickFiles: handlePickFiles,
@@ -584,6 +593,7 @@ export const App: React.FC = () => {
             onToggleRight={() => handleChangeSections({ rightOpen: !sections.rightOpen })}
             onSend={(text) => void handleSend(text)}
             onStop={handleStop}
+            search={shellProps.search}
             onRevoke={(ids) => void handleRevoke(ids)}
             attachedFiles={attachedFiles}
             onPickFiles={handlePickFiles}

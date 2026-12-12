@@ -60,6 +60,7 @@ export interface AnimusShellProps {
   onDeleteCharacter: (id: string) => Promise<void>;
   onSend: (text: string) => void;
   onStop: () => void;
+  search: React.ReactNode;
   onRevoke: (eventIds: string[]) => void;
   attachedFiles: string[];
   onPickFiles: () => Promise<void>;

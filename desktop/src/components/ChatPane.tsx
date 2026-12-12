@@ -33,6 +33,7 @@ interface ChatPaneProps {
   onToggleRight: () => void;
   onSend: (text: string) => void;
   onStop: () => void;
+  search: React.ReactNode;
   onRevoke: (eventIds: string[]) => void;
   attachedFiles: string[];
   onPickFiles: () => Promise<void>;
@@ -54,6 +55,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   onToggleRight,
   onSend,
   onStop,
+  search,
   onRevoke,
   attachedFiles,
   onPickFiles,
@@ -152,6 +154,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
             </span>
           )}
         </div>
+        {search}
         <button
           onClick={onToggleRight}
           title={rightOpen ? t.toggleRightCollapse : t.toggleRightExpand}

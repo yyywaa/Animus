@@ -61,6 +61,7 @@ pub fn register_memory_tools_for_uuid(
     };
     let capabilities: Vec<Arc<dyn HostCapability>> = vec![
         Arc::new(ExperienceListTool(ctx.clone())),
+        Arc::new(ExperienceSearchTool(ctx.clone())),
         Arc::new(ExperienceOpenTool(ctx.clone(), peer, cloud)),
         Arc::new(ExperienceExpandCompactTool(ctx.clone())),
         Arc::new(ExperienceCreateTool(ctx.clone())),
@@ -243,6 +244,65 @@ impl HostCapability for ExperienceListTool {
                 .collect();
 
             Ok(json!({ "experiences": items }))
+        })
+    }
+}
+
+struct ExperienceSearchTool(MemoryToolContext);
+
+impl HostCapability for ExperienceSearchTool {
+    fn spec(&self) -> CapabilitySpec {
+        CapabilitySpec {
+            name: "experience.search".into(),
+            signature: "{ query: string, source_device_id?: string, since?: number, until?: number, limit?: number } -> { hits }".into(),
+            description: "Literal full-text search in this character's locally available visible experience titles and messages, newest first. Times in Unix ms. Use experience.open for context.".into(),
+        }
+    }
+
+    fn invoke(&self, args: Value) -> BoxFuture<'_, Result<Value, String>> {
+        self.invoke_with_context(args, None, None)
+    }
+
+    fn invoke_with_context(
+        &self,
+        args: Value,
+        _character_id: Option<&str>,
+        experience_id: Option<Uuid>,
+    ) -> BoxFuture<'_, Result<Value, String>> {
+        let ctx = self.0.clone();
+        Box::pin(async move {
+            let active_id = experience_id.ok_or_else(|| {
+                "forbidden: experience.search requires an active experience context (fail-closed)"
+                    .to_string()
+            })?;
+            let mut query: crate::storage::sqlite::ExperienceQuery =
+                serde_json::from_value(args).map_err(|e| e.to_string())?;
+            query.validate()?;
+            let desired_limit = query.limit.unwrap_or(8).min(20);
+            query.limit = Some(100);
+
+            let state = ctx.load_state().await?;
+            let active_exp = state.experiences.get(&active_id).ok_or_else(|| {
+                format!("forbidden: active experience `{active_id}` is unknown (fail-closed)")
+            })?;
+            let allowed_exp_ids: std::collections::HashSet<String> = state
+                .experiences
+                .values()
+                .filter(|exp| is_experience_visible_in_context(exp, active_exp, &state.policy))
+                .map(|exp| exp.experience_id.to_string())
+                .collect();
+
+            let mut hits = ctx
+                .store
+                .search_experiences(ctx.character_uuid, query)
+                .await
+                .map_err(|e| e.to_string())?;
+            hits.retain(|hit| allowed_exp_ids.contains(&hit.experience_id));
+            hits.truncate(desired_limit);
+            for hit in &mut hits {
+                hit.text = hit.text.chars().take(1000).collect();
+            }
+            Ok(json!({ "hits": hits }))
         })
     }
 }
