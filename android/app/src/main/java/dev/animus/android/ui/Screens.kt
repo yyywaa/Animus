@@ -422,6 +422,9 @@ private fun ChatScreen(characterId: String, state: AnimusUiState, vm: AnimusView
                 }
             }
 
+            androidx.compose.runtime.key(state.activeHostId, characterId) {
+                VoiceChat(state, characterId, { input = it }, { vm.sendMessage(characterId, it) })
+            }
             if (state.pendingRetry) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                     TextButton(onClick = { vm.resumeChat() }) { Text("Retry sync") }
