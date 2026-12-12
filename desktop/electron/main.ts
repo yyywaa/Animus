@@ -1,4 +1,5 @@
 import { app, BrowserWindow, dialog, ipcMain, nativeImage } from "electron";
+import { registerCapture } from "./capture";
 import { ChildProcess, spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -396,6 +397,7 @@ app.whenReady().then(async () => {
       app.dock.setIcon(img);
     }
   }
+  registerCapture();
   registerUiPluginIpc();
   registerApiProxyIpc();
   await ensureLocalNode();

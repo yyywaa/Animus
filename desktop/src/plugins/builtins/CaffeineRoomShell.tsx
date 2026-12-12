@@ -44,6 +44,7 @@ export const CaffeineRoomShell: React.FC<AnimusShellProps> = ({
   attachedFiles,
   onPickFiles,
   onAddAttachedFiles,
+  capture,
   onRemoveAttachedFile,
   onSaveCharacter,
   onDeleteCharacter,
@@ -655,6 +656,7 @@ export const CaffeineRoomShell: React.FC<AnimusShellProps> = ({
 
         {/* Auto-growing Composer */}
         <form onSubmit={submitSend} className="p-2 space-y-1.5 shrink-0" style={boxStyle}>
+          {capture}
           {attachedFiles.length > 0 && (
             <div className="flex flex-wrap gap-1.5 text-[12px]">
               {attachedFiles.map((filePath) => (

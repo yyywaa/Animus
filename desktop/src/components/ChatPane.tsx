@@ -37,6 +37,7 @@ interface ChatPaneProps {
   attachedFiles: string[];
   onPickFiles: () => Promise<void>;
   onAddAttachedFiles: (paths: string[]) => void;
+  capture: React.ReactNode;
   onRemoveAttachedFile: (filePath: string) => void;
   activePlugin: UiPluginDefinition | null;
   pluginCtx: UiPluginContext;
@@ -58,6 +59,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   attachedFiles,
   onPickFiles,
   onAddAttachedFiles,
+  capture,
   onRemoveAttachedFile,
   activePlugin,
   pluginCtx,
@@ -304,6 +306,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         className="px-5 py-3 border-t border-[var(--border)] bg-[var(--surface)]"
       >
         <div className="max-w-3xl mx-auto space-y-1.5">
+          {capture}
           {attachedFiles.length > 0 && (
             <div className="flex flex-wrap gap-1.5">
               {attachedFiles.map((filePath) => (
