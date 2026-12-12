@@ -38,6 +38,16 @@ object IrohBridge {
     private external fun nativeUpsertTrustedUserJson(userJson: String): String
 
     @JvmStatic
+    private external fun nativePairStep(
+        peerEndpointId: String,
+        directAddr: String,
+        mode: String,
+        token: String,
+        label: String,
+        expectedOwnerUserId: String,
+    ): String
+
+    @JvmStatic
     private external fun nativeClientCall(
         peerEndpointId: String,
         directAddr: String,
@@ -118,6 +128,35 @@ object IrohBridge {
                 unwrapOk(nativeUpsertTrustedUserJson(userJson), "Failed to upsert trusted user")
             }
         }
+
+    suspend fun pairClaim(
+        peerEndpointId: String,
+        directAddr: String,
+        token: String,
+        label: String,
+        expectedOwnerUserId: String,
+    ): Result<JSONObject> = withContext(Dispatchers.IO) {
+        runCatching {
+            unwrapOk(
+                nativePairStep(peerEndpointId, directAddr, "claim", token, label, expectedOwnerUserId),
+                "Failed to request pairing",
+            )
+        }
+    }
+
+    suspend fun pairPoll(
+        peerEndpointId: String,
+        directAddr: String,
+        token: String,
+        expectedOwnerUserId: String,
+    ): Result<JSONObject> = withContext(Dispatchers.IO) {
+        runCatching {
+            unwrapOk(
+                nativePairStep(peerEndpointId, directAddr, "poll", token, "", expectedOwnerUserId),
+                "Failed to poll pairing confirmation",
+            )
+        }
+    }
 
     suspend fun clientCall(
         peerEndpointId: String,

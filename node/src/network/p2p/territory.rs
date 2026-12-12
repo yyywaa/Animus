@@ -69,6 +69,39 @@ struct TerritoryPolicyFile {
     inbound_rules: Vec<TerritoryInboundRule>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairingCandidate {
+    pub device_id: String,
+    pub label: String,
+    pub device_sig_pk: animus_crypto::HybridVerifyKey,
+    pub device_kem_pk: animus_crypto::XWingPublicKey,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConfirmedPairingBundle {
+    pub delegation: animus_crypto::DeviceDelegation,
+    pub owner_public_key: animus_crypto::HybridVerifyKey,
+    pub owner_user_id: String,
+}
+
+enum InviteState {
+    Open,
+    Claimed(PairingCandidate),
+    Confirmed {
+        device_id: String,
+        bundle: ConfirmedPairingBundle,
+        confirmed_at: std::time::Instant,
+    },
+}
+
+struct PendingInvite {
+    created_at: std::time::Instant,
+    state: InviteState,
+}
+
+const INVITE_TTL: std::time::Duration = std::time::Duration::from_secs(120);
+const CONFIRMED_PICKUP_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
 #[derive(Default)]
 struct TerritoryState {
     devices: BTreeMap<String, KnownDeviceRecord>,
@@ -80,6 +113,7 @@ struct TerritoryState {
 pub struct TerritoryPolicyStore {
     path: PathBuf,
     state: Arc<RwLock<TerritoryState>>,
+    invites: Arc<std::sync::Mutex<std::collections::HashMap<Uuid, PendingInvite>>>,
 }
 
 impl TerritoryPolicyStore {
@@ -105,7 +139,154 @@ impl TerritoryPolicyStore {
         Ok(Self {
             path,
             state: Arc::new(RwLock::new(initial)),
+            invites: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         })
+    }
+
+    fn prune_invites(map: &mut std::collections::HashMap<Uuid, PendingInvite>) {
+        let now = std::time::Instant::now();
+        map.retain(|_, inv| match &inv.state {
+            InviteState::Confirmed { confirmed_at, .. } => {
+                now.duration_since(*confirmed_at) < CONFIRMED_PICKUP_TTL
+            }
+            _ => now.duration_since(inv.created_at) < INVITE_TTL,
+        });
+    }
+
+    pub fn create_invite(&self) -> Uuid {
+        let mut map = self.invites.lock().unwrap();
+        Self::prune_invites(&mut map);
+        let token = Uuid::new_v4();
+        map.insert(
+            token,
+            PendingInvite {
+                created_at: std::time::Instant::now(),
+                state: InviteState::Open,
+            },
+        );
+        token
+    }
+
+    pub fn claim_invite(&self, token: Uuid, candidate: PairingCandidate) -> bool {
+        if candidate.device_id.trim().is_empty()
+            || candidate.label.trim().is_empty()
+            || candidate.label.len() > 96
+        {
+            return false;
+        }
+        let mut map = self.invites.lock().unwrap();
+        Self::prune_invites(&mut map);
+        let Some(inv) = map.get_mut(&token) else {
+            return false;
+        };
+        match &inv.state {
+            InviteState::Open => {
+                inv.state = InviteState::Claimed(candidate);
+                true
+            }
+            InviteState::Claimed(existing) if existing.device_id == candidate.device_id => true,
+            _ => false,
+        }
+    }
+
+    pub fn invite_candidate(&self, token: Uuid) -> Option<Option<PairingCandidate>> {
+        let mut map = self.invites.lock().unwrap();
+        Self::prune_invites(&mut map);
+        let inv = map.get(&token)?;
+        Some(match &inv.state {
+            InviteState::Open => None,
+            InviteState::Claimed(c) => Some(c.clone()),
+            InviteState::Confirmed { .. } => None,
+        })
+    }
+
+    pub fn poll_invite(
+        &self,
+        token: Uuid,
+        caller_device_id: &str,
+    ) -> super::protocol::PairResponse {
+        let mut map = self.invites.lock().unwrap();
+        Self::prune_invites(&mut map);
+        let Some(inv) = map.get(&token) else {
+            return super::protocol::PairResponse::Rejected {
+                reason: "Invalid, used, or expired invitation".into(),
+            };
+        };
+        match &inv.state {
+            InviteState::Claimed(c) if c.device_id == caller_device_id => {
+                super::protocol::PairResponse::Pending
+            }
+            InviteState::Confirmed { device_id, .. } if device_id == caller_device_id => {
+                if let Some(PendingInvite {
+                    state: InviteState::Confirmed { bundle, .. },
+                    ..
+                }) = map.remove(&token)
+                {
+                    super::protocol::PairResponse::Confirmed {
+                        delegation: bundle.delegation,
+                        owner_public_key: bundle.owner_public_key,
+                        owner_user_id: bundle.owner_user_id,
+                    }
+                } else {
+                    super::protocol::PairResponse::Rejected {
+                        reason: "Invitation already consumed".into(),
+                    }
+                }
+            }
+            _ => super::protocol::PairResponse::Rejected {
+                reason: "Invitation not claimed by this device".into(),
+            },
+        }
+    }
+
+    pub fn finish_invite(
+        &self,
+        token: Uuid,
+        accept_label: Option<&str>,
+        sign_fn: impl FnOnce(&PairingCandidate) -> Result<ConfirmedPairingBundle, String>,
+    ) -> Result<bool, String> {
+        let mut map = self.invites.lock().unwrap();
+        Self::prune_invites(&mut map);
+        let Some(accept) = accept_label else {
+            map.remove(&token);
+            return Ok(false);
+        };
+        let label = accept.trim();
+        if label.is_empty() || label.len() > 96 {
+            return Err("Invalid device label".into());
+        }
+        let candidate = match map.get(&token) {
+            Some(PendingInvite {
+                state: InviteState::Claimed(c),
+                ..
+            }) => c.clone(),
+            _ => return Err("Invitation is missing, expired, or not yet claimed".into()),
+        };
+        let bundle = sign_fn(&candidate)?;
+        let device_id = candidate.device_id.clone();
+        let owner_uid = bundle.owner_user_id.clone();
+        // Register device and grant minimal least-privilege scopes (Capabilities + ClientChat only).
+        self.upsert_device(
+            device_id.clone(),
+            label.to_string(),
+            Some(owner_uid.clone()),
+            None,
+        )?;
+        let scopes = BTreeSet::from([PeerScope::Capabilities, PeerScope::ClientChat]);
+        self.set_inbound_rule(
+            owner_uid,
+            Some(device_id.clone()),
+            CharacterTarget::AnyOfOwner,
+            scopes,
+        )?;
+        if let Some(inv) = map.get_mut(&token) {
+            inv.state = InviteState::Confirmed {
+                device_id,
+                bundle,
+                confirmed_at: std::time::Instant::now(),
+            };
+        }
+        Ok(true)
     }
 
     pub fn path(&self) -> &Path {
@@ -372,5 +553,118 @@ fn snapshot_from_state(state: &TerritoryState) -> TerritoryPolicyFile {
     TerritoryPolicyFile {
         devices: state.devices.values().cloned().collect(),
         inbound_rules: state.inbound_rules.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use crate::network::p2p::protocol::PairResponse;
+    use animus_crypto::{
+        DeviceDelegation, DeviceTrustTier, HybridSigningKey, XWingSecretKey, compute_user_id,
+    };
+
+    #[test]
+    fn pqc_qr_pairing_lifecycle_grants_minimal_scopes_and_burns_token_once() {
+        let dir = std::env::temp_dir().join(format!("animus-pair-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = TerritoryPolicyStore::load_or_empty(dir.join("territory_policy.json")).unwrap();
+
+        let owner_sk = HybridSigningKey::generate().unwrap();
+        let owner_pk = owner_sk.verify_key().clone();
+        let owner_uid = compute_user_id(&owner_pk);
+        let phone_sig = HybridSigningKey::generate().unwrap();
+        let phone_kem = XWingSecretKey::generate().unwrap();
+        let phone_dev = "phone-ep-123".to_string();
+
+        let token = store.create_invite();
+        assert!(store.invite_candidate(token).unwrap().is_none());
+
+        assert!(store.claim_invite(
+            token,
+            PairingCandidate {
+                device_id: phone_dev.clone(),
+                label: "Pixel 9".into(),
+                device_sig_pk: phone_sig.verify_key().clone(),
+                device_kem_pk: phone_kem.public_key(),
+            },
+        ));
+        assert!(!store.claim_invite(
+            token,
+            PairingCandidate {
+                device_id: "evil-ep".into(),
+                label: "Evil".into(),
+                device_sig_pk: phone_sig.verify_key().clone(),
+                device_kem_pk: phone_kem.public_key(),
+            },
+        ));
+        assert!(matches!(
+            store.poll_invite(token, &phone_dev),
+            PairResponse::Pending
+        ));
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let accepted = store
+            .finish_invite(token, Some("Pixel 9"), |c| {
+                let delegation = DeviceDelegation::sign(
+                    &owner_sk,
+                    c.device_id.clone(),
+                    c.device_sig_pk.clone(),
+                    c.device_kem_pk.clone(),
+                    DeviceTrustTier::StandardDevice,
+                    now,
+                    Some(now + 86_400_000),
+                )
+                .map_err(|e| e.to_string())?;
+                Ok(ConfirmedPairingBundle {
+                    delegation,
+                    owner_public_key: owner_pk.clone(),
+                    owner_user_id: owner_uid.clone(),
+                })
+            })
+            .unwrap();
+        assert!(accepted);
+
+        match store.poll_invite(token, &phone_dev) {
+            PairResponse::Confirmed {
+                delegation,
+                owner_public_key,
+                owner_user_id,
+            } => {
+                assert_eq!(owner_user_id, owner_uid);
+                assert_eq!(compute_user_id(&owner_public_key), owner_uid);
+                assert!(delegation.verify(&owner_public_key, now).is_ok());
+                assert_eq!(delegation.tier, DeviceTrustTier::StandardDevice);
+            }
+            other => panic!("expected Confirmed, got {other:?}"),
+        }
+
+        assert!(matches!(
+            store.poll_invite(token, &phone_dev),
+            PairResponse::Rejected { .. }
+        ));
+
+        assert_eq!(
+            store.check_user_device_scope(&owner_uid, &phone_dev, PeerScope::Capabilities),
+            AuthResult::Allowed
+        );
+        assert_eq!(
+            store.check_user_device_scope(&owner_uid, &phone_dev, PeerScope::ClientChat),
+            AuthResult::Allowed
+        );
+        assert_ne!(
+            store.check_user_device_scope(&owner_uid, &phone_dev, PeerScope::ClientAdmin),
+            AuthResult::Allowed
+        );
+        assert_ne!(
+            store.check_user_device_scope(&owner_uid, &phone_dev, PeerScope::RpcShell),
+            AuthResult::Allowed
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

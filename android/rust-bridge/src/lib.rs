@@ -28,6 +28,7 @@ use tokio::sync::RwLock;
 use uuid::Uuid;
 
 pub const ANIMUS_RPC_ALPN: &[u8] = b"animus/rpc/2";
+pub const ANIMUS_PAIR_ALPN: &[u8] = b"animus/pair/1";
 const MAX_RPC_BYTES: usize = 16 * 1024 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -927,6 +928,154 @@ pub extern "system" fn Java_dev_animus_android_IrohBridge_nativeUpsertTrustedUse
             let rec =
                 store.upsert_trusted_user(input.label, input.public_key, input.verified, now_unix_ms())?;
             Ok(json!(rec))
+        })
+    })();
+    let out = match res {
+        Ok(data) => ok_json(data),
+        Err(e) => err_json(e),
+    };
+    rust_to_jstr(&mut env, &out)
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum PairRequest {
+    Claim {
+        token: Uuid,
+        label: String,
+        device_sig_pk: HybridVerifyKey,
+        device_kem_pk: XWingPublicKey,
+    },
+    Poll {
+        token: Uuid,
+    },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum PairResponse {
+    Pending,
+    Confirmed {
+        delegation: DeviceDelegation,
+        owner_public_key: HybridVerifyKey,
+        owner_user_id: String,
+    },
+    Rejected {
+        reason: String,
+    },
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_animus_android_IrohBridge_nativePairStep(
+    mut env: JNIEnv,
+    _class: JClass,
+    peer_endpoint_id: JString,
+    direct_addr: JString,
+    mode: JString,
+    token_str: JString,
+    label: JString,
+    expected_owner_user_id: JString,
+) -> jstring {
+    let peer_id = match jstr_to_rust(&mut env, peer_endpoint_id) {
+        Ok(v) => v,
+        Err(e) => return rust_to_jstr(&mut env, &err_json(e)),
+    };
+    let direct = jstr_to_rust(&mut env, direct_addr).unwrap_or_default();
+    let mode = match jstr_to_rust(&mut env, mode) {
+        Ok(v) => v,
+        Err(e) => return rust_to_jstr(&mut env, &err_json(e)),
+    };
+    let token_raw = match jstr_to_rust(&mut env, token_str) {
+        Ok(v) => v,
+        Err(e) => return rust_to_jstr(&mut env, &err_json(e)),
+    };
+    let label = jstr_to_rust(&mut env, label).unwrap_or_else(|_| "Android".to_string());
+    let expected_owner = jstr_to_rust(&mut env, expected_owner_user_id).unwrap_or_default();
+
+    let res = (|| -> Result<Value, String> {
+        let token = Uuid::parse_str(token_raw.trim()).map_err(|e| format!("invalid token: {e}"))?;
+        let addr = parse_endpoint_addr(&peer_id, &direct)?;
+        let state = bridge()?;
+        let state_async = Arc::clone(&state);
+        state.rt.block_on(async move {
+            let ep = state_async
+                .endpoint
+                .read()
+                .await
+                .clone()
+                .ok_or_else(|| "Iroh endpoint not started".to_string())?;
+            let req = if mode == "claim" {
+                let guard = state_async.identity_store.read().await;
+                let store = guard
+                    .as_ref()
+                    .ok_or_else(|| "bridge not started".to_string())?;
+                let id = store.device_identity();
+                PairRequest::Claim {
+                    token,
+                    label: if label.trim().is_empty() {
+                        "Android".to_string()
+                    } else {
+                        label.trim().to_string()
+                    },
+                    device_sig_pk: id.device_sig_pk,
+                    device_kem_pk: id.device_kem_pk,
+                }
+            } else {
+                PairRequest::Poll { token }
+            };
+
+            let conn = tokio::time::timeout(HANDSHAKE_TIMEOUT, ep.connect(addr, ANIMUS_PAIR_ALPN))
+                .await
+                .map_err(|_| "pair connect timeout".to_string())?
+                .map_err(|e| format!("pair connect failed: {e}"))?;
+            let (mut send, mut recv) = tokio::time::timeout(HANDSHAKE_TIMEOUT, conn.open_bi())
+                .await
+                .map_err(|_| "pair open_bi timeout".to_string())?
+                .map_err(|e| format!("pair open_bi failed: {e}"))?;
+            let req_bytes = serde_json::to_vec(&req).map_err(|e| e.to_string())?;
+            write_frame(&mut send, &req_bytes)
+                .await
+                .map_err(|e| format!("pair write failed: {e}"))?;
+            let _ = send.finish();
+            let resp_bytes =
+                tokio::time::timeout(HANDSHAKE_TIMEOUT, read_frame(&mut recv, 64 * 1024))
+                    .await
+                    .map_err(|_| "pair read timeout".to_string())?
+                    .map_err(|e| format!("pair read failed: {e}"))?;
+            let resp: PairResponse = serde_json::from_slice(&resp_bytes)
+                .map_err(|e| format!("invalid pair response: {e}"))?;
+            conn.close(0u32.into(), b"done");
+
+            match resp {
+                PairResponse::Pending => Ok(json!({ "status": "pending" })),
+                PairResponse::Rejected { reason } => Err(reason),
+                PairResponse::Confirmed {
+                    delegation,
+                    owner_public_key,
+                    owner_user_id,
+                } => {
+                    let computed = animus_crypto::compute_user_id(&owner_public_key);
+                    if computed != owner_user_id
+                        || (!expected_owner.is_empty() && computed != expected_owner)
+                    {
+                        return Err(
+                            "owner_public_key fingerprint does not match QR owner_user_id"
+                                .to_string(),
+                        );
+                    }
+                    let now_ms = now_unix_ms();
+                    delegation
+                        .verify(&owner_public_key, now_ms)
+                        .map_err(|e| format!("invalid delegation signature: {e}"))?;
+                    let mut guard = state_async.identity_store.write().await;
+                    let store = guard
+                        .as_mut()
+                        .ok_or_else(|| "bridge not started".to_string())?;
+                    store.upsert_trusted_user("Host owner".to_string(), owner_public_key, true, now_ms)?;
+                    store.import_device_delegation(delegation, now_ms)?;
+                    Ok(json!({ "status": "confirmed", "owner_user_id": computed }))
+                }
+            }
         })
     })();
     let out = match res {

@@ -24,8 +24,8 @@ use crate::storage::{LocalVault, StoreHandle};
 
 use super::identity::{P2pNodeIdentity, current_unix_ms, load_or_create_secret_key};
 use super::protocol::{
-    ANIMUS_RPC_ALPN, MAX_RPC_BYTES, RpcRequest, RpcResponse, ServerHandshakeMessage, read_frame,
-    read_frame_opt, write_frame,
+    ANIMUS_PAIR_ALPN, ANIMUS_RPC_ALPN, MAX_RPC_BYTES, PairRequest, PairResponse, RpcRequest,
+    RpcResponse, ServerHandshakeMessage, read_frame, read_frame_opt, write_frame,
 };
 use super::territory::{AuthResult, TerritoryPolicyStore};
 use super::users::TrustedUserStore;
@@ -297,7 +297,7 @@ impl P2pNode {
         let endpoint = builder
             .dns_resolver(DnsResolver::custom(SystemDnsResolver::new()))
             .secret_key(secret_key)
-            .alpns(vec![ANIMUS_RPC_ALPN.to_vec()])
+            .alpns(vec![ANIMUS_RPC_ALPN.to_vec(), ANIMUS_PAIR_ALPN.to_vec()])
             .bind()
             .await
             .map_err(|e| format!("failed to bind Iroh endpoint: {e}"))?;
@@ -452,6 +452,38 @@ impl P2pNode {
             ));
         }
         Ok(claim)
+    }
+
+    /// Sends a single `animus/pair/1` ceremony request (`Claim` or `Poll`) to a host.
+    pub async fn pair_with_peer(
+        &self,
+        target: EndpointAddr,
+        request: PairRequest,
+    ) -> Result<PairResponse, String> {
+        let conn = tokio::time::timeout(
+            HANDSHAKE_TIMEOUT,
+            self.endpoint.connect(target, ANIMUS_PAIR_ALPN),
+        )
+        .await
+        .map_err(|_| "pair connect timeout".to_string())?
+        .map_err(|e| format!("pair connect failed: {e}"))?;
+        let (mut send, mut recv) = tokio::time::timeout(HANDSHAKE_TIMEOUT, conn.open_bi())
+            .await
+            .map_err(|_| "pair open_bi timeout".to_string())?
+            .map_err(|e| format!("pair open_bi failed: {e}"))?;
+        let bytes = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
+        write_frame(&mut send, &bytes)
+            .await
+            .map_err(|e| format!("pair write failed: {e}"))?;
+        let _ = send.finish();
+        let resp_bytes = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_frame(&mut recv, 64 * 1024))
+            .await
+            .map_err(|_| "pair read timeout".to_string())?
+            .map_err(|e| format!("pair read failed: {e}"))?;
+        let resp: PairResponse = serde_json::from_slice(&resp_bytes)
+            .map_err(|e| format!("invalid pair response: {e}"))?;
+        conn.close(0u32.into(), b"done");
+        Ok(resp)
     }
 
     async fn open_authenticated_stream(
@@ -704,11 +736,62 @@ async fn run_accept_loop(ctx: ServerAcceptContext) {
     }
 }
 
+async fn handle_pair_connection(
+    ctx: &ServerAcceptContext,
+    conn: iroh::endpoint::Connection,
+    remote_endpoint_id: &str,
+) {
+    let Ok(Ok((mut send, mut recv))) =
+        tokio::time::timeout(HANDSHAKE_TIMEOUT, conn.accept_bi()).await
+    else {
+        return;
+    };
+    let Ok(Ok(req_bytes)) =
+        tokio::time::timeout(HANDSHAKE_TIMEOUT, read_frame(&mut recv, 64 * 1024)).await
+    else {
+        return;
+    };
+    let resp = match serde_json::from_slice::<PairRequest>(&req_bytes) {
+        Ok(PairRequest::Claim {
+            token,
+            label,
+            device_sig_pk,
+            device_kem_pk,
+        }) => {
+            let candidate = super::territory::PairingCandidate {
+                device_id: remote_endpoint_id.to_string(),
+                label,
+                device_sig_pk,
+                device_kem_pk,
+            };
+            if ctx.territory.claim_invite(token, candidate) {
+                PairResponse::Pending
+            } else {
+                PairResponse::Rejected {
+                    reason: "Invalid, used, or expired invitation".into(),
+                }
+            }
+        }
+        Ok(PairRequest::Poll { token }) => ctx.territory.poll_invite(token, remote_endpoint_id),
+        Err(_) => PairResponse::Rejected {
+            reason: "Malformed pairing request".into(),
+        },
+    };
+    if let Ok(bytes) = serde_json::to_vec(&resp) {
+        let _ = write_frame(&mut send, &bytes).await;
+        let _ = send.finish();
+    }
+}
+
 async fn handle_incoming_connection(ctx: ServerAcceptContext, incoming: iroh::endpoint::Incoming) {
     let Ok(Ok(conn)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, incoming).await else {
         return;
     };
     let remote_endpoint_id = conn.remote_id().to_string();
+    if conn.alpn() == ANIMUS_PAIR_ALPN {
+        handle_pair_connection(&ctx, conn, &remote_endpoint_id).await;
+        return;
+    }
     let Ok(Ok((mut send, mut recv))) = tokio::time::timeout(HANDSHAKE_TIMEOUT, conn.accept_bi()).await
     else {
         return;

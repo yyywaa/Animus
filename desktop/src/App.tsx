@@ -20,6 +20,7 @@ import {
 } from "@animus/client";
 import { TaskCenter } from "./components/TaskCenter";
 import { createElectronApiFetch } from "./ipcFetch";
+import { DevicePanel } from "./components/DevicePanel";
 import { ActivitySpaceModal } from "./components/ActivitySpaceModal";
 import { BackupModal } from "./components/BackupModal";
 import { PluginManagerModal } from "./components/PluginManagerModal";
@@ -651,6 +652,14 @@ export const App: React.FC = () => {
           rootIdentity={rootIdentity}
           peers={peers}
           trustedUsers={trustedUsers}
+          devicePanel={
+            <DevicePanel
+              client={client}
+              peers={peers}
+              locale={appearance.locale}
+              refresh={refreshGlobal}
+            />
+          }
           onClose={() => setActivityModalOpen(false)}
           onAddPeer={async (peerId: string, label: string, scopes: PeerScope[]) => {
             await runWithErrorSurface(async () => {

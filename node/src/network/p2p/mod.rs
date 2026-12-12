@@ -15,14 +15,15 @@ pub use identity::{
 };
 pub use node::{CallerIdentity, ClientRpcHandler, IncomingNotification, P2pNode};
 pub use protocol::{
-    ANIMUS_RPC_ALPN, MAX_RPC_BYTES, RpcRequest, RpcResponse, ServerHandshakeMessage,
-    participants_update_signing_bytes, policy_update_signing_bytes, read_frame, read_frame_opt,
-    write_frame,
+    ANIMUS_PAIR_ALPN, ANIMUS_RPC_ALPN, MAX_RPC_BYTES, PairRequest, PairResponse, RpcRequest,
+    RpcResponse, ServerHandshakeMessage, participants_update_signing_bytes,
+    policy_update_signing_bytes, read_frame, read_frame_opt, write_frame,
 };
 pub use router::{
     CORE_P2P_PLUGIN_ID, IrohRemoteRouter, attach_p2p_routing, register_plugin_discover_tool,
 };
 pub use territory::{
-    AuthResult, CharacterTarget, KnownDeviceRecord, TerritoryInboundRule, TerritoryPolicyStore,
+    AuthResult, CharacterTarget, ConfirmedPairingBundle, KnownDeviceRecord, PairingCandidate,
+    TerritoryInboundRule, TerritoryPolicyStore,
 };
 pub use users::{TrustedUserRecord, TrustedUserStore};
