@@ -18,6 +18,7 @@ import {
 import { createElectronApiFetch } from "./ipcFetch";
 import { ActivitySpaceModal } from "./components/ActivitySpaceModal";
 import { BackupModal } from "./components/BackupModal";
+import { Vault } from "./components/Vault";
 import { PluginManagerModal } from "./components/PluginManagerModal";
 import { ChatPane, type ChatTurnItem } from "./components/ChatPane";
 import { LeftSidebar } from "./components/LeftSidebar";
@@ -632,6 +633,7 @@ export const App: React.FC = () => {
         <BackupModal
           t={t}
           status={syncStatus}
+          vault={<Vault client={client} locale={appearance.locale} />}
           onClose={() => setBackupModalOpen(false)}
           onUploadExperiences={async (ids) => {
             await runWithErrorSurface(async () => {

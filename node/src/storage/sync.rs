@@ -1,3 +1,5 @@
+pub mod vault;
+
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};

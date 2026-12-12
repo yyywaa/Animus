@@ -253,6 +253,25 @@ export class AnimusClient {
     });
   }
 
+  async listVault(page: number) {
+    return this.jsonRequest<Array<{
+      id: string; kind: "file" | "backup"; name: string; digest: string;
+      size: number; received: number; created: number;
+    }>>("GET", `/api/v1/vault?page=${page}`);
+  }
+
+  async localVaultBackups() {
+    return this.jsonRequest<string[]>("GET", "/api/v1/vault/local");
+  }
+
+  async uploadVault(path: string) {
+    return this.jsonRequest<{ name: string }>("POST", "/api/v1/vault", { path });
+  }
+
+  async downloadVault(id: string) {
+    return this.jsonRequest<{ path: string }>("POST", "/api/v1/vault/download", { id });
+  }
+
   async respondMeteredDecision(
     decision: MeteredDecision,
     remember = false,

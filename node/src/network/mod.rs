@@ -7,6 +7,7 @@ pub mod routes_p2p;
 pub mod routes_plugins;
 pub mod routes_sync;
 pub mod routes_webhooks;
+mod routes_vault;
 pub mod state;
 #[cfg(unix)]
 pub mod shared;
@@ -44,6 +45,7 @@ pub fn build_api_router(state: ApiState) -> Router {
         .route("/health", get(health))
         .merge(routes_config::router())
         .merge(routes_plugins::router())
+        .merge(routes_vault::router())
         .merge(routes_characters::router())
         .merge(routes_p2p::router())
         .merge(routes_sync::router())

@@ -1,4 +1,5 @@
 import { handleAcquireLease, handlePullExperienceStream, handleSync } from "./ledger.ts";
+import { handleVault } from "./vault.ts";
 import type { LeaseRequest, SyncRequest } from "./types.js";
 
 export interface Env {
@@ -46,6 +47,15 @@ export default {
 
     const db = await authenticateLedger(request, env);
     if (db instanceof Response) return db;
+
+    if (url.pathname === "/api/v1/vault" || url.pathname.startsWith("/api/v1/vault/")) {
+      if (!env.BACKUP_BUCKET) return Response.json({ error: "R2 disabled" }, { status: 503 });
+      try {
+        return await handleVault(request, url, db, env.BACKUP_BUCKET);
+      } catch {
+        return Response.json({ error: "Vault unavailable. Check R2 and migration 0002." }, { status: 503 });
+      }
+    }
 
     if (request.method === "POST" && url.pathname === "/api/v1/sync") {
       const body = (await request.json()) as SyncRequest;

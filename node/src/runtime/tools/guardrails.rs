@@ -74,6 +74,7 @@ impl SecurityGuardrails {
                 "ledger.db",
                 "ledger.db-wal",
                 "ledger.db-shm",
+                "vault",
                 "backups",
                 "characters",
             ] {
