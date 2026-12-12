@@ -68,6 +68,7 @@ export interface AnimusShellProps {
   onRemoveAttachedFile: (filePath: string) => void;
   onSaveCharacter: (patch: CharacterPatch) => Promise<void>;
   onSaveConfig: (patch: NodeConfigPatch) => Promise<void>;
+  memoryStudio: React.ReactNode;
   onTriggerCompact: () => Promise<void>;
   onTriggerDream: () => Promise<void>;
   onOpenActivitySpace: () => void;

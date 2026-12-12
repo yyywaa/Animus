@@ -34,6 +34,7 @@ interface RightInspectorProps {
   onSaveCharacter: (patch: CharacterPatch) => Promise<void>;
   onDeleteCharacter: (id: string) => Promise<void>;
   onSaveConfig: (patch: NodeConfigPatch) => Promise<void>;
+  memoryStudio: React.ReactNode;
   onTriggerCompact: () => Promise<void>;
   onTriggerDream: () => Promise<void>;
   onOpenActivitySpace: () => void;
@@ -57,6 +58,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   onSaveCharacter,
   onDeleteCharacter,
   onSaveConfig,
+  memoryStudio,
   onTriggerCompact,
   onTriggerDream,
   onOpenActivitySpace,
@@ -310,7 +312,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
               {character && (
                 <div className="p-2 rounded border border-[var(--border)] bg-[var(--surface-muted)] space-y-1.5">
                   <div className="flex items-center justify-between text-[11px] font-mono text-[var(--fg-muted)]">
-                    <span>{t.memoryLayersLabel}</span>
+                    {memoryStudio ?? <span>{t.memoryLayersLabel}</span>}
                     <span>
                       r{memory?.soul.revision ?? 0}/r{memory?.user_long_term.revision ?? 0}/r
                       {memory?.user_recent.revision ?? 0}

@@ -94,6 +94,7 @@ fn memory_slot_key_round_trip_and_independent_optimistic_locking() {
                 content: "Curious and candid.".into(),
                 base_revision: 0,
                 digested_event_ids: vec![],
+                locked: None,
                 resolves_conflict_id: None,
             },
         ),
@@ -107,6 +108,7 @@ fn memory_slot_key_round_trip_and_independent_optimistic_locking() {
                 content: "Alice secret v1".into(),
                 base_revision: 0,
                 digested_event_ids: vec![],
+                locked: None,
                 resolves_conflict_id: None,
             },
         ),
@@ -121,6 +123,7 @@ fn memory_slot_key_round_trip_and_independent_optimistic_locking() {
                 content: "Stale overwrite".into(),
                 base_revision: 0,
                 digested_event_ids: vec![],
+                locked: None,
                 resolves_conflict_id: None,
             },
         ),
@@ -135,6 +138,7 @@ fn memory_slot_key_round_trip_and_independent_optimistic_locking() {
                 content: "Alice is a chemist.".into(),
                 base_revision: 0,
                 digested_event_ids: vec![],
+                locked: None,
                 resolves_conflict_id: None,
             },
         ),
@@ -333,6 +337,7 @@ fn build_multi_user_fixture(
                 content: "SOUL_MARKER: sharp green dragon".into(),
                 base_revision: 0,
                 digested_event_ids: vec![],
+                locked: None,
                 resolves_conflict_id: None,
             },
         ),
@@ -348,6 +353,7 @@ fn build_multi_user_fixture(
                 content: "REL_OWNER_MARKER: creator".into(),
                 base_revision: 0,
                 digested_event_ids: vec![],
+                locked: None,
                 resolves_conflict_id: None,
             },
         ),
@@ -363,6 +369,7 @@ fn build_multi_user_fixture(
                 content: "PRIV_LT_OWNER_SECRET".into(),
                 base_revision: 0,
                 digested_event_ids: vec![],
+                locked: None,
                 resolves_conflict_id: None,
             },
         ),
@@ -378,6 +385,7 @@ fn build_multi_user_fixture(
                 content: "PRIV_RC_OWNER_SECRET".into(),
                 base_revision: 0,
                 digested_event_ids: vec![],
+                locked: None,
                 resolves_conflict_id: None,
             },
         ),
@@ -393,6 +401,7 @@ fn build_multi_user_fixture(
                 content: "REL_ALICE_MARKER: likes quantum chem".into(),
                 base_revision: 0,
                 digested_event_ids: vec![],
+                locked: None,
                 resolves_conflict_id: None,
             },
         ),
@@ -408,6 +417,7 @@ fn build_multi_user_fixture(
                 content: "PRIV_LT_ALICE_SECRET".into(),
                 base_revision: 0,
                 digested_event_ids: vec![],
+                locked: None,
                 resolves_conflict_id: None,
             },
         ),
@@ -423,6 +433,7 @@ fn build_multi_user_fixture(
                 content: "PRIV_RC_ALICE_SECRET".into(),
                 base_revision: 0,
                 digested_event_ids: vec![],
+                locked: None,
                 resolves_conflict_id: None,
             },
         ),
@@ -438,6 +449,7 @@ fn build_multi_user_fixture(
                 content: "REL_BOB_MARKER: systems engineer".into(),
                 base_revision: 0,
                 digested_event_ids: vec![],
+                locked: None,
                 resolves_conflict_id: None,
             },
         ),
@@ -453,6 +465,7 @@ fn build_multi_user_fixture(
                 content: "PRIV_LT_BOB_SECRET".into(),
                 base_revision: 0,
                 digested_event_ids: vec![],
+                locked: None,
                 resolves_conflict_id: None,
             },
         ),
@@ -639,6 +652,7 @@ fn dream_checkpoint_recorded_advances_digested_events_without_bumping_memory_rev
                 content: "Soul v1".into(),
                 base_revision: 0,
                 digested_event_ids: vec![],
+                locked: None,
                 resolves_conflict_id: None,
             },
         ),
@@ -948,4 +962,126 @@ fn input_recorded_requires_non_empty_speaker_for_new_user_client_but_allows_lega
     assert!(rendered.contains("[Owner:u1:owner] from owner"));
     assert!(rendered.contains("[Peer:u1:alice] from alice"));
     assert!(rendered.contains("[UnknownSpeaker] legacy hi"));
+}
+
+#[tokio::test]
+async fn locked_memory_slot_blocks_automatic_overwrites_and_rejects_stale_commits() {
+    let dir = std::env::temp_dir().join(format!("animus-memlock-test-{}", Uuid::new_v4()));
+    let paths = crate::storage::DataPaths::from_root(&dir);
+    paths.ensure_dirs().unwrap();
+    let store =
+        crate::storage::StoreHandle::spawn(crate::storage::SqliteStore::open_in_data_dir(&paths).unwrap());
+    let char_uuid = Uuid::now_v7();
+    store
+        .vault()
+        .await
+        .unwrap()
+        .write()
+        .unwrap()
+        .ensure_character_dek(char_uuid)
+        .unwrap();
+
+    // Non-manual update cannot set `locked`.
+    assert!(
+        EventEnvelope::new(
+            Uuid::now_v7(),
+            char_uuid,
+            1_700_000_000_000,
+            "mac",
+            EventPayload::MemoryUpdated {
+                slot: MemorySlot::Soul,
+                source: MemoryUpdateSource::Dreaming,
+                content: "hack".into(),
+                base_revision: 0,
+                digested_event_ids: vec![],
+                locked: Some(false),
+                resolves_conflict_id: None,
+            },
+        )
+        .is_err()
+    );
+
+    // Manual lock succeeds at base_revision 0.
+    let lock_ev = EventEnvelope::new(
+        Uuid::now_v7(),
+        char_uuid,
+        1_700_000_000_001,
+        "mac",
+        EventPayload::MemoryUpdated {
+            slot: MemorySlot::Soul,
+            source: MemoryUpdateSource::Manual,
+            content: "Protected soul".into(),
+            base_revision: 0,
+            digested_event_ids: vec![],
+            locked: Some(true),
+            resolves_conflict_id: None,
+        },
+    )
+    .unwrap();
+    assert!(store.commit_memory(vec![lock_ev]).await.unwrap());
+
+    // Dreaming write against locked slot at revision 1 must be rejected.
+    let auto_ev = EventEnvelope::new(
+        Uuid::now_v7(),
+        char_uuid,
+        1_700_000_000_002,
+        "vps",
+        EventPayload::MemoryUpdated {
+            slot: MemorySlot::Soul,
+            source: MemoryUpdateSource::Dreaming,
+            content: "Overwritten".into(),
+            base_revision: 1,
+            digested_event_ids: vec![],
+            locked: None,
+            resolves_conflict_id: None,
+        },
+    )
+    .unwrap();
+    assert!(!store.commit_memory(vec![auto_ev]).await.unwrap());
+
+    // Manual stale revision 0 must be rejected; revision 1 unlock succeeds.
+    let stale_manual = EventEnvelope::new(
+        Uuid::now_v7(),
+        char_uuid,
+        1_700_000_000_003,
+        "mac",
+        EventPayload::MemoryUpdated {
+            slot: MemorySlot::Soul,
+            source: MemoryUpdateSource::Manual,
+            content: "Stale".into(),
+            base_revision: 0,
+            digested_event_ids: vec![],
+            locked: Some(false),
+            resolves_conflict_id: None,
+        },
+    )
+    .unwrap();
+    assert!(!store.commit_memory(vec![stale_manual]).await.unwrap());
+
+    let unlock_ev = EventEnvelope::new(
+        Uuid::now_v7(),
+        char_uuid,
+        1_700_000_000_004,
+        "mac",
+        EventPayload::MemoryUpdated {
+            slot: MemorySlot::Soul,
+            source: MemoryUpdateSource::Manual,
+            content: "Unlocked soul".into(),
+            base_revision: 1,
+            digested_event_ids: vec![],
+            locked: Some(false),
+            resolves_conflict_id: None,
+        },
+    )
+    .unwrap();
+    assert!(store.commit_memory(vec![unlock_ev]).await.unwrap());
+
+    let events = store.load_events(char_uuid).await.unwrap();
+    let folded = CoreState::fold(char_uuid, &events);
+    let doc = folded.memory(&MemorySlot::Soul).unwrap();
+    assert_eq!(doc.content, "Unlocked soul");
+    assert_eq!(doc.revision, 2);
+    assert!(!doc.locked);
+
+    let _ = std::fs::remove_dir_all(dir);
 }

@@ -55,6 +55,7 @@ pub fn router() -> Router<ApiState> {
             get(get_device_grants),
         )
         .route("/api/v1/characters/{id}/memory", get(get_memory))
+        .route("/api/v1/characters/{id}/memory/history", get(memory_history))
         .route("/api/v1/characters/{id}/memory/slot", put(put_memory_slot))
         .route(
             "/api/v1/characters/{id}/memory/{layer}",
@@ -446,6 +447,7 @@ async fn get_memory(
                 "slot_key": slot.slot_key(),
                 "content": doc.content,
                 "revision": doc.revision,
+                "locked": doc.locked,
             })
         })
         .collect();
@@ -456,23 +458,153 @@ async fn get_memory(
         "soul": {
             "content": core.memory_content(&MemorySlot::Soul),
             "revision": core.memory_revision(&MemorySlot::Soul),
+            "locked": core.memory(&MemorySlot::Soul).is_some_and(|d| d.locked),
         },
         "user_long_term": {
             "content": core.memory_content(&lt_slot),
             "revision": core.memory_revision(&lt_slot),
+            "locked": core.memory(&lt_slot).is_some_and(|d| d.locked),
         },
         "user_recent": {
             "content": core.memory_content(&rc_slot),
             "revision": core.memory_revision(&rc_slot),
+            "locked": core.memory(&rc_slot).is_some_and(|d| d.locked),
         },
         "slots": slots,
     })))
+}
+
+async fn memory_history(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    use crate::core::{InputOrigin, ModelOutputItem};
+    use std::collections::HashMap;
+
+    let char_uuid = resolve_character_uuid(&state, &id);
+    let store_key = char_uuid.to_string();
+    let events = state
+        .store
+        .load_for_fold(&store_key)
+        .await
+        .map_err(|e| internal_err(e.to_string()))?;
+    let mut core = CoreState::new(char_uuid);
+    let mut versions = Vec::new();
+    let mut inputs: HashMap<Uuid, (Uuid, i64, String)> = HashMap::new();
+    for event in &events {
+        if let EventPayload::MemoryUpdated {
+            slot,
+            base_revision,
+            ..
+        } = &event.payload
+        {
+            if core.memory_revision(slot) == *base_revision {
+                core.apply_in_place(event);
+                if let Some(doc) = core.memory(slot).cloned() {
+                    versions.push((event, slot.clone(), doc));
+                }
+            }
+        } else {
+            core.apply_in_place(event);
+            match &event.payload {
+                EventPayload::InputRecorded {
+                    experience_id,
+                    origin: InputOrigin::UserClient,
+                    content,
+                    ..
+                } => {
+                    inputs.insert(
+                        event.event_id,
+                        (*experience_id, event.occurred_at, content.chars().take(240).collect()),
+                    );
+                }
+                EventPayload::AgentStepCompleted {
+                    experience_id,
+                    outputs,
+                    ..
+                } => {
+                    if let Some(text) = outputs.iter().rev().find_map(|o| match o {
+                        ModelOutputItem::Message { text } if !text.trim().is_empty() => Some(text),
+                        _ => None,
+                    }) {
+                        inputs.insert(
+                            event.event_id,
+                            (*experience_id, event.occurred_at, text.chars().take(240).collect()),
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let owner_uid = resolve_owner_user_id(&state, &core).await;
+    let out: Vec<Value> = versions
+        .into_iter()
+        .rev()
+        .map(|(event, slot, doc)| {
+            let (source, digested) = match &event.payload {
+                EventPayload::MemoryUpdated {
+                    source,
+                    digested_event_ids,
+                    ..
+                } => (source, digested_event_ids),
+                _ => unreachable!(),
+            };
+            let layer = match &slot {
+                MemorySlot::Soul => "soul".to_string(),
+                MemorySlot::PrivateLongTerm { user_id } if *user_id == owner_uid => {
+                    "user_long_term".to_string()
+                }
+                MemorySlot::PrivateRecent { user_id } if *user_id == owner_uid => {
+                    "user_recent".to_string()
+                }
+                _ => slot.slot_key(),
+            };
+            let evidence: Vec<Value> = digested
+                .iter()
+                .filter(|eid| !core.revoked_event_ids.contains(eid))
+                .filter_map(|eid| {
+                    inputs.get(eid).map(|(exp_id, time, text)| {
+                        let title = core
+                            .experiences
+                            .get(exp_id)
+                            .and_then(|e| e.title.clone());
+                        json!({
+                            "event_id": eid,
+                            "experience_id": exp_id,
+                            "title": title,
+                            "time": time,
+                            "text": text,
+                        })
+                    })
+                })
+                .take(12)
+                .collect();
+            json!({
+                "id": event.event_id,
+                "layer": layer,
+                "slot_key": slot.slot_key(),
+                "revision": doc.revision,
+                "time": event.occurred_at,
+                "device": event.source_device_id,
+                "content": doc.content,
+                "locked": doc.locked,
+                "source": source,
+                "evidence": evidence,
+            })
+        })
+        .collect();
+    Ok(Json(json!(out)))
 }
 
 #[derive(Debug, Deserialize)]
 struct PutMemorySlotBody {
     slot: MemorySlot,
     content: String,
+    #[serde(default)]
+    locked: Option<bool>,
+    #[serde(default)]
+    expected_revision: Option<u64>,
 }
 
 async fn put_memory_slot(
@@ -481,6 +613,13 @@ async fn put_memory_slot(
     Json(body): Json<PutMemorySlotBody>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let char_uuid = resolve_character_uuid(&state, &id);
+    if let Ok(vault) = state.store.vault().await {
+        vault
+            .write()
+            .unwrap()
+            .ensure_character_dek(char_uuid)
+            .map_err(|e| internal_err(e.to_string()))?;
+    }
     let store_key = char_uuid.to_string();
     let events = state
         .store
@@ -489,6 +628,14 @@ async fn put_memory_slot(
         .map_err(|e| internal_err(e.to_string()))?;
     let core = CoreState::fold(char_uuid, &events);
     let base_revision = core.memory_revision(&body.slot);
+    if let Some(expected) = body.expected_revision
+        && expected != base_revision
+    {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "memory revision changed; refresh before saving" })),
+        ));
+    }
     let slot_key = body.slot.slot_key();
     let device_id = state.config_snapshot().device_id;
     let now_ms = now_unix_ms();
@@ -504,16 +651,23 @@ async fn put_memory_slot(
             content: body.content.clone(),
             base_revision,
             digested_event_ids: vec![],
+            locked: body.locked,
             resolves_conflict_id: None,
         },
     )
     .map_err(|e| bad_request(e.to_string()))?;
 
-    state
+    let committed = state
         .store
-        .append_local(envelope)
+        .commit_memory(vec![envelope])
         .await
         .map_err(|e| internal_err(e.to_string()))?;
+    if !committed {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "memory revision changed; refresh before saving" })),
+        ));
+    }
     state.evict_runtime(&id);
     state.coordinator.notify_priority_change();
 
@@ -529,6 +683,10 @@ async fn put_memory_slot(
 #[derive(Debug, Deserialize)]
 struct PutMemoryBody {
     content: String,
+    #[serde(default)]
+    locked: Option<bool>,
+    #[serde(default)]
+    expected_revision: Option<u64>,
 }
 
 async fn put_memory_layer(
@@ -559,6 +717,14 @@ async fn put_memory_layer(
         other => return Err(bad_request(format!("unknown memory layer `{other}`"))),
     };
     let base_revision = core.memory_revision(&slot);
+    if let Some(expected) = body.expected_revision
+        && expected != base_revision
+    {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "memory revision changed; refresh before saving" })),
+        ));
+    }
     let device_id = state.config_snapshot().device_id;
     let now_ms = now_unix_ms();
 
@@ -573,16 +739,23 @@ async fn put_memory_layer(
             content: body.content,
             base_revision,
             digested_event_ids: vec![],
+            locked: body.locked,
             resolves_conflict_id: None,
         },
     )
     .map_err(|e| bad_request(e.to_string()))?;
 
-    state
+    let committed = state
         .store
-        .append_local(envelope)
+        .commit_memory(vec![envelope])
         .await
         .map_err(|e| internal_err(e.to_string()))?;
+    if !committed {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "memory revision changed; refresh before saving" })),
+        ));
+    }
     state.evict_runtime(&id);
     state.coordinator.notify_priority_change();
 

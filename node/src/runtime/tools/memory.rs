@@ -762,13 +762,18 @@ impl HostCapability for MemoryUpdateSoulTool {
                 content,
                 base_revision,
                 digested_event_ids: vec![],
+                locked: None,
                 resolves_conflict_id: None,
             })?;
 
-            ctx.store
-                .append_local(envelope)
+            if !ctx
+                .store
+                .commit_memory(vec![envelope])
                 .await
-                .map_err(|e| format!("failed to update soul memory: {e}"))?;
+                .map_err(|e| format!("failed to update soul memory: {e}"))?
+            {
+                return Err("Memory locked by user or changed since last read".into());
+            }
 
             Ok(json!({ "slot": "soul", "layer": "soul", "updated": true }))
         })
@@ -814,13 +819,18 @@ impl HostCapability for MemoryUpdateRelationshipTool {
                 content,
                 base_revision,
                 digested_event_ids: vec![],
+                locked: None,
                 resolves_conflict_id: None,
             })?;
 
-            ctx.store
-                .append_local(envelope)
+            if !ctx
+                .store
+                .commit_memory(vec![envelope])
                 .await
-                .map_err(|e| format!("failed to update relationship memory: {e}"))?;
+                .map_err(|e| format!("failed to update relationship memory: {e}"))?
+            {
+                return Err("Memory locked by user or changed since last read".into());
+            }
 
             Ok(json!({
                 "slot": slot_key,
@@ -923,13 +933,18 @@ impl HostCapability for MemoryUpdatePrivateTool {
                 content,
                 base_revision,
                 digested_event_ids: vec![],
+                locked: None,
                 resolves_conflict_id: None,
             })?;
 
-            ctx.store
-                .append_local(envelope)
+            if !ctx
+                .store
+                .commit_memory(vec![envelope])
                 .await
-                .map_err(|e| format!("failed to update private memory: {e}"))?;
+                .map_err(|e| format!("failed to update private memory: {e}"))?
+            {
+                return Err("Memory locked by user or changed since last read".into());
+            }
 
             Ok(json!({
                 "slot": slot_key,

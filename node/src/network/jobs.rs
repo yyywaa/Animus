@@ -483,6 +483,7 @@ mod tests {
                 content: "UNIQUE_SOUL_MARKER_42".into(),
                 base_revision: 0,
                 digested_event_ids: vec![],
+                locked: None,
                 resolves_conflict_id: None,
             },
         )

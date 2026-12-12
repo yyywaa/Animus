@@ -20,6 +20,10 @@ enum DbCommand {
         event: EventEnvelope,
         reply: oneshot::Sender<Result<AppendOutcome, StorageError>>,
     },
+    CommitMemory {
+        events: Vec<EventEnvelope>,
+        reply: oneshot::Sender<Result<bool, StorageError>>,
+    },
     AppendLocalBatch {
         events: Vec<EventEnvelope>,
         reply: oneshot::Sender<Result<Vec<AppendOutcome>, StorageError>>,
@@ -148,6 +152,9 @@ impl StoreHandle {
                     match cmd {
                         DbCommand::AppendLocal { event, reply } => {
                             let _ = reply.send(store.append_local(&event));
+                        }
+                        DbCommand::CommitMemory { events, reply } => {
+                            let _ = reply.send(store.commit_memory(&events));
                         }
                         DbCommand::AppendLocalBatch { events, reply } => {
                             let _ = reply.send(store.append_local_batch(&events));
@@ -282,6 +289,12 @@ impl StoreHandle {
     pub async fn append_local(&self, event: EventEnvelope) -> Result<AppendOutcome, StorageError> {
         let (reply, rx) = oneshot::channel();
         self.send(DbCommand::AppendLocal { event, reply }, rx).await
+    }
+
+    pub async fn commit_memory(&self, events: Vec<EventEnvelope>) -> Result<bool, StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(DbCommand::CommitMemory { events, reply }, rx)
+            .await
     }
 
     pub async fn append_local_batch(
