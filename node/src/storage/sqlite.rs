@@ -45,6 +45,16 @@ struct RawEventRow {
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
+pub struct InboxItem {
+    pub id: String,
+    pub character: String,
+    pub character_uuid: String,
+    pub time: i64,
+    pub read: bool,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct JobHead {
     pub revision: u64,
     pub event_id: Uuid,
@@ -66,6 +76,121 @@ pub struct TaskSummary {
 }
 
 impl SqliteStore {
+    pub(super) fn inbox(&self) -> Result<Vec<InboxItem>, StorageError> {
+        let mut receipt_stmt = self.conn.prepare(
+            "SELECT local_seq, event_id, character_uuid, channel, event_type,
+                    experience_id, slot_key, base_revision, resolves_conflict_id,
+                    occurred_at, source_device_id, dek_version, payload_enc,
+                    cloud_seq, sync_state
+             FROM events
+             WHERE event_type = 'inbox_receipt'
+               AND sync_state != 'rejected'",
+        )?;
+        let mut receipts = std::collections::HashMap::<(Uuid, Uuid), (bool, bool)>::new();
+        for row in receipt_stmt.query_map([], read_raw_event_row)? {
+            let Ok(stored) = self.decrypt_raw_row(row?) else {
+                continue;
+            };
+            if let EventPayload::InboxReceipt { message_id, read } = stored.envelope.payload {
+                let entry = receipts
+                    .entry((stored.envelope.character_uuid, message_id))
+                    .or_insert((false, false));
+                if read {
+                    entry.1 = true;
+                } else {
+                    entry.0 = true;
+                }
+            }
+        }
+        receipts.retain(|_, (has_unread, _)| *has_unread);
+        if receipts.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut revoked = std::collections::HashSet::<(Uuid, Uuid)>::new();
+        let mut rev_stmt = self.conn.prepare(
+            "SELECT local_seq, event_id, character_uuid, channel, event_type,
+                    experience_id, slot_key, base_revision, resolves_conflict_id,
+                    occurred_at, source_device_id, dek_version, payload_enc,
+                    cloud_seq, sync_state
+             FROM events
+             WHERE event_type = 'event_revoked'
+               AND sync_state != 'rejected'",
+        )?;
+        for row in rev_stmt.query_map([], read_raw_event_row)? {
+            let Ok(stored) = self.decrypt_raw_row(row?) else {
+                continue;
+            };
+            if let EventPayload::EventRevoked {
+                target_event_ids, ..
+            } = stored.envelope.payload
+            {
+                for target in target_event_ids {
+                    revoked.insert((stored.envelope.character_uuid, target));
+                }
+            }
+        }
+
+        let mut msg_stmt = self.conn.prepare(
+            "SELECT local_seq, event_id, character_uuid, channel, event_type,
+                    experience_id, slot_key, base_revision, resolves_conflict_id,
+                    occurred_at, source_device_id, dek_version, payload_enc,
+                    cloud_seq, sync_state
+             FROM events
+             WHERE event_id = ?1
+               AND character_uuid = ?2
+               AND event_type = 'agent_step_completed'
+               AND sync_state != 'rejected'
+             LIMIT 1",
+        )?;
+        let mut candidates: Vec<(i64, i64, InboxItem)> = Vec::new();
+        for ((char_uuid, message_id), (_, is_read)) in receipts {
+            if revoked.contains(&(char_uuid, message_id)) {
+                continue;
+            }
+            let Some(raw) = msg_stmt
+                .query_row(
+                    params![message_id.to_string(), char_uuid.to_string()],
+                    read_raw_event_row,
+                )
+                .optional()?
+            else {
+                continue;
+            };
+            let local_seq = raw.local_seq;
+            let Ok(stored) = self.decrypt_raw_row(raw) else {
+                continue;
+            };
+            if let EventPayload::AgentStepCompleted { outputs, .. } = stored.envelope.payload
+                && let Some(text) = outputs.into_iter().rev().find_map(|o| match o {
+                    crate::core::ModelOutputItem::Message { text }
+                        if !text.trim().is_empty() =>
+                    {
+                        Some(text)
+                    }
+                    _ => None,
+                })
+            {
+                let cid_str = char_uuid.to_string();
+                candidates.push((
+                    stored.envelope.occurred_at,
+                    local_seq,
+                    InboxItem {
+                        id: message_id.to_string(),
+                        character: cid_str.clone(),
+                        character_uuid: cid_str,
+                        time: stored.envelope.occurred_at,
+                        read: is_read,
+                        text,
+                    },
+                ));
+            }
+        }
+        candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        candidates.truncate(100);
+        Ok(candidates.into_iter().map(|(_, _, item)| item).collect())
+    }
+
     pub(super) fn jobs(&self, character_uuid: Uuid) -> Result<Vec<JobHead>, StorageError> {
         let mut stmt = self.conn.prepare(
             "SELECT e.local_seq, e.event_id, e.character_uuid, e.channel, e.event_type,
@@ -790,6 +915,7 @@ pub fn payload_event_type(payload: &EventPayload) -> &'static str {
         EventPayload::DreamCheckpointRecorded { .. } => "dream_checkpoint_recorded",
         EventPayload::OwnerKeyRotated { .. } => "owner_key_rotated",
         EventPayload::JobChanged { .. } => "job_changed",
+        EventPayload::InboxReceipt { .. } => "inbox_receipt",
     }
 }
 

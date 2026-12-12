@@ -163,6 +163,7 @@ impl RpcRequest {
             RpcRequest::ClientChatStream { .. } => PeerScope::ClientChat,
             RpcRequest::ClientCall { action, .. } => match action.as_str() {
                 "get_node_info" => PeerScope::Capabilities,
+                "list_inbox" | "read_inbox" | "wait_inbox" => PeerScope::ClientInbox,
                 "list_characters"
                 | "get_active_stream"
                 | "get_experience_stream"

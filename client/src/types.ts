@@ -284,6 +284,7 @@ export interface BilateralDeviceGrant {
 
 export type PeerScope =
   | "capabilities"
+  | "client_inbox"
   | "client_chat"
   | "client_admin"
   | "experience_pull"

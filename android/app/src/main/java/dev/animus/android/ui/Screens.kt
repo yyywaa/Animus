@@ -153,6 +153,7 @@ private fun CharacterListScreen(state: AnimusUiState, vm: AnimusViewModel) {
                     IconButton(onClick = { vm.refreshHostAndCharacters() }) {
                         Icon(Icons.Default.Refresh, contentDescription = "Refresh", tint = AnimusPalette.TextSecondary)
                     }
+                    state.activeHost?.let { InboxButton(it) }
                     IconButton(onClick = { vm.setPairingSheet(true) }) {
                         Icon(Icons.Default.Hub, contentDescription = "Nodes & Pairing", tint = AnimusPalette.Accent)
                     }

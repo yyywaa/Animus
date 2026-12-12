@@ -27,6 +27,7 @@ interface ActivitySpaceModalProps {
 
 const ALL_SCOPES: PeerScope[] = [
   "capabilities",
+  "client_inbox",
   "client_chat",
   "client_admin",
   "experience_pull",

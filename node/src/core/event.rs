@@ -690,6 +690,11 @@ pub enum EventPayload {
         base_revision: u64,
         job: Box<crate::core::jobs::Job>,
     },
+    /// Monotonic append-only pointer for proactive replies and read receipts.
+    InboxReceipt {
+        message_id: Uuid,
+        read: bool,
+    },
 }
 
 impl EventPayload {
@@ -865,7 +870,8 @@ impl EventPayload {
                 .map_err(CoreError::InvalidWakeRule),
             EventPayload::EventRevoked { .. }
             | EventPayload::WakeRuleDeleted { .. }
-            | EventPayload::DreamCheckpointRecorded { .. } => Ok(()),
+            | EventPayload::DreamCheckpointRecorded { .. }
+            | EventPayload::InboxReceipt { .. } => Ok(()),
         }
     }
 
@@ -880,7 +886,8 @@ impl EventPayload {
             | EventPayload::CharacterPolicyUpdated { .. }
             | EventPayload::DreamCheckpointRecorded { .. }
             | EventPayload::OwnerKeyRotated { .. }
-            | EventPayload::JobChanged { .. } => SyncChannel::Priority,
+            | EventPayload::JobChanged { .. }
+            | EventPayload::InboxReceipt { .. } => SyncChannel::Priority,
             EventPayload::InputRecorded { .. }
             | EventPayload::AgentStepCompleted { .. }
             | EventPayload::CompactCheckpoint { .. }
@@ -895,7 +902,8 @@ impl EventPayload {
             | EventPayload::WakeRuleUpserted { .. }
             | EventPayload::WakeRuleDeleted { .. }
             | EventPayload::CharacterPolicyUpdated { .. }
-            | EventPayload::OwnerKeyRotated { .. } => None,
+            | EventPayload::OwnerKeyRotated { .. }
+            | EventPayload::InboxReceipt { .. } => None,
             EventPayload::ExperienceCreated { experience_id, .. }
             | EventPayload::ExperienceUpdated { experience_id, .. }
             | EventPayload::InputRecorded { experience_id, .. }

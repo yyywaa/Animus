@@ -393,6 +393,7 @@ impl CharacterRuntime {
         experience_title: String,
         prompt: String,
         allow_tools: bool,
+        proactive: bool,
         event_tx: mpsc::Sender<RuntimeStreamEvent>,
     ) -> Result<TurnOutcome, String> {
         if !self.state.experiences.contains_key(&experience_id) {
@@ -426,7 +427,7 @@ impl CharacterRuntime {
             })
             .await;
         let outcome = self
-            .run_step_loop_inner(experience_id, allow_tools, Some(event_tx.clone()))
+            .run_step_loop_inner(experience_id, allow_tools, proactive, Some(event_tx.clone()))
             .await?;
         let _ = event_tx
             .send(RuntimeStreamEvent::TurnCompleted {
@@ -473,7 +474,9 @@ impl CharacterRuntime {
                     })
                     .await;
             }
-            let outcome = self.run_step_loop(exp_id, event_tx.clone()).await?;
+            let outcome = self
+                .run_step_loop_inner(exp_id, true, true, event_tx.clone())
+                .await?;
             if let Some(tx) = &event_tx {
                 let _ = tx
                     .send(RuntimeStreamEvent::TurnCompleted {
@@ -785,13 +788,14 @@ impl CharacterRuntime {
         exp_id: Uuid,
         event_tx: Option<mpsc::Sender<RuntimeStreamEvent>>,
     ) -> Result<TurnOutcome, String> {
-        self.run_step_loop_inner(exp_id, true, event_tx).await
+        self.run_step_loop_inner(exp_id, true, false, event_tx).await
     }
 
     async fn run_step_loop_inner(
         &mut self,
         exp_id: Uuid,
         allow_tools: bool,
+        proactive: bool,
         event_tx: Option<mpsc::Sender<RuntimeStreamEvent>>,
     ) -> Result<TurnOutcome, String> {
         let character_uuid = self.character_uuid();
@@ -937,7 +941,21 @@ impl CharacterRuntime {
 
             let step_event = self.make_envelope(step_payload)?;
             let step_event_id = step_event.event_id;
-            self.commit_events(vec![step_event]).await?;
+            let has_tool_calls = outputs
+                .iter()
+                .any(|item| matches!(item, ModelOutputItem::ToolCall { .. }));
+            let has_text = outputs.iter().any(|item| {
+                matches!(item, ModelOutputItem::Message { text } if !text.trim().is_empty())
+            });
+            if proactive && !has_tool_calls && has_text {
+                let receipt = self.make_envelope(EventPayload::InboxReceipt {
+                    message_id: step_event_id,
+                    read: false,
+                })?;
+                self.commit_events(vec![step_event, receipt]).await?;
+            } else {
+                self.commit_events(vec![step_event]).await?;
+            }
             steps_executed += 1;
 
             if let Some(tx) = &event_tx {

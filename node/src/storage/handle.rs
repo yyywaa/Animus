@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 use crate::core::{EventEnvelope, SyncChannel};
 
-use super::sqlite::{JobHead, SqliteStore};
+use super::sqlite::{InboxItem, JobHead, SqliteStore};
 use super::types::{
     AppendOutcome, PendingExperienceSummary, ReencryptReport, StorageError, StoredEvent, SyncBatch,
 };
@@ -66,6 +66,9 @@ enum DbCommand {
     GetCursor {
         channel: SyncChannel,
         reply: oneshot::Sender<Result<u64, StorageError>>,
+    },
+    Inbox {
+        reply: oneshot::Sender<Result<Vec<InboxItem>, StorageError>>,
     },
     Jobs {
         character_uuid: Uuid,
@@ -180,6 +183,9 @@ impl StoreHandle {
                         }
                         DbCommand::GetCursor { channel, reply } => {
                             let _ = reply.send(store.get_cursor(channel));
+                        }
+                        DbCommand::Inbox { reply } => {
+                            let _ = reply.send(store.inbox());
                         }
                         DbCommand::Jobs {
                             character_uuid,
@@ -347,6 +353,11 @@ impl StoreHandle {
     pub async fn get_cursor(&self, channel: SyncChannel) -> Result<u64, StorageError> {
         let (reply, rx) = oneshot::channel();
         self.send(DbCommand::GetCursor { channel, reply }, rx).await
+    }
+
+    pub async fn inbox(&self) -> Result<Vec<InboxItem>, StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(DbCommand::Inbox { reply }, rx).await
     }
 
     pub async fn jobs(&self, character_uuid: Uuid) -> Result<Vec<JobHead>, StorageError> {

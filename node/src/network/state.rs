@@ -161,6 +161,106 @@ impl ApiState {
         }
     }
 
+    pub async fn list_inbox(&self) -> Result<Vec<crate::storage::sqlite::InboxItem>, String> {
+        let mut rows = self.store.inbox().await.map_err(|e| e.to_string())?;
+        let slug_map: HashMap<String, String> = self
+            .list_characters()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|c| (c.resolved_uuid().to_string(), c.character_id))
+            .collect();
+        for row in &mut rows {
+            if let Some(slug) = slug_map.get(&row.character_uuid) {
+                row.character = slug.clone();
+            }
+        }
+        Ok(rows)
+    }
+
+    pub async fn list_inbox_for_caller(
+        &self,
+        caller: &CallerIdentity,
+    ) -> Result<Vec<crate::storage::sqlite::InboxItem>, String> {
+        let mut allowed_uuids = HashSet::new();
+        for ch in self.list_characters()? {
+            let uuid = ch.resolved_uuid();
+            let events = self.store.load_events(uuid).await.map_err(|e| e.to_string())?;
+            let core = CoreState::fold(uuid, &events);
+            if !core.policy.is_owner(&caller.user_id) {
+                continue;
+            }
+            let owner_uid = (!core.policy.owner_user_id.is_empty())
+                .then_some(core.policy.owner_user_id.as_str());
+            if self.territory.check_character_scope(
+                &caller.user_id,
+                &caller.device_id,
+                uuid,
+                owner_uid,
+                PeerScope::ClientInbox,
+            ) == AuthResult::Allowed
+            {
+                allowed_uuids.insert(uuid.to_string());
+            }
+        }
+        let rows = self.list_inbox().await?;
+        Ok(rows
+            .into_iter()
+            .filter(|row| allowed_uuids.contains(&row.character_uuid))
+            .collect())
+    }
+
+    pub async fn mark_read(&self, id: Uuid) -> Result<bool, String> {
+        self.mark_read_inner(id, None).await
+    }
+
+    async fn mark_read_inner(
+        &self,
+        id: Uuid,
+        caller: Option<&CallerIdentity>,
+    ) -> Result<bool, String> {
+        let rows = match caller {
+            Some(c) => self.list_inbox_for_caller(c).await?,
+            None => self.list_inbox().await?,
+        };
+        let Some(row) = rows.into_iter().find(|row| row.id == id.to_string()) else {
+            return Ok(false);
+        };
+        if !row.read {
+            let char_uuid = Uuid::parse_str(&row.character_uuid)
+                .map_err(|e| format!("invalid character_uuid: {e}"))?;
+            if let Ok(vault) = self.store.vault().await {
+                vault
+                    .write()
+                    .unwrap()
+                    .ensure_character_dek(char_uuid)
+                    .map_err(|e| e.to_string())?;
+            }
+            let receipt = EventEnvelope::new(
+                Uuid::now_v7(),
+                char_uuid,
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as i64,
+                self.config_snapshot().device_id,
+                EventPayload::InboxReceipt {
+                    message_id: id,
+                    read: true,
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            self.store
+                .append_local(receipt)
+                .await
+                .map_err(|e| e.to_string())?;
+            self.coordinator.notify_priority_change();
+            self.publish_event(ServerPushEvent::StateChanged {
+                character_id: Some(row.character),
+            });
+        }
+        Ok(true)
+    }
+
     pub fn with_api_token(mut self, token: impl Into<String>) -> Self {
         let token = token.into();
         if !token.trim().is_empty() {
@@ -621,6 +721,7 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
         experience_title: String,
         prompt: String,
         allow_tools: bool,
+        proactive: bool,
         effects: Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<crate::runtime::TurnOutcome, String> {
         let rt_arc = self.get_or_load_runtime(character_id).await?;
@@ -646,6 +747,7 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
                 experience_title,
                 prompt,
                 allow_tools,
+                proactive,
                 stream_tx.clone(),
             )
             .await;
@@ -1176,6 +1278,49 @@ impl ClientRpcHandler for ApiState {
                         "peer_count": devices.len(),
                         "recoverable_chat": true,
                     })
+                }
+                "list_inbox" => {
+                    let messages = self.list_inbox_for_caller(&caller).await?;
+                    serde_json::json!({ "messages": messages })
+                }
+                "read_inbox" => {
+                    let id: Uuid = serde_json::from_value(payload["id"].clone())
+                        .map_err(|_| "Invalid message ID")?;
+                    serde_json::json!({ "ok": self.mark_read_inner(id, Some(&caller)).await? })
+                }
+                "wait_inbox" => {
+                    let mut changes = self.subscribe_events();
+                    let known = payload["latest"].as_str().unwrap_or("");
+                    let mut rows = self.list_inbox_for_caller(&caller).await?;
+                    if rows.first().map(|r| r.id.as_str()).unwrap_or("") == known {
+                        let _ = tokio::time::timeout(Duration::from_secs(14), async {
+                            while let Ok(ev) = changes.recv().await {
+                                if matches!(
+                                    ev,
+                                    ServerPushEvent::CharacterStream {
+                                        event: RuntimeStreamEvent::TurnCompleted { .. },
+                                        ..
+                                    } | ServerPushEvent::StateChanged { .. }
+                                ) {
+                                    break;
+                                }
+                            }
+                        })
+                        .await;
+                        rows = self.list_inbox_for_caller(&caller).await?;
+                    }
+                    let summaries: Vec<_> = rows
+                        .iter()
+                        .map(|row| {
+                            serde_json::json!({
+                                "id": row.id,
+                                "character": row.character,
+                                "read": row.read,
+                                "time": row.time,
+                            })
+                        })
+                        .collect();
+                    serde_json::json!({ "messages": summaries })
                 }
                 "list_characters" => {
                     let chars = self.list_characters()?;

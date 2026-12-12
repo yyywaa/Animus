@@ -937,3 +937,75 @@ test("ledger: job_changed locks atomically on (character_uuid, job:<uuid>) and r
   assert.equal(r3.acked.length, 1);
   assert.equal(r3.rejected_event_ids.length, 0);
 });
+
+test("ledger: inbox_receipt commits append-only on priority channel", async () => {
+  const harness = new SqliteD1Harness();
+  const env = makeEnv(harness);
+  const nowMs = 1_750_000_000_000;
+  const worker = createWorkerHandler({ verifier, nowMs: () => nowMs });
+
+  const owner = keygenUser();
+  const devA = keygenUser();
+  const charA = crypto.randomUUID();
+  const msgId = crypto.randomUUID();
+  const dekA = crypto.randomBytes(32);
+
+  const delA = signDelegation({
+    userSkB64: owner.sk_b64,
+    deviceId: "dev-a",
+    deviceSigSkB64: devA.sk_b64,
+    issuedAt: nowMs - 1_000,
+    expiresAt: nowMs + 86_400_000,
+  });
+  const claimA = signClaim({
+    ownerSkB64: owner.sk_b64,
+    characterUuid: charA,
+    policyRevision: 1,
+    activeDekVersion: 1,
+    syncDeviceIds: ["dev-a"],
+    issuedAt: nowMs - 1_000,
+    expiresAt: nowMs + 86_400_000,
+  });
+  harness.seedCharacterAuth({ characterUuid: charA, ownerPk: owner.pk, claim: claimA });
+
+  const receipt = encryptEventWire({
+    dek: dekA,
+    header: {
+      event_id: crypto.randomUUID(),
+      character_uuid: charA,
+      channel: "priority",
+      event_type: "inbox_receipt",
+      experience_id: null,
+      slot_key: null,
+      base_revision: null,
+      resolves_conflict_id: null,
+      occurred_at: nowMs,
+      source_device_id: "dev-a",
+      dek_version: 1,
+    },
+    plaintextPayload: { type: "inbox_receipt", message_id: msgId, read: true },
+  });
+
+  const resp = await worker.fetch(
+    buildSignedCloudRequest({
+      method: "POST",
+      pathAndQuery: "/api/v1/sync",
+      characterUuid: charA,
+      deviceId: "dev-a",
+      deviceSigSkB64: devA.sk_b64,
+      delegation: delA,
+      timestampMs: nowMs,
+      body: {
+        device_id: "dev-a",
+        channel: "priority",
+        since_cloud_seq: 0,
+        pending_events: [receipt],
+      },
+    }),
+    env,
+  );
+  assert.equal(resp.status, 200);
+  const body = (await resp.json()) as { acked: unknown[]; rejected_event_ids: string[] };
+  assert.equal(body.acked.length, 1);
+  assert.equal(body.rejected_event_ids.length, 0);
+});

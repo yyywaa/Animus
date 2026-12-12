@@ -1,3 +1,4 @@
+import { Inbox } from "./components/Inbox";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AnimusClient,
@@ -481,6 +482,7 @@ export const App: React.FC = () => {
     isStreaming,
     errorBanner,
     onDismissError: () => setErrorBanner(null),
+    inbox: <Inbox client={client} locale={appearance.locale} online={nodeOnline} />,
     onSelectCharacter: setSelectedCharId,
     onCreateCharacter: handleCreateCharacter,
     onDeleteCharacter: handleDeleteCharacter,
@@ -557,6 +559,7 @@ export const App: React.FC = () => {
             t={t}
             characters={characters}
             selectedId={selectedCharId}
+            inbox={shellProps.inbox}
             onSelect={setSelectedCharId}
             onCreateCharacter={handleCreateCharacter}
             identity={identity}
