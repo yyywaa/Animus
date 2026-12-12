@@ -26,6 +26,8 @@ struct DreamProposal {
     #[serde(default)]
     soul: Option<String>,
     #[serde(default)]
+    habits: serde_json::Value,
+    #[serde(default)]
     user_long_term: Option<String>,
     #[serde(default)]
     user_recent: Option<String>,
@@ -66,7 +68,9 @@ impl DreamingEngine {
         }
 
         let digested_ids: Vec<Uuid> = undigested.iter().map(|e| e.event_id).collect();
-        let prompt_items = build_dreaming_prompt(&state, &undigested);
+        let feedback = super::persona::feedback(&state, &all_events);
+        let mut prompt_items = build_dreaming_prompt(&state, &undigested);
+        super::persona::extend_prompt(&mut prompt_items, &feedback);
 
         let outputs = llm
             .complete(ModelRequest {
@@ -85,7 +89,11 @@ impl DreamingEngine {
             })
             .ok_or_else(|| "dreaming model returned no message".to_string())?;
 
-        let proposal = parse_dream_proposal(&raw_text)?;
+        let mut proposal = parse_dream_proposal(&raw_text)?;
+        let current = &state.memory(MemoryLayer::Soul).content;
+        let (next, support) = super::persona::evolve(current, proposal.soul.as_deref(),
+            &proposal.habits, &feedback, &digested_ids);
+        proposal.soul = next;
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
@@ -98,6 +106,8 @@ impl DreamingEngine {
             let trimmed = soul.trim();
             if !trimmed.is_empty() && trimmed != state.memory(MemoryLayer::Soul).content.trim() {
                 let base_rev = state.memory(MemoryLayer::Soul).revision;
+                let digested_ids: Vec<_> = digested_ids.iter().chain(support.iter())
+                    .copied().collect::<std::collections::BTreeSet<_>>().into_iter().collect();
                 batch.push(
                     EventEnvelope::new(
                         Uuid::now_v7(),

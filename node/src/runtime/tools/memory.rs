@@ -489,6 +489,9 @@ impl HostCapability for MemoryUpdateSoulTool {
                 .to_string();
 
             let state = ctx.load_state().await?;
+            let content = crate::runtime::persona::preserve(
+                &state.memory(MemoryLayer::Soul).content, &content,
+            );
             let base_revision = state.memory(MemoryLayer::Soul).revision;
             let envelope = ctx.make_envelope(EventPayload::MemoryUpdated {
                 layer: MemoryLayer::Soul,

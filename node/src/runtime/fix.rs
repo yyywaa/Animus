@@ -76,6 +76,11 @@ impl ConflictFixEngine {
                     )
                 })?;
 
+            let merged_content = if conflict.layer == MemoryLayer::Soul {
+                super::persona::preserve(&current_doc.content, &merged_content)
+            } else {
+                merged_content
+            };
             let now_ms = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_millis() as i64)
