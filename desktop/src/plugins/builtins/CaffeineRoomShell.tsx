@@ -51,6 +51,7 @@ export const CaffeineRoomShell: React.FC<AnimusShellProps> = ({
   onTriggerCompact,
   onTriggerDream,
   onOpenActivitySpace,
+  taskCenter,
   onOpenBackup,
   onOpenPlugins,
   uiPlugins,
@@ -440,6 +441,8 @@ export const CaffeineRoomShell: React.FC<AnimusShellProps> = ({
               {copied ? "ok" : "cp"}
             </button>
           </div>
+
+          {taskCenter}
 
           <button
             type="button"

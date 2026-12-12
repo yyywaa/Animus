@@ -83,6 +83,91 @@ export class AnimusClient {
     return this.jsonRequest("PATCH", "/api/v1/config", patch);
   }
 
+  async listJobs(character: string) {
+    return this.jsonRequest<{
+      device: string;
+      jobs: Array<{
+        revision: number;
+        event_id: string;
+        synced: boolean;
+        local_grant: boolean;
+        job: {
+          id: string;
+          experience_id: string;
+          title: string;
+          steps: string[];
+          completed_steps: number;
+          depends_on: string | null;
+          target: string | null;
+          owner: string;
+          global: boolean;
+          allow_tools: boolean;
+          attempts: number;
+          error: string | null;
+          phase:
+            | "ready"
+            | "running"
+            | "pausing"
+            | "paused"
+            | "review"
+            | "failed"
+            | "done"
+            | "cancelled";
+        };
+      }>;
+    }>("GET", `/api/v1/jobs/${encodeURIComponent(character)}`);
+  }
+
+  async createJob(
+    character: string,
+    data: {
+      title: string;
+      steps: string[];
+      allow_tools: boolean;
+      depends_on?: string;
+    },
+  ) {
+    return this.jsonRequest<{ id: string }>(
+      "POST",
+      `/api/v1/jobs/${encodeURIComponent(character)}`,
+      data,
+    );
+  }
+
+  async controlJob(
+    character: string,
+    id: string,
+    revision: number,
+    action: "cancel" | "pause" | "resume" | "retry" | "handoff",
+    destination?: string,
+  ) {
+    return this.jsonRequest<boolean>(
+      "POST",
+      `/api/v1/jobs/${encodeURIComponent(character)}/${encodeURIComponent(id)}`,
+      { revision, action, destination },
+    );
+  }
+
+  async listTasks() {
+    return this.jsonRequest<Array<{
+      id: string;
+      character: string | null;
+      command: string;
+      started: number;
+      finished: number | null;
+      status: "running" | "paused" | "completed" | "failed" | "killed" | "unknown";
+      code: number | null;
+    }>>("GET", "/api/v1/tasks");
+  }
+
+  async pauseTask(id: string, pause: boolean) {
+    return this.jsonRequest<boolean>("POST", `/api/v1/tasks/${encodeURIComponent(id)}/pause`, pause);
+  }
+
+  async cancelTask(id: string) {
+    return this.jsonRequest<{ killing: boolean }>("POST", `/api/v1/tasks/${encodeURIComponent(id)}/cancel`);
+  }
+
   // --- Tools & Plugins ---
 
   async listTools(): Promise<ToolSpec[]> {

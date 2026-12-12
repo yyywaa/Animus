@@ -382,6 +382,62 @@ impl CharacterRuntime {
             .await
     }
 
+    /// Executes a single scheduled job step inside its dedicated `Experience`.
+    ///
+    /// Both tool-enabled and analysis-only (`allow_tools = false`) steps run
+    /// through the unified runtime loop with the character's full Memory,
+    /// Experience directory, and prior job Experience history.
+    pub async fn handle_job_step_stream(
+        &mut self,
+        experience_id: Uuid,
+        experience_title: String,
+        prompt: String,
+        allow_tools: bool,
+        event_tx: mpsc::Sender<RuntimeStreamEvent>,
+    ) -> Result<TurnOutcome, String> {
+        if !self.state.experiences.contains_key(&experience_id) {
+            self.refresh_from_ledger().await?;
+        }
+        let mut batch = Vec::new();
+        if !self.state.experiences.contains_key(&experience_id) {
+            let owner_uid = self.resolved_owner_user_id();
+            batch.push(self.make_envelope(EventPayload::ExperienceCreated {
+                experience_id,
+                title: Some(experience_title),
+                kind: ExperienceKind::Direct {
+                    peer_user_id: owner_uid.clone(),
+                },
+                participants: BTreeSet::from([owner_uid]),
+            })?);
+        }
+        batch.push(self.make_envelope(EventPayload::InputRecorded {
+            experience_id,
+            origin: InputOrigin::ExternalTrigger,
+            content: prompt,
+            speaker_user_id: None,
+        })?);
+        self.commit_events(batch).await?;
+        self.ensure_context_for_experience(experience_id).await?;
+
+        let _ = event_tx
+            .send(RuntimeStreamEvent::TurnStarted {
+                character_id: self.config.scope_key(),
+                experience_id,
+            })
+            .await;
+        let outcome = self
+            .run_step_loop_inner(experience_id, allow_tools, Some(event_tx.clone()))
+            .await?;
+        let _ = event_tx
+            .send(RuntimeStreamEvent::TurnCompleted {
+                experience_id: outcome.experience_id,
+                steps_executed: outcome.steps_executed,
+                final_message: outcome.final_message.clone(),
+            })
+            .await;
+        Ok(outcome)
+    }
+
     async fn handle_task_completion_inner(
         &mut self,
         notice: &TaskCompletionNotice,
@@ -729,6 +785,15 @@ impl CharacterRuntime {
         exp_id: Uuid,
         event_tx: Option<mpsc::Sender<RuntimeStreamEvent>>,
     ) -> Result<TurnOutcome, String> {
+        self.run_step_loop_inner(exp_id, true, event_tx).await
+    }
+
+    async fn run_step_loop_inner(
+        &mut self,
+        exp_id: Uuid,
+        allow_tools: bool,
+        event_tx: Option<mpsc::Sender<RuntimeStreamEvent>>,
+    ) -> Result<TurnOutcome, String> {
         let character_uuid = self.character_uuid();
         let cache_key = format!("{}:{}:{}", self.device_id, character_uuid, exp_id);
         let mut steps_executed = 0;
@@ -755,7 +820,20 @@ impl CharacterRuntime {
                 .items()
                 .to_vec();
 
-            let completion = if let Some(tx) = &event_tx {
+            let completion = if !allow_tools {
+                let items = self
+                    .llm
+                    .complete_with_tools(
+                        ModelRequest {
+                            model: &self.config.model,
+                            input: &items_snapshot,
+                            prompt_cache_key: Some(&cache_key),
+                        },
+                        &[],
+                    )
+                    .await?;
+                crate::runtime::llm::ModelCompletion { items, usage: None }
+            } else if let Some(tx) = &event_tx {
                 let (delta_tx, mut delta_rx) = mpsc::channel::<StreamDelta>(64);
                 let fwd_tx = tx.clone();
                 let forwarder = tokio::spawn(async move {
@@ -804,6 +882,15 @@ impl CharacterRuntime {
                     arguments_json,
                 } = item
                 {
+                    if !allow_tools {
+                        tool_results.push(ToolCallResult {
+                            call_id: call_id.clone(),
+                            output: "Tools are disabled for this job step".to_string(),
+                            is_error: true,
+                            attachments: Vec::new(),
+                        });
+                        continue;
+                    }
                     if let Some(tx) = &event_tx {
                         let _ = tx
                             .send(RuntimeStreamEvent::ToolStarted {

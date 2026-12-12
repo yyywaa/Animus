@@ -1,11 +1,13 @@
 //! Local HTTP/SSE server for desktop/CLI clients and embedded Iroh P2P transport.
 
+pub mod jobs;
 pub mod p2p;
 pub mod routes_characters;
 pub mod routes_config;
 pub mod routes_p2p;
 pub mod routes_plugins;
 pub mod routes_sync;
+mod routes_tasks;
 pub mod routes_webhooks;
 pub mod state;
 #[cfg(unix)]
@@ -49,6 +51,7 @@ pub fn build_api_router(state: ApiState) -> Router {
         .merge(routes_characters::router())
         .merge(routes_p2p::router())
         .merge(routes_sync::router())
+        .merge(routes_tasks::router())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             guard_local_api,

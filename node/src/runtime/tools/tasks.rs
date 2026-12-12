@@ -63,6 +63,7 @@ impl TaskCompletionNotice {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TaskState {
     Running,
+    Paused,
     Exited { exit_code: Option<i32> },
     Killed,
 }
@@ -73,6 +74,7 @@ struct TaskRecord {
     started_at: Instant,
     state: TaskState,
     kill_tx: Option<oneshot::Sender<()>>,
+    pause_tx: mpsc::Sender<(bool, oneshot::Sender<Result<(), String>>)>,
     /// When true, the caller already moved this task to background, so
     /// completion should emit a `TaskCompletionNotice`.
     notify_on_complete: bool,
@@ -86,6 +88,7 @@ pub struct BackgroundTaskManager {
     default_cwd: PathBuf,
     guardrails: SecurityGuardrails,
     guard: Arc<RwLock<Option<Arc<dyn BashCommandGuard>>>>,
+    journal: Arc<std::sync::OnceLock<crate::storage::StoreHandle>>,
     tasks: Arc<Mutex<HashMap<String, TaskRecord>>>,
     completion_tx: Option<mpsc::Sender<TaskCompletionNotice>>,
 }
@@ -117,9 +120,30 @@ impl BackgroundTaskManager {
             default_cwd,
             guardrails,
             guard: Arc::new(RwLock::new(None)),
+            journal: Arc::default(),
             tasks: Arc::new(Mutex::new(HashMap::new())),
             completion_tx,
         }
+    }
+
+    pub fn attach_journal(&self, store: crate::storage::StoreHandle) {
+        let _ = self.journal.set(store);
+    }
+
+    pub fn live_status(&self, id: &str) -> Option<&'static str> {
+        match self.tasks.lock().unwrap().get(id)?.state {
+            TaskState::Running => Some("running"),
+            TaskState::Paused => Some("paused"),
+            _ => None,
+        }
+    }
+
+    pub async fn set_paused(&self, id: &str, pause: bool) -> Result<(), String> {
+        let sender = self.tasks.lock().unwrap().get(id)
+            .map(|r| r.pause_tx.clone()).ok_or("Unknown task")?;
+        let (tx, rx) = oneshot::channel();
+        sender.send((pause, tx)).await.map_err(|_| "Task finished")?;
+        rx.await.map_err(|_| "Task finished")?
     }
 
     pub fn set_guard(&self, guard: Option<Arc<dyn BashCommandGuard>>) {
@@ -179,15 +203,29 @@ impl BackgroundTaskManager {
             .map_err(|e| format!("failed to clone log handle: {e}"))?;
 
         let mut cmd = build_guarded_shell_command(&command, &self.guardrails);
-        cmd.current_dir(&workdir)
+        #[cfg(unix)]
+        cmd.process_group(0);
+        cmd.kill_on_drop(true).current_dir(&workdir)
             .stdout(Stdio::from(stdout_file))
             .stderr(Stdio::from(stderr_file))
             .stdin(Stdio::null());
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("failed to spawn command `{command}`: {e}"))?;
+        let journal = self.journal.get().cloned();
+        if let Some(db) = &journal {
+            db.task_start(task_id.clone(), character_id.clone(), command.chars().take(240).collect())
+                .await.map_err(|e| format!("cannot record task: {e}"))?;
+        }
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(err) => {
+                if let Some(db) = journal {
+                    let _ = db.task_finish(task_id, "failed", None).await;
+                }
+                return Err(format!("failed to spawn command `{command}`: {err}"));
+            }
+        };
 
+        let (pause_tx, mut pause_rx) = mpsc::channel::<(bool, oneshot::Sender<Result<(), String>>)>(4);
         let (kill_tx, mut kill_rx) = oneshot::channel::<()>();
         let (done_tx, done_rx) = oneshot::channel::<(Option<i32>, bool)>();
 
@@ -201,6 +239,7 @@ impl BackgroundTaskManager {
                     started_at: Instant::now(),
                     state: TaskState::Running,
                     kill_tx: Some(kill_tx),
+                    pause_tx,
                     notify_on_complete: background,
                 },
             );
@@ -214,15 +253,28 @@ impl BackgroundTaskManager {
         let log_path_bg = log_path.clone();
 
         tokio::spawn(async move {
-            let (exit_code, killed) = tokio::select! {
-                status = child.wait() => {
-                    let code = status.ok().and_then(|s| s.code());
-                    (code, false)
-                }
-                _ = &mut kill_rx => {
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
-                    (None, true)
+            let (exit_code, killed) = loop {
+                tokio::select! {
+                    status = child.wait() => break (status.ok().and_then(|s| s.code()), false),
+                    _ = &mut kill_rx => {
+                        #[cfg(unix)]
+                        let _ = signal_group(&child, "-KILL");
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                        break (None, true);
+                    }
+                    Some((pause, reply)) = pause_rx.recv() => {
+                        #[cfg(unix)]
+                        let result = signal_group(&child, if pause { "-STOP" } else { "-CONT" });
+                        #[cfg(not(unix))]
+                        let result: Result<(), String> = Err("Pause requires a Unix host".into());
+                        if result.is_ok()
+                            && let Some(rec) = tasks_ref.lock().unwrap().get_mut(&task_id_bg)
+                        {
+                            rec.state = if pause { TaskState::Paused } else { TaskState::Running };
+                        }
+                        let _ = reply.send(result);
+                    }
                 }
             };
 
@@ -240,6 +292,17 @@ impl BackgroundTaskManager {
                     false
                 }
             };
+
+            let status = match (killed, exit_code) {
+                (true, _) => "killed",
+                (_, Some(0)) => "completed",
+                _ => "failed",
+            };
+            if let Some(db) = journal
+                && let Err(e) = db.task_finish(task_id_bg.clone(), status, exit_code).await
+            {
+                eprintln!("failed to record task completion: {e}");
+            }
 
             let _ = done_tx.send((exit_code, killed));
 
@@ -299,7 +362,7 @@ impl BackgroundTaskManager {
                     let mut guard = self.tasks.lock().unwrap();
                     if let Some(rec) = guard.get_mut(&task_id) {
                         rec.notify_on_complete = true;
-                        if rec.state != TaskState::Running {
+                        if !matches!(rec.state, TaskState::Running | TaskState::Paused) {
                             should_emit_now = Some(rec.state.clone());
                         }
                     }
@@ -310,7 +373,7 @@ impl BackgroundTaskManager {
                     let (exit_code, killed) = match final_state {
                         TaskState::Exited { exit_code } => (exit_code, false),
                         TaskState::Killed => (None, true),
-                        TaskState::Running => (None, false),
+                        TaskState::Running | TaskState::Paused => (None, false),
                     };
                     let tail = read_tail_from_file(&log_path, DEFAULT_MAX_LINES, DEFAULT_MAX_BYTES);
                     let _ = tx
@@ -346,6 +409,7 @@ impl BackgroundTaskManager {
         let tail = read_tail_from_file(&rec.log_path, 200, 32 * 1024);
         let (status, exit_code) = match rec.state {
             TaskState::Running => ("running", None),
+            TaskState::Paused => ("paused", None),
             TaskState::Exited { exit_code } => ("exited", exit_code),
             TaskState::Killed => ("killed", None),
         };
@@ -372,6 +436,21 @@ impl BackgroundTaskManager {
         } else {
             Ok(json!({ "task_id": task_id, "killing": false, "notice": "task already finished" }))
         }
+    }
+}
+
+#[cfg(unix)]
+fn signal_group(child: &tokio::process::Child, signal: &str) -> Result<(), String> {
+    let id = child.id().filter(|&id| id > 1 && id <= i32::MAX as u32).ok_or("Task finished")?;
+    // Only the worker owning this unreaped child can signal its group.
+    // Neither the signal nor the process identifier comes from the request.
+    let result = std::process::Command::new("/bin/kill")
+        .args([signal, &format!("-{id}")])
+        .output().map_err(|e| e.to_string())?;
+    if result.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&result.stderr).into_owned())
     }
 }
 

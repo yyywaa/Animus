@@ -145,7 +145,9 @@ async fn slow_bash_transitions_to_background_and_injects_completion_event() {
 
     let (tx, mut rx) = mpsc::channel::<TaskCompletionNotice>(16);
     let plugins = PluginRegistry::new();
-    register_coding_tools(&plugins, workspace, paths.blobs_dir.clone(), Some(tx)).unwrap();
+    let manager = register_coding_tools(&plugins, workspace, paths.blobs_dir.clone(), Some(tx)).unwrap();
+    let journal = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths).unwrap());
+    manager.attach_journal(journal);
     let sandbox = JsSandbox::new(SandboxConfig::default());
 
     // Fast sync command returns immediately without emitting a duplicate background event.
@@ -236,6 +238,17 @@ async fn slow_bash_transitions_to_background_and_injects_completion_event() {
         .expect("kill notice timeout")
         .expect("channel open");
     assert!(kill_notice.killed);
+
+    // A new connection sees the final states even without the process manager.
+    let reopened = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths).unwrap());
+    let rows = reopened.task_list().await.unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].id, kill_notice.task_id);
+    assert_eq!(rows[0].status, "killed");
+    assert_eq!(rows[1].id, notice.task_id);
+    assert_eq!(rows[1].status, "completed");
+    assert_eq!(rows[2].code, Some(0));
+    assert!(rows.iter().all(|row| row.finished.is_some()));
 }
 
 #[tokio::test]

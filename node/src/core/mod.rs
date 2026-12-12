@@ -4,6 +4,7 @@
 
 pub mod context;
 pub mod event;
+pub mod jobs;
 pub mod state;
 #[cfg(test)]
 mod tests;

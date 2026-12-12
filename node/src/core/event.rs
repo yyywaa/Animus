@@ -685,6 +685,11 @@ pub enum EventPayload {
         new_owner_public_key: HybridVerifyKey,
         rotation_signature: HybridSignature,
     },
+    /// Thin scheduling checkpoint for a delegated job backed by `job.experience_id`.
+    JobChanged {
+        base_revision: u64,
+        job: Box<crate::core::jobs::Job>,
+    },
 }
 
 impl EventPayload {
@@ -855,6 +860,9 @@ impl EventPayload {
                 }
                 Ok(())
             }
+            EventPayload::JobChanged { job, .. } => job
+                .validate()
+                .map_err(CoreError::InvalidWakeRule),
             EventPayload::EventRevoked { .. }
             | EventPayload::WakeRuleDeleted { .. }
             | EventPayload::DreamCheckpointRecorded { .. } => Ok(()),
@@ -871,7 +879,8 @@ impl EventPayload {
             | EventPayload::WakeRuleDeleted { .. }
             | EventPayload::CharacterPolicyUpdated { .. }
             | EventPayload::DreamCheckpointRecorded { .. }
-            | EventPayload::OwnerKeyRotated { .. } => SyncChannel::Priority,
+            | EventPayload::OwnerKeyRotated { .. }
+            | EventPayload::JobChanged { .. } => SyncChannel::Priority,
             EventPayload::InputRecorded { .. }
             | EventPayload::AgentStepCompleted { .. }
             | EventPayload::CompactCheckpoint { .. }
@@ -894,6 +903,7 @@ impl EventPayload {
             | EventPayload::CompactCheckpoint { experience_id, .. }
             | EventPayload::EventRevoked { experience_id, .. }
             | EventPayload::DreamCheckpointRecorded { experience_id, .. } => Some(*experience_id),
+            EventPayload::JobChanged { job, .. } => Some(job.experience_id),
         }
     }
 
@@ -901,6 +911,7 @@ impl EventPayload {
         match self {
             EventPayload::MemoryUpdated { slot, .. }
             | EventPayload::ConflictRecorded { slot, .. } => Some(slot.slot_key()),
+            EventPayload::JobChanged { job, .. } => Some(job.slot_key()),
             _ => None,
         }
     }

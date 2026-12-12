@@ -17,6 +17,7 @@ import {
   type RootIdentityResponse,
   type TrustedUserRecord,
 } from "@animus/client";
+import { TaskCenter } from "./components/TaskCenter";
 import { createElectronApiFetch } from "./ipcFetch";
 import { ActivitySpaceModal } from "./components/ActivitySpaceModal";
 import { BackupModal } from "./components/BackupModal";
@@ -518,6 +519,7 @@ export const App: React.FC = () => {
       });
     },
     onOpenActivitySpace: () => setActivityModalOpen(true),
+    taskCenter: <TaskCenter client={client} locale={appearance.locale} selected={selectedCharId} />,
     onOpenBackup: () => setBackupModalOpen(true),
     onOpenPlugins: handleOpenPlugins,
     uiPlugins,
@@ -560,6 +562,7 @@ export const App: React.FC = () => {
             identity={identity}
             syncStatus={syncStatus}
             nodeOnline={nodeOnline}
+            taskCenter={shellProps.taskCenter}
             onOpenBackup={() => setBackupModalOpen(true)}
             onOpenPlugins={handleOpenPlugins}
             activePlugin={activePlugin}

@@ -56,6 +56,23 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(), StorageError> {
         CREATE INDEX IF NOT EXISTS idx_events_sync_state
             ON events (sync_state, channel, local_seq);
 
+        CREATE TABLE IF NOT EXISTS task_starts (
+            id TEXT PRIMARY KEY,
+            character TEXT,
+            command TEXT NOT NULL,
+            started INTEGER NOT NULL DEFAULT (CAST(unixepoch('subsec') * 1000 AS INTEGER))
+        );
+        CREATE TABLE IF NOT EXISTS task_finishes (
+            id TEXT PRIMARY KEY REFERENCES task_starts(id),
+            status TEXT NOT NULL,
+            code INTEGER,
+            finished INTEGER NOT NULL DEFAULT (CAST(unixepoch('subsec') * 1000 AS INTEGER))
+        );
+
+        CREATE TABLE IF NOT EXISTS local_tool_grants (
+            event_id TEXT PRIMARY KEY
+        );
+
         CREATE TABLE IF NOT EXISTS sync_cursors (
             channel        TEXT    PRIMARY KEY CHECK (channel IN ('priority', 'stream')),
             last_cloud_seq INTEGER NOT NULL
