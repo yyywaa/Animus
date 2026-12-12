@@ -394,6 +394,17 @@ impl CloudSyncClient {
         Ok(total_pulled)
     }
 
+    pub async fn presence(&self, device: &str, action: &str) -> Result<serde_json::Value, String> {
+        let url = format!("{}/api/v1/presence", self.base_url);
+        let token = self.token.as_deref().ok_or("Missing sync token")?;
+        let response = self.http.post(url).bearer_auth(token)
+            .timeout(Duration::from_secs(8))
+            .json(&serde_json::json!({"device":device,"action":action}))
+            .send().await.map_err(|e| e.to_string())?;
+        response.error_for_status().map_err(|e| e.to_string())?
+            .json().await.map_err(|e| e.to_string())
+    }
+
     /// Attempts to acquire or renew a global exclusive task lease (e.g. Dreaming, Heartbeat).
     pub async fn acquire_lease(
         &self,

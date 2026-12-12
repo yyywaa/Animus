@@ -53,6 +53,29 @@ export default {
       return Response.json(res);
     }
 
+    if (request.method === "POST" && url.pathname === "/api/v1/presence") {
+      const body = await request.json<{ device?: string; action?: string }>().catch(() => null);
+      if (!body || typeof body.device !== "string" || !body.device.trim() || body.device.length > 128 ||
+          !["active","away","check"].includes(body.action ?? "")) {
+        return Response.json({ error: "Invalid presence" }, { status: 400 });
+      }
+      const now = Date.now();
+      if (body.action === "active") {
+        await db.prepare(
+          "INSERT INTO task_leases(lease_key,holder_device_id,expires_at) VALUES ('presence',?1,?2) " +
+          "ON CONFLICT(lease_key) DO UPDATE SET holder_device_id=excluded.holder_device_id,expires_at=excluded.expires_at"
+        ).bind(body.device, now + 90000).run();
+      } else {
+        await db.prepare(
+          "DELETE FROM task_leases WHERE lease_key='presence' AND (expires_at<=?1 OR holder_device_id=?2)"
+        ).bind(now,body.action === "away" ? body.device : "").run();
+      }
+      const active = await db.prepare(
+        "SELECT holder_device_id AS device,expires_at FROM task_leases WHERE lease_key='presence' AND expires_at>?1"
+      ).bind(now).first();
+      return Response.json({active}, {headers:{"Cache-Control":"private, no-store"}});
+    }
+
     if (request.method === "POST" && url.pathname === "/api/v1/leases/acquire") {
       const body = (await request.json()) as LeaseRequest;
       const res = await handleAcquireLease(db, body);
