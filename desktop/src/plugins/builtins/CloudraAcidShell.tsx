@@ -80,6 +80,7 @@ export const CloudraAcidShell: React.FC<AnimusShellProps> = ({
   onCreateCharacter,
   onSend,
   onStop,
+  search,
   onRevoke,
   attachedFiles,
   onPickFiles,
@@ -523,6 +524,7 @@ export const CloudraAcidShell: React.FC<AnimusShellProps> = ({
               </span>
             )}
           </div>
+          {search}
           <button
             type="button"
             onClick={() => onChangeSections({ rightOpen: !rightOpen })}

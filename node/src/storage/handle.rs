@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 use crate::core::{EventEnvelope, SyncChannel};
 
-use super::sqlite::{FileChunk, InboxItem, JobHead, PeerFile, SqliteStore};
+use super::sqlite::{ExperienceQuery, FileChunk, InboxItem, JobHead, PeerFile, SearchHit, SqliteStore};
 use super::types::{
     AppendOutcome, PendingExperienceSummary, ReencryptReport, StorageError, StoredEvent, SyncBatch,
 };
@@ -92,6 +92,11 @@ enum DbCommand {
     DeleteFile {
         id: i64,
         reply: oneshot::Sender<Result<bool, StorageError>>,
+    },
+    SearchExperiences {
+        character_uuid: Uuid,
+        query: ExperienceQuery,
+        reply: oneshot::Sender<Result<Vec<SearchHit>, StorageError>>,
     },
     Jobs {
         character_uuid: Uuid,
@@ -234,6 +239,13 @@ impl StoreHandle {
                         }
                         DbCommand::DeleteFile { id, reply } => {
                             let _ = reply.send(store.delete_file(id));
+                        }
+                        DbCommand::SearchExperiences {
+                            character_uuid,
+                            query,
+                            reply,
+                        } => {
+                            let _ = reply.send(store.search_experiences(character_uuid, query));
                         }
                         DbCommand::Jobs {
                             character_uuid,
@@ -459,6 +471,23 @@ impl StoreHandle {
     pub async fn delete_file(&self, id: i64) -> Result<bool, StorageError> {
         let (reply, rx) = oneshot::channel();
         self.send(DbCommand::DeleteFile { id, reply }, rx).await
+    }
+
+    pub async fn search_experiences(
+        &self,
+        character_uuid: Uuid,
+        query: ExperienceQuery,
+    ) -> Result<Vec<SearchHit>, StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(
+            DbCommand::SearchExperiences {
+                character_uuid,
+                query,
+                reply,
+            },
+            rx,
+        )
+        .await
     }
 
     pub async fn jobs(&self, character_uuid: Uuid) -> Result<Vec<JobHead>, StorageError> {
