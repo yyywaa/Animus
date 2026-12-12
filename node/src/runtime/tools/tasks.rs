@@ -86,6 +86,7 @@ pub struct BackgroundTaskManager {
     default_cwd: PathBuf,
     guardrails: SecurityGuardrails,
     guard: Arc<RwLock<Option<Arc<dyn BashCommandGuard>>>>,
+    journal: Arc<std::sync::OnceLock<crate::storage::StoreHandle>>,
     tasks: Arc<Mutex<HashMap<String, TaskRecord>>>,
     completion_tx: Option<mpsc::Sender<TaskCompletionNotice>>,
 }
@@ -117,9 +118,18 @@ impl BackgroundTaskManager {
             default_cwd,
             guardrails,
             guard: Arc::new(RwLock::new(None)),
+            journal: Arc::default(),
             tasks: Arc::new(Mutex::new(HashMap::new())),
             completion_tx,
         }
+    }
+
+    pub fn attach_journal(&self, store: crate::storage::StoreHandle) {
+        let _ = self.journal.set(store);
+    }
+
+    pub fn is_running(&self, id: &str) -> bool {
+        self.tasks.lock().unwrap().get(id).is_some_and(|r| r.state == TaskState::Running)
     }
 
     pub fn set_guard(&self, guard: Option<Arc<dyn BashCommandGuard>>) {
@@ -184,9 +194,20 @@ impl BackgroundTaskManager {
             .stderr(Stdio::from(stderr_file))
             .stdin(Stdio::null());
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("failed to spawn command `{command}`: {e}"))?;
+        let journal = self.journal.get().cloned();
+        if let Some(db) = &journal {
+            db.task_start(task_id.clone(), character_id.clone(), command.chars().take(240).collect())
+                .await.map_err(|e| format!("cannot record task: {e}"))?;
+        }
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(err) => {
+                if let Some(db) = journal {
+                    let _ = db.task_finish(task_id, "failed", None).await;
+                }
+                return Err(format!("failed to spawn command `{command}`: {err}"));
+            }
+        };
 
         let (kill_tx, mut kill_rx) = oneshot::channel::<()>();
         let (done_tx, done_rx) = oneshot::channel::<(Option<i32>, bool)>();
@@ -240,6 +261,17 @@ impl BackgroundTaskManager {
                     false
                 }
             };
+
+            let status = match (killed, exit_code) {
+                (true, _) => "killed",
+                (_, Some(0)) => "completed",
+                _ => "failed",
+            };
+            if let Some(db) = journal
+                && let Err(e) = db.task_finish(task_id_bg.clone(), status, exit_code).await
+            {
+                eprintln!("failed to record task completion: {e}");
+            }
 
             let _ = done_tx.send((exit_code, killed));
 

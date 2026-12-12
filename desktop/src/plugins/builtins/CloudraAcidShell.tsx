@@ -90,6 +90,7 @@ export const CloudraAcidShell: React.FC<AnimusShellProps> = ({
   onTriggerCompact,
   onTriggerDream,
   onOpenActivitySpace,
+  taskCenter,
   onOpenBackup,
   onOpenPlugins,
   uiPlugins,
@@ -422,6 +423,8 @@ export const CloudraAcidShell: React.FC<AnimusShellProps> = ({
               <CopyIcon />
             </button>
           </div>
+
+          {taskCenter}
 
           <button
             type="button"

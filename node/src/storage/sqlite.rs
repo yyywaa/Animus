@@ -44,7 +44,48 @@ struct RawEventRow {
     sync_state: String,
 }
 
+/// Node-local process metadata. Never enqueue commands for cloud sync or replay.
+#[derive(serde::Serialize, Debug)]
+pub struct TaskSummary {
+    pub id: String,
+    pub character: Option<String>,
+    pub command: String,
+    pub started: i64,
+    pub finished: Option<i64>,
+    pub status: String,
+    pub code: Option<i32>,
+}
+
 impl SqliteStore {
+    pub(super) fn task_start(&self, id: String, character: Option<String>, command: String) -> Result<(), StorageError> {
+        self.conn.execute(
+            "INSERT INTO task_starts(id,character,command) VALUES (?1,?2,?3)",
+            params![id, character, command],
+        )?;
+        Ok(())
+    }
+
+    pub(super) fn task_finish(&self, id: String, status: &str, code: Option<i32>) -> Result<(), StorageError> {
+        self.conn.execute(
+            "INSERT INTO task_finishes(id,status,code) VALUES (?1,?2,?3)",
+            params![id, status, code],
+        )?;
+        Ok(())
+    }
+
+    pub(super) fn task_list(&self) -> Result<Vec<TaskSummary>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT s.id, character, command, started, finished, coalesce(status,'unknown'), code
+             FROM task_starts s LEFT JOIN task_finishes f USING(id)
+             ORDER BY s.rowid DESC LIMIT 100",
+        )?;
+        let rows = stmt.query_map([], |row| Ok(TaskSummary {
+            id: row.get(0)?, character: row.get(1)?, command: row.get(2)?,
+            started: row.get(3)?, finished: row.get(4)?, status: row.get(5)?, code: row.get(6)?,
+        }))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     pub fn open_in_data_dir(paths: &DataPaths) -> Result<Self, StorageError> {
         paths.ensure_dirs()?;
         let vault = LocalVault::unlock_or_init(

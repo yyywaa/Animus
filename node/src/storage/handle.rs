@@ -67,6 +67,21 @@ enum DbCommand {
         channel: SyncChannel,
         reply: oneshot::Sender<Result<u64, StorageError>>,
     },
+    TaskStart {
+        id: String,
+        character: Option<String>,
+        command: String,
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+    TaskFinish {
+        id: String,
+        status: &'static str,
+        code: Option<i32>,
+        reply: oneshot::Sender<Result<(), StorageError>>,
+    },
+    TaskList {
+        reply: oneshot::Sender<Result<Vec<super::sqlite::TaskSummary>, StorageError>>,
+    },
     BackupTo {
         dest_path: PathBuf,
         reply: oneshot::Sender<Result<(), StorageError>>,
@@ -157,6 +172,15 @@ impl StoreHandle {
                         }
                         DbCommand::GetCursor { channel, reply } => {
                             let _ = reply.send(store.get_cursor(channel));
+                        }
+                        DbCommand::TaskStart { id, character, command, reply } => {
+                            let _ = reply.send(store.task_start(id, character, command));
+                        }
+                        DbCommand::TaskFinish { id, status, code, reply } => {
+                            let _ = reply.send(store.task_finish(id, status, code));
+                        }
+                        DbCommand::TaskList { reply } => {
+                            let _ = reply.send(store.task_list());
                         }
                         DbCommand::BackupTo { dest_path, reply } => {
                             let _ = reply.send(store.backup_to(&dest_path));
@@ -306,6 +330,21 @@ impl StoreHandle {
     pub async fn get_cursor(&self, channel: SyncChannel) -> Result<u64, StorageError> {
         let (reply, rx) = oneshot::channel();
         self.send(DbCommand::GetCursor { channel, reply }, rx).await
+    }
+
+    pub(crate) async fn task_start(&self, id: String, character: Option<String>, command: String) -> Result<(), StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(DbCommand::TaskStart { id, character, command, reply }, rx).await
+    }
+
+    pub(crate) async fn task_finish(&self, id: String, status: &'static str, code: Option<i32>) -> Result<(), StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(DbCommand::TaskFinish { id, status, code, reply }, rx).await
+    }
+
+    pub async fn task_list(&self) -> Result<Vec<super::sqlite::TaskSummary>, StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(DbCommand::TaskList { reply }, rx).await
     }
 
     pub async fn backup_to(&self, dest_path: PathBuf) -> Result<(), StorageError> {

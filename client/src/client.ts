@@ -83,6 +83,22 @@ export class AnimusClient {
     return this.jsonRequest("PATCH", "/api/v1/config", patch);
   }
 
+  async listTasks() {
+    return this.jsonRequest<Array<{
+      id: string;
+      character: string | null;
+      command: string;
+      started: number;
+      finished: number | null;
+      status: "running" | "completed" | "failed" | "killed" | "unknown";
+      code: number | null;
+    }>>("GET", "/api/v1/tasks");
+  }
+
+  async cancelTask(id: string) {
+    return this.jsonRequest<{ killing: boolean }>("POST", `/api/v1/tasks/${encodeURIComponent(id)}/cancel`);
+  }
+
   // --- Tools & Plugins ---
 
   async listTools(): Promise<ToolSpec[]> {

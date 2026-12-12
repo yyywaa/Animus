@@ -69,6 +69,7 @@ export interface AnimusShellProps {
   onTriggerCompact: () => Promise<void>;
   onTriggerDream: () => Promise<void>;
   onOpenActivitySpace: () => void;
+  taskCenter: React.ReactNode;
   onOpenBackup: () => void;
   onOpenPlugins: () => void;
   uiPlugins: UiPluginDefinition[];

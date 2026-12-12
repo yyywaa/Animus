@@ -14,6 +14,7 @@ interface LeftSidebarProps {
   identity: NetworkIdentity | null;
   syncStatus: BackupSyncStatus | null;
   nodeOnline: boolean;
+  taskCenter: React.ReactNode;
   onOpenBackup: () => void;
   onOpenPlugins: () => void;
   activePlugin: UiPluginDefinition | null;
@@ -29,6 +30,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   identity,
   syncStatus,
   nodeOnline,
+  taskCenter,
   onOpenBackup,
   onOpenPlugins,
   activePlugin,
@@ -173,6 +175,8 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
             )}
           </button>
         </div>
+
+        {taskCenter}
 
         {/* Plugin Manager trigger */}
         <button

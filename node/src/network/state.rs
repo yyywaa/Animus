@@ -74,6 +74,7 @@ pub struct ApiState {
     pub users: TrustedUserStore,
     pub territory: TerritoryPolicyStore,
     pub p2p: Option<P2pNode>,
+    pub task_manager: Option<crate::runtime::BackgroundTaskManager>,
     pub coordinator: BackgroundCoordinator,
     /// Per-character cached live runtimes so append-only `LocalContext` (Prefix Cache)
     /// stays warm across turns and same-character messages/wakeups serialize cleanly.
@@ -145,6 +146,7 @@ impl ApiState {
             users,
             territory,
             p2p: None,
+            task_manager: None,
             coordinator,
             runtimes: Arc::new(Mutex::new(HashMap::new())),
             stale_runtimes: Arc::new(Mutex::new(HashSet::new())),
