@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "id": "channels",
+  "name": "Communication channels",
+  "version": "0.1.0",
+  "description": "Read and send through fixed, user-configured messaging, mail and CalDAV accounts from the desktop channels panel.",
+  "scope": "node",
+  "kind": "mcp",
+  "timeout_ms": 45000,
+  "config_schema": [
+    {"key":"profiles","label":"Channel profiles (JSON)","type":"secret","required":false}
+  ],
+  "mcp": {
+    "transport":"stdio",
+    "command":["python3","server.py"],
+    "env":{"ANIMUS_CHANNELS":"${settings.profiles}"}
+  }
+}
