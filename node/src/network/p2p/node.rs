@@ -955,6 +955,43 @@ async fn dispatch_request(
     client_handler: Option<&dyn ClientRpcHandler>,
 ) -> RpcResponse {
     match request {
+        RpcRequest::SendFile { name, data } => {
+            if ctx.territory.check_user_device_scope(
+                &caller.user_id,
+                &caller.device_id,
+                PeerScope::FileReceive,
+            ) != AuthResult::Allowed
+            {
+                return forbidden_scope_resp(caller, PeerScope::FileReceive);
+            }
+            let Some(content) = crate::network::routes_files::decode_file(&name, &data) else {
+                return RpcResponse::Error {
+                    code: "invalid_file".into(),
+                    message: "Invalid name or file larger than 1 MiB".into(),
+                };
+            };
+            let Some(store) = ctx.store.as_ref() else {
+                return RpcResponse::Error {
+                    code: "storage".into(),
+                    message: "Local store unavailable".into(),
+                };
+            };
+            match store
+                .receive_file(caller.device_id.clone(), name, content)
+                .await
+            {
+                Ok(true) => RpcResponse::Ack { ok: true },
+                Ok(false) => RpcResponse::Error {
+                    code: "full".into(),
+                    message: "File inbox full".into(),
+                },
+                Err(_) => RpcResponse::Error {
+                    code: "storage".into(),
+                    message: "Unable to store file".into(),
+                },
+            }
+        }
+
         RpcRequest::GetCapabilities => {
             if ctx.territory.check_user_device_scope(
                 &caller.user_id,
@@ -1114,7 +1151,23 @@ async fn dispatch_request(
             arguments_json,
             character_uuid,
             auth_claim,
-        } => dispatch_invoke_tool(ctx, caller, &tool_name, &arguments_json, character_uuid, auth_claim).await,
+        } => {
+            if tool_name == "artifact.publish" {
+                return RpcResponse::Error {
+                    code: "forbidden".into(),
+                    message: "Local publication only".into(),
+                };
+            }
+            dispatch_invoke_tool(
+                ctx,
+                caller,
+                &tool_name,
+                &arguments_json,
+                character_uuid,
+                auth_claim,
+            )
+            .await
+        }
 
         RpcRequest::ClientCall {
             action,
@@ -1264,6 +1317,12 @@ async fn dispatch_client_call(
             | "list_experiences"
             | "accept_mobile_chat"
             | "get_memory"
+            | "list_inbox"
+            | "read_inbox"
+            | "wait_inbox"
+            | "file_upload"
+            | "file_offers"
+            | "file_download"
     );
     let is_admin_mutation = matches!(
         action,
@@ -1330,6 +1389,39 @@ async fn dispatch_client_call(
         {
             return forbidden_scope_resp(caller, required);
         }
+    }
+
+    if matches!(action, "file_upload" | "file_offers" | "file_download") {
+        if ctx.territory.check_user_device_scope(
+            &caller.user_id,
+            &caller.device_id,
+            required,
+        ) != AuthResult::Allowed
+        {
+            return forbidden_scope_resp(caller, required);
+        }
+        let Some(store) = ctx.store.as_ref() else {
+            return RpcResponse::Error {
+                code: "storage".into(),
+                message: "Local store unavailable".into(),
+            };
+        };
+        return match crate::network::routes_files::remote(
+            store,
+            &caller.device_id,
+            action,
+            payload_json,
+        )
+        .await
+        {
+            Ok(data) => RpcResponse::ClientJson {
+                body_json: data.to_string(),
+            },
+            Err(message) => RpcResponse::Error {
+                code: "transfer".into(),
+                message,
+            },
+        };
     }
 
     let Some(handler) = client_handler else {

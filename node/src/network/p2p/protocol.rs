@@ -119,6 +119,10 @@ pub enum ServerHandshakeMessage {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RpcRequest {
     GetCapabilities,
+    SendFile {
+        name: String,
+        data: String,
+    },
     PullExperienceTail {
         character_uuid: Uuid,
         experience_id: Uuid,
@@ -163,6 +167,8 @@ impl RpcRequest {
             RpcRequest::ClientChatStream { .. } => PeerScope::ClientChat,
             RpcRequest::ClientCall { action, .. } => match action.as_str() {
                 "get_node_info" => PeerScope::Capabilities,
+                "file_upload" => PeerScope::FileReceive,
+                "file_offers" | "file_download" => PeerScope::FileCollect,
                 "list_inbox" | "read_inbox" | "wait_inbox" => PeerScope::ClientInbox,
                 "list_characters"
                 | "get_active_stream"
@@ -185,6 +191,7 @@ impl RpcRequest {
                 _ => PeerScope::ClientAdmin,
             },
             RpcRequest::PullExperienceTail { .. } => PeerScope::ExperiencePull,
+            RpcRequest::SendFile { .. } => PeerScope::FileReceive,
             RpcRequest::Notify { .. } => PeerScope::Notify,
             RpcRequest::InvokeTool { .. } => PeerScope::RpcTool,
         }

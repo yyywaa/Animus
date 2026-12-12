@@ -46,6 +46,8 @@ pub enum PeerScope {
     ClientAdmin,
     ExperiencePull,
     Notify,
+    FileReceive,
+    FileCollect,
     RpcTool,
     /// Explicit elevated scope required for remote shell/write/edit mutations.
     RpcShell,
@@ -61,6 +63,8 @@ impl PeerScope {
             PeerScope::ClientAdmin => "client_admin",
             PeerScope::ExperiencePull => "experience_pull",
             PeerScope::Notify => "notify",
+            PeerScope::FileReceive => "file_receive",
+            PeerScope::FileCollect => "file_collect",
             PeerScope::RpcTool => "rpc_tool",
             PeerScope::RpcShell => "rpc_shell",
         }

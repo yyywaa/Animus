@@ -4,6 +4,7 @@ pub mod jobs;
 pub mod p2p;
 pub mod routes_characters;
 pub mod routes_config;
+mod routes_files;
 mod routes_inbox;
 pub mod routes_p2p;
 pub mod routes_plugins;
@@ -52,6 +53,7 @@ pub fn build_api_router(state: ApiState) -> Router {
         .merge(routes_characters::router())
         .merge(routes_p2p::router())
         .merge(routes_sync::router())
+        .merge(routes_files::router())
         .merge(routes_inbox::router())
         .merge(routes_tasks::router())
         .layer(middleware::from_fn_with_state(

@@ -314,6 +314,46 @@ export class AnimusClient {
 
   // --- P2P Network & Peer Pairing ---
 
+  async sendFile(peer_id: string, name: string, data: string): Promise<boolean> {
+    return this.jsonRequest("POST", "/api/v1/files/send", { peer_id, name, data });
+  }
+
+  async sendFileChunk(
+    peer_id: string,
+    offer: boolean,
+    part: {
+      name: string;
+      offset: number;
+      size: number;
+      digest: string;
+      data: string;
+    },
+  ) {
+    return this.jsonRequest<{ next: number }>("POST", "/api/v1/files/chunk", {
+      peer_id,
+      offer,
+      part,
+    });
+  }
+
+  async receivedFiles() {
+    return this.jsonRequest<Array<{
+      id: number;
+      name: string;
+      sender: string;
+      digest: string;
+      size: number;
+    }>>("GET", "/api/v1/files");
+  }
+
+  async downloadFile(id: number, offset = 0): Promise<string> {
+    return this.jsonRequest("GET", `/api/v1/files/${id}?offset=${offset}`);
+  }
+
+  async deleteFile(id: number): Promise<boolean> {
+    return this.jsonRequest("DELETE", `/api/v1/files/${id}`);
+  }
+
   async getNetworkIdentity(): Promise<NetworkIdentity> {
     return this.jsonRequest("GET", "/api/v1/network/identity");
   }

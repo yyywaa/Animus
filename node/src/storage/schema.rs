@@ -73,6 +73,21 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(), StorageError> {
             event_id TEXT PRIMARY KEY
         );
 
+        CREATE TABLE IF NOT EXISTS peer_files (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            sender TEXT NOT NULL,
+            name TEXT NOT NULL,
+            digest TEXT NOT NULL,
+            content BLOB NOT NULL,
+            UNIQUE(sender, name, digest)
+        );
+
+        CREATE TABLE IF NOT EXISTS file_progress (
+            file_id INTEGER PRIMARY KEY REFERENCES peer_files(id) ON DELETE CASCADE,
+            received INTEGER NOT NULL,
+            touched INTEGER NOT NULL DEFAULT (unixepoch())
+        );
+
         CREATE TABLE IF NOT EXISTS sync_cursors (
             channel        TEXT    PRIMARY KEY CHECK (channel IN ('priority', 'stream')),
             last_cloud_seq INTEGER NOT NULL

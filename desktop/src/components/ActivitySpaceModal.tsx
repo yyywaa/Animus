@@ -1,5 +1,8 @@
 import React, { useState } from "react";
+import { PeerFiles } from "./PeerFiles";
+import type { Locale } from "../i18n";
 import type {
+  AnimusClient,
   HybridVerifyKey,
   NetworkIdentity,
   PeerRecord,
@@ -11,6 +14,8 @@ import type { Messages } from "../i18n";
 import { CloseIcon, TrashIcon } from "./Icons";
 
 interface ActivitySpaceModalProps {
+  client: AnimusClient;
+  locale: Locale;
   t: Messages;
   characterName: string;
   identity: NetworkIdentity | null;
@@ -34,13 +39,19 @@ const ALL_SCOPES: PeerScope[] = [
   "notify",
   "rpc_tool",
   "rpc_shell",
+  "file_collect",
+  "file_receive",
 ];
 
 const PRESET_WORK: PeerScope[] = [];
 const PRESET_MOBILE: PeerScope[] = ["capabilities", "client_chat", "client_admin"];
-const PRESET_OWN: PeerScope[] = [...ALL_SCOPES];
+const PRESET_OWN: PeerScope[] = ALL_SCOPES.filter(
+  (scope) => scope !== "file_receive" && scope !== "file_collect",
+);
 
 export const ActivitySpaceModal: React.FC<ActivitySpaceModalProps> = ({
+  client,
+  locale,
   t,
   characterName,
   identity,
@@ -226,6 +237,8 @@ export const ActivitySpaceModal: React.FC<ActivitySpaceModalProps> = ({
             )}
           </svg>
         </div>
+
+        <PeerFiles key={selectedPeerId} client={client} locale={locale} peer={activePeer} identity={identity} />
 
         {/* Bottom split: Selected Node Details + Add Peer Form */}
         <div className="p-4 grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
