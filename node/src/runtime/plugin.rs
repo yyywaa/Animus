@@ -299,6 +299,18 @@ impl PluginRegistry {
         Ok(())
     }
 
+    /// Only the authenticated personal-node channels panel may access these
+    /// capabilities. Do not expose reads or delivery to QuickJS or peer RPC.
+    pub(crate) async fn reviewed_channel(&self, action: &str, args: Value) -> Result<Value, String> {
+        let name = format!("channels.{action}");
+        let tool = self.inner.read().map_err(|_| "Registry unavailable")?
+            .get(&(name,None)).filter(|entry|entry.plugin_id=="channels")
+            .map(|entry| entry.capability.clone()).ok_or("Import the channels plugin first")?;
+        let response = tool.invoke(args).await?;
+        let text = response.pointer("/content/0/text").and_then(Value::as_str).ok_or("Missing result")?;
+        serde_json::from_str(text).map_err(|_|"Invalid result".into())
+    }
+
     pub async fn invoke(
         &self,
         tool_name: &str,
@@ -338,6 +350,9 @@ impl PluginRegistry {
             }
         }
 
+        if tool_name.starts_with("channels.") {
+            return Err("Channels require the desktop review panel".into());
+        }
         // Scope-aware handling for `get-tool-docs` so a character sees its own scoped tool docs.
         if tool_name == GET_TOOL_DOCS_NAME {
             let registered = {

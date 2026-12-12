@@ -581,3 +581,31 @@ for line in sys.stdin:
         .expect("mcp tool sees interpolated env");
     assert!(mcp_out.to_string().contains("sk-mcp-999"));
 }
+
+#[tokio::test]
+async fn channels_import_and_review_without_network_or_secret_disclosure() {
+    use axum::{body::{Body,to_bytes},http::Request};
+    use tower::ServiceExt;
+    let dir = TempDir::new("channels");
+    let paths = DataPaths::from_root(&dir.path);
+    let store = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths).unwrap());
+    let state = ApiState::new(paths,store,PluginRegistry::new(),NodeConfig::default_for_root(dir.path.clone()));
+    let plugin = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../plugins/channels");
+    state.plugin_manager.import_plugin_dir(&plugin).await.unwrap();
+    let profile=json!({"demo":{"kind":"telegram","target":"example","token":"sample-secret"}});
+    state.plugin_manager.patch_plugin("channels",PluginPatch{
+        settings:Some(json!({"profiles":profile.to_string()})),enabled:Some(true),character_scope:None,
+    }).await.unwrap();
+    let app=build_api_router(state.clone());
+    let request=|body:Value| Request::post("/api/v1/channels").header("Content-Type","application/json")
+        .body(Body::from(body.to_string())).unwrap();
+    let result=app.clone().oneshot(request(json!({"action":"profiles","args":{}}))).await.unwrap();
+    let code=result.status();
+    let data=to_bytes(result.into_body(),65536).await.unwrap();
+    assert_eq!(code,200,"{}",String::from_utf8_lossy(&data));
+    assert_eq!(serde_json::from_slice::<Value>(&data).unwrap(),json!([{"name":"demo","kind":"telegram","target":"example"}]));
+    assert_eq!(app.oneshot(request(json!({"action":"send","args":{}}))).await.unwrap().status(),400);
+    for tool in ["channels.send","channels.read","channels.profiles"] {
+        assert!(state.plugins.invoke(tool,json!({}),None).await.unwrap_err().contains("review panel"));
+    }
+}

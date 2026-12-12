@@ -78,6 +78,11 @@ export class AnimusClient {
     return res.tools;
   }
 
+  async channel<T>(action: "profiles" | "read" | "send" | "draft", args: Record<string, unknown> = {}, confirmed = false) {
+    return this.jsonRequest<T>("POST", "/api/v1/channels",
+      action === "draft" ? { ...args, action } : { action, args, confirmed });
+  }
+
   async unregisterPlugin(pluginId: string): Promise<{ plugin_id: string; removed_tools: string[] }> {
     return this.jsonRequest("DELETE", `/api/v1/plugins/${encodeURIComponent(pluginId)}`);
   }

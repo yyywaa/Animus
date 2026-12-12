@@ -9,11 +9,14 @@ import type {
 } from "@animus/client";
 import type { UiPluginDefinition } from "../plugins/types";
 import type { AppearanceSettings } from "../theme";
+import { Channels } from "./Channels";
+import type { AnimusClient } from "@animus/client";
 import { CloseIcon } from "./Icons";
 
 type ManagerTab = "global" | "nodes" | "ui";
 
 interface PluginManagerModalProps {
+  client: AnimusClient;
   overview: PluginsOverviewResponse | null;
   characters: CharacterConfig[];
   loading: boolean;
@@ -206,6 +209,7 @@ const PluginSettingsForm: React.FC<PluginSettingsFormProps> = ({ record, schema,
 };
 
 export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
+  client,
   overview,
   characters,
   loading,
@@ -421,6 +425,7 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
         {/* Header */}
         <div className="h-11 px-4 border-b border-[var(--border)] flex items-center justify-between shrink-0">
           <div className="flex items-center gap-3">
+            <Channels client={client} characters={characters} locale={appearance.locale} />
             <span className="font-semibold text-[var(--fg)]">Plugin Manager</span>
             <div className="flex items-center gap-1">
               {(
