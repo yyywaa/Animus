@@ -12,6 +12,7 @@ use super::event::{
 pub struct MemoryDoc {
     pub content: String,
     pub revision: u64,
+    pub locked: bool,
     pub digested_event_ids: BTreeSet<Uuid>,
 }
 
@@ -234,11 +235,17 @@ impl CoreState {
                 content,
                 base_revision,
                 digested_event_ids,
+                locked,
                 resolves_conflict_id,
             } => {
                 let doc = self.memories.entry(slot.clone()).or_default();
                 if doc.revision == *base_revision {
-                    doc.content = content.clone();
+                    if *source == MemoryUpdateSource::Manual {
+                        doc.locked = locked.unwrap_or(doc.locked);
+                        doc.content = content.clone();
+                    } else if !doc.locked {
+                        doc.content = content.clone();
+                    }
                     doc.revision = base_revision + 1;
                     doc.digested_event_ids
                         .extend(digested_event_ids.iter().copied());

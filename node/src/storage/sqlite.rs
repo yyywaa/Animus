@@ -535,6 +535,86 @@ impl SqliteStore {
         Ok(outcome)
     }
 
+    /// Validates revisions and lock state under the same `BEGIN IMMEDIATE` write
+    /// lock as the append, so a slow Dreaming/Fix/model turn can never overwrite
+    /// a concurrent manual edit or a locked slot.
+    pub(super) fn commit_memory(&mut self, events: &[EventEnvelope]) -> Result<bool, StorageError> {
+        let Some(first) = events.first() else {
+            return Ok(false);
+        };
+        let char_uuid = first.character_uuid;
+        let mut encrypted = Vec::with_capacity(events.len());
+        for event in events {
+            event.validate()?;
+            if event.character_uuid != char_uuid {
+                return Ok(false);
+            }
+            encrypted.push(self.encrypt_envelope(event)?);
+        }
+
+        let vault = Arc::clone(&self.vault);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut raw_rows = Vec::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT local_seq, event_id, character_uuid, channel, event_type,
+                        experience_id, slot_key, base_revision, resolves_conflict_id,
+                        occurred_at, source_device_id, dek_version, payload_enc,
+                        cloud_seq, sync_state
+                 FROM events
+                 WHERE character_uuid = ?1
+                   AND channel = 'priority'
+                   AND sync_state != 'rejected'
+                   AND event_type = 'memory_updated'
+                 ORDER BY (sync_state != 'synced'), cloud_seq, local_seq",
+            )?;
+            for row in stmt.query_map(params![char_uuid.to_string()], read_raw_event_row)? {
+                raw_rows.push(row?);
+            }
+        }
+        let mut state = crate::core::CoreState::new(char_uuid);
+        for raw in raw_rows {
+            if let Ok(stored) = decrypt_raw_row_with_vault(&vault, raw) {
+                state.apply_in_place(&stored.envelope);
+            }
+        }
+
+        for event in events {
+            match &event.payload {
+                EventPayload::MemoryUpdated {
+                    slot,
+                    source,
+                    base_revision,
+                    ..
+                } => {
+                    let cur_rev = state.memory_revision(slot);
+                    let cur_locked = state.memory(slot).is_some_and(|d| d.locked);
+                    if cur_rev != *base_revision
+                        || (cur_locked && *source != crate::core::MemoryUpdateSource::Manual)
+                    {
+                        return Ok(false);
+                    }
+                    state.apply_in_place(event);
+                }
+                EventPayload::DreamCheckpointRecorded { .. } => {
+                    state.apply_in_place(event);
+                }
+                _ => return Ok(false),
+            }
+        }
+
+        for (header, payload_enc) in &encrypted {
+            let outcome = insert_encrypted_row(&tx, header, payload_enc)?;
+            if outcome == AppendOutcome::AlreadyExists {
+                return Ok(false);
+            }
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
     /// Validates and atomically appends multiple local pending events in one
     /// `BEGIN IMMEDIATE` transaction. Either all commit or all roll back.
     pub fn append_local_batch(

@@ -308,6 +308,9 @@ async fn process_unit(
     let mut updated_layers = Vec::new();
 
     for slot in slot_order {
+        if state.memory(slot).is_some_and(|d| d.locked) {
+            continue;
+        }
         let current_content = state.memory_content(slot).to_string();
         let prompt_items = build_layer_prompt(slot, &current_content, experience_context);
         let outputs = llm
@@ -345,6 +348,7 @@ async fn process_unit(
                         content: new_content,
                         base_revision: base_rev,
                         digested_event_ids: digested_ids.to_vec(),
+                        locked: None,
                         resolves_conflict_id: None,
                     },
                 )
@@ -370,10 +374,13 @@ async fn process_unit(
         batch.push(ev);
     }
 
-    store
-        .append_local_batch(batch.clone())
+    if !store
+        .commit_memory(batch.clone())
         .await
-        .map_err(|e| format!("dreaming failed to persist memory updates: {e}"))?;
+        .map_err(|e| format!("dreaming failed to persist memory updates: {e}"))?
+    {
+        return Err("Memory changed or was locked during Dreaming, retry with current revisions".into());
+    }
 
     for ev in &batch {
         state.apply_in_place(ev);

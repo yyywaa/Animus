@@ -1631,6 +1631,7 @@ impl ClientRpcHandler for ApiState {
                             content,
                             base_revision,
                             digested_event_ids: vec![],
+                            locked: None,
                             resolves_conflict_id: None,
                         },
                     )

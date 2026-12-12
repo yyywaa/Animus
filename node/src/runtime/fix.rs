@@ -67,6 +67,12 @@ impl ConflictFixEngine {
         let mut emitted_event_ids = Vec::new();
 
         for conflict in &conflicts {
+            if working_state
+                .memory(&conflict.slot)
+                .is_some_and(|d| d.locked)
+            {
+                continue;
+            }
             let current_content = working_state.memory_content(&conflict.slot).to_string();
             let current_rev = working_state.memory_revision(&conflict.slot);
             let prompt = build_fix_prompt(conflict, &current_content);
@@ -110,16 +116,20 @@ impl ConflictFixEngine {
                     base_revision: current_rev,
                     source: MemoryUpdateSource::ConflictFix,
                     digested_event_ids: Vec::new(),
+                    locked: None,
                     resolves_conflict_id: Some(conflict.conflict_event_id),
                 },
             )
             .map_err(|e| format!("invalid fix event: {e}"))?;
 
             let event_id = fix_event.event_id;
-            store
-                .append_local(fix_event.clone())
+            if !store
+                .commit_memory(vec![fix_event.clone()])
                 .await
-                .map_err(|e| format!("fix engine failed to persist resolution event: {e}"))?;
+                .map_err(|e| format!("fix engine failed to persist resolution event: {e}"))?
+            {
+                break;
+            }
             working_state.apply_in_place(&fix_event);
 
             resolved_conflict_ids.push(conflict.conflict_event_id);

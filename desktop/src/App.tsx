@@ -26,6 +26,7 @@ import { PluginManagerModal } from "./components/PluginManagerModal";
 import { ExperienceSearch } from "./components/ExperienceSearch";
 import { ChatPane, type ChatTurnItem } from "./components/ChatPane";
 import { LeftSidebar } from "./components/LeftSidebar";
+import { MemoryStudio } from "./components/MemoryStudio";
 import { RightInspector } from "./components/RightInspector";
 import { MESSAGES } from "./i18n";
 import { applyActivePluginStyle, mergeUiPlugins } from "./plugins/registry";
@@ -515,6 +516,15 @@ export const App: React.FC = () => {
         await refreshGlobal();
       });
     },
+    memoryStudio: selectedCharId ? (
+      <MemoryStudio
+        key={selectedCharId}
+        id={selectedCharId}
+        name={selectedChar?.display_name ?? selectedCharId}
+        client={client}
+        locale={appearance.locale}
+      />
+    ) : null,
     onTriggerCompact: async () => {
       if (!selectedCharId) return;
       await runWithErrorSurface(async () => {
@@ -622,6 +632,7 @@ export const App: React.FC = () => {
               onSaveCharacter={shellProps.onSaveCharacter}
               onDeleteCharacter={handleDeleteCharacter}
               onSaveConfig={shellProps.onSaveConfig}
+              memoryStudio={shellProps.memoryStudio}
               onTriggerCompact={shellProps.onTriggerCompact}
               onTriggerDream={shellProps.onTriggerDream}
               onOpenActivitySpace={() => setActivityModalOpen(true)}

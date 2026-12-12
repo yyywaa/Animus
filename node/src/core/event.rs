@@ -606,6 +606,9 @@ pub enum EventPayload {
         content: String,
         base_revision: u64,
         digested_event_ids: Vec<Uuid>,
+        /// Only a deliberate manual edit may change auto-update protection.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        locked: Option<bool>,
         resolves_conflict_id: Option<Uuid>,
     },
     ConflictRecorded {
@@ -733,8 +736,20 @@ impl EventPayload {
 
     pub fn validate(&self) -> Result<(), CoreError> {
         match self {
-            EventPayload::MemoryUpdated { slot, .. }
-            | EventPayload::ConflictRecorded { slot, .. } => slot.validate(),
+            EventPayload::MemoryUpdated {
+                slot,
+                source,
+                locked,
+                ..
+            } => {
+                if locked.is_some() && *source != MemoryUpdateSource::Manual {
+                    return Err(CoreError::InvalidWakeRule(
+                        "only manual memory updates may change lock state".into(),
+                    ));
+                }
+                slot.validate()
+            }
+            EventPayload::ConflictRecorded { slot, .. } => slot.validate(),
             EventPayload::ExperienceCreated {
                 kind, participants, ..
             } => {

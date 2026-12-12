@@ -436,15 +436,39 @@ export class AnimusClient {
     );
   }
 
+  async memoryHistory(characterId: string) {
+    return this.jsonRequest<
+      Array<{
+        id: string;
+        layer: MemoryLayerName;
+        slot_key: string;
+        revision: number;
+        time: number;
+        device: string;
+        content: string;
+        locked: boolean;
+        source: "manual" | "agent_tool" | "dreaming" | "conflict_fix";
+        evidence: Array<{
+          event_id: string;
+          experience_id: string;
+          title: string | null;
+          time: number;
+          text: string;
+        }>;
+      }>
+    >("GET", `/api/v1/characters/${encodeURIComponent(characterId)}/memory/history`);
+  }
+
   async updateMemoryLayer(
     characterId: string,
     layer: MemoryLayerName,
     content: string,
+    options?: { locked: boolean; expected_revision: number },
   ): Promise<{ character_id: string; layer: MemoryLayerName; revision: number }> {
     return this.jsonRequest(
       "PUT",
       `/api/v1/characters/${encodeURIComponent(characterId)}/memory/${encodeURIComponent(layer)}`,
-      { content },
+      { content, ...options },
     );
   }
 
