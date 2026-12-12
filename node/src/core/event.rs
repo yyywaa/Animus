@@ -298,8 +298,8 @@ pub enum MediaKind {
 }
 
 /// Lightweight multimodal attachment reference persisted in the event ledger.
-/// Binary/base64 payloads live strictly in memory (`inline_data_url`) and are
-/// never serialized into SQLite or Cloudflare D1.
+/// Inline bytes are transient. Backup archives can hold independent image
+/// files, but no image bytes are serialized into ledger events or D1.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaAttachment {
     pub kind: MediaKind,

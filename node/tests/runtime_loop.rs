@@ -457,8 +457,26 @@ async fn runtime_read_image_delivers_input_image_and_hydrates_or_falls_back_on_r
     );
     drop(reloaded_ok);
 
+    // Only an explicit restore gets an independent copy. Deleting the
+    // original must still remove it from ordinary live-context replay.
+    let mut settings = animus_node::runtime::NodeConfig::default_for_root(dir.path.clone());
+    settings.device_id = "mac".into();
+    settings.save_atomic(&dir.path.join("config.json")).unwrap();
+    let snapshot = animus_node::storage::archive::create(paths.clone(), store.clone(), None).await.unwrap();
+    let restored = animus_node::storage::archive::restore(
+        &paths, snapshot.file_name().unwrap().to_str().unwrap(), None, false,
+    ).unwrap().directory.unwrap();
+
     // Delete image file and reload -> graceful fallback to [image_unavailable: ...].
     std::fs::remove_file(&img_path).unwrap();
+    let recovered_store = StoreHandle::spawn(SqliteStore::open(&restored.join("ledger.db")).unwrap());
+    let recovered_runtime = CharacterRuntime::load(
+        config.clone(), "mac", recovered_store, llm.clone(), plugins.clone(), sandbox.clone(),
+    ).await.unwrap();
+    assert!(recovered_runtime.context().items().iter().any(|item| matches!(
+        item, ContextItem::FunctionCallOutput { output: FunctionCallOutputContent::Parts(parts), .. }
+        if parts.iter().any(|part| matches!(part, InputContentPart::InputImage { .. }))
+    )));
     let reloaded_missing = CharacterRuntime::load(
         config,
         "mac",

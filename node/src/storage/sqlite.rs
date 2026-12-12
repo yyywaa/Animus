@@ -424,6 +424,11 @@ impl SqliteStore {
         }
     }
 
+    pub(super) fn media_root(&self) -> Option<std::path::PathBuf> {
+        let path = Path::new(self.conn.path()?);
+        path.parent().map(|p| p.join("media"))
+    }
+
     pub fn backup_to(&self, dest_path: &Path) -> Result<(), StorageError> {
         backup_connection_to(&self.conn, dest_path)
     }

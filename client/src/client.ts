@@ -243,6 +243,20 @@ export class AnimusClient {
     });
   }
 
+  async listArchives() {
+    return this.jsonRequest<{ directory: string; names: string[] }>("GET", "/api/v1/backup/archives");
+  }
+
+  async createPortableArchive(password: string) {
+    return this.jsonRequest<{ name: string }>("POST", "/api/v1/backup/archives", { password });
+  }
+
+  async recoverArchive(name: string, password: string | undefined, verifyOnly: boolean) {
+    return this.jsonRequest<{ files: number; bytes: number; directory: string | null }>(
+      "POST", "/api/v1/backup/restore", { name, password, verify_only: verifyOnly },
+    );
+  }
+
   async triggerFullBackup(options?: {
     localOnly?: boolean;
     forceOnMetered?: boolean;

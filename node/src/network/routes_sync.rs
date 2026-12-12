@@ -7,6 +7,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::Stream;
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use tokio::sync::broadcast::error::RecvError;
 use uuid::Uuid;
 
@@ -21,10 +22,58 @@ pub fn router() -> Router<ApiState> {
         .route("/api/v1/sync/priority", post(trigger_priority_sync))
         .route("/api/v1/sync/experiences", post(upload_selected_experiences))
         .route("/api/v1/backup/full", post(trigger_full_backup))
+        .route("/api/v1/backup/archives", get(list_archives).post(portable))
+        .route("/api/v1/backup/restore", post(restore))
         .route(
             "/api/v1/backup/metered-decision",
             post(respond_metered_decision),
         )
+}
+
+#[derive(Deserialize)]
+struct Portable {
+    password: String,
+}
+
+#[derive(Deserialize)]
+struct Recovery {
+    name: String,
+    password: Option<String>,
+    verify_only: bool,
+}
+
+async fn list_archives(State(state): State<ApiState>) -> Result<Json<Value>, StatusCode> {
+    let mut names = Vec::new();
+    for file in std::fs::read_dir(&state.paths.backups_dir).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)? {
+        let file = file.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let name = file.file_name().to_string_lossy().into_owned();
+        if (name.ends_with(".auto") || name.ends_with(".animus")
+            || (name.starts_with("animus-") && name.ends_with(".db")))
+            && file.file_type().is_ok_and(|t| t.is_file())
+        {
+            names.push(name);
+        }
+    }
+    names.sort_unstable_by(|a,b| b.cmp(a));
+    Ok(Json(json!({"directory": state.paths.backups_dir, "names": names})))
+}
+
+async fn portable(
+    State(state): State<ApiState>, Json(body): Json<Portable>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let path = crate::storage::archive::create(state.paths, state.store, Some(body.password))
+        .await.map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({"name": path.file_name().and_then(|name| name.to_str())})))
+}
+
+async fn restore(
+    State(state): State<ApiState>, Json(body): Json<Recovery>,
+) -> Result<Json<crate::storage::archive::Report>, (StatusCode, String)> {
+    let paths = state.paths;
+    tokio::task::spawn_blocking(move || {
+        crate::storage::archive::restore(&paths, &body.name, body.password, body.verify_only)
+    }).await.map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Recovery failed".to_string()))?
+        .map(Json).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))
 }
 
 async fn stream_server_events(

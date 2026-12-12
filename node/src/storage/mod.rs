@@ -1,6 +1,7 @@
 //! Event persistence, local SQLite atomic ledger, sync metadata wrappers,
 //! and online snapshot backups.
 
+pub mod archive;
 mod backup;
 pub mod handle;
 pub mod paths;

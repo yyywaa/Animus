@@ -66,11 +66,13 @@ enum DbCommand {
 /// All operations flow FIFO through an `mpsc` queue with zero locks.
 #[derive(Clone)]
 pub struct StoreHandle {
+    pub(crate) media_root: Option<PathBuf>,
     tx: mpsc::Sender<DbCommand>,
 }
 
 impl StoreHandle {
     pub fn spawn(mut store: SqliteStore) -> Self {
+        let media_root = store.media_root();
         let (tx, mut rx) = mpsc::channel::<DbCommand>(CHANNEL_CAPACITY);
 
         thread::Builder::new()
@@ -134,7 +136,7 @@ impl StoreHandle {
             })
             .expect("failed to spawn animus-sqlite worker thread");
 
-        Self { tx }
+        Self { tx, media_root }
     }
 
     pub async fn append_local(&self, event: EventEnvelope) -> Result<AppendOutcome, StorageError> {

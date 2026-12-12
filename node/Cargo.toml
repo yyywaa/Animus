@@ -6,6 +6,7 @@ license = "GPL-3.0-or-later"
 description = "Animus — A ghost wandering across your devices."
 
 [dependencies]
+ring = "0.17.14"
 sha2 = "0.11"
 tower = { version = "0.5", features = ["util"] }
 axum = "0.8"

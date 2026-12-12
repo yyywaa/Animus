@@ -245,13 +245,9 @@ impl BackgroundCoordinator {
 
         fs::create_dir_all(&self.paths.backups_dir)
             .map_err(|e| format!("failed to create backups dir: {e}"))?;
-        let filename = format!("animus-{now}-{}.db", Uuid::now_v7());
-        let dest_path = self.paths.backups_dir.join(filename);
-
-        self.store
-            .backup_to(dest_path.clone())
-            .await
-            .map_err(|e| format!("local SQLite backup failed: {e}"))?;
+        let dest_path = crate::storage::archive::create(
+            self.paths.clone(), self.store.clone(), None,
+        ).await?;
 
         let pruned = prune_old_backups(&self.paths.backups_dir, cfg.cloud.backup_retention_count);
 
@@ -574,13 +570,13 @@ fn prune_old_backups(backups_dir: &Path, keep: usize) -> usize {
             p.is_file()
                 && p.file_name()
                     .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("animus-") && n.ends_with(".db"))
+                    .is_some_and(|n| n.starts_with("animus-") && n.ends_with(".auto"))
         })
         .collect();
     if files.len() <= keep {
         return 0;
     }
-    // Filenames contain `animus-<unix_ms>-<uuidv7>.db`, so lexical sort == chronological order.
+    // Filenames contain `animus-<unix_ms>-<uuidv7>.auto`, so lexical sort == chronological order.
     files.sort();
     let to_remove = files.len() - keep;
     let mut removed = 0usize;

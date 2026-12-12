@@ -263,3 +263,62 @@ async fn per_experience_upload_and_metered_backup_prompt_flow_end_to_end() {
     assert_eq!(final_status.metered_stream_policy, MeteredStreamPolicy::Allow);
     assert_eq!(cloud.received_ids.lock().unwrap().len(), 2);
 }
+
+#[tokio::test]
+async fn encrypted_archives_restore_pending_rows_roles_media_and_reject_tampering() {
+    use animus_node::runtime::CharacterConfig;
+    use animus_node::storage::archive;
+    use std::fs;
+    let root = std::env::temp_dir().join(format!("animus-recovery-{}", Uuid::now_v7()));
+    let _guard = TempDirGuard(root.clone());
+    let paths = DataPaths::from_root(&root);
+    paths.ensure_dirs().unwrap();
+    let mut cfg = NodeConfig::default_for_root(root.clone());
+    cfg.llm.api_key = "secret-value".into();
+    cfg.cloud.sync_token = Some("cloud-secret".into());
+    cfg.save_atomic(&root.join("config.json")).unwrap();
+    let store = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths).unwrap());
+    let event = EventEnvelope::new(Uuid::now_v7(), "a", 14, "mac", EventPayload::InputRecorded {
+        experience_id: Uuid::now_v7(), origin: InputOrigin::UserClient, content: "private-text".into(),
+    }).unwrap();
+    store.append_local(event.clone()).await.unwrap();
+    CharacterConfig::new("a", "Sample", "role prompt", "test")
+        .save_to_file(&root.join("characters/a.json")).unwrap();
+    fs::create_dir_all(root.join("media")).unwrap();
+    let data = vec![23; 1024 * 1024 + 15];
+    fs::write(root.join("media/image"), &data).unwrap();
+    fs::write(root.join("blobs/result.log"), "task result").unwrap();
+    let pass = Some("portable password".to_string());
+    let file = archive::create(paths.clone(), store.clone(), pass.clone()).await.unwrap();
+    let name = file.file_name().unwrap().to_str().unwrap();
+    assert!(!fs::read(&file).unwrap().windows(12).any(|v| v == b"private-text"));
+    assert!(archive::restore(&paths, name, Some("incorrect".into()), false).is_err());
+    assert!(archive::restore(&paths, "../ledger.db", pass.clone(), false).is_err());
+    let checked = archive::restore(&paths, name, pass.clone(), true).unwrap();
+    assert!(checked.directory.is_none());
+    assert_eq!(fs::read_dir(root.join("restores")).unwrap().count(), 0);
+    let recovered = archive::restore(&paths, name, pass.clone(), false).unwrap().directory.unwrap();
+    assert_ne!(recovered, root);
+    let fresh = SqliteStore::open(&recovered.join("ledger.db")).unwrap();
+    assert_eq!(fresh.load_for_fold("a").unwrap(), vec![event]);
+    assert_eq!(fresh.list_pending(animus_node::core::SyncChannel::Stream, 5).unwrap().len(), 1);
+    assert_eq!(fs::read(recovered.join("media/image")).unwrap(), data);
+    assert_eq!(fs::read(recovered.join("blobs/result.log")).unwrap(), b"task result");
+    assert!(recovered.join("characters/a.json").is_file());
+    let redacted = fs::read_to_string(recovered.join("config.json")).unwrap();
+    assert!(!redacted.contains("secret"));
+    let mut bytes = fs::read(&file).unwrap();
+    bytes[64] ^= 1;
+    fs::write(&file, &bytes).unwrap();
+    assert!(archive::restore(&paths, name, pass.clone(), false).is_err());
+    bytes[64] ^= 1;
+    fs::write(&file, &bytes[..bytes.len()-20]).unwrap();
+    assert!(archive::restore(&paths, name, pass, false).is_err());
+    assert_eq!(fs::read_dir(root.join("restores")).unwrap().count(), 1);
+    store.backup_to(paths.backups_dir.join("animus-legacy.db")).await.unwrap();
+    let legacy = archive::restore(&paths, "animus-legacy.db", None, false).unwrap();
+    assert_eq!(legacy.files, 1);
+    assert!(legacy.directory.unwrap().join("ledger.db").exists());
+    let auto = archive::create(paths.clone(), store, None).await.unwrap();
+    assert!(archive::restore(&paths, auto.file_name().unwrap().to_str().unwrap(), None, true).is_ok());
+}

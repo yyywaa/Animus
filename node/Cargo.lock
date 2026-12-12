@@ -70,6 +70,7 @@ dependencies = [
  "futures-util",
  "iroh",
  "reqwest",
+ "ring",
  "rquickjs",
  "rusqlite",
  "serde",
