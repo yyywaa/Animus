@@ -1,5 +1,5 @@
 export { AnimusClient } from "./client.js";
-export type { AnimusClientOptions } from "./client.js";
+export type { AnimusClientOptions, ProjectItem } from "./client.js";
 export type {
   ActiveStreamResponse,
   BackupSyncStatus,

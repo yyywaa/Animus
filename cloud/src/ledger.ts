@@ -15,6 +15,7 @@ const PRIORITY_TYPES = new Set([
   "experience_created",
   "experience_updated",
   "wake_rule_upserted",
+  "project",
   "wake_rule_deleted",
 ]);
 
@@ -23,6 +24,7 @@ const ALLOWED_CLIENT_EVENT_TYPES = new Set([
   "experience_created",
   "experience_updated",
   "wake_rule_upserted",
+  "project",
   "wake_rule_deleted",
   "input_recorded",
   "agent_step_completed",

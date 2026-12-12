@@ -28,6 +28,12 @@ import type {
   TurnOutcome,
 } from "./types.js";
 
+export type ProjectItem =
+  | { kind: "experience"; id: string }
+  | { kind: "job"; id: string }
+  | { kind: "file"; relative: string }
+  | { kind: "todo"; text: string };
+
 export interface AnimusClientOptions {
   baseUrl?: string;
   apiToken?: string;
@@ -136,6 +142,28 @@ export class AnimusClient {
       `/api/v1/characters/${encodeURIComponent(characterId)}`,
       patch,
     );
+  }
+
+  async listProjects(character: string) {
+    return this.jsonRequest<{
+      projects: Array<{ id: string; name: string; brief: string; items: Record<string, ProjectItem>; finished: string[] }>;
+      roots: Record<string, string>;
+      jobs: Array<{ id: string; title: string; phase: string }>;
+    }>("GET", `/api/v1/characters/${encodeURIComponent(character)}/projects`);
+  }
+
+  async updateProject(character: string, change:
+    | { action: "create"; name: string; brief: string }
+    | { action: "link"; project: string; item: ProjectItem }
+    | { action: "unlink" | "finish"; project: string; link: string }
+    | { action: "archive"; project: string }
+  ) {
+    return this.jsonRequest<{ id: string }>("POST", `/api/v1/characters/${encodeURIComponent(character)}/projects`, change);
+  }
+
+  async bindProject(character: string, project: string, path: string | null) {
+    return this.jsonRequest<boolean>("PUT",
+      `/api/v1/characters/${encodeURIComponent(character)}/projects/${encodeURIComponent(project)}/root`, { path });
   }
 
   async deleteCharacter(characterId: string): Promise<{ character_id: string; deleted: boolean }> {

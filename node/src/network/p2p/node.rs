@@ -643,6 +643,12 @@ async fn dispatch_request(
                 };
             }
 
+            if tool_name.starts_with("project.") {
+                return RpcResponse::Error {
+                    code:"forbidden".into(), message:"Local projects only".into(),
+                };
+            }
+
             match serde_json::from_str::<serde_json::Value>(&arguments_json) {
                 Ok(args) => {
                     let has_device_pivot = args

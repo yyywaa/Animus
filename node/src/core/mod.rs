@@ -5,6 +5,7 @@
 pub mod context;
 pub mod event;
 pub mod state;
+pub mod projects;
 
 pub use context::{
     ContextItem, ContextRole, FunctionCallOutputContent, InputContentPart, LocalContext,

@@ -35,6 +35,7 @@ interface ChatPaneProps {
   onStop: () => void;
   onRevoke: (eventIds: string[]) => void;
   attachedFiles: string[];
+  projects: React.ReactNode;
   onPickFiles: () => Promise<void>;
   onAddAttachedFiles: (paths: string[]) => void;
   onRemoveAttachedFile: (filePath: string) => void;
@@ -56,6 +57,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   onStop,
   onRevoke,
   attachedFiles,
+  projects,
   onPickFiles,
   onAddAttachedFiles,
   onRemoveAttachedFile,
@@ -339,6 +341,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
             />
             <div className="flex flex-col gap-1.5 shrink-0">
               <div className="flex items-center gap-1">
+                {projects}
                 <button
                   type="button"
                   onClick={() => void onPickFiles()}

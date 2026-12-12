@@ -81,6 +81,7 @@ export const CloudraAcidShell: React.FC<AnimusShellProps> = ({
   onStop,
   onRevoke,
   attachedFiles,
+  projects,
   onPickFiles,
   onAddAttachedFiles,
   onRemoveAttachedFile,
@@ -760,6 +761,7 @@ export const CloudraAcidShell: React.FC<AnimusShellProps> = ({
 
             <div className="flex items-center justify-between gap-2 pt-1">
               <div className="flex items-center gap-1.5">
+                {projects}
                 <button
                   type="button"
                   onClick={() => void onPickFiles()}

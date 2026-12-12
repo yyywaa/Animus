@@ -5,6 +5,7 @@ pub mod routes_characters;
 pub mod routes_config;
 pub mod routes_p2p;
 pub mod routes_plugins;
+mod projects;
 pub mod routes_sync;
 pub mod routes_webhooks;
 pub mod state;

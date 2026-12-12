@@ -207,6 +207,7 @@ impl CoreState {
                 }
             }
 
+            EventPayload::Project { .. } => {}
             EventPayload::EventRevoked {
                 target_event_ids, ..
             } => {

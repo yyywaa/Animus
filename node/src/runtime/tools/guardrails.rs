@@ -67,6 +67,7 @@ impl SecurityGuardrails {
             // Protect every Animus trust-root file & directory while leaving
             // `blobs/` readable so the agent can inspect truncated bash logs.
             for rel in [
+                "project_roots",
                 "device.key",
                 "api.token",
                 "config.json",

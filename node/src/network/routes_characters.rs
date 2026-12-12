@@ -54,6 +54,7 @@ pub fn router() -> Router<ApiState> {
             get(get_experience_stream),
         )
         .route("/api/v1/characters/{id}/active-stream", get(get_active_stream))
+        .merge(super::projects::router())
         .route("/api/v1/characters/{id}/revoke", post(revoke_events))
         .route("/api/v1/characters/{id}/dream", post(trigger_dream))
         .route("/api/v1/characters/{id}/compact", post(trigger_compact))

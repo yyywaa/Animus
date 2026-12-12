@@ -162,6 +162,27 @@ impl SqliteStore {
         Ok(outcomes)
     }
 
+    // Read only directory metadata. Older ledgers without job events return an empty list.
+    pub(super) fn project_jobs(&self, character: &str) -> Result<Vec<serde_json::Value>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id,title,phase FROM (
+                SELECT json_extract(payload_json,'$.job.id') id,
+                       json_extract(payload_json,'$.job.title') title,
+                       json_extract(payload_json,'$.job.phase') phase,
+                       row_number() OVER (
+                         PARTITION BY json_extract(payload_json,'$.job.id')
+                         ORDER BY (sync_state='pending') DESC,cloud_seq DESC,local_seq DESC
+                       ) pos
+                FROM events WHERE character_id=?1 AND channel='priority'
+                  AND sync_state!='rejected' AND json_extract(payload_json,'$.type')='job_changed'
+             ) WHERE pos=1 ORDER BY title"
+        )?;
+        let rows = stmt.query_map([character], |r| Ok(serde_json::json!({
+            "id":r.get::<_,String>(0)?, "title":r.get::<_,String>(1)?, "phase":r.get::<_,String>(2)?,
+        })))?;
+        Ok(rows.collect::<Result<_,_>>()?)
+    }
+
     pub fn apply_sync_batch(&mut self, batch: &SyncBatch) -> Result<(), StorageError> {
         for (_, event) in &batch.remote_events {
             event.validate()?;
