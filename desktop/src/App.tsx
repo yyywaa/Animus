@@ -622,6 +622,8 @@ export const App: React.FC = () => {
 
       {activityModalOpen && (
         <ActivitySpaceModal
+          client={client}
+          locale={appearance.locale}
           t={t}
           characterName={selectedChar?.display_name || "Animus"}
           identity={identity}
@@ -631,11 +633,21 @@ export const App: React.FC = () => {
           onClose={() => setActivityModalOpen(false)}
           onAddPeer={async (peerId: string, label: string, scopes: PeerScope[]) => {
             await runWithErrorSurface(async () => {
-              await client.pairPeer(peerId, label, scopes);
+              let resolvedId = peerId;
+              if (peerId.startsWith("{")) {
+                const code = JSON.parse(peerId);
+                if (typeof code.endpoint_id !== "string" || code.endpoint_addr?.id !== code.endpoint_id) {
+                  throw new Error("Invalid Animus pairing code");
+                }
+                resolvedId = code.endpoint_id;
+                await client.pairPeer(code.endpoint_id, label, scopes, code.endpoint_addr);
+              } else {
+                await client.pairPeer(peerId, label, scopes);
+              }
               if (rootIdentity?.user_id && scopes.length > 0) {
                 await client.upsertTerritoryRule({
                   user_id: rootIdentity.user_id,
-                  device_id: peerId,
+                  device_id: resolvedId,
                   target: { kind: "any_of_owner" },
                   scopes,
                 });

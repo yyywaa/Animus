@@ -20,7 +20,7 @@ iroh = "1.6"
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"] }
 reqwest = { version = "0.13", features = ["json", "stream"] }
 rquickjs = { version = "0.15", features = ["futures", "parallel"] }
-rusqlite = { version = "0.43", features = ["bundled-sqlcipher", "backup"] }
+rusqlite = { version = "0.43", features = ["bundled-sqlcipher", "backup", "blob"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"

@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 use crate::core::{EventEnvelope, SyncChannel};
 
-use super::sqlite::{InboxItem, JobHead, SqliteStore};
+use super::sqlite::{FileChunk, InboxItem, JobHead, PeerFile, SqliteStore};
 use super::types::{
     AppendOutcome, PendingExperienceSummary, ReencryptReport, StorageError, StoredEvent, SyncBatch,
 };
@@ -69,6 +69,29 @@ enum DbCommand {
     },
     Inbox {
         reply: oneshot::Sender<Result<Vec<InboxItem>, StorageError>>,
+    },
+    AppendFile {
+        part: FileChunk,
+        reply: oneshot::Sender<Result<i64, StorageError>>,
+    },
+    ReceiveFile {
+        sender: String,
+        name: String,
+        content: Vec<u8>,
+        reply: oneshot::Sender<Result<bool, StorageError>>,
+    },
+    ListFiles {
+        reply: oneshot::Sender<Result<Vec<PeerFile>, StorageError>>,
+    },
+    FilePart {
+        id: i64,
+        offset: i64,
+        recipient: Option<String>,
+        reply: oneshot::Sender<Result<Option<Vec<u8>>, StorageError>>,
+    },
+    DeleteFile {
+        id: i64,
+        reply: oneshot::Sender<Result<bool, StorageError>>,
     },
     Jobs {
         character_uuid: Uuid,
@@ -186,6 +209,31 @@ impl StoreHandle {
                         }
                         DbCommand::Inbox { reply } => {
                             let _ = reply.send(store.inbox());
+                        }
+                        DbCommand::AppendFile { part, reply } => {
+                            let _ = reply.send(store.append_file(part));
+                        }
+                        DbCommand::ReceiveFile {
+                            sender,
+                            name,
+                            content,
+                            reply,
+                        } => {
+                            let _ = reply.send(store.receive_file(&sender, &name, &content));
+                        }
+                        DbCommand::ListFiles { reply } => {
+                            let _ = reply.send(store.files());
+                        }
+                        DbCommand::FilePart {
+                            id,
+                            offset,
+                            recipient,
+                            reply,
+                        } => {
+                            let _ = reply.send(store.file_content(id, offset, recipient));
+                        }
+                        DbCommand::DeleteFile { id, reply } => {
+                            let _ = reply.send(store.delete_file(id));
                         }
                         DbCommand::Jobs {
                             character_uuid,
@@ -358,6 +406,59 @@ impl StoreHandle {
     pub async fn inbox(&self) -> Result<Vec<InboxItem>, StorageError> {
         let (reply, rx) = oneshot::channel();
         self.send(DbCommand::Inbox { reply }, rx).await
+    }
+
+    pub async fn append_file(&self, part: FileChunk) -> Result<i64, StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(DbCommand::AppendFile { part, reply }, rx).await
+    }
+
+    pub async fn receive_file(
+        &self,
+        sender: String,
+        name: String,
+        content: Vec<u8>,
+    ) -> Result<bool, StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(
+            DbCommand::ReceiveFile {
+                sender,
+                name,
+                content,
+                reply,
+            },
+            rx,
+        )
+        .await
+    }
+
+    pub async fn files(&self) -> Result<Vec<PeerFile>, StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(DbCommand::ListFiles { reply }, rx).await
+    }
+
+    pub async fn file_part(
+        &self,
+        id: i64,
+        offset: i64,
+        recipient: Option<String>,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(
+            DbCommand::FilePart {
+                id,
+                offset,
+                recipient,
+                reply,
+            },
+            rx,
+        )
+        .await
+    }
+
+    pub async fn delete_file(&self, id: i64) -> Result<bool, StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(DbCommand::DeleteFile { id, reply }, rx).await
     }
 
     pub async fn jobs(&self, character_uuid: Uuid) -> Result<Vec<JobHead>, StorageError> {

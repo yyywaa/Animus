@@ -1095,6 +1095,14 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
             self.coordinator.cloud_client(),
         )?;
         if self.personal_node {
+            super::routes_files::register_publish(
+                &plugins,
+                &char_cfg.scope_key(),
+                self.territory.clone(),
+                self.store.clone(),
+                &node_cfg,
+                &self.paths,
+            )?;
             let wake_coord = self.coordinator.clone();
             register_wake_tools(
                 &plugins,

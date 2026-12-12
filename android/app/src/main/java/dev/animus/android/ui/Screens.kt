@@ -173,6 +173,7 @@ private fun CharacterListScreen(state: AnimusUiState, vm: AnimusViewModel) {
                 .padding(horizontal = 16.dp),
         ) {
             StatusBanners(state = state, vm = vm)
+            state.activeHost?.let { FileCenter(it) }
 
             if (state.activeHost == null) {
                 Spacer(Modifier.height(16.dp))
