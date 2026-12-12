@@ -29,6 +29,10 @@ pub fn router() -> Router<ApiState> {
         .route("/api/v1/network/identity", get(get_identity))
         .route("/api/v1/network/peers", get(list_peers).post(upsert_peer))
         .route("/api/v1/network/peers/{peer_id}", delete(remove_peer))
+        .route("/api/v1/network/peers/{peer_id}/probe", post(probe_peer))
+        .route("/api/v1/network/invite", post(create_invite))
+        .route("/api/v1/network/candidate", post(invite_candidate))
+        .route("/api/v1/network/confirm", post(confirm_invite))
         .route(
             "/api/v1/network/territory/rules",
             get(list_territory_rules).post(upsert_territory_rule),
@@ -308,4 +312,147 @@ async fn send_rpc(
         .await
         .map_err(|e| (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))))?;
     Ok(Json(json!(resp)))
+}
+
+async fn create_invite(
+    State(state): State<ApiState>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let Some(p2p) = state.p2p.as_ref() else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "P2P node is offline" })),
+        ));
+    };
+    let vault = state.store.vault().await.map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+    })?;
+    let owner_user_id = {
+        let guard = vault.read().unwrap();
+        let sk = guard.user_signing_key().ok_or_else(|| {
+            (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "root user.key is not unlocked on this node" })),
+            )
+        })?;
+        animus_crypto::compute_user_id(&sk.verify_key())
+    };
+    let token = state.territory.create_invite();
+    Ok(Json(json!({
+        "animus": 2,
+        "token": token,
+        "endpoint_id": p2p.endpoint_id(),
+        "endpoint_addr": p2p.endpoint_addr(),
+        "owner_user_id": owner_user_id,
+    })))
+}
+
+#[derive(Deserialize)]
+struct InvitationRequest {
+    token: uuid::Uuid,
+    #[serde(default)]
+    accept: Option<String>,
+}
+
+async fn invite_candidate(
+    State(state): State<ApiState>,
+    Json(body): Json<InvitationRequest>,
+) -> Result<Json<Value>, StatusCode> {
+    let candidate = state
+        .territory
+        .invite_candidate(body.token)
+        .ok_or(StatusCode::GONE)?;
+    Ok(Json(json!({
+        "candidate": candidate.as_ref().map(|c| c.device_id.clone()),
+        "label": candidate.as_ref().map(|c| c.label.clone()),
+    })))
+}
+
+async fn confirm_invite(
+    State(state): State<ApiState>,
+    Json(body): Json<InvitationRequest>,
+) -> Result<Json<bool>, (StatusCode, Json<Value>)> {
+    let vault = state.store.vault().await.map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+    })?;
+    let now_ms = now_unix_ms();
+    let expires_at = Some(now_ms.saturating_add(DEFAULT_AUTH_CLAIM_TTL_MS));
+    let accepted = state
+        .territory
+        .finish_invite(body.token, body.accept.as_deref(), |candidate| {
+            let guard = vault.read().unwrap();
+            let sk = guard
+                .user_signing_key()
+                .ok_or_else(|| "root user.key is not unlocked on this node".to_string())?;
+            let owner_pk = sk.verify_key().clone();
+            let owner_uid = animus_crypto::compute_user_id(&owner_pk);
+            let delegation = DeviceDelegation::sign(
+                sk,
+                candidate.device_id.clone(),
+                candidate.device_sig_pk.clone(),
+                candidate.device_kem_pk.clone(),
+                DeviceTrustTier::StandardDevice,
+                now_ms,
+                expires_at,
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(super::p2p::ConfirmedPairingBundle {
+                delegation,
+                owner_public_key: owner_pk,
+                owner_user_id: owner_uid,
+            })
+        })
+        .map_err(|e| (StatusCode::CONFLICT, Json(json!({ "error": e }))))?;
+    Ok(Json(accepted))
+}
+
+async fn probe_peer(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, StatusCode> {
+    let node = state.p2p.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let peer = state
+        .territory
+        .resolve_device(&id)
+        .filter(|peer| peer.device_id == id)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let endpoint: iroh::EndpointId = id.parse().map_err(|_| StatusCode::BAD_REQUEST)?;
+    let target = peer
+        .endpoint_addr
+        .unwrap_or_else(|| EndpointAddr::from(endpoint));
+    if target.id != endpoint {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let start = std::time::Instant::now();
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        node.call_peer(target, RpcRequest::GetCapabilities),
+    )
+    .await;
+    let ms = start.elapsed().as_millis() as u64;
+    Ok(Json(match response {
+        Ok(Ok(super::p2p::RpcResponse::Capabilities {
+            device_id,
+            endpoint_id,
+            tools,
+            ..
+        })) if endpoint_id == id => json!({
+            "status": "online",
+            "device": device_id,
+            "tools": tools,
+            "latency_ms": ms,
+        }),
+        Ok(Ok(super::p2p::RpcResponse::Error { code, .. })) => json!({
+            "status": "restricted",
+            "reason": code,
+            "latency_ms": ms,
+        }),
+        Err(_) => json!({ "status": "timeout" }),
+        _ => json!({ "status": "unreachable" }),
+    }))
 }

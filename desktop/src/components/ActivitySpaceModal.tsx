@@ -24,6 +24,7 @@ interface ActivitySpaceModalProps {
   trustedUsers?: TrustedUserRecord[];
   onClose: () => void;
   onAddPeer: (peerId: string, label: string, scopes: PeerScope[]) => Promise<void>;
+  devicePanel: React.ReactNode;
   onRemovePeer: (peerId: string) => Promise<void>;
   onAddTrustedUser?: (label: string, publicKey: HybridVerifyKey) => Promise<void>;
   onVerifyTrustedUser?: (userId: string) => Promise<void>;
@@ -60,6 +61,7 @@ export const ActivitySpaceModal: React.FC<ActivitySpaceModalProps> = ({
   trustedUsers = [],
   onClose,
   onAddPeer,
+  devicePanel,
   onRemovePeer,
   onAddTrustedUser,
   onVerifyTrustedUser,
@@ -117,6 +119,7 @@ export const ActivitySpaceModal: React.FC<ActivitySpaceModalProps> = ({
           <span className="text-xs font-semibold text-[var(--fg)]">
             {t.activitySpaceModalTitle(characterName)}
           </span>
+          {devicePanel}
           <button
             onClick={onClose}
             className="w-6 h-6 rounded flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg)] cursor-pointer"

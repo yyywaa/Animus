@@ -728,6 +728,10 @@ private fun PairingSheet(state: AnimusUiState, vm: AnimusViewModel) {
         ) {
             Text("Iroh P2P Node Pairing", fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = AnimusPalette.TextPrimary)
 
+            ScanInvitation(state.localEndpointId) { id, addresses ->
+                vm.addOrSelectHost(label, id, addresses)
+            }
+
             Text("This phone's Endpoint ID (add to Mac/VPS peers):", fontSize = 12.sp, color = AnimusPalette.TextSecondary)
             Surface(
                 shape = RoundedCornerShape(10.dp),

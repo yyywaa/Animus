@@ -378,6 +378,38 @@ export class AnimusClient {
     });
   }
 
+  async createInvitation() {
+    return this.jsonRequest<{
+      animus: number;
+      token: string;
+      endpoint_id: string;
+      endpoint_addr: unknown;
+      owner_user_id: string;
+    }>("POST", "/api/v1/network/invite");
+  }
+
+  async invitationStatus(token: string) {
+    return this.jsonRequest<{ candidate: string | null; label?: string | null }>(
+      "POST",
+      "/api/v1/network/candidate",
+      { token },
+    );
+  }
+
+  async finishInvitation(token: string, accept?: string) {
+    return this.jsonRequest<boolean>("POST", "/api/v1/network/confirm", { token, accept });
+  }
+
+  async probePeer(id: string) {
+    return this.jsonRequest<{
+      status: "online" | "restricted" | "unreachable" | "timeout";
+      latency_ms?: number;
+      device?: string;
+      tools?: string[];
+      reason?: string;
+    }>("POST", `/api/v1/network/peers/${encodeURIComponent(id)}/probe`);
+  }
+
   async unpairPeer(peerId: string): Promise<{ peer_id: string; removed: boolean }> {
     return this.jsonRequest("DELETE", `/api/v1/network/peers/${encodeURIComponent(peerId)}`);
   }

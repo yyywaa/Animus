@@ -7,6 +7,7 @@ use crate::core::{CharacterPolicy, EventEnvelope, GroupAccessRole};
 use crate::runtime::RegisteredPluginInfo;
 
 pub const ANIMUS_RPC_ALPN: &[u8] = b"animus/rpc/2";
+pub const ANIMUS_PAIR_ALPN: &[u8] = b"animus/pair/1";
 pub const MAX_RPC_BYTES: usize = 16 * 1024 * 1024; // 16 MiB (fits base64-encoded 10 MiB images)
 
 /// Deterministic domain-separated bytes signed by the owner's root `user.key`
@@ -113,6 +114,38 @@ fn push_len_str(buf: &mut Vec<u8>, s: &str) {
 pub enum ServerHandshakeMessage {
     ServerHello(ServerHello),
     Error { code: String, message: String },
+}
+
+/// Ephemeral pairing ceremony messages over `animus/pair/1`.
+///
+/// The caller's `device_id` is ALWAYS taken from the QUIC TLS-authenticated
+/// `conn.remote_id()` and never trusted from the JSON payload.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PairRequest {
+    Claim {
+        token: Uuid,
+        label: String,
+        device_sig_pk: animus_crypto::HybridVerifyKey,
+        device_kem_pk: animus_crypto::XWingPublicKey,
+    },
+    Poll {
+        token: Uuid,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PairResponse {
+    Pending,
+    Confirmed {
+        delegation: animus_crypto::DeviceDelegation,
+        owner_public_key: animus_crypto::HybridVerifyKey,
+        owner_user_id: String,
+    },
+    Rejected {
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

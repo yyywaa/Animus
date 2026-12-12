@@ -131,6 +131,22 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
         refreshHostAndCharacters()
     }
 
+    fun reconnectIfNeeded() {
+        val state = _ui.value
+        if (state.irohReady && state.activeHost != null && !state.hostOnline && !state.loading) {
+            refreshHostAndCharacters()
+        }
+    }
+
+    fun addOrSelectHost(label: String, endpointId: String, directAddr: String) {
+        val existing = _ui.value.hosts.find { it.endpointId == endpointId }
+        if (existing != null) {
+            selectHost(endpointId)
+        } else {
+            addHost(label.ifBlank { "Desktop" }, endpointId, directAddr)
+        }
+    }
+
     fun selectHost(endpointId: String) {
         prefs.saveActiveHostId(endpointId)
         _ui.update {
