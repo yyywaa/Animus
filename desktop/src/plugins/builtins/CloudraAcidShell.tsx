@@ -68,6 +68,7 @@ export const CloudraAcidShell: React.FC<AnimusShellProps> = ({
   identity,
   peers,
   syncStatus,
+  boards,
   characters,
   selectedChar,
   memory,
@@ -394,6 +395,8 @@ export const CloudraAcidShell: React.FC<AnimusShellProps> = ({
             })
           )}
         </div>
+
+        {boards}
 
         {/* Bottom: Account + Network & Sync */}
         <div

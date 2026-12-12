@@ -41,6 +41,9 @@ impl EventEnvelope {
         if self.source_device_id.trim().is_empty() {
             return Err(CoreError::EmptyField("source_device_id"));
         }
+        if (self.character_id == super::boards::LEDGER) != matches!(self.payload, EventPayload::Board { .. }) {
+            return Err(CoreError::InvalidBoard);
+        }
         self.payload.validate()
     }
 }
@@ -346,6 +349,7 @@ pub enum SyncChannel {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EventPayload {
+    Board { action: super::boards::Action },
     MemoryUpdated {
         layer: MemoryLayer,
         source: MemoryUpdateSource,
@@ -438,6 +442,7 @@ impl EventPayload {
                 }
                 Ok(())
             }
+            EventPayload::Board { action } => action.validate(),
             EventPayload::AgentStepCompleted {
                 model,
                 outputs,
@@ -519,6 +524,7 @@ impl EventPayload {
 
     pub fn sync_channel(&self) -> SyncChannel {
         match self {
+            EventPayload::Board { .. } => SyncChannel::Priority,
             EventPayload::MemoryUpdated { .. }
             | EventPayload::ConflictRecorded { .. }
             | EventPayload::ExperienceCreated { .. }
@@ -544,6 +550,7 @@ impl EventPayload {
             | EventPayload::AgentStepCompleted { experience_id, .. }
             | EventPayload::CompactCheckpoint { experience_id, .. }
             | EventPayload::EventRevoked { experience_id, .. } => Some(*experience_id),
+            EventPayload::Board { .. } => None,
         }
     }
 }
@@ -588,6 +595,7 @@ fn validate_tool_call_pairing(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoreError {
+    InvalidBoard,
     EmptyField(&'static str),
     ForbiddenMemoryWrite {
         layer: MemoryLayer,
@@ -603,6 +611,7 @@ pub enum CoreError {
 impl fmt::Display for CoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            CoreError::InvalidBoard => write!(f, "invalid board event or namespace"),
             CoreError::EmptyField(field) => write!(f, "required field `{field}` must not be empty"),
             CoreError::ForbiddenMemoryWrite { layer, source } => write!(
                 f,

@@ -47,6 +47,7 @@ export interface AnimusShellProps {
   identity: NetworkIdentity | null;
   peers: PeerRecord[];
   syncStatus: BackupSyncStatus | null;
+  boards: React.ReactNode;
   characters: CharacterConfig[];
   selectedChar: CharacterConfig | null;
   memory: CharacterMemorySnapshot | null;

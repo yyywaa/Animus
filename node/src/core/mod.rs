@@ -2,6 +2,7 @@
 //! and deterministic state folding across the five-layer memory model.
 //! Must remain free of I/O and side effects.
 
+pub mod boards;
 pub mod context;
 pub mod event;
 pub mod state;

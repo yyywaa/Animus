@@ -11,6 +11,7 @@ import type {
 
 const PRIORITY_TYPES = new Set([
   "memory_updated",
+  "board",
   "conflict_recorded",
   "experience_created",
   "experience_updated",
@@ -20,6 +21,7 @@ const PRIORITY_TYPES = new Set([
 
 const ALLOWED_CLIENT_EVENT_TYPES = new Set([
   "memory_updated",
+  "board",
   "experience_created",
   "experience_updated",
   "wake_rule_upserted",
@@ -69,6 +71,7 @@ export async function handleSync(db: D1Database, req: SyncRequest): Promise<Sync
       !ev.character_id ||
       !ev.source_device_id ||
       !ev.payload?.type ||
+      ((ev.character_id === "@boards") !== (ev.payload?.type === "board")) ||
       !ALLOWED_CLIENT_EVENT_TYPES.has(ev.payload.type)
     ) {
       rejected_event_ids.push(ev.event_id ?? "");

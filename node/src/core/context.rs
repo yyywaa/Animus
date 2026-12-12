@@ -345,6 +345,7 @@ fn append_payload_items(items: &mut Vec<ContextItem>, event: &EventEnvelope) {
                 });
             }
         }
+        EventPayload::Board { .. } => {},
         // Directory/Memory/Conflict/Compact events do not inject raw stream messages directly.
         EventPayload::MemoryUpdated { .. }
         | EventPayload::ConflictRecorded { .. }

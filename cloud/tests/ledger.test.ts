@@ -117,6 +117,24 @@ class SqliteD1Harness {
   }
 }
 
+test("board records only occupy their own namespace on the priority channel", async () => {
+  const db = new SqliteD1Harness().asD1();
+  const event = {
+    event_id: "board", character_id: "@boards", occurred_at: 9, source_device_id: "host",
+    payload: {type:"board",action:{kind:"open",name:"work",members:["a","b"]}},
+  };
+  const result = await handleSync(db, {
+    device_id:"host", channel:"priority", since_cloud_seq:0,
+    pending_events:[
+      event,
+      {...event,event_id:"outside",character_id:"a"},
+      {...event,event_id:"inside",payload:{type:"experience_created"}},
+    ],
+  });
+  assert.deepEqual(result.rejected_event_ids, ["outside","inside"]);
+  assert.deepEqual(result.remote_events.map(row => row.event.event_id), ["board"]);
+});
+
 function makeMemoryEvent(opts: {
   event_id: string;
   character_id?: string;

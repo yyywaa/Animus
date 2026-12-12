@@ -126,6 +126,29 @@ export class AnimusClient {
     return this.jsonRequest("POST", "/api/v1/characters", config);
   }
 
+  async listBoards() {
+    return this.jsonRequest<Array<{ id: string; name: string; members: string[]; count: number }>>(
+      "GET", "/api/v1/boards",
+    );
+  }
+
+  async createBoard(name: string, members: string[]) {
+    return this.jsonRequest<{ id: string }>("POST", "/api/v1/boards", { name, members });
+  }
+
+  async readBoard(id: string) {
+    return this.jsonRequest<{ id: string; name: string; members: string[]; turns: Array<{
+      id: string; time: number; text: string; targets: string[];
+      replies: Record<string, { status: "posted" | "passed" | "failed"; text?: string }>;
+    }> }>("GET", `/api/v1/boards/${encodeURIComponent(id)}`);
+  }
+
+  async postBoard(board: string, message: { id: string; text: string; all: boolean; muted: string[] }) {
+    return this.jsonRequest<{ id: string; accepted: boolean }>(
+      "POST", `/api/v1/boards/${encodeURIComponent(board)}`, message,
+    );
+  }
+
   async getCharacter(characterId: string): Promise<CharacterConfig> {
     return this.jsonRequest("GET", `/api/v1/characters/${encodeURIComponent(characterId)}`);
   }

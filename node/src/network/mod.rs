@@ -2,6 +2,7 @@
 
 pub mod p2p;
 pub mod routes_characters;
+mod routes_boards;
 pub mod routes_config;
 pub mod routes_p2p;
 pub mod routes_plugins;
@@ -43,6 +44,7 @@ pub fn build_api_router(state: ApiState) -> Router {
     let guarded = Router::new()
         .route("/health", get(health))
         .merge(routes_config::router())
+        .merge(routes_boards::router())
         .merge(routes_plugins::router())
         .merge(routes_characters::router())
         .merge(routes_p2p::router())
