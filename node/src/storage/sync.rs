@@ -269,6 +269,18 @@ impl CloudSyncClient {
         channel: SyncChannel,
         batch_limit: usize,
     ) -> Result<SyncRoundReport, String> {
+        self.sync_channel_for_characters(store, device_id, channel, batch_limit, &[])
+            .await
+    }
+
+    pub async fn sync_channel_for_characters(
+        &self,
+        store: &StoreHandle,
+        device_id: &str,
+        channel: SyncChannel,
+        batch_limit: usize,
+        pull_character_uuids: &[Uuid],
+    ) -> Result<SyncRoundReport, String> {
         let limit = batch_limit.clamp(1, 500);
         let pending = store
             .list_pending(channel, limit)
@@ -289,28 +301,35 @@ impl CloudSyncClient {
         // `character_uuid` and requires any `character_policy_updated` events to
         // lead the priority batch so brand-new cloud ledgers bootstrap cleanly.
         let batches: Vec<(Option<Uuid>, Vec<EncryptedEventWire>)> =
-            if self.pqc_auth.is_some() && !all_wire_events.is_empty() {
+            if self.pqc_auth.is_some() {
                 let mut grouped: std::collections::BTreeMap<Uuid, Vec<EncryptedEventWire>> =
                     std::collections::BTreeMap::new();
+                for &cid in pull_character_uuids {
+                    grouped.entry(cid).or_default();
+                }
                 for ev in all_wire_events {
                     grouped
                         .entry(ev.header.character_uuid)
                         .or_default()
                         .push(ev);
                 }
-                let mut out = Vec::with_capacity(grouped.len());
-                for (cid, mut evs) in grouped {
-                    if channel == SyncChannel::Priority {
-                        let (mut policies, others): (Vec<_>, Vec<_>) = evs
-                            .into_iter()
-                            .partition(|e| e.header.event_type == "character_policy_updated");
-                        policies.sort_by_key(|e| e.header.base_revision.unwrap_or(0));
-                        policies.extend(others);
-                        evs = policies;
+                if grouped.is_empty() {
+                    vec![(None, Vec::new())]
+                } else {
+                    let mut out = Vec::with_capacity(grouped.len());
+                    for (cid, mut evs) in grouped {
+                        if channel == SyncChannel::Priority {
+                            let (mut policies, others): (Vec<_>, Vec<_>) = evs
+                                .into_iter()
+                                .partition(|e| e.header.event_type == "character_policy_updated");
+                            policies.sort_by_key(|e| e.header.base_revision.unwrap_or(0));
+                            policies.extend(others);
+                            evs = policies;
+                        }
+                        out.push((Some(cid), evs));
                     }
-                    out.push((Some(cid), evs));
+                    out
                 }
-                out
             } else {
                 let first_cid = all_wire_events.first().map(|ev| ev.header.character_uuid);
                 vec![(first_cid, all_wire_events)]

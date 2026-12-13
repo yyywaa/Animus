@@ -143,7 +143,7 @@ pub struct OwnedDeviceBundle {
 }
 
 /// Summary returned after importing an [`OwnedDeviceBundle`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ImportedBundleSummary {
     pub user_id: String,
     pub imported_characters: Vec<(Uuid, u32)>,

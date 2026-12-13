@@ -180,8 +180,15 @@ impl BackgroundCoordinator {
         let Some(client) = self.build_cloud_client(&cfg) else {
             return Ok(None);
         };
+        let char_uuids = self.local_character_uuids();
         let report = client
-            .sync_channel(&self.store, &cfg.device_id, SyncChannel::Priority, 200)
+            .sync_channel_for_characters(
+                &self.store,
+                &cfg.device_id,
+                SyncChannel::Priority,
+                200,
+                &char_uuids,
+            )
             .await?;
         Ok(Some((
             report.acked_count,
@@ -229,7 +236,7 @@ impl BackgroundCoordinator {
         let mut bootstrapped_priority = false;
         loop {
             let report = match client
-                .sync_selected_experiences(&self.store, &cfg.device_id, &experience_ids, 200)
+                .sync_selected_experiences(&self.store, &cfg.device_id, &experience_ids, 50)
                 .await
             {
                 Ok(r) => r,
@@ -238,15 +245,22 @@ impl BackgroundCoordinator {
                         && e.contains("policy_head") =>
                 {
                     bootstrapped_priority = true;
+                    let char_uuids = self.local_character_uuids();
                     let _ = client
-                        .sync_channel(&self.store, &cfg.device_id, SyncChannel::Priority, 200)
+                        .sync_channel_for_characters(
+                            &self.store,
+                            &cfg.device_id,
+                            SyncChannel::Priority,
+                            200,
+                            &char_uuids,
+                        )
                         .await;
                     client
                         .sync_selected_experiences(
                             &self.store,
                             &cfg.device_id,
                             &experience_ids,
-                            200,
+                            50,
                         )
                         .await?
                 }
@@ -539,6 +553,25 @@ impl BackgroundCoordinator {
 
     fn backup_meta_path(&self) -> PathBuf {
         self.paths.root().join("backup_state.json")
+    }
+
+    fn local_character_uuids(&self) -> Vec<Uuid> {
+        let mut out = Vec::new();
+        let Ok(entries) = fs::read_dir(self.paths.root().join("characters")) else {
+            return out;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            if let Ok(raw) = fs::read_to_string(&path)
+                && let Ok(ch) = serde_json::from_str::<super::character::CharacterConfig>(&raw)
+            {
+                out.push(ch.resolved_uuid());
+            }
+        }
+        out
     }
 }
 

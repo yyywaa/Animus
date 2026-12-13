@@ -13,6 +13,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use crate::storage::OwnedDeviceBundle;
+
 use super::p2p::{CharacterTarget, PeerScope, RpcRequest};
 use super::state::ApiState;
 
@@ -22,6 +24,14 @@ pub fn router() -> Router<ApiState> {
         .route(
             "/api/v1/identity/delegate-device",
             post(delegate_device_offline),
+        )
+        .route(
+            "/api/v1/identity/export-bundle",
+            post(export_device_bundle),
+        )
+        .route(
+            "/api/v1/identity/import-bundle",
+            post(import_device_bundle),
         )
         .route("/api/v1/users", get(list_users).post(upsert_user))
         .route("/api/v1/users/{user_id}/verify", post(verify_user))
@@ -150,6 +160,72 @@ async fn delegate_device_offline(
         .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))))?
     };
     Ok(Json(json!({ "delegation": delegation })))
+}
+
+#[derive(Debug, Deserialize)]
+struct ExportBundleBody {
+    target_device_id: String,
+    target_device_kem_pk: XWingPublicKey,
+    #[serde(default)]
+    character_uuids: Vec<Uuid>,
+}
+
+async fn export_device_bundle(
+    State(state): State<ApiState>,
+    Json(body): Json<ExportBundleBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let vault = state.store.vault().await.map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+    })?;
+    let cids: Vec<Uuid> = if body.character_uuids.is_empty() {
+        state
+            .list_characters()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|c| c.resolved_uuid())
+            .collect()
+    } else {
+        body.character_uuids
+    };
+    let bundle = {
+        let guard = vault.read().unwrap();
+        guard
+            .export_owned_device_bundle(&body.target_device_id, &body.target_device_kem_pk, &cids)
+            .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))))?
+    };
+    Ok(Json(json!({ "bundle": bundle })))
+}
+
+#[derive(Debug, Deserialize)]
+struct ImportBundleBody {
+    bundle: OwnedDeviceBundle,
+}
+
+async fn import_device_bundle(
+    State(state): State<ApiState>,
+    Json(body): Json<ImportBundleBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let expected_device_id = state
+        .p2p
+        .as_ref()
+        .map(|p| p.endpoint_id())
+        .unwrap_or_else(|| state.config_snapshot().device_id);
+    let vault = state.store.vault().await.map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+    })?;
+    let summary = {
+        let mut guard = vault.write().unwrap();
+        guard
+            .import_owned_device_bundle(&expected_device_id, &body.bundle)
+            .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))))?
+    };
+    Ok(Json(json!({ "imported": summary })))
 }
 
 async fn list_users(State(state): State<ApiState>) -> Json<Value> {
