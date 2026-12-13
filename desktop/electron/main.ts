@@ -180,20 +180,40 @@ function findLocalNodeBinary(): string | null {
   return null;
 }
 
-function resolveLocalApiToken(): string | null {
-  if (apiToken) return apiToken;
-  const dataDir = process.env.ANIMUS_DATA_DIR || path.join(os.homedir(), ".animus");
-  const tokenPath = path.join(dataDir, "api.token");
-  try {
-    const raw = fs.readFileSync(tokenPath, "utf-8").trim();
-    if (raw) {
-      apiToken = raw;
-      return apiToken;
-    }
-  } catch {
-    // Token file may not exist yet before local node starts
+function resolveDefaultDataDirs(): string[] {
+  const dirs: string[] = [];
+  if (process.env.ANIMUS_DATA_DIR?.trim()) {
+    dirs.push(process.env.ANIMUS_DATA_DIR.trim());
   }
-  return null;
+  if (process.platform === "win32") {
+    if (process.env.LOCALAPPDATA?.trim()) {
+      dirs.push(path.join(process.env.LOCALAPPDATA.trim(), "animus"));
+    }
+  } else {
+    if (process.env.XDG_DATA_HOME?.trim()) {
+      dirs.push(path.join(process.env.XDG_DATA_HOME.trim(), "animus"));
+    }
+    dirs.push(path.join(os.homedir(), ".local", "share", "animus"));
+  }
+  dirs.push(path.join(os.homedir(), ".animus"));
+  return dirs;
+}
+
+function resolveLocalApiToken(forceReload = false): string | null {
+  if (apiToken && !forceReload) return apiToken;
+  for (const dataDir of resolveDefaultDataDirs()) {
+    const tokenPath = path.join(dataDir, "api.token");
+    try {
+      const raw = fs.readFileSync(tokenPath, "utf-8").trim();
+      if (raw) {
+        apiToken = raw;
+        return apiToken;
+      }
+    } catch {
+      // Try next candidate data directory
+    }
+  }
+  return apiToken;
 }
 
 function assertAllowedApiPath(rawPath: string): string {
@@ -335,7 +355,7 @@ function registerApiProxyIpc(): void {
 
 async function ensureLocalNode(): Promise<void> {
   if (await checkHealth(DEFAULT_API_URL)) {
-    resolveLocalApiToken();
+    resolveLocalApiToken(true);
     return;
   }
   const binary = findLocalNodeBinary();
@@ -349,7 +369,7 @@ async function ensureLocalNode(): Promise<void> {
     env: { ...process.env, ANIMUS_API_TOKEN: apiToken },
     stdio: "ignore",
   });
-  for (let i = 0; i < 20; i++) {
+  for (let i = 0; i < 100; i++) {
     await new Promise((r) => setTimeout(r, 150));
     if (await checkHealth(DEFAULT_API_URL)) {
       return;

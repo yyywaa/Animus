@@ -259,6 +259,15 @@ export const App: React.FC = () => {
     void refreshGlobal();
   }, [refreshGlobal]);
 
+  // Retry connecting to local node while offline (local loopback only)
+  useEffect(() => {
+    if (nodeOnline) return;
+    const timer = window.setInterval(() => {
+      void refreshGlobal();
+    }, 2000);
+    return () => window.clearInterval(timer);
+  }, [nodeOnline, refreshGlobal]);
+
   useEffect(() => {
     if (selectedCharId) {
       void refreshCharacterView(selectedCharId);
