@@ -28,9 +28,15 @@ class ChatDeliveryWorker(context: Context, params: WorkerParameters) : Coroutine
                 if (prefs.pendingChat(hostId, character)?.id != id || prefs.accepted(id)) {
                     return@withEndpoint Result.success()
                 }
+                val cachedUuid = ChatCache(applicationContext)
+                    .loadCharacters(hostId)
+                    .firstOrNull { it.characterId == character || it.characterUuid == character }
+                    ?.characterUuid
+                    ?.ifBlank { character }
+                    ?: character
                 val body = JSONObject()
                     .put("character_id", character)
-                    .put("character_uuid", character)
+                    .put("character_uuid", cachedUuid)
                     .put("request_id", id)
                     .put("content", pending.text)
                 if (pending.experienceId.isNotBlank()) {

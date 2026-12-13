@@ -5,6 +5,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.journeyapps.barcodescanner.ScanContract
@@ -50,17 +51,26 @@ private fun decodeInvitation(raw: String): Invitation {
 
 @Composable
 internal fun ScanInvitation(localId: String, connected: (String, String) -> Unit) {
-    var invite by remember { mutableStateOf<Invitation?>(null) }
-    var sending by remember { mutableStateOf(false) }
-    var message by remember { mutableStateOf("") }
+    var rawInvite by rememberSaveable { mutableStateOf<String?>(null) }
+    var sending by rememberSaveable { mutableStateOf(false) }
+    var message by rememberSaveable { mutableStateOf("") }
+    val invite = remember(rawInvite) { rawInvite?.let { runCatching { decodeInvitation(it) }.getOrNull() } }
     val callback by rememberUpdatedState(connected)
     val scan = rememberLauncherForActivityResult(ScanContract()) { result ->
         val raw = result.contents ?: return@rememberLauncherForActivityResult
         runCatching { decodeInvitation(raw) }
-            .onSuccess { invite = it; message = "" }
-            .onFailure { message = "Invalid Animus v2 PQC pairing code" }
+            .onSuccess {
+                rawInvite = raw
+                sending = true
+                message = "Requesting pairing..."
+            }
+            .onFailure {
+                rawInvite = null
+                sending = false
+                message = "Invalid Animus v2 PQC pairing code"
+            }
     }
-    LaunchedEffect(invite, sending) {
+    LaunchedEffect(rawInvite, sending) {
         val code = invite ?: return@LaunchedEffect
         if (!sending) return@LaunchedEffect
         val deviceLabel = Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android"
@@ -93,7 +103,7 @@ internal fun ScanInvitation(localId: String, connected: (String, String) -> Unit
         if (accepted == true) callback(code.host, code.addresses)
         else if (message.startsWith("Confirm")) message = "Invitation expired. Scan a new code."
         sending = false
-        invite = null
+        rawInvite = null
     }
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         OutlinedButton(
@@ -102,6 +112,7 @@ internal fun ScanInvitation(localId: String, connected: (String, String) -> Unit
                 scan.launch(
                     ScanOptions()
                         .setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+                        .setOrientationLocked(false)
                         .setPrompt("Scan the Animus desktop PQC pairing code")
                         .setBeepEnabled(false),
                 )
@@ -110,7 +121,7 @@ internal fun ScanInvitation(localId: String, connected: (String, String) -> Unit
         ) { Text("Scan desktop QR code") }
         invite?.let { code ->
             Text(code.host, color = AnimusPalette.TextPrimary)
-            if (!sending) Button(onClick = { sending = true }) { Text("Request pairing") }
+            if (!sending) Button(onClick = { sending = true; message = "Requesting pairing..." }) { Text("Request pairing") }
         }
         if (message.isNotEmpty()) Text(message, color = AnimusPalette.TextSecondary)
     }

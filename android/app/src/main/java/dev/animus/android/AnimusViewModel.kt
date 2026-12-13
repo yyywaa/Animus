@@ -207,13 +207,20 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
                     if (arr != null) {
                         for (i in 0 until arr.length()) {
                             val obj = arr.optJSONObject(i) ?: continue
+                            val cid = obj.optString("character_id")
+                            val cuuid = obj.optString("character_uuid").ifBlank { cid }
                             list.add(
                                 CharacterItem(
-                                    characterId = obj.optString("character_id"),
+                                    characterId = cid,
                                     displayName = obj.optString("display_name"),
                                     model = obj.optString("model"),
                                     baseInstructions = obj.optString("base_instructions"),
                                     soulPreview = obj.optString("soul_preview", ""),
+                                    characterUuid = cuuid,
+                                    ownerUserId = obj.optString("owner_user_id", ""),
+                                    accessRole = CharacterAccessRole.parse(
+                                        obj.optString("access_role", "owner")
+                                    ),
                                 )
                             )
                         }
@@ -494,7 +501,12 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
             var accepted = false
             var failed = false
             var replay: String? = null
-            val result = IrohBridge.chatStream(host.endpointId, characterId, text,
+            val targetUuid = _ui.value
+                .characterById(characterId)
+                ?.characterUuid
+                ?.ifBlank { characterId }
+                ?: characterId
+            val result = IrohBridge.chatStream(host.endpointId, targetUuid, text,
                 directAddr = host.directAddr, requestId = if (durable) pending.id else "") { ev ->
                 when (ev.optString("type")) {
                     "input_already_recorded" -> replay = ev.getString("experience_id")

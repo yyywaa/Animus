@@ -281,17 +281,17 @@ export const ActivitySpaceModal: React.FC<ActivitySpaceModalProps> = ({
                   {activePeer.peer_id}
                 </div>
                 <div className="flex flex-wrap gap-1">
-                  {activePeer.scopes.length === 0 ? (
+                  {(activePeer.scopes ?? []).length === 0 ? (
                     <span className="px-1.5 py-0.5 rounded border border-[var(--border)] bg-[var(--surface)] text-[10px] text-[var(--fg-muted)]">
                       {t.noInboundScopes}
                     </span>
                   ) : (
-                    activePeer.scopes.map((s) => (
+                    (activePeer.scopes ?? []).map((s) => (
                       <span
                         key={s}
                         className="px-1.5 py-0.5 rounded border border-[var(--border)] bg-[var(--surface)] text-[10px]"
                       >
-                        {t.scopeLabels[s]}
+                        {t.scopeLabels[s] ?? s}
                       </span>
                     ))
                   )}

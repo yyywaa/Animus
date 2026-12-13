@@ -780,6 +780,7 @@ async fn handle_pair_connection(
     if let Ok(bytes) = serde_json::to_vec(&resp) {
         let _ = write_frame(&mut send, &bytes).await;
         let _ = send.finish();
+        let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
     }
 }
 

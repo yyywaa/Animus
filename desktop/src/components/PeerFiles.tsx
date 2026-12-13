@@ -91,7 +91,7 @@ export function PeerFiles({ client, peer, identity, locale }: {
         className="rounded border border-[var(--border)] px-2 py-1 cursor-pointer disabled:opacity-40">
         {busy ? "…" : t.send + " · " + peer.label}
       </button>
-      {peer.scopes.includes("file_collect") && <button disabled={busy || !file}
+      {(peer.scopes ?? []).includes("file_collect") && <button disabled={busy || !file}
         onClick={() => void run(() => send(true))}
         className="rounded border border-[var(--border)] px-2 py-1 cursor-pointer disabled:opacity-40">
         {t.offer}

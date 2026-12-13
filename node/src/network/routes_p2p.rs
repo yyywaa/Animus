@@ -220,8 +220,45 @@ async fn get_identity(State(state): State<ApiState>) -> Json<Value> {
     }
 }
 
+fn peer_record_json(
+    dev: &crate::network::p2p::KnownDeviceRecord,
+    rules: &[crate::network::p2p::TerritoryInboundRule],
+) -> Value {
+    let mut scopes = BTreeSet::new();
+    for rule in rules {
+        if !rule.enabled {
+            continue;
+        }
+        let device_match = rule.device_id.as_deref() == Some(dev.device_id.as_str());
+        let owner_wildcard = rule.device_id.is_none()
+            && dev
+                .owner_user_id
+                .as_deref()
+                .is_some_and(|uid| uid == rule.user_id);
+        if device_match || owner_wildcard {
+            scopes.extend(rule.scopes.iter().copied());
+        }
+    }
+    json!({
+        "peer_id": dev.device_id,
+        "device_id": dev.device_id,
+        "label": dev.label,
+        "owner_user_id": dev.owner_user_id,
+        "endpoint_addr": dev.endpoint_addr,
+        "scopes": scopes,
+        "added_at": dev.added_at,
+    })
+}
+
 async fn list_peers(State(state): State<ApiState>) -> Json<Value> {
-    Json(json!({ "peers": state.territory.list_devices() }))
+    let rules = state.territory.list_inbound_rules();
+    let peers: Vec<Value> = state
+        .territory
+        .list_devices()
+        .iter()
+        .map(|dev| peer_record_json(dev, &rules))
+        .collect();
+    Json(json!({ "peers": peers }))
 }
 
 #[derive(Debug, Deserialize)]
@@ -242,7 +279,8 @@ async fn upsert_peer(
         .territory
         .upsert_device(body.peer_id, body.label, body.owner_user_id, body.endpoint_addr)
         .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))))?;
-    Ok(Json(json!(rec)))
+    let rules = state.territory.list_inbound_rules();
+    Ok(Json(peer_record_json(&rec, &rules)))
 }
 
 async fn remove_peer(
