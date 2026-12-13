@@ -226,10 +226,32 @@ impl BackgroundCoordinator {
         let mut total_pushed = 0usize;
         let mut total_acked = 0usize;
         let mut total_pulled = 0usize;
+        let mut bootstrapped_priority = false;
         loop {
-            let report = client
+            let report = match client
                 .sync_selected_experiences(&self.store, &cfg.device_id, &experience_ids, 200)
-                .await?;
+                .await
+            {
+                Ok(r) => r,
+                Err(e)
+                    if !bootstrapped_priority
+                        && e.contains("policy_head") =>
+                {
+                    bootstrapped_priority = true;
+                    let _ = client
+                        .sync_channel(&self.store, &cfg.device_id, SyncChannel::Priority, 200)
+                        .await;
+                    client
+                        .sync_selected_experiences(
+                            &self.store,
+                            &cfg.device_id,
+                            &experience_ids,
+                            200,
+                        )
+                        .await?
+                }
+                Err(e) => return Err(e),
+            };
             total_pushed += report.pushed_count;
             total_acked += report.acked_count;
             total_pulled += report.pulled_count;
