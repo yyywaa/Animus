@@ -69,6 +69,7 @@ impl SecurityGuardrails {
             for rel in [
                 "device.key",
                 "api.token",
+                "plugins.json",
                 "config.json",
                 "peers.json",
                 "ledger.db",

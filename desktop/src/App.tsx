@@ -772,6 +772,7 @@ export const App: React.FC = () => {
 
       {pluginModalOpen && (
         <PluginManagerModal
+          client={client}
           overview={pluginsOverview}
           characters={characters}
           loading={pluginsLoading}
