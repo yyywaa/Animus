@@ -313,10 +313,16 @@ impl ResponsesClient {
                 input_tokens: u.input_tokens,
                 output_tokens: u.output_tokens,
             });
-            Ok(ModelCompletion {
-                items: parse_wire_output(parsed.output),
-                usage,
-            })
+            let mut items = parse_wire_output(parsed.output);
+            let has_message = items.iter().any(|item| {
+                matches!(item, ModelOutputItem::Message { text } if !text.trim().is_empty())
+            });
+            if !has_message
+                && let Some(text) = parsed.output_text.filter(|s| !s.trim().is_empty())
+            {
+                items.push(ModelOutputItem::Message { text });
+            }
+            Ok(ModelCompletion { items, usage })
         })
     }
 }
@@ -593,6 +599,8 @@ struct WireUsage {
 struct WireResponsesOutput {
     #[serde(default)]
     output: Vec<Value>,
+    #[serde(default)]
+    output_text: Option<String>,
     #[serde(default)]
     usage: Option<WireUsage>,
 }

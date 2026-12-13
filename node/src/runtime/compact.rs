@@ -110,28 +110,55 @@ impl CompactEngine {
             extra_references,
         );
 
-        let prompt = build_compact_prompt(
+        let mut prompt = build_compact_prompt(
             prev_cp.map(|c| c.summary.as_str()),
             &uncovered,
             &references,
         );
-        let outputs = llm
-            .complete(ModelRequest {
-                model,
-                input: &prompt,
-                prompt_cache_key: None,
-                reasoning_effort: None,
-            })
-            .await?;
 
-        let summary = outputs
-            .into_iter()
-            .rev()
-            .find_map(|item| match item {
-                ModelOutputItem::Message { text } => Some(text),
+        // Retry until the model prints the compact summary directly in the
+        // assistant message body (injecting a reminder on each empty attempt).
+        // Pass an empty tool list so the compactor cannot emit stray tool calls.
+        let mut attempt: u32 = 0;
+        let summary = loop {
+            attempt = attempt.saturating_add(1);
+            let outputs = llm
+                .complete_with_tools(
+                    ModelRequest {
+                        model,
+                        input: &prompt,
+                        prompt_cache_key: None,
+                        reasoning_effort: None,
+                    },
+                    &[],
+                )
+                .await?;
+
+            if let Some(text) = outputs.into_iter().rev().find_map(|item| match item {
+                ModelOutputItem::Message { text } if !text.trim().is_empty() => Some(text),
                 _ => None,
-            })
-            .ok_or_else(|| "compact model returned no summary message".to_string())?;
+            }) {
+                break text;
+            }
+
+            // Inject/refresh the correction reminder at the tail without growing unboundedly.
+            let reminder = ContextItem::Message {
+                role: ContextRole::User,
+                content: format!(
+                    "[Retry #{attempt}] Your previous response did not include the compact summary in the assistant message body (empty output or reasoning-only). Do not call tools or stop after reasoning — print the complete compact handoff memo directly in your main response text now."
+                ),
+            };
+            if attempt > 1 {
+                prompt.pop();
+            }
+            prompt.push(reminder);
+
+            #[cfg(not(test))]
+            {
+                let backoff_secs = (attempt as u64).min(5);
+                tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)).await;
+            }
+        };
 
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -272,4 +299,136 @@ fn build_compact_prompt(
             ),
         },
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::InputOrigin;
+    use crate::runtime::BoxFuture;
+    use crate::storage::{DataPaths, SqliteStore};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct FlakyCompactLlm {
+        calls: AtomicUsize,
+    }
+
+    impl LlmProvider for FlakyCompactLlm {
+        fn complete<'a>(
+            &'a self,
+            _request: ModelRequest<'a>,
+        ) -> BoxFuture<'a, Result<Vec<ModelOutputItem>, String>> {
+            Box::pin(async { Err("compact should call complete_with_tools(&[])".into()) })
+        }
+
+        fn complete_with_tools<'a>(
+            &'a self,
+            request: ModelRequest<'a>,
+            tools: &'a [serde_json::Value],
+        ) -> BoxFuture<'a, Result<Vec<ModelOutputItem>, String>> {
+            assert!(tools.is_empty(), "compact must not expose tools to the model");
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            let saw_reminder = request.input.iter().any(|item| match item {
+                ContextItem::Message { content, .. } => content.contains("print the complete compact handoff memo directly in your main response text"),
+                _ => false,
+            });
+            Box::pin(async move {
+                match n {
+                    0 => Ok(vec![ModelOutputItem::Reasoning {
+                        item_id: None,
+                        summary: vec!["thinking...".into()],
+                        encrypted_content: None,
+                    }]),
+                    1 => {
+                        assert!(saw_reminder, "retry #1 must inject reminder message");
+                        Ok(vec![ModelOutputItem::Message {
+                            text: "   ".into(),
+                        }])
+                    }
+                    _ => {
+                        assert!(saw_reminder, "retry #2 must keep reminder message");
+                        Ok(vec![ModelOutputItem::Message {
+                            text: "Final compact summary in body.".into(),
+                        }])
+                    }
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn compact_retries_with_reminder_until_summary_is_printed_in_body() {
+        use crate::storage::{KekProvider, LocalVault, StorageError, VaultUnlockMode};
+        use std::sync::RwLock;
+
+        struct StaticKek([u8; 32]);
+        impl KekProvider for StaticKek {
+            fn load_or_create_kek(&self, _service: &str, _account: &str) -> Result<[u8; 32], StorageError> {
+                Ok(self.0)
+            }
+            fn load_existing_kek(&self, _service: &str, _account: &str) -> Result<[u8; 32], StorageError> {
+                Ok(self.0)
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!("animus-compact-retry-{}", Uuid::new_v4()));
+        let paths = DataPaths::from_root(&root);
+        paths.ensure_dirs().unwrap();
+        let char_uuid = Uuid::now_v7();
+        let mut vault = LocalVault::unlock_or_init(
+            &root.join("vault.enc"),
+            VaultUnlockMode::Custom(Arc::new(StaticKek([0x22; 32]))),
+        )
+        .unwrap();
+        vault.put_dek(char_uuid, 1, [0x55; 32]).unwrap();
+        let db_key = vault.db_key();
+        let sqlite = SqliteStore::open_encrypted(
+            &root.join("ledger.db"),
+            db_key,
+            Arc::new(RwLock::new(vault)),
+        )
+        .unwrap();
+        let store = StoreHandle::spawn(sqlite);
+
+        let exp_id = Uuid::now_v7();
+        let ev = EventEnvelope::new(
+            Uuid::now_v7(),
+            char_uuid,
+            1000,
+            "dev-1",
+            EventPayload::InputRecorded {
+                experience_id: exp_id,
+                origin: InputOrigin::UserClient,
+                speaker_user_id: Some("owner".into()),
+                content: "hello".into(),
+            },
+        )
+        .unwrap();
+        store.append_local(ev).await.unwrap();
+
+        let llm: Arc<dyn LlmProvider> = Arc::new(FlakyCompactLlm {
+            calls: AtomicUsize::new(0),
+        });
+        let out = CompactEngine::run_compact(
+            char_uuid,
+            "dev-1",
+            exp_id,
+            "deepseek-v4-pro",
+            CompactTrigger::ContextLimit,
+            vec![],
+            &store,
+            &llm,
+        )
+        .await
+        .unwrap();
+
+        match out {
+            CompactOutcome::Compacted { summary, .. } => {
+                assert_eq!(summary, "Final compact summary in body.");
+            }
+            other => panic!("expected Compacted, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
