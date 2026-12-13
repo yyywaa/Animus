@@ -120,7 +120,6 @@ fn default_home_crown_jewels() -> &'static [&'static str] {
     #[cfg(target_os = "macos")]
     {
         &[
-            ".ssh",
             ".gnupg",
             ".aws",
             ".config/gh",
@@ -134,7 +133,6 @@ fn default_home_crown_jewels() -> &'static [&'static str] {
     #[cfg(target_os = "linux")]
     {
         &[
-            ".ssh",
             ".gnupg",
             ".aws",
             ".config/gh",
@@ -145,7 +143,7 @@ fn default_home_crown_jewels() -> &'static [&'static str] {
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        &[".ssh", ".gnupg", ".aws", ".config/gh"]
+        &[".gnupg", ".aws", ".config/gh"]
     }
 }
 
