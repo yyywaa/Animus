@@ -2,6 +2,7 @@
 //! `SessionCipher` frame encryption, trusted user book, and bilateral territory trust.
 
 pub mod identity;
+pub mod join;
 pub mod node;
 pub mod protocol;
 pub mod router;
@@ -13,6 +14,7 @@ pub use identity::{
     P2pNodeIdentity, bootstrap_owner_trust, load_device_delegation, load_or_create_node_identity,
     load_or_create_secret_key, save_device_delegation_atomic,
 };
+pub use join::{run_adopt_delegation_cli, run_join_cli};
 pub use node::{CallerIdentity, ClientRpcHandler, IncomingNotification, P2pNode};
 pub use protocol::{
     ANIMUS_PAIR_ALPN, ANIMUS_RPC_ALPN, MAX_RPC_BYTES, PairRequest, PairResponse, RpcRequest,

@@ -18,6 +18,29 @@ use tokio::net::TcpListener;
 
 #[tokio::main]
 async fn main() {
+    match std::env::args().nth(1).as_deref() {
+        Some("join") => {
+            if let Err(e) = animus_node::network::p2p::run_join_cli(
+                std::env::args().skip(2).collect(),
+            )
+            .await
+            {
+                eprintln!("join: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        Some("adopt-delegation") => {
+            if let Err(e) = animus_node::network::p2p::run_adopt_delegation_cli(
+                std::env::args().skip(2).collect(),
+            ) {
+                eprintln!("adopt-delegation: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        _ => {}
+    }
     #[cfg(unix)]
     if std::env::args().nth(1).as_deref() == Some("shared") {
         if let Err(e) = animus_node::network::shared::run(std::env::args().skip(2).collect()).await {

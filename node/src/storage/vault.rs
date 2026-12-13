@@ -195,6 +195,18 @@ impl LocalVault {
         vault_path: &Path,
         mode: VaultUnlockMode,
     ) -> Result<Self, StorageError> {
+        Self::unlock_or_init_with_root(vault_path, mode, true)
+    }
+
+    /// Unlocks an existing `vault.enc` or initializes a fresh encrypted vault.
+    /// Subordinate nodes pass `create_root_key = false` so they never mint an
+    /// independent `user.key` and instead authenticate under their owner's
+    /// signed `DeviceDelegation`.
+    pub fn unlock_or_init_with_root(
+        vault_path: &Path,
+        mode: VaultUnlockMode,
+        create_root_key: bool,
+    ) -> Result<Self, StorageError> {
         if let Some(parent) = vault_path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -272,7 +284,11 @@ impl LocalVault {
             let (kek, kdf_salt) = resolve_kek_for_new(&mode, &account)?;
             let mut db_key = Zeroizing::new([0u8; 32]);
             fill_random_bytes(db_key.as_mut())?;
-            let user_signing_key = Some(HybridSigningKey::generate()?);
+            let user_signing_key = if create_root_key {
+                Some(HybridSigningKey::generate()?)
+            } else {
+                None
+            };
             let device_sig_key = HybridSigningKey::generate()?;
             let device_kem_key = XWingSecretKey::generate()?;
 
@@ -293,6 +309,13 @@ impl LocalVault {
 
     pub fn user_signing_key(&self) -> Option<&HybridSigningKey> {
         self.user_signing_key.as_ref()
+    }
+
+    /// Removes any locally generated root `user_signing_key` so this node acts
+    /// purely as a subordinate device under an externally signed `DeviceDelegation`.
+    pub fn clear_user_signing_key(&mut self) -> Result<(), StorageError> {
+        self.user_signing_key = None;
+        self.save()
     }
 
     pub fn user_id(&self) -> Option<String> {
