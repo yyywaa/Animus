@@ -71,7 +71,15 @@ async fn wake_tools_persist_priority_events_and_evaluate_bash_edge_and_once_time
     let dir = TempDir::new("wake-scheduler");
     let paths = DataPaths::from_root(&dir.path);
     paths.ensure_dirs().unwrap();
-    let store = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths).unwrap());
+    let sqlite = SqliteStore::open_in_data_dir(&paths).unwrap();
+    let char_cfg = CharacterConfig::new("endra", "Endra", "You are Endra.", "deepseek-v4");
+    sqlite
+        .vault()
+        .write()
+        .unwrap()
+        .ensure_character_dek(char_cfg.character_uuid)
+        .unwrap();
+    let store = StoreHandle::spawn(sqlite);
     let plugins = PluginRegistry::new();
     let mut cfg = NodeConfig::default_for_root(dir.path.clone());
     cfg.device_id = "ws".to_string();
@@ -82,7 +90,6 @@ async fn wake_tools_persist_priority_events_and_evaluate_bash_edge_and_once_time
     let state = ApiState::new(paths.clone(), store.clone(), plugins.clone(), cfg)
         .with_llm_override(llm_concrete.clone());
 
-    let char_cfg = CharacterConfig::new("endra", "Endra", "You are Endra.", "deepseek-v4");
     state.save_character(&char_cfg).unwrap();
 
     register_wake_tools(&plugins, "endra", "ws", store.clone(), None).unwrap();
@@ -113,7 +120,7 @@ async fn wake_tools_persist_priority_events_and_evaluate_bash_edge_and_once_time
     let events = store.load_for_fold("endra").await.unwrap();
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].payload.sync_channel(), SyncChannel::Priority);
-    let folded = CoreState::fold("endra", &events);
+    let folded = CoreState::fold(events[0].character_uuid, &events);
     assert_eq!(folded.wake_rules.len(), 1);
 
     // 2. First evaluation transitions false -> true and fires once.
@@ -154,7 +161,7 @@ async fn wake_tools_persist_priority_events_and_evaluate_bash_edge_and_once_time
     assert_eq!(fired_once, 1);
 
     let events_after = store.load_for_fold("endra").await.unwrap();
-    let folded_after = CoreState::fold("endra", &events_after);
+    let folded_after = CoreState::fold(events_after[0].character_uuid, &events_after);
     assert!(!folded_after.wake_rules.contains_key(&once_id));
 
     // Delete remaining bash rule via tool.
@@ -180,7 +187,15 @@ async fn webhook_endpoint_respects_peer_target_device_per_rule_token_and_cooldow
     let dir = TempDir::new("wake-webhook");
     let paths = DataPaths::from_root(&dir.path);
     paths.ensure_dirs().unwrap();
-    let store = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths).unwrap());
+    let sqlite = SqliteStore::open_in_data_dir(&paths).unwrap();
+    let char_cfg = CharacterConfig::new("endra", "Endra", "You are Endra.", "deepseek-v4");
+    sqlite
+        .vault()
+        .write()
+        .unwrap()
+        .ensure_character_dek(char_cfg.character_uuid)
+        .unwrap();
+    let store = StoreHandle::spawn(sqlite);
     let plugins = PluginRegistry::new();
     let mut cfg = NodeConfig::default_for_root(dir.path.clone());
     cfg.device_id = "mac".to_string();
@@ -192,7 +207,6 @@ async fn webhook_endpoint_respects_peer_target_device_per_rule_token_and_cooldow
         .with_api_token("node-master-secret")
         .with_llm_override(llm_concrete.clone());
 
-    let char_cfg = CharacterConfig::new("endra", "Endra", "You are Endra.", "deepseek-v4");
     state.save_character(&char_cfg).unwrap();
     register_wake_tools(&plugins, "endra", "mac", store.clone(), None).unwrap();
 

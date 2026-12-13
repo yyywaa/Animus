@@ -188,9 +188,38 @@ async fn slow_bash_transitions_to_background_and_injects_completion_event() {
     assert!(notice.tail_output.contains("bg_done_payload"));
 
     // Inject the completion event into CharacterRuntime, waking the agent without mutating prefix.
-    let store = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths).unwrap());
+    let char_cfg = CharacterConfig::new("cloudra", "Cloudra", "Be direct.", "gpt-5");
+    let sqlite = SqliteStore::open_in_data_dir(&paths).unwrap();
+    sqlite
+        .vault()
+        .write()
+        .unwrap()
+        .ensure_character_dek(char_cfg.character_uuid)
+        .unwrap();
+    let store = StoreHandle::spawn(sqlite);
+    store
+        .append_local(
+            animus_node::core::EventEnvelope::new(
+                Uuid::now_v7(),
+                char_cfg.character_uuid,
+                1_700_000_000_000,
+                "mac",
+                animus_node::core::EventPayload::ExperienceCreated {
+                    experience_id: Uuid::now_v7(),
+                    title: Some("Background task".into()),
+                    kind: animus_node::core::ExperienceKind::Direct {
+                        peer_user_id: "owner".into(),
+                    },
+                    participants: std::collections::BTreeSet::from(["owner".to_string()]),
+                    tags: std::collections::BTreeSet::new(),
+                },
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
     let mut runtime = CharacterRuntime::load(
-        CharacterConfig::new("cloudra", "Cloudra", "Be direct.", "gpt-5"),
+        char_cfg,
         "mac",
         store,
         Arc::new(EchoBackgroundLlm),
@@ -200,7 +229,7 @@ async fn slow_bash_transitions_to_background_and_injects_completion_event() {
     .await
     .unwrap();
 
-    let prefix_before = runtime.context().items().to_vec();
+    let prefix_before = runtime.context().expect("active context").items().to_vec();
     let outcome = runtime
         .handle_task_completion(&notice, true)
         .await
@@ -211,7 +240,7 @@ async fn slow_bash_transitions_to_background_and_injects_completion_event() {
         Some("Saw background task finish with bg_done_payload.")
     );
     assert_eq!(
-        runtime.context().items()[..prefix_before.len()],
+        runtime.context().expect("active context").items()[..prefix_before.len()],
         prefix_before[..]
     );
 

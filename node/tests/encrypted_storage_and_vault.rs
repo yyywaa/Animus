@@ -217,6 +217,7 @@ fn tampering_header_columns_causes_aad_mismatch_on_load_events() {
             content: "I am a green dragon.".to_string(),
             base_revision: 0,
             digested_event_ids: vec![],
+            locked: None,
             resolves_conflict_id: None,
         },
     )

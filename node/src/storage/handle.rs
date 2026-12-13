@@ -147,6 +147,20 @@ enum DbCommand {
     },
 }
 
+struct WorkerGuard {
+    join: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.join.take()
+            && handle.thread().id() != thread::current().id()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// Async, cloneable handle to a single dedicated SQLite worker thread.
 /// All operations flow FIFO through an `mpsc` queue with zero locks.
 #[derive(Clone)]
@@ -154,6 +168,7 @@ pub struct StoreHandle {
     pub(crate) media_root: Option<PathBuf>,
     pub(crate) db_key: Arc<Zeroizing<[u8; 32]>>,
     tx: mpsc::Sender<DbCommand>,
+    _worker: Arc<WorkerGuard>,
 }
 
 impl StoreHandle {
@@ -162,7 +177,7 @@ impl StoreHandle {
         let db_key = Arc::new(Zeroizing::new(store.db_key()));
         let (tx, mut rx) = mpsc::channel::<DbCommand>(CHANNEL_CAPACITY);
 
-        thread::Builder::new()
+        let join = thread::Builder::new()
             .name("animus-sqlite".to_string())
             .spawn(move || {
                 while let Some(cmd) = rx.blocking_recv() {
@@ -313,6 +328,7 @@ impl StoreHandle {
             media_root,
             db_key,
             tx,
+            _worker: Arc::new(WorkerGuard { join: Some(join) }),
         }
     }
 

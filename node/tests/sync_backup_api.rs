@@ -1,13 +1,14 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use animus_node::core::{EventEnvelope, EventPayload, InputOrigin};
+use animus_node::core::{EventEnvelope, EventPayload, ExperienceKind, InputOrigin};
+use animus_node::runtime::CharacterConfig;
 use animus_node::network::{ApiState, build_api_router};
 use animus_node::runtime::{
     BackupSyncStatus, FullBackupOutcome, MeteredStreamPolicy, NodeConfig, PluginRegistry,
     StreamUploadOutcome,
 };
-use animus_node::storage::{DataPaths, SqliteStore, StoreHandle};
+use animus_node::storage::{DataPaths, EncryptedEventWire, SqliteStore, StoreHandle};
 use axum::extract::State;
 use axum::routing::post;
 use axum::{Json, Router};
@@ -27,7 +28,7 @@ impl Drop for TempDirGuard {
 struct MockSyncReq {
     channel: String,
     since_cloud_seq: u64,
-    pending_events: Vec<EventEnvelope>,
+    pending_events: Vec<EncryptedEventWire>,
 }
 
 #[derive(Serialize)]
@@ -60,9 +61,9 @@ async fn mock_cloud_sync(
     let mut acked = Vec::new();
     for ev in req.pending_events {
         *seq += 1;
-        rec.push(ev.event_id);
+        rec.push(ev.header.event_id);
         acked.push(MockAck {
-            event_id: ev.event_id,
+            event_id: ev.header.event_id,
             cloud_seq: *seq,
         });
     }
@@ -105,7 +106,14 @@ async fn per_experience_upload_and_metered_backup_prompt_flow_end_to_end() {
     cfg.cloud.backup_retention_count = 2;
     cfg.save_atomic(&root.join("config.json")).unwrap();
 
-    let store = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths).unwrap());
+    let sqlite = SqliteStore::open_in_data_dir(&paths).unwrap();
+    sqlite
+        .vault()
+        .write()
+        .unwrap()
+        .ensure_character_dek(CharacterConfig::new("cloudra", "Cloudra", "", "gpt-5").character_uuid)
+        .unwrap();
+    let store = StoreHandle::spawn(sqlite);
     let plugins = PluginRegistry::new();
     let loopback_http = reqwest::Client::builder().no_proxy().build().unwrap();
     let state = ApiState::new(paths.clone(), store.clone(), plugins, cfg)
@@ -127,16 +135,22 @@ async fn per_experience_upload_and_metered_backup_prompt_flow_end_to_end() {
         (exp_a, "Rust Sync Engine", "Debugging priority channel"),
         (exp_b, "Chem DFT Notes", "Checking transition state barrier"),
     ] {
+        let char_uuid = CharacterConfig::new("cloudra", "Cloudra", "", "gpt-5").character_uuid;
         store
             .append_local(
                 EventEnvelope::new(
                     Uuid::now_v7(),
-                    "cloudra",
+                    char_uuid,
                     1_700_000_000_000,
                     "mac-test",
                     EventPayload::ExperienceCreated {
                         experience_id: exp_id,
                         title: Some(title.into()),
+                        kind: ExperienceKind::Direct {
+                            peer_user_id: "owner".into(),
+                        },
+                        participants: std::collections::BTreeSet::from(["owner".to_string()]),
+                        tags: std::collections::BTreeSet::new(),
                     },
                 )
                 .unwrap(),
@@ -147,12 +161,13 @@ async fn per_experience_upload_and_metered_backup_prompt_flow_end_to_end() {
             .append_local(
                 EventEnvelope::new(
                     Uuid::now_v7(),
-                    "cloudra",
+                    char_uuid,
                     1_700_000_001_000,
                     "mac-test",
                     EventPayload::InputRecorded {
                         experience_id: exp_id,
                         origin: InputOrigin::UserClient,
+                        speaker_user_id: Some("owner".into()),
                         content: msg.into(),
                     },
                 )

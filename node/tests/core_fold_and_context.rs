@@ -1,9 +1,16 @@
+use std::collections::BTreeSet;
+
 use animus_node::core::{
-    CompactReference, CompactTrigger, ContextItem, ContextRole, CoreError, CoreState,
-    EventEnvelope, EventPayload, ExperienceStatus, InputOrigin, LocalContext, MemoryLayer,
-    MemoryUpdateSource, ModelOutputItem, SyncChannel, ToolCallResult,
+    CharacterPolicy, CompactReference, CompactTrigger, ContextItem, ContextRole, CoreError,
+    CoreState, EventEnvelope, EventPayload, ExperienceKind, ExperienceStatus, InputOrigin,
+    LocalContext, MemorySlot, MemoryUpdateSource, ModelOutputItem, SyncChannel, ToolCallResult,
 };
+use animus_node::runtime::CharacterConfig;
 use uuid::Uuid;
+
+fn char_uuid(character_id: &str) -> Uuid {
+    CharacterConfig::new(character_id, character_id, "", "gpt-5").character_uuid
+}
 
 fn env(occurred_at: i64, device: &str, payload: EventPayload) -> EventEnvelope {
     env_for("cloudra", occurred_at, device, payload)
@@ -15,8 +22,14 @@ fn env_for(
     device: &str,
     payload: EventPayload,
 ) -> EventEnvelope {
-    EventEnvelope::new(Uuid::now_v7(), character_id, occurred_at, device, payload)
-        .expect("valid envelope")
+    EventEnvelope::new(
+        Uuid::now_v7(),
+        char_uuid(character_id),
+        occurred_at,
+        device,
+        payload,
+    )
+    .expect("valid envelope")
 }
 
 #[test]
@@ -118,15 +131,22 @@ fn agent_step_pairing_invariant_blocks_invalid_steps() {
 
 #[test]
 fn memory_layers_have_independent_revisions_and_conflict_resolution() {
+    let slot_recent = MemorySlot::PrivateRecent {
+        user_id: "owner".into(),
+    };
+    let slot_long = MemorySlot::PrivateLongTerm {
+        user_id: "owner".into(),
+    };
     let e_self = env(
         100,
         "mac",
         EventPayload::MemoryUpdated {
-            layer: MemoryLayer::Soul,
+            slot: MemorySlot::Soul,
             source: MemoryUpdateSource::Manual,
             content: "I am Animus.".into(),
             base_revision: 0,
             digested_event_ids: vec![],
+            locked: None,
             resolves_conflict_id: None,
         },
     );
@@ -134,11 +154,12 @@ fn memory_layers_have_independent_revisions_and_conflict_resolution() {
         200,
         "vps",
         EventPayload::MemoryUpdated {
-            layer: MemoryLayer::UserRecent,
+            slot: slot_recent.clone(),
             source: MemoryUpdateSource::Dreaming,
             content: "Learning Rust.".into(),
             base_revision: 0,
             digested_event_ids: vec![Uuid::now_v7()],
+            locked: None,
             resolves_conflict_id: None,
         },
     );
@@ -147,7 +168,7 @@ fn memory_layers_have_independent_revisions_and_conflict_resolution() {
         250,
         "mac",
         EventPayload::ConflictRecorded {
-            layer: MemoryLayer::UserRecent,
+            slot: slot_recent.clone(),
             rejected_event_id: rejected_id,
             base_revision: 0,
             cloud_revision: 1,
@@ -158,11 +179,12 @@ fn memory_layers_have_independent_revisions_and_conflict_resolution() {
         260,
         "mac",
         EventPayload::MemoryUpdated {
-            layer: MemoryLayer::UserRecent,
+            slot: slot_recent.clone(),
             source: MemoryUpdateSource::ConflictFix,
             content: "stale attempt".into(),
             base_revision: 0,
             digested_event_ids: vec![],
+            locked: None,
             resolves_conflict_id: Some(e_conflict.event_id),
         },
     );
@@ -170,26 +192,30 @@ fn memory_layers_have_independent_revisions_and_conflict_resolution() {
         300,
         "mac",
         EventPayload::MemoryUpdated {
-            layer: MemoryLayer::UserRecent,
+            slot: slot_recent.clone(),
             source: MemoryUpdateSource::ConflictFix,
             content: "Learning Rust and building Animus core.".into(),
             base_revision: 1,
             digested_event_ids: vec![],
+            locked: None,
             resolves_conflict_id: Some(e_conflict.event_id),
         },
     );
 
-    let state = CoreState::fold("cloudra", [&e_self, &e_recent_1, &e_conflict, &stale_fix]);
-    assert_eq!(state.memory(MemoryLayer::Soul).revision, 1);
-    assert_eq!(state.memory(MemoryLayer::UserLongTerm).revision, 0);
-    assert_eq!(state.memory(MemoryLayer::UserRecent).revision, 1);
+    let state = CoreState::fold(
+        char_uuid("cloudra"),
+        [&e_self, &e_recent_1, &e_conflict, &stale_fix],
+    );
+    assert_eq!(state.memory(&MemorySlot::Soul).unwrap().revision, 1);
+    assert_eq!(state.memory(&slot_long).map(|m| m.revision).unwrap_or(0), 0);
+    assert_eq!(state.memory(&slot_recent).unwrap().revision, 1);
     assert_eq!(state.open_conflicts.len(), 1);
     assert!(state.open_conflicts.contains_key(&e_conflict.event_id));
 
     let resolved = state.apply(&valid_fix);
-    assert_eq!(resolved.memory(MemoryLayer::UserRecent).revision, 2);
+    assert_eq!(resolved.memory(&slot_recent).unwrap().revision, 2);
     assert_eq!(
-        resolved.memory(MemoryLayer::UserRecent).content,
+        resolved.memory(&slot_recent).unwrap().content,
         "Learning Rust and building Animus core."
     );
     assert!(resolved.open_conflicts.is_empty());
@@ -197,6 +223,9 @@ fn memory_layers_have_independent_revisions_and_conflict_resolution() {
 
 #[test]
 fn duplicate_delivery_is_idempotent_and_replay_matches_incremental_fold() {
+    let slot_long = MemorySlot::PrivateLongTerm {
+        user_id: "owner".into(),
+    };
     let exp_id = Uuid::now_v7();
     let e1 = env(
         100,
@@ -204,6 +233,11 @@ fn duplicate_delivery_is_idempotent_and_replay_matches_incremental_fold() {
         EventPayload::ExperienceCreated {
             experience_id: exp_id,
             title: None,
+            kind: ExperienceKind::Direct {
+                peer_user_id: "owner".into(),
+            },
+            participants: BTreeSet::from(["owner".to_string()]),
+            tags: BTreeSet::new(),
         },
     );
     let e2 = env(
@@ -213,30 +247,33 @@ fn duplicate_delivery_is_idempotent_and_replay_matches_incremental_fold() {
             experience_id: exp_id,
             title: Some("Design core events".into()),
             status: None,
+            participants: None,
+            tags: None,
         },
     );
     let e3 = env(
         300,
         "pc",
         EventPayload::MemoryUpdated {
-            layer: MemoryLayer::UserLongTerm,
+            slot: slot_long.clone(),
             source: MemoryUpdateSource::Dreaming,
             content: "Computational chemistry researcher.".into(),
             base_revision: 0,
             digested_event_ids: vec![e1.event_id],
+            locked: None,
             resolves_conflict_id: None,
         },
     );
 
-    let full = CoreState::fold("cloudra", [&e1, &e2, &e3, &e2, &e3]);
-    let incremental = CoreState::new("cloudra")
+    let full = CoreState::fold(char_uuid("cloudra"), [&e1, &e2, &e3, &e2, &e3]);
+    let incremental = CoreState::new(char_uuid("cloudra"))
         .apply(&e1)
         .apply(&e2)
         .apply(&e3)
         .apply(&e1);
 
     assert_eq!(full, incremental);
-    assert_eq!(full.memory(MemoryLayer::UserLongTerm).revision, 1);
+    assert_eq!(full.memory(&slot_long).unwrap().revision, 1);
     assert_eq!(full.resolve_target_experience(), Some(exp_id));
 
     // Closing the active experience makes resolve_target_experience return None.
@@ -247,6 +284,8 @@ fn duplicate_delivery_is_idempotent_and_replay_matches_incremental_fold() {
             experience_id: exp_id,
             title: None,
             status: Some(ExperienceStatus::Completed),
+            participants: None,
+            tags: None,
         },
     );
     let after_close = full.apply(&e4);
@@ -260,11 +299,12 @@ fn fold_builds_valid_append_only_responses_context_with_compact_references() {
         10,
         "mac",
         EventPayload::MemoryUpdated {
-            layer: MemoryLayer::Soul,
+            slot: MemorySlot::Soul,
             source: MemoryUpdateSource::Manual,
             content: "Calm, direct personal agent.".into(),
             base_revision: 0,
             digested_event_ids: vec![],
+            locked: None,
             resolves_conflict_id: None,
         },
     );
@@ -272,11 +312,14 @@ fn fold_builds_valid_append_only_responses_context_with_compact_references() {
         20,
         "mac",
         EventPayload::MemoryUpdated {
-            layer: MemoryLayer::UserLongTerm,
+            slot: MemorySlot::PrivateLongTerm {
+                user_id: "owner".into(),
+            },
             source: MemoryUpdateSource::Manual,
             content: "Prefers minimal, principled systems.".into(),
             base_revision: 0,
             digested_event_ids: vec![],
+            locked: None,
             resolves_conflict_id: None,
         },
     );
@@ -284,11 +327,14 @@ fn fold_builds_valid_append_only_responses_context_with_compact_references() {
         30,
         "mac",
         EventPayload::MemoryUpdated {
-            layer: MemoryLayer::UserRecent,
+            slot: MemorySlot::PrivateRecent {
+                user_id: "owner".into(),
+            },
             source: MemoryUpdateSource::Dreaming,
             content: "Implementing Animus core in Rust.".into(),
             base_revision: 0,
             digested_event_ids: vec![],
+            locked: None,
             resolves_conflict_id: None,
         },
     );
@@ -298,6 +344,11 @@ fn fold_builds_valid_append_only_responses_context_with_compact_references() {
         EventPayload::ExperienceCreated {
             experience_id: exp_id,
             title: Some("Core event fold".into()),
+            kind: ExperienceKind::Direct {
+                peer_user_id: "owner".into(),
+            },
+            participants: BTreeSet::from(["owner".to_string()]),
+            tags: BTreeSet::new(),
         },
     );
     let e_old_input = env(
@@ -306,6 +357,7 @@ fn fold_builds_valid_append_only_responses_context_with_compact_references() {
         EventPayload::InputRecorded {
             experience_id: exp_id,
             origin: InputOrigin::UserClient,
+            speaker_user_id: Some("owner".into()),
             content: "OLD_COVERED_MESSAGE_SHOULD_NOT_REPEAT".into(),
         },
     );
@@ -339,6 +391,7 @@ fn fold_builds_valid_append_only_responses_context_with_compact_references() {
         EventPayload::InputRecorded {
             experience_id: exp_id,
             origin: InputOrigin::UserClient,
+            speaker_user_id: Some("owner".into()),
             content: "Build the context from folded state.".into(),
         },
     );
@@ -380,13 +433,14 @@ fn fold_builds_valid_append_only_responses_context_with_compact_references() {
         &e_new_input,
         &e_step,
     ];
-    let state = CoreState::fold("cloudra", all_events);
+    let state = CoreState::fold(char_uuid("cloudra"), all_events);
 
-    let mut ctx = LocalContext::build_initial(
+    let mut ctx = LocalContext::build_for_experience(
         &state,
         "Follow Animus invariants.",
+        exp_id,
+        &CharacterPolicy::new("owner"),
         10,
-        Some(exp_id),
         all_events,
     );
 
@@ -411,8 +465,8 @@ fn fold_builds_valid_append_only_responses_context_with_compact_references() {
         } => {
             let i_base = content.find("Follow Animus invariants.").unwrap();
             let i_soul = content.find("# Soul").unwrap();
-            let i_long = content.find("# User Long-Term Memory").unwrap();
-            let i_recent = content.find("# User Recent Preferences").unwrap();
+            let i_long = content.find("# Private Long-Term Memory (owner)").unwrap();
+            let i_recent = content.find("# Private Recent Memory (owner)").unwrap();
             assert!(i_base < i_soul && i_soul < i_long && i_long < i_recent);
         }
         other => panic!("expected system prefix message, got {other:?}"),
@@ -426,6 +480,7 @@ fn fold_builds_valid_append_only_responses_context_with_compact_references() {
         EventPayload::InputRecorded {
             experience_id: exp_id,
             origin: InputOrigin::PostToolGuidance,
+            speaker_user_id: None,
             content: "Proceed to answer concisely.".into(),
         },
     );
@@ -446,11 +501,12 @@ fn character_isolation_prevents_cross_character_leakage_in_fold_and_context() {
         10,
         "mac",
         EventPayload::MemoryUpdated {
-            layer: MemoryLayer::Soul,
+            slot: MemorySlot::Soul,
             source: MemoryUpdateSource::Manual,
             content: "I am Alpha.".into(),
             base_revision: 0,
             digested_event_ids: vec![],
+            locked: None,
             resolves_conflict_id: None,
         },
     );
@@ -459,11 +515,12 @@ fn character_isolation_prevents_cross_character_leakage_in_fold_and_context() {
         11,
         "mac",
         EventPayload::MemoryUpdated {
-            layer: MemoryLayer::Soul,
+            slot: MemorySlot::Soul,
             source: MemoryUpdateSource::Manual,
             content: "I am Beta.".into(),
             base_revision: 0,
             digested_event_ids: vec![],
+            locked: None,
             resolves_conflict_id: None,
         },
     );
@@ -474,6 +531,11 @@ fn character_isolation_prevents_cross_character_leakage_in_fold_and_context() {
         EventPayload::ExperienceCreated {
             experience_id: exp_a,
             title: Some("Alpha private".into()),
+            kind: ExperienceKind::Direct {
+                peer_user_id: "owner".into(),
+            },
+            participants: BTreeSet::from(["owner".to_string()]),
+            tags: BTreeSet::new(),
         },
     );
     let b_exp = env_for(
@@ -483,6 +545,11 @@ fn character_isolation_prevents_cross_character_leakage_in_fold_and_context() {
         EventPayload::ExperienceCreated {
             experience_id: exp_b,
             title: Some("Beta private".into()),
+            kind: ExperienceKind::Direct {
+                peer_user_id: "owner".into(),
+            },
+            participants: BTreeSet::from(["owner".to_string()]),
+            tags: BTreeSet::new(),
         },
     );
     let b_msg = env_for(
@@ -492,17 +559,25 @@ fn character_isolation_prevents_cross_character_leakage_in_fold_and_context() {
         EventPayload::InputRecorded {
             experience_id: exp_a, // even with matching exp_id, character_id mismatch must block it
             origin: InputOrigin::UserClient,
+            speaker_user_id: Some("owner".into()),
             content: "BETA_SECRET".into(),
         },
     );
 
     let mixed = [&a_mem, &b_mem, &a_exp, &b_exp, &b_msg];
-    let state_a = CoreState::fold("alpha", mixed);
-    assert_eq!(state_a.memory(MemoryLayer::Soul).content, "I am Alpha.");
+    let state_a = CoreState::fold(char_uuid("alpha"), mixed);
+    assert_eq!(state_a.memory(&MemorySlot::Soul).unwrap().content, "I am Alpha.");
     assert!(state_a.experiences.contains_key(&exp_a));
     assert!(!state_a.experiences.contains_key(&exp_b));
 
-    let mut ctx_a = LocalContext::build_initial(&state_a, "Base", 10, Some(exp_a), mixed);
+    let mut ctx_a = LocalContext::build_for_experience(
+        &state_a,
+        "Base",
+        exp_a,
+        &CharacterPolicy::new("owner"),
+        10,
+        mixed,
+    );
     ctx_a.append_event(&b_msg);
     let json_a = serde_json::to_string(ctx_a.items()).unwrap();
     assert!(!json_a.contains("Beta"));
@@ -519,6 +594,11 @@ fn cross_channel_out_of_order_fold_preserves_stream_and_checkpoint() {
         EventPayload::ExperienceCreated {
             experience_id: exp_id,
             title: Some("Initial Title".into()),
+            kind: ExperienceKind::Direct {
+                peer_user_id: "owner".into(),
+            },
+            participants: BTreeSet::from(["owner".to_string()]),
+            tags: BTreeSet::new(),
         },
     );
     let e_input = env(
@@ -527,6 +607,7 @@ fn cross_channel_out_of_order_fold_preserves_stream_and_checkpoint() {
         EventPayload::InputRecorded {
             experience_id: exp_id,
             origin: InputOrigin::UserClient,
+            speaker_user_id: Some("owner".into()),
             content: "hello from pc".into(),
         },
     );
@@ -550,12 +631,14 @@ fn cross_channel_out_of_order_fold_preserves_stream_and_checkpoint() {
             experience_id: exp_id,
             title: Some("Renamed Title".into()),
             status: None,
+            participants: None,
+            tags: None,
         },
     );
 
     // Simulate stream channel events syncing before pending ExperienceCreated.
     let out_of_order = [&e_input, &e_cp, &e_updated, &e_created];
-    let state = CoreState::fold("cloudra", out_of_order);
+    let state = CoreState::fold(char_uuid("cloudra"), out_of_order);
 
     let summary = state.experiences.get(&exp_id).expect("experience present");
     assert_eq!(summary.source_device_id, "mac");
@@ -621,6 +704,11 @@ fn function_call_output_renders_plain_string_without_attachments_and_parts_with_
         EventPayload::ExperienceCreated {
             experience_id: exp_id,
             title: Some("Multimodal".into()),
+            kind: ExperienceKind::Direct {
+                peer_user_id: "owner".into(),
+            },
+            participants: BTreeSet::from(["owner".to_string()]),
+            tags: BTreeSet::new(),
         },
     );
     let step_plain = env(
@@ -682,8 +770,15 @@ fn function_call_output_renders_plain_string_without_attachments_and_parts_with_
     );
 
     let all = [&e_created, &step_plain, &step_img];
-    let state = CoreState::fold("cloudra", all);
-    let ctx = LocalContext::build_initial(&state, "Base", 10, Some(exp_id), all);
+    let state = CoreState::fold(char_uuid("cloudra"), all);
+    let ctx = LocalContext::build_for_experience(
+        &state,
+        "Base",
+        exp_id,
+        &CharacterPolicy::new("owner"),
+        10,
+        all,
+    );
     let wire = serde_json::to_value(ctx.items()).unwrap();
     let arr = wire.as_array().unwrap();
 
@@ -720,6 +815,11 @@ fn local_context_estimate_tokens_scales_with_text_and_caps_base64_images() {
         EventPayload::ExperienceCreated {
             experience_id: exp_id,
             title: Some("Estimate".into()),
+            kind: ExperienceKind::Direct {
+                peer_user_id: "owner".into(),
+            },
+            participants: BTreeSet::from(["owner".to_string()]),
+            tags: BTreeSet::new(),
         },
     );
     let e_short = env(
@@ -728,11 +828,19 @@ fn local_context_estimate_tokens_scales_with_text_and_caps_base64_images() {
         EventPayload::InputRecorded {
             experience_id: exp_id,
             origin: InputOrigin::UserClient,
+            speaker_user_id: Some("owner".into()),
             content: "short".into(),
         },
     );
-    let state = CoreState::fold("cloudra", [&e_created, &e_short]);
-    let ctx_short = LocalContext::build_initial(&state, "Base", 10, Some(exp_id), [&e_created, &e_short]);
+    let state = CoreState::fold(char_uuid("cloudra"), [&e_created, &e_short]);
+    let ctx_short = LocalContext::build_for_experience(
+        &state,
+        "Base",
+        exp_id,
+        &CharacterPolicy::new("owner"),
+        10,
+        [&e_created, &e_short],
+    );
     let base_tokens = ctx_short.estimate_tokens();
 
     let e_long = env(
@@ -741,6 +849,7 @@ fn local_context_estimate_tokens_scales_with_text_and_caps_base64_images() {
         EventPayload::InputRecorded {
             experience_id: exp_id,
             origin: InputOrigin::UserClient,
+            speaker_user_id: Some("owner".into()),
             content: "x".repeat(3_000),
         },
     );

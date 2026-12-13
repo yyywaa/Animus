@@ -97,30 +97,44 @@ async fn tool_summary_prefix_omits_signatures_and_get_tool_docs_discovers_them()
 async fn character_first_device_second_scopes_active_experience_stream_per_device() {
     let dir = TempDir::new("device-scope");
     let paths = DataPaths::from_root(&dir.path);
-    let store = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths).unwrap());
+    let sqlite = SqliteStore::open_in_data_dir(&paths).unwrap();
+    let char_uuid = CharacterConfig::new("cloudra", "Cloudra", "", "gpt-5").character_uuid;
+    sqlite
+        .vault()
+        .write()
+        .unwrap()
+        .ensure_character_dek(char_uuid)
+        .unwrap();
+    let store = StoreHandle::spawn(sqlite);
 
     let exp_mac = Uuid::now_v7();
     store
         .append_local_batch(vec![
             EventEnvelope::new(
                 Uuid::now_v7(),
-                "cloudra",
+                char_uuid,
                 100,
                 "mac",
                 EventPayload::ExperienceCreated {
                     experience_id: exp_mac,
                     title: Some("Mac debugging session".into()),
+                    kind: animus_node::core::ExperienceKind::Direct {
+                        peer_user_id: "owner".into(),
+                    },
+                    participants: std::collections::BTreeSet::from(["owner".to_string()]),
+                    tags: std::collections::BTreeSet::new(),
                 },
             )
             .unwrap(),
             EventEnvelope::new(
                 Uuid::now_v7(),
-                "cloudra",
+                char_uuid,
                 110,
                 "mac",
                 EventPayload::InputRecorded {
                     experience_id: exp_mac,
                     origin: InputOrigin::UserClient,
+                    speaker_user_id: Some("owner".into()),
                     content: "MAC_ONLY_RAW_STREAM_DETAIL".into(),
                 },
             )
@@ -145,15 +159,21 @@ async fn character_first_device_second_scopes_active_experience_stream_per_devic
     )
     .await
     .unwrap();
-    let pc_json = serde_json::to_string(pc_rt.context().items()).unwrap();
-    assert!(pc_json.contains("Mac debugging session"));
-    assert!(!pc_json.contains("MAC_ONLY_RAW_STREAM_DETAIL"));
+    assert!(pc_rt.context().is_none());
+    assert_eq!(
+        pc_rt
+            .state()
+            .experiences
+            .get(&exp_mac)
+            .and_then(|e| e.title.as_deref()),
+        Some("Mac debugging session")
+    );
 
     // Loading back on Mac resumes Mac's own active experience stream.
     let mac_rt = CharacterRuntime::load(cfg, "mac", store, llm, plugins, sandbox)
         .await
         .unwrap();
-    let mac_json = serde_json::to_string(mac_rt.context().items()).unwrap();
+    let mac_json = serde_json::to_string(mac_rt.context().expect("active context").items()).unwrap();
     assert!(mac_json.contains("MAC_ONLY_RAW_STREAM_DETAIL"));
 }
 
@@ -164,37 +184,63 @@ async fn compact_engine_auto_extracts_skill_refs_rebuilds_context_and_stays_loss
     let workspace = dir.path.join("ws");
     fs::create_dir_all(&workspace).unwrap();
 
-    let store = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths).unwrap());
+    let sqlite = SqliteStore::open_in_data_dir(&paths).unwrap();
+    let char_uuid = CharacterConfig::new("cloudra", "Cloudra", "", "gpt-5").character_uuid;
+    sqlite
+        .vault()
+        .write()
+        .unwrap()
+        .ensure_character_dek(char_uuid)
+        .unwrap();
+    let store = StoreHandle::spawn(sqlite);
     let exp_id = Uuid::now_v7();
 
     store
         .append_local_batch(vec![
             EventEnvelope::new(
                 Uuid::now_v7(),
-                "cloudra",
-                10,
+                char_uuid,
+                5,
                 "mac",
-                EventPayload::ExperienceCreated {
-                    experience_id: exp_id,
-                    title: Some("Skill task".into()),
+                EventPayload::CharacterPolicyUpdated {
+                    policy: animus_node::core::CharacterPolicy::new("owner"),
+                    base_revision: 0,
+                    auth_claim: None,
                 },
             )
             .unwrap(),
             EventEnvelope::new(
                 Uuid::now_v7(),
-                "cloudra",
+                char_uuid,
+                10,
+                "mac",
+                EventPayload::ExperienceCreated {
+                    experience_id: exp_id,
+                    title: Some("Skill task".into()),
+                    kind: animus_node::core::ExperienceKind::Direct {
+                        peer_user_id: "owner".into(),
+                    },
+                    participants: std::collections::BTreeSet::from(["owner".to_string()]),
+                    tags: std::collections::BTreeSet::new(),
+                },
+            )
+            .unwrap(),
+            EventEnvelope::new(
+                Uuid::now_v7(),
+                char_uuid,
                 20,
                 "mac",
                 EventPayload::InputRecorded {
                     experience_id: exp_id,
                     origin: InputOrigin::UserClient,
+                    speaker_user_id: Some("owner".into()),
                     content: "ORIGINAL_PRE_COMPACT_USER_MESSAGE".into(),
                 },
             )
             .unwrap(),
             EventEnvelope::new(
                 Uuid::now_v7(),
-                "cloudra",
+                char_uuid,
                 30,
                 "mac",
                 EventPayload::agent_step_completed(
@@ -266,7 +312,7 @@ async fn compact_engine_auto_extracts_skill_refs_rebuilds_context_and_stays_loss
     };
 
     // Rebuilt context hides covered raw messages, exposes checkpoint_id, and reminds to re-read skill.
-    let rebuilt_json = serde_json::to_string(rt.context().items()).unwrap();
+    let rebuilt_json = serde_json::to_string(rt.context().expect("active context").items()).unwrap();
     assert!(!rebuilt_json.contains("ORIGINAL_PRE_COMPACT_USER_MESSAGE"));
     assert!(rebuilt_json.contains(&checkpoint_id.to_string()));
     assert!(rebuilt_json.contains("skills/dft/SKILL.md"));
@@ -280,7 +326,7 @@ async fn compact_engine_auto_extracts_skill_refs_rebuilds_context_and_stays_loss
         "#
     );
     let expanded = sandbox
-        .execute(&expand_script, plugins, Some("cloudra".into()))
+        .execute_in_experience(&expand_script, plugins, None, Some("cloudra".into()), Some(exp_id))
         .await
         .unwrap();
     assert_eq!(expanded.value_json, "true");
@@ -290,7 +336,53 @@ async fn compact_engine_auto_extracts_skill_refs_rebuilds_context_and_stays_loss
 async fn character_scoped_plugins_isolate_memory_tools_between_characters() {
     let dir = TempDir::new("char-plugin-isolation");
     let paths = DataPaths::from_root(&dir.path);
-    let store = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths).unwrap());
+    let cloudra_uuid = CharacterConfig::new("cloudra", "Cloudra", "", "gpt-5").character_uuid;
+    let alice_uuid = CharacterConfig::new("alice", "Alice", "", "gpt-5").character_uuid;
+    let sqlite = SqliteStore::open_in_data_dir(&paths).unwrap();
+    {
+        let vault = sqlite.vault();
+        let mut v = vault.write().unwrap();
+        v.ensure_character_dek(cloudra_uuid).unwrap();
+        v.ensure_character_dek(alice_uuid).unwrap();
+    }
+    let store = StoreHandle::spawn(sqlite);
+    let cloudra_exp = Uuid::now_v7();
+    let alice_exp = Uuid::now_v7();
+    for (cid, eid) in [(cloudra_uuid, cloudra_exp), (alice_uuid, alice_exp)] {
+        store
+            .append_local_batch(vec![
+                EventEnvelope::new(
+                    Uuid::now_v7(),
+                    cid,
+                    5,
+                    "mac",
+                    EventPayload::CharacterPolicyUpdated {
+                        policy: animus_node::core::CharacterPolicy::new("owner"),
+                        base_revision: 0,
+                        auth_claim: None,
+                    },
+                )
+                .unwrap(),
+                EventEnvelope::new(
+                    Uuid::now_v7(),
+                    cid,
+                    10,
+                    "mac",
+                    EventPayload::ExperienceCreated {
+                        experience_id: eid,
+                        title: Some("Private".into()),
+                        kind: animus_node::core::ExperienceKind::Direct {
+                            peer_user_id: "owner".into(),
+                        },
+                        participants: std::collections::BTreeSet::from(["owner".to_string()]),
+                        tags: std::collections::BTreeSet::new(),
+                    },
+                )
+                .unwrap(),
+            ])
+            .await
+            .unwrap();
+    }
 
     let plugins = PluginRegistry::new();
     plugins.register_tool_docs_capability().unwrap();
@@ -301,40 +393,48 @@ async fn character_scoped_plugins_isolate_memory_tools_between_characters() {
 
     let sandbox = JsSandbox::new(SandboxConfig::default());
 
-    // Cloudra writes her own UserRecent memory.
+    // Cloudra writes her own PrivateRecent memory.
     sandbox
-        .execute(
-            r#"await callTool("memory.update_recent", { content: "Cloudra secret note" });"#,
+        .execute_in_experience(
+            r#"await callTool("memory.update_private", { user_id: "owner", layer: "recent", content: "Cloudra secret note" });"#,
             plugins.clone(),
+            None,
             Some("cloudra".into()),
+            Some(cloudra_exp),
         )
         .await
         .unwrap();
 
-    // Alice writes her own UserRecent memory.
+    // Alice writes her own PrivateRecent memory.
     sandbox
-        .execute(
-            r#"await callTool("memory.update_recent", { content: "Alice secret note" });"#,
+        .execute_in_experience(
+            r#"await callTool("memory.update_private", { user_id: "owner", layer: "recent", content: "Alice secret note" });"#,
             plugins.clone(),
+            None,
             Some("alice".into()),
+            Some(alice_exp),
         )
         .await
         .unwrap();
 
     // Each character reads ONLY their own memory despite sharing the same PluginRegistry.
     let cloudra_read = sandbox
-        .execute(
-            r#"return await callTool("memory.read", { layer: "user_recent" });"#,
+        .execute_in_experience(
+            r#"return await callTool("memory.read", {});"#,
             plugins.clone(),
+            None,
             Some("cloudra".into()),
+            Some(cloudra_exp),
         )
         .await
         .unwrap();
     let alice_read = sandbox
-        .execute(
-            r#"return await callTool("memory.read", { layer: "user_recent" });"#,
+        .execute_in_experience(
+            r#"return await callTool("memory.read", {});"#,
             plugins.clone(),
+            None,
             Some("alice".into()),
+            Some(alice_exp),
         )
         .await
         .unwrap();
@@ -351,20 +451,24 @@ async fn character_scoped_plugins_isolate_memory_tools_between_characters() {
     assert!(removed.contains(&"memory.read".to_string()));
 
     let cloudra_still_ok = sandbox
-        .execute(
-            r#"return await callTool("memory.read", { layer: "user_recent" });"#,
+        .execute_in_experience(
+            r#"return await callTool("memory.read", {});"#,
             plugins.clone(),
+            None,
             Some("cloudra".into()),
+            Some(cloudra_exp),
         )
         .await
         .unwrap();
     assert!(cloudra_still_ok.value_json.contains("Cloudra secret note"));
 
     let alice_err = sandbox
-        .execute(
-            r#"return await callTool("memory.read", { layer: "user_recent" });"#,
+        .execute_in_experience(
+            r#"return await callTool("memory.read", {});"#,
             plugins,
+            None,
             Some("alice".into()),
+            Some(alice_exp),
         )
         .await
         .unwrap_err();
@@ -449,7 +553,14 @@ async fn auto_compact_triggers_on_reported_input_tokens_during_tool_loop() {
 
     let dir = TempDir::new("auto-compact-usage");
     let paths = DataPaths::from_root(&dir.path);
-    let store = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths).unwrap());
+    let sqlite = SqliteStore::open_in_data_dir(&paths).unwrap();
+    sqlite
+        .vault()
+        .write()
+        .unwrap()
+        .ensure_character_dek(CharacterConfig::new("cloudra", "Cloudra", "", "gpt-5").character_uuid)
+        .unwrap();
+    let store = StoreHandle::spawn(sqlite);
 
     let plugins = PluginRegistry::new();
     plugins.register_tool_docs_capability().unwrap();
@@ -526,9 +637,14 @@ async fn auto_compact_falls_back_to_estimate_and_respects_zero_disable() {
 
     // 1. Threshold = 0 disables auto-compact completely even with large messages.
     let dir_off = TempDir::new("auto-compact-disabled");
-    let store_off = StoreHandle::spawn(
-        SqliteStore::open_in_data_dir(&DataPaths::from_root(&dir_off.path)).unwrap(),
-    );
+    let sqlite_off = SqliteStore::open_in_data_dir(&DataPaths::from_root(&dir_off.path)).unwrap();
+    sqlite_off
+        .vault()
+        .write()
+        .unwrap()
+        .ensure_character_dek(CharacterConfig::new("cloudra", "Cloudra", "", "gpt-5").character_uuid)
+        .unwrap();
+    let store_off = StoreHandle::spawn(sqlite_off);
     let mut cfg_off = CharacterConfig::new("cloudra", "Cloudra", "Base.", "gpt-5");
     cfg_off.auto_compact_threshold_tokens = 0;
     let mut rt_off = CharacterRuntime::load(
@@ -549,9 +665,14 @@ async fn auto_compact_falls_back_to_estimate_and_respects_zero_disable() {
 
     // 2. Usage = None falls back to LocalContext::estimate_tokens() and triggers compact.
     let dir_on = TempDir::new("auto-compact-estimate");
-    let store_on = StoreHandle::spawn(
-        SqliteStore::open_in_data_dir(&DataPaths::from_root(&dir_on.path)).unwrap(),
-    );
+    let sqlite_on = SqliteStore::open_in_data_dir(&DataPaths::from_root(&dir_on.path)).unwrap();
+    sqlite_on
+        .vault()
+        .write()
+        .unwrap()
+        .ensure_character_dek(CharacterConfig::new("cloudra", "Cloudra", "", "gpt-5").character_uuid)
+        .unwrap();
+    let store_on = StoreHandle::spawn(sqlite_on);
     let mut cfg_on = CharacterConfig::new("cloudra", "Cloudra", "Base.", "gpt-5");
     cfg_on.auto_compact_threshold_tokens = 1_500;
     let mut rt_on = CharacterRuntime::load(

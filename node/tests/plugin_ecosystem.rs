@@ -235,25 +235,53 @@ async fn plugins_http_api_lists_global_and_nodes_imports_patches_and_protects_bu
     fs::create_dir_all(&ws).unwrap();
 
     let cfg = NodeConfig::load_or_create(&paths.root().join("config.json"), ws.clone()).unwrap();
-    let store = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths).unwrap());
-    let plugins = PluginRegistry::new();
-    plugins.register_tool_docs_capability().unwrap();
-    register_plugin_discover_tool(&plugins, &cfg.device_id).unwrap();
-    register_coding_tools(&plugins, ws.clone(), paths.blobs_dir.clone(), None).unwrap();
-
-    let state = ApiState::new(paths.clone(), store, plugins, cfg);
     let char_cfg = animus_node::runtime::CharacterConfig::new(
         "endra",
         "Endra",
         "You are Endra.",
         "deepseek-v4",
     );
+    let sqlite = SqliteStore::open_in_data_dir(&paths).unwrap();
+    sqlite
+        .vault()
+        .write()
+        .unwrap()
+        .ensure_character_dek(char_cfg.character_uuid)
+        .unwrap();
+    let store = StoreHandle::spawn(sqlite);
+    store
+        .append_local(
+            animus_node::core::EventEnvelope::new(
+                Uuid::now_v7(),
+                char_cfg.character_uuid,
+                1_700_000_000_000,
+                &cfg.device_id,
+                animus_node::core::EventPayload::ExperienceCreated {
+                    experience_id: Uuid::now_v7(),
+                    title: Some("Plugin warm context".into()),
+                    kind: animus_node::core::ExperienceKind::Direct {
+                        peer_user_id: "owner".into(),
+                    },
+                    participants: std::collections::BTreeSet::from(["owner".to_string()]),
+                    tags: std::collections::BTreeSet::new(),
+                },
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let plugins = PluginRegistry::new();
+    plugins.register_tool_docs_capability().unwrap();
+    register_plugin_discover_tool(&plugins, &cfg.device_id).unwrap();
+    register_coding_tools(&plugins, ws.clone(), paths.blobs_dir.clone(), None).unwrap();
+
+    let state = ApiState::new(paths.clone(), store, plugins, cfg);
     state.save_character(&char_cfg).unwrap();
     // Warm the character runtime BEFORE importing a global plugin to verify Prefix Cache stays intact.
     let rt_arc = state.get_or_load_runtime("endra").await.unwrap();
     let prefix_before = {
         let rt = rt_arc.lock().await;
-        let ctx = rt.context();
+        let ctx = rt.context().expect("active context");
         ctx.items()[..ctx.prefix_len()].to_vec()
     };
 
@@ -313,7 +341,7 @@ async fn plugins_http_api_lists_global_and_nodes_imports_patches_and_protects_bu
     // Verify warm runtime prefix stayed byte-for-byte identical while tail received RuntimeNotice.
     {
         let rt = rt_arc.lock().await;
-        let ctx = rt.context();
+        let ctx = rt.context().expect("active context");
         assert_eq!(
             &ctx.items()[..ctx.prefix_len()],
             prefix_before.as_slice(),

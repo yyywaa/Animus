@@ -1,15 +1,34 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
 
+use animus_crypto::encrypt_payload;
 use animus_node::core::{
-    CoreState, EventEnvelope, EventPayload, InputOrigin, MemoryLayer, MemoryUpdateSource,
-    ModelOutputItem, SyncChannel,
+    CoreState, EventEnvelope, EventPayload, ExperienceKind, InputOrigin, MemorySlot,
+    MemoryUpdateSource, ModelOutputItem, SyncChannel,
 };
+use animus_node::runtime::CharacterConfig;
 use animus_node::storage::{
-    AppendOutcome, DataPaths, SqliteStore, StorageError, StoreHandle, SyncBatch, SyncedAck,
-    resolve_root_from_env,
+    AppendOutcome, DataPaths, EncryptedEventRecord, SqliteStore, StorageError, StoreHandle,
+    SyncBatch, SyncedAck, event_header_for_envelope, resolve_root_from_env,
 };
 use uuid::Uuid;
+
+fn seal_remote(store: &SqliteStore, ev: &EventEnvelope) -> EncryptedEventRecord {
+    let (dek_version, dek) = store
+        .vault()
+        .write()
+        .unwrap()
+        .ensure_character_dek(ev.character_uuid)
+        .expect("ensure dek");
+    let header = event_header_for_envelope(ev, dek_version);
+    let pt = serde_json::to_vec(&ev.payload).expect("serialize payload");
+    let payload_enc = encrypt_payload(&dek, &header, &pt).expect("encrypt payload");
+    EncryptedEventRecord {
+        header,
+        payload_enc,
+    }
+}
 
 struct TempDir {
     path: PathBuf,
@@ -29,6 +48,10 @@ impl Drop for TempDir {
     }
 }
 
+fn char_uuid(character_id: &str) -> Uuid {
+    CharacterConfig::new(character_id, character_id, "", "gpt-5").character_uuid
+}
+
 fn env(occurred_at: i64, device: &str, payload: EventPayload) -> EventEnvelope {
     env_for("cloudra", occurred_at, device, payload)
 }
@@ -39,8 +62,14 @@ fn env_for(
     device: &str,
     payload: EventPayload,
 ) -> EventEnvelope {
-    EventEnvelope::new(Uuid::now_v7(), character_id, occurred_at, device, payload)
-        .expect("valid envelope")
+    EventEnvelope::new(
+        Uuid::now_v7(),
+        char_uuid(character_id),
+        occurred_at,
+        device,
+        payload,
+    )
+    .expect("valid envelope")
 }
 
 #[test]
@@ -104,6 +133,11 @@ fn local_append_is_idempotent_validates_and_survives_reopen() {
         EventPayload::ExperienceCreated {
             experience_id: exp_id,
             title: Some("SQLite test".into()),
+            kind: ExperienceKind::Direct {
+                peer_user_id: "owner".into(),
+            },
+            participants: BTreeSet::from(["owner".to_string()]),
+            tags: BTreeSet::new(),
         },
     );
     let e_input = env(
@@ -112,12 +146,19 @@ fn local_append_is_idempotent_validates_and_survives_reopen() {
         EventPayload::InputRecorded {
             experience_id: exp_id,
             origin: InputOrigin::UserClient,
+            speaker_user_id: Some("owner".into()),
             content: "hello sqlite".into(),
         },
     );
 
     {
         let mut store = SqliteStore::open_in_data_dir(&paths).expect("open store");
+        store
+            .vault()
+            .write()
+            .unwrap()
+            .ensure_character_dek(char_uuid("cloudra"))
+            .unwrap();
         assert!(paths.blobs_dir.is_dir());
         assert!(paths.backups_dir.is_dir());
 
@@ -137,7 +178,7 @@ fn local_append_is_idempotent_validates_and_survives_reopen() {
         // Invalid event (missing tool result) must be rejected without touching DB.
         let invalid = EventEnvelope {
             event_id: Uuid::now_v7(),
-            character_id: "cloudra".into(),
+            character_uuid: char_uuid("cloudra"),
             occurred_at: 300,
             source_device_id: "mac".into(),
             payload: EventPayload::AgentStepCompleted {
@@ -163,7 +204,7 @@ fn local_append_is_idempotent_validates_and_survives_reopen() {
     assert_eq!(events, vec![e_exp.clone(), e_input.clone()]);
     assert!(reopened.load_for_fold("other-character").unwrap().is_empty());
 
-    let state = CoreState::fold("cloudra", &events);
+    let state = CoreState::fold(char_uuid("cloudra"), &events);
     assert_eq!(state.resolve_target_experience(), Some(exp_id));
 
     let stream = reopened
@@ -177,16 +218,29 @@ fn sync_batch_is_atomic_separates_channel_cursors_and_orders_synced_before_pendi
     let dir = TempDir::new("sync");
     let paths = DataPaths::from_root(&dir.path);
     let mut store = SqliteStore::open_in_data_dir(&paths).expect("open store");
+    store
+        .vault()
+        .write()
+        .unwrap()
+        .ensure_character_dek(char_uuid("cloudra"))
+        .unwrap();
 
+    let slot_recent = MemorySlot::PrivateRecent {
+        user_id: "owner".into(),
+    };
+    let slot_long = MemorySlot::PrivateLongTerm {
+        user_id: "owner".into(),
+    };
     let e_local_acked = env(
         100,
         "mac",
         EventPayload::MemoryUpdated {
-            layer: MemoryLayer::Soul,
+            slot: MemorySlot::Soul,
             source: MemoryUpdateSource::Manual,
             content: "I am Animus.".into(),
             base_revision: 0,
             digested_event_ids: vec![],
+            locked: None,
             resolves_conflict_id: None,
         },
     );
@@ -194,11 +248,12 @@ fn sync_batch_is_atomic_separates_channel_cursors_and_orders_synced_before_pendi
         150,
         "mac",
         EventPayload::MemoryUpdated {
-            layer: MemoryLayer::UserRecent,
+            slot: slot_recent.clone(),
             source: MemoryUpdateSource::Dreaming,
             content: "stale local recent".into(),
             base_revision: 0,
             digested_event_ids: vec![],
+            locked: None,
             resolves_conflict_id: None,
         },
     );
@@ -206,11 +261,12 @@ fn sync_batch_is_atomic_separates_channel_cursors_and_orders_synced_before_pendi
         200,
         "mac",
         EventPayload::MemoryUpdated {
-            layer: MemoryLayer::UserLongTerm,
+            slot: slot_long.clone(),
             source: MemoryUpdateSource::Manual,
             content: "local pending long term".into(),
             base_revision: 0,
             digested_event_ids: vec![],
+            locked: None,
             resolves_conflict_id: None,
         },
     );
@@ -222,15 +278,16 @@ fn sync_batch_is_atomic_separates_channel_cursors_and_orders_synced_before_pendi
     // A batch containing an invalid remote event must roll back completely.
     let bad_remote = EventEnvelope {
         event_id: Uuid::now_v7(),
-        character_id: "cloudra".into(),
+        character_uuid: char_uuid("cloudra"),
         occurred_at: 180,
         source_device_id: "".into(), // invalid empty device id
         payload: EventPayload::MemoryUpdated {
-            layer: MemoryLayer::UserRecent,
+            slot: slot_recent.clone(),
             source: MemoryUpdateSource::Dreaming,
             content: "bad".into(),
             base_revision: 0,
             digested_event_ids: vec![],
+            locked: None,
             resolves_conflict_id: None,
         },
     };
@@ -241,7 +298,7 @@ fn sync_batch_is_atomic_separates_channel_cursors_and_orders_synced_before_pendi
             cloud_seq: 10,
         }],
         rejected_event_ids: vec![e_local_rejected.event_id],
-        remote_events: vec![(11, bad_remote)],
+        remote_events: vec![(11, seal_remote(&store, &bad_remote))],
         new_cursor: Some(11),
     };
     assert!(store.apply_sync_batch(&bad_batch).is_err());
@@ -253,11 +310,12 @@ fn sync_batch_is_atomic_separates_channel_cursors_and_orders_synced_before_pendi
         120,
         "vps",
         EventPayload::MemoryUpdated {
-            layer: MemoryLayer::UserRecent,
+            slot: slot_recent.clone(),
             source: MemoryUpdateSource::Dreaming,
             content: "authoritative cloud recent".into(),
             base_revision: 0,
             digested_event_ids: vec![],
+            locked: None,
             resolves_conflict_id: None,
         },
     );
@@ -268,7 +326,7 @@ fn sync_batch_is_atomic_separates_channel_cursors_and_orders_synced_before_pendi
             cloud_seq: 10,
         }],
         rejected_event_ids: vec![e_local_rejected.event_id],
-        remote_events: vec![(11, e_remote_recent.clone())],
+        remote_events: vec![(11, seal_remote(&store, &e_remote_recent))],
         new_cursor: Some(11),
     };
     store.apply_sync_batch(&good_batch).unwrap();
@@ -284,13 +342,13 @@ fn sync_batch_is_atomic_separates_channel_cursors_and_orders_synced_before_pendi
         vec![e_local_acked, e_remote_recent, e_local_still_pending]
     );
 
-    let state = CoreState::fold("cloudra", &loaded);
+    let state = CoreState::fold(char_uuid("cloudra"), &loaded);
     assert_eq!(
-        state.memory(MemoryLayer::UserRecent).content,
+        state.memory(&slot_recent).unwrap().content,
         "authoritative cloud recent"
     );
     assert_eq!(
-        state.memory(MemoryLayer::UserLongTerm).content,
+        state.memory(&slot_long).unwrap().content,
         "local pending long term"
     );
 }
@@ -308,6 +366,11 @@ fn online_backup_restores_synced_pending_and_cursors_identically() {
         EventPayload::ExperienceCreated {
             experience_id: exp_id,
             title: Some("Backup check".into()),
+            kind: ExperienceKind::Direct {
+                peer_user_id: "owner".into(),
+            },
+            participants: BTreeSet::from(["owner".to_string()]),
+            tags: BTreeSet::new(),
         },
     );
     let e_pending = env(
@@ -316,6 +379,7 @@ fn online_backup_restores_synced_pending_and_cursors_identically() {
         EventPayload::InputRecorded {
             experience_id: exp_id,
             origin: InputOrigin::UserClient,
+            speaker_user_id: Some("owner".into()),
             content: "pending message included in backup".into(),
         },
     );
@@ -325,7 +389,7 @@ fn online_backup_restores_synced_pending_and_cursors_identically() {
             channel: SyncChannel::Priority,
             acked: vec![],
             rejected_event_ids: vec![],
-            remote_events: vec![(42, e_synced)],
+            remote_events: vec![(42, seal_remote(&store, &e_synced))],
             new_cursor: Some(42),
         })
         .unwrap();
@@ -335,12 +399,14 @@ fn online_backup_restores_synced_pending_and_cursors_identically() {
     store.backup_to(&backup_path).expect("create online backup");
     assert!(backup_path.is_file());
 
-    let restored = SqliteStore::open(&backup_path).expect("open backup as fresh store");
+    let db_key = store.vault().read().unwrap().db_key();
+    let restored =
+        SqliteStore::open_encrypted(&backup_path, db_key, store.vault()).expect("open backup as fresh store");
     assert_eq!(restored.get_cursor(SyncChannel::Priority).unwrap(), 42);
     assert_eq!(restored.get_cursor(SyncChannel::Stream).unwrap(), 0);
     assert_eq!(
-        CoreState::fold("cloudra", &restored.load_for_fold("cloudra").unwrap()),
-        CoreState::fold("cloudra", &store.load_for_fold("cloudra").unwrap())
+        CoreState::fold(char_uuid("cloudra"), &restored.load_for_fold("cloudra").unwrap()),
+        CoreState::fold(char_uuid("cloudra"), &store.load_for_fold("cloudra").unwrap())
     );
     assert_eq!(
         restored.list_pending(SyncChannel::Stream, 10).unwrap().len(),
@@ -357,6 +423,12 @@ async fn store_handle_serializes_concurrent_async_writes_without_lock_errors() {
     let dir = TempDir::new("handle-concurrent");
     let paths = DataPaths::from_root(&dir.path);
     let store = SqliteStore::open_in_data_dir(&paths).expect("open store");
+    store
+        .vault()
+        .write()
+        .unwrap()
+        .ensure_character_dek(char_uuid("alpha"))
+        .unwrap();
     let handle = StoreHandle::spawn(store);
 
     let exp_id = Uuid::now_v7();
@@ -368,6 +440,11 @@ async fn store_handle_serializes_concurrent_async_writes_without_lock_errors() {
             EventPayload::ExperienceCreated {
                 experience_id: exp_id,
                 title: Some("Concurrent writes".into()),
+                kind: ExperienceKind::Direct {
+                    peer_user_id: "owner".into(),
+                },
+                participants: BTreeSet::from(["owner".to_string()]),
+                tags: BTreeSet::new(),
             },
         ))
         .await
@@ -384,6 +461,7 @@ async fn store_handle_serializes_concurrent_async_writes_without_lock_errors() {
                 EventPayload::InputRecorded {
                     experience_id: exp_id,
                     origin: InputOrigin::UserClient,
+                    speaker_user_id: Some("owner".into()),
                     content: format!("msg-{i}"),
                 },
             ))

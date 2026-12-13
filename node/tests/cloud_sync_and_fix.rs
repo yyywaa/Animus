@@ -1,25 +1,40 @@
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use animus_crypto::{EventHeader, decrypt_payload, encrypt_payload};
 use animus_node::core::{
-    CoreState, EventEnvelope, EventPayload, InputOrigin, MemoryLayer, MemoryUpdateSource,
-    ModelOutputItem, SyncChannel,
+    CharacterPolicy, CoreState, EventEnvelope, EventPayload, ExperienceKind, InputOrigin,
+    MemorySlot, MemoryUpdateSource, ModelOutputItem, SyncChannel,
 };
-use animus_node::runtime::{BoxFuture, ConflictFixEngine, LlmProvider, ModelRequest};
-use animus_node::storage::{CloudSyncClient, SqliteStore, StoreHandle};
+use animus_node::runtime::{
+    BoxFuture, CharacterConfig, ConflictFixEngine, LlmProvider, ModelRequest,
+};
+use animus_node::storage::{
+    CloudSyncClient, DataPaths, EncryptedEventWire, SqliteStore, StoreHandle,
+    event_header_for_envelope,
+};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use uuid::Uuid;
 
-const CLOUD_SCHEMA_SQL: &str = include_str!("../../cloud/migrations/0001_init.sql");
+const CLOUD_SCHEMA_SQL: &str =
+    include_str!("../../cloud/migrations/0002_pqc_encrypted_ghost_ledger.sql");
+const TEST_SHARED_DEK: [u8; 32] = [0x42u8; 32];
 
-// ---- Local SQLite-backed test server running the exact D1 migration & ledger SQL ----
+fn char_uuid(character_id: &str) -> Uuid {
+    CharacterConfig::new(character_id, character_id, "", "gpt-5").character_uuid
+}
+
+// ---- Local SQLite-backed test server running the exact D1 v2 encrypted ledger SQL ----
 
 #[derive(Clone)]
 struct TestCloudState {
@@ -32,7 +47,7 @@ impl TestCloudState {
     fn new() -> Self {
         let conn = Connection::open_in_memory().expect("open in-memory cloud sqlite");
         conn.execute_batch(CLOUD_SCHEMA_SQL)
-            .expect("apply cloud/migrations/0001_init.sql");
+            .expect("apply cloud/migrations/0002_pqc_encrypted_ghost_ledger.sql");
         Self {
             conn: Arc::new(Mutex::new(conn)),
             fail_with_503: Arc::new(AtomicBool::new(false)),
@@ -56,7 +71,7 @@ struct SyncReq {
     channel: String,
     since_cloud_seq: u64,
     limit: Option<usize>,
-    pending_events: Vec<EventEnvelope>,
+    pending_events: Vec<EncryptedEventWire>,
 }
 
 #[derive(Serialize)]
@@ -68,7 +83,7 @@ struct SyncAck {
 #[derive(Serialize)]
 struct CloudEvRec {
     cloud_seq: u64,
-    event: EventEnvelope,
+    event: EncryptedEventWire,
 }
 
 #[derive(Serialize)]
@@ -102,11 +117,10 @@ fn channel_str(channel: SyncChannel) -> &'static str {
     }
 }
 
-fn layer_str(layer: MemoryLayer) -> &'static str {
-    match layer {
-        MemoryLayer::Soul => "soul",
-        MemoryLayer::UserLongTerm => "user_long_term",
-        MemoryLayer::UserRecent => "user_recent",
+fn parse_channel(raw: &str) -> SyncChannel {
+    match raw {
+        "priority" => SyncChannel::Priority,
+        _ => SyncChannel::Stream,
     }
 }
 
@@ -126,45 +140,42 @@ async fn cloud_sync_handler(
     let mut rejected_event_ids = Vec::new();
 
     for ev in &req.pending_events {
+        let h = &ev.header;
+        let payload_enc = B64.decode(&ev.payload_enc_b64).unwrap();
+
         // 1. Idempotent dedup.
         let existing: Option<i64> = conn
             .query_row(
                 "SELECT cloud_seq FROM cloud_events WHERE event_id = ?1",
-                params![ev.event_id.to_string()],
+                params![h.event_id.to_string()],
                 |r| r.get(0),
             )
             .optional()
             .unwrap();
         if let Some(seq) = existing {
             acked.push(SyncAck {
-                event_id: ev.event_id,
+                event_id: h.event_id,
                 cloud_seq: seq as u64,
             });
             continue;
         }
 
-        let ev_channel = channel_str(ev.payload.sync_channel());
-        let exp_id = ev.payload.experience_id().map(|u| u.to_string());
-        let payload_json = serde_json::to_string(&ev.payload).unwrap();
+        let ev_channel = channel_str(h.channel);
+        let exp_id = h.experience_id.map(|u| u.to_string());
+        let char_uuid_str = h.character_uuid.to_string();
 
-        if let EventPayload::MemoryUpdated {
-            layer,
-            content,
-            base_revision,
-            resolves_conflict_id,
-            ..
-        } = &ev.payload
-        {
-            let layer_name = layer_str(*layer);
+        if h.event_type == "memory_updated" {
+            let slot_key = h.slot_key.as_deref().expect("memory_updated slot_key");
+            let base_revision = h.base_revision.expect("memory_updated base_revision");
             conn.execute(
-                "INSERT OR IGNORE INTO memory_revisions (character_id, layer, current_revision)
+                "INSERT OR IGNORE INTO memory_revisions (character_uuid, slot_key, current_revision)
                  VALUES (?1, ?2, 0)",
-                params![ev.character_id, layer_name],
+                params![char_uuid_str, slot_key],
             )
             .unwrap();
 
             // Single-resolution guard: reject duplicate resolution of an already-resolved conflict.
-            if let Some(cid) = resolves_conflict_id {
+            if let Some(cid) = h.resolves_conflict_id {
                 let already: Option<String> = conn
                     .query_row(
                         "SELECT conflict_event_id FROM resolved_conflicts WHERE conflict_event_id = ?1",
@@ -174,7 +185,7 @@ async fn cloud_sync_handler(
                     .optional()
                     .unwrap();
                 if already.is_some() {
-                    rejected_event_ids.push(ev.event_id);
+                    rejected_event_ids.push(h.event_id);
                     continue;
                 }
             }
@@ -183,8 +194,8 @@ async fn cloud_sync_handler(
                 .execute(
                     "UPDATE memory_revisions
                      SET current_revision = current_revision + 1
-                     WHERE character_id = ?1 AND layer = ?2 AND current_revision = ?3",
-                    params![ev.character_id, layer_name, *base_revision as i64],
+                     WHERE character_uuid = ?1 AND slot_key = ?2 AND current_revision = ?3",
+                    params![char_uuid_str, slot_key, base_revision as i64],
                 )
                 .unwrap();
 
@@ -192,109 +203,105 @@ async fn cloud_sync_handler(
                 let current_rev: i64 = conn
                     .query_row(
                         "SELECT current_revision FROM memory_revisions
-                         WHERE character_id = ?1 AND layer = ?2",
-                        params![ev.character_id, layer_name],
+                         WHERE character_uuid = ?1 AND slot_key = ?2",
+                        params![char_uuid_str, slot_key],
                         |r| r.get(0),
                     )
                     .unwrap();
 
+                // In this integration test, decrypt using TEST_SHARED_DEK to emit an encrypted ConflictRecorded.
+                let pt = decrypt_payload(&TEST_SHARED_DEK, h, &payload_enc).unwrap();
+                let payload: EventPayload = serde_json::from_slice(&pt).unwrap();
+                let (slot, content) = match payload {
+                    EventPayload::MemoryUpdated { slot, content, .. } => (slot, content),
+                    _ => unreachable!(),
+                };
                 let conflict_ev = EventEnvelope::new(
                     Uuid::now_v7(),
-                    ev.character_id.clone(),
+                    h.character_uuid,
                     now_ms,
-                    ev.source_device_id.clone(),
+                    h.source_device_id.clone(),
                     EventPayload::ConflictRecorded {
-                        layer: *layer,
-                        rejected_event_id: ev.event_id,
-                        base_revision: *base_revision,
+                        slot,
+                        rejected_event_id: h.event_id,
+                        base_revision,
                         cloud_revision: current_rev as u64,
-                        local_content: content.clone(),
+                        local_content: content,
                     },
                 )
                 .unwrap();
-                let conflict_json = serde_json::to_string(&conflict_ev.payload).unwrap();
+                let ch = event_header_for_envelope(&conflict_ev, h.dek_version);
+                let cpt = serde_json::to_vec(&conflict_ev.payload).unwrap();
+                let cenc = encrypt_payload(&TEST_SHARED_DEK, &ch, &cpt).unwrap();
                 conn.execute(
                     "INSERT INTO cloud_events (
-                        event_id, character_id, channel, experience_id,
-                        occurred_at, source_device_id, payload_json
-                     ) VALUES (?1, ?2, 'priority', NULL, ?3, ?4, ?5)",
+                        event_id, character_uuid, channel, event_type, experience_id,
+                        slot_key, base_revision, resolves_conflict_id, occurred_at,
+                        source_device_id, dek_version, payload_enc
+                     ) VALUES (?1, ?2, 'priority', ?3, NULL, ?4, ?5, NULL, ?6, ?7, ?8, ?9)",
                     params![
-                        conflict_ev.event_id.to_string(),
-                        conflict_ev.character_id,
-                        conflict_ev.occurred_at,
-                        conflict_ev.source_device_id,
-                        conflict_json,
+                        ch.event_id.to_string(),
+                        ch.character_uuid.to_string(),
+                        ch.event_type,
+                        ch.slot_key,
+                        ch.base_revision.map(|r| r as i64),
+                        ch.occurred_at,
+                        ch.source_device_id,
+                        ch.dek_version as i64,
+                        cenc,
                     ],
                 )
                 .unwrap();
-                rejected_event_ids.push(ev.event_id);
+                rejected_event_ids.push(h.event_id);
                 continue;
             }
 
-            if let Some(cid) = resolves_conflict_id {
+            if let Some(cid) = h.resolves_conflict_id {
                 conn.execute(
                     "INSERT INTO resolved_conflicts (conflict_event_id, resolved_by_event_id, resolved_at)
                      VALUES (?1, ?2, ?3)",
-                    params![cid.to_string(), ev.event_id.to_string(), now_ms],
+                    params![cid.to_string(), h.event_id.to_string(), now_ms],
                 )
                 .unwrap();
             }
-
-            let seq: i64 = conn
-                .query_row(
-                    "INSERT INTO cloud_events (
-                        event_id, character_id, channel, experience_id,
-                        occurred_at, source_device_id, payload_json
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                     RETURNING cloud_seq",
-                    params![
-                        ev.event_id.to_string(),
-                        ev.character_id,
-                        ev_channel,
-                        exp_id,
-                        ev.occurred_at,
-                        ev.source_device_id,
-                        payload_json,
-                    ],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            acked.push(SyncAck {
-                event_id: ev.event_id,
-                cloud_seq: seq as u64,
-            });
-            continue;
         }
 
-        // Append-only event.
         let seq: i64 = conn
             .query_row(
                 "INSERT INTO cloud_events (
-                    event_id, character_id, channel, experience_id,
-                    occurred_at, source_device_id, payload_json
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                    event_id, character_uuid, channel, event_type, experience_id,
+                    slot_key, base_revision, resolves_conflict_id, occurred_at,
+                    source_device_id, dek_version, payload_enc
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                  RETURNING cloud_seq",
                 params![
-                    ev.event_id.to_string(),
-                    ev.character_id,
+                    h.event_id.to_string(),
+                    char_uuid_str,
                     ev_channel,
+                    h.event_type,
                     exp_id,
-                    ev.occurred_at,
-                    ev.source_device_id,
-                    payload_json,
+                    h.slot_key,
+                    h.base_revision.map(|r| r as i64),
+                    h.resolves_conflict_id.map(|u| u.to_string()),
+                    h.occurred_at,
+                    h.source_device_id,
+                    h.dek_version as i64,
+                    payload_enc,
                 ],
                 |r| r.get(0),
             )
             .unwrap();
         acked.push(SyncAck {
-            event_id: ev.event_id,
+            event_id: h.event_id,
             cloud_seq: seq as u64,
         });
     }
 
     let mut stmt = conn
         .prepare(
-            "SELECT cloud_seq, event_id, character_id, occurred_at, source_device_id, payload_json
+            "SELECT cloud_seq, event_id, character_uuid, channel, event_type, experience_id,
+                    slot_key, base_revision, resolves_conflict_id, occurred_at,
+                    source_device_id, dek_version, payload_enc
              FROM cloud_events
              WHERE channel = ?1 AND cloud_seq > ?2
              ORDER BY cloud_seq ASC
@@ -305,37 +312,49 @@ async fn cloud_sync_handler(
         .query_map(params![req.channel, req.since_cloud_seq as i64, limit], |r| {
             let seq: i64 = r.get(0)?;
             let ev_id: String = r.get(1)?;
-            let character_id: String = r.get(2)?;
-            let occurred_at: i64 = r.get(3)?;
-            let source_device_id: String = r.get(4)?;
-            let payload_json: String = r.get(5)?;
-            Ok((
-                seq as u64,
-                ev_id,
-                character_id,
-                occurred_at,
-                source_device_id,
-                payload_json,
-            ))
+            let character_uuid: String = r.get(2)?;
+            let channel: String = r.get(3)?;
+            let event_type: String = r.get(4)?;
+            let experience_id: Option<String> = r.get(5)?;
+            let slot_key: Option<String> = r.get(6)?;
+            let base_revision: Option<i64> = r.get(7)?;
+            let resolves_conflict_id: Option<String> = r.get(8)?;
+            let occurred_at: i64 = r.get(9)?;
+            let source_device_id: String = r.get(10)?;
+            let dek_version: i64 = r.get(11)?;
+            let payload_enc: Vec<u8> = r.get(12)?;
+            Ok(CloudEvRec {
+                cloud_seq: seq as u64,
+                event: EncryptedEventWire {
+                    header: EventHeader {
+                        event_id: Uuid::parse_str(&ev_id).unwrap(),
+                        character_uuid: Uuid::parse_str(&character_uuid).unwrap(),
+                        channel: parse_channel(&channel),
+                        event_type,
+                        experience_id: experience_id.map(|s| Uuid::parse_str(&s).unwrap()),
+                        slot_key,
+                        base_revision: base_revision.map(|v| v as u64),
+                        resolves_conflict_id: resolves_conflict_id
+                            .map(|s| Uuid::parse_str(&s).unwrap()),
+                        occurred_at,
+                        source_device_id,
+                        dek_version: dek_version as u32,
+                    },
+                    payload_enc_b64: B64.encode(payload_enc),
+                    auth_claim: None,
+                    owner_policy_signature: None,
+                    owner_public_key: None,
+                },
+            })
         })
         .unwrap();
 
     let mut remote_events = Vec::new();
     let mut next_cursor = req.since_cloud_seq;
     for row in rows {
-        let (seq, ev_id, character_id, occurred_at, source_device_id, payload_json) = row.unwrap();
-        let payload: EventPayload = serde_json::from_str(&payload_json).unwrap();
-        remote_events.push(CloudEvRec {
-            cloud_seq: seq,
-            event: EventEnvelope {
-                event_id: Uuid::parse_str(&ev_id).unwrap(),
-                character_id,
-                occurred_at,
-                source_device_id,
-                payload,
-            },
-        });
-        next_cursor = seq;
+        let rec = row.unwrap();
+        next_cursor = rec.cloud_seq;
+        remote_events.push(rec);
     }
 
     Ok(Json(SyncResp {
@@ -356,16 +375,21 @@ async fn cloud_lease_handler(
     }
     let now = state.now_ms();
     let new_expires = now + req.ttl_ms.clamp(1_000, 3_600_000);
+    let char_id = req
+        .lease_key
+        .split_once(':')
+        .map(|(_, c)| c)
+        .unwrap_or("default");
     let conn = state.conn.lock().unwrap();
 
     conn.execute(
-        "INSERT INTO task_leases (lease_key, holder_device_id, expires_at)
-         VALUES (?1, ?2, ?3)
+        "INSERT INTO task_leases (lease_key, character_uuid, holder_device_id, expires_at)
+         VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT(lease_key) DO UPDATE SET
            holder_device_id = excluded.holder_device_id,
            expires_at = excluded.expires_at
-         WHERE task_leases.expires_at <= ?4 OR task_leases.holder_device_id = excluded.holder_device_id",
-        params![req.lease_key, req.device_id, new_expires, now],
+         WHERE task_leases.expires_at <= ?5 OR task_leases.holder_device_id = excluded.holder_device_id",
+        params![req.lease_key, char_id, req.device_id, new_expires, now],
     )
     .unwrap();
 
@@ -387,45 +411,62 @@ async fn cloud_lease_handler(
 
 async fn cloud_pull_experience_handler(
     State(state): State<TestCloudState>,
-    Path((character_id, experience_id)): Path<(String, String)>,
+    Path((character_uuid, experience_id)): Path<(String, String)>,
 ) -> Json<serde_json::Value> {
     let conn = state.conn.lock().unwrap();
     let mut stmt = conn
         .prepare(
-            "SELECT cloud_seq, event_id, character_id, occurred_at, source_device_id, payload_json
+            "SELECT cloud_seq, event_id, character_uuid, channel, event_type, experience_id,
+                    slot_key, base_revision, resolves_conflict_id, occurred_at,
+                    source_device_id, dek_version, payload_enc
              FROM cloud_events
-             WHERE character_id = ?1 AND experience_id = ?2 AND channel = 'stream'
+             WHERE character_uuid = ?1 AND experience_id = ?2 AND channel = 'stream'
              ORDER BY cloud_seq ASC
              LIMIT 500",
         )
         .unwrap();
     let rows = stmt
-        .query_map(params![character_id, experience_id], |r| {
+        .query_map(params![character_uuid, experience_id], |r| {
             let seq: i64 = r.get(0)?;
             let ev_id: String = r.get(1)?;
             let cid: String = r.get(2)?;
-            let occurred_at: i64 = r.get(3)?;
-            let source_device_id: String = r.get(4)?;
-            let payload_json: String = r.get(5)?;
-            Ok((seq as u64, ev_id, cid, occurred_at, source_device_id, payload_json))
+            let channel: String = r.get(3)?;
+            let event_type: String = r.get(4)?;
+            let exp_id: Option<String> = r.get(5)?;
+            let slot_key: Option<String> = r.get(6)?;
+            let base_revision: Option<i64> = r.get(7)?;
+            let resolves_conflict_id: Option<String> = r.get(8)?;
+            let occurred_at: i64 = r.get(9)?;
+            let source_device_id: String = r.get(10)?;
+            let dek_version: i64 = r.get(11)?;
+            let payload_enc: Vec<u8> = r.get(12)?;
+            Ok(CloudEvRec {
+                cloud_seq: seq as u64,
+                event: EncryptedEventWire {
+                    header: EventHeader {
+                        event_id: Uuid::parse_str(&ev_id).unwrap(),
+                        character_uuid: Uuid::parse_str(&cid).unwrap(),
+                        channel: parse_channel(&channel),
+                        event_type,
+                        experience_id: exp_id.map(|s| Uuid::parse_str(&s).unwrap()),
+                        slot_key,
+                        base_revision: base_revision.map(|v| v as u64),
+                        resolves_conflict_id: resolves_conflict_id
+                            .map(|s| Uuid::parse_str(&s).unwrap()),
+                        occurred_at,
+                        source_device_id,
+                        dek_version: dek_version as u32,
+                    },
+                    payload_enc_b64: B64.encode(payload_enc),
+                    auth_claim: None,
+                    owner_policy_signature: None,
+                    owner_public_key: None,
+                },
+            })
         })
         .unwrap();
 
-    let mut events = Vec::new();
-    for row in rows {
-        let (seq, ev_id, cid, occurred_at, source_device_id, payload_json) = row.unwrap();
-        let payload: EventPayload = serde_json::from_str(&payload_json).unwrap();
-        events.push(CloudEvRec {
-            cloud_seq: seq,
-            event: EventEnvelope {
-                event_id: Uuid::parse_str(&ev_id).unwrap(),
-                character_id: cid,
-                occurred_at,
-                source_device_id,
-                payload,
-            },
-        });
-    }
+    let events: Vec<CloudEvRec> = rows.map(|r| r.unwrap()).collect();
 
     Json(serde_json::json!({
         "experience_id": experience_id,
@@ -478,8 +519,14 @@ impl std::ops::Deref for TempStore {
 
 fn open_temp_store() -> TempStore {
     let dir = std::env::temp_dir().join(format!("animus-sync-test-{}", Uuid::now_v7()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let db = SqliteStore::open(&dir.join("ledger.db")).unwrap();
+    let paths = DataPaths::from_root(&dir);
+    paths.ensure_dirs().unwrap();
+    let db = SqliteStore::open_in_data_dir(&paths).unwrap();
+    db.vault()
+        .write()
+        .unwrap()
+        .put_dek(char_uuid("cloudra"), 1, TEST_SHARED_DEK)
+        .unwrap();
     TempStore {
         dir,
         handle: StoreHandle::spawn(db),
@@ -508,26 +555,33 @@ async fn bidirectional_sync_and_independent_channel_cursors() {
     let mac_store = open_temp_store();
     let vps_store = open_temp_store();
 
+    let cid = char_uuid("cloudra");
     let exp_id = Uuid::now_v7();
     let created = EventEnvelope::new(
         Uuid::now_v7(),
-        "cloudra",
+        cid,
         1_700_000_000_000,
         "mac",
         EventPayload::ExperienceCreated {
             experience_id: exp_id,
             title: Some("Debug sync".into()),
+            kind: ExperienceKind::Direct {
+                peer_user_id: "owner".into(),
+            },
+            participants: BTreeSet::from(["owner".to_string()]),
+            tags: BTreeSet::new(),
         },
     )
     .unwrap();
     let msg = EventEnvelope::new(
         Uuid::now_v7(),
-        "cloudra",
+        cid,
         1_700_000_001_000,
         "mac",
         EventPayload::InputRecorded {
             experience_id: exp_id,
             origin: InputOrigin::UserClient,
+            speaker_user_id: Some("owner".into()),
             content: "Check cloud ledger".into(),
         },
     )
@@ -580,34 +634,40 @@ async fn optimistic_lock_conflict_fix_and_single_resolution_guard() {
 
     let mac_store = open_temp_store();
     let vps_store = open_temp_store();
+    let cid = char_uuid("cloudra");
+    let slot_recent = MemorySlot::PrivateRecent {
+        user_id: "owner".into(),
+    };
 
-    // Both VPS and Mac edit UserRecent offline from base_revision = 0.
+    // Both VPS and Mac edit PrivateRecent(owner) offline from base_revision = 0.
     let vps_edit = EventEnvelope::new(
         Uuid::now_v7(),
-        "cloudra",
+        cid,
         1_700_000_010_000,
         "vps",
         EventPayload::MemoryUpdated {
-            layer: MemoryLayer::UserRecent,
+            slot: slot_recent.clone(),
             content: "VPS fact: running nightly backup".into(),
             base_revision: 0,
             source: MemoryUpdateSource::Dreaming,
             digested_event_ids: vec![],
+            locked: None,
             resolves_conflict_id: None,
         },
     )
     .unwrap();
     let mac_edit = EventEnvelope::new(
         Uuid::now_v7(),
-        "cloudra",
+        cid,
         1_700_000_011_000,
         "mac",
         EventPayload::MemoryUpdated {
-            layer: MemoryLayer::UserRecent,
+            slot: slot_recent.clone(),
             content: "Mac fact: debugging Iroh relay".into(),
             base_revision: 0,
             source: MemoryUpdateSource::AgentTool,
             digested_event_ids: vec![],
+            locked: None,
             resolves_conflict_id: None,
         },
     )
@@ -616,7 +676,7 @@ async fn optimistic_lock_conflict_fix_and_single_resolution_guard() {
     vps_store.append_local(vps_edit).await.unwrap();
     mac_store.append_local(mac_edit).await.unwrap();
 
-    // 1. VPS syncs first -> succeeds, cloud UserRecent moves to revision 1.
+    // 1. VPS syncs first -> succeeds, cloud PrivateRecent moves to revision 1.
     let vps_r1 = client
         .sync_channel(&vps_store, "vps", SyncChannel::Priority, 100)
         .await
@@ -634,10 +694,16 @@ async fn optimistic_lock_conflict_fix_and_single_resolution_guard() {
     assert_eq!(mac_r1.pulled_count, 2);
 
     let mac_state_after_conflict = CoreState::fold(
-        "cloudra",
+        cid,
         &mac_store.load_for_fold("cloudra").await.unwrap(),
     );
-    assert_eq!(mac_state_after_conflict.memory(MemoryLayer::UserRecent).revision, 1);
+    assert_eq!(
+        mac_state_after_conflict
+            .memory(&slot_recent)
+            .unwrap()
+            .revision,
+        1
+    );
     assert_eq!(mac_state_after_conflict.open_conflicts.len(), 1);
     let conflict_id = *mac_state_after_conflict.open_conflicts.keys().next().unwrap();
 
@@ -667,15 +733,16 @@ async fn optimistic_lock_conflict_fix_and_single_resolution_guard() {
     // 5. Duplicate attempt to resolve the SAME conflict_id (even with matching base_revision=2) must be rejected.
     let dup_fix = EventEnvelope::new(
         Uuid::now_v7(),
-        "cloudra",
+        cid,
         1_700_000_020_000,
         "mac",
         EventPayload::MemoryUpdated {
-            layer: MemoryLayer::UserRecent,
+            slot: slot_recent.clone(),
             content: "Duplicate overwrite".into(),
             base_revision: 2,
             source: MemoryUpdateSource::ConflictFix,
             digested_event_ids: vec![],
+            locked: None,
             resolves_conflict_id: Some(conflict_id),
         },
     )
@@ -695,19 +762,19 @@ async fn optimistic_lock_conflict_fix_and_single_resolution_guard() {
         .unwrap();
 
     let mac_final = CoreState::fold(
-        "cloudra",
+        cid,
         &mac_store.load_for_fold("cloudra").await.unwrap(),
     );
     let vps_final = CoreState::fold(
-        "cloudra",
+        cid,
         &vps_store.load_for_fold("cloudra").await.unwrap(),
     );
 
     assert_eq!(mac_final, vps_final);
     assert!(mac_final.open_conflicts.is_empty());
-    assert_eq!(mac_final.memory(MemoryLayer::UserRecent).revision, 2);
+    assert_eq!(mac_final.memory(&slot_recent).unwrap().revision, 2);
     assert_eq!(
-        mac_final.memory(MemoryLayer::UserRecent).content,
+        mac_final.memory(&slot_recent).unwrap().content,
         "Merged: running nightly backup + debugging Iroh relay"
     );
 }
@@ -717,15 +784,21 @@ async fn cloud_outage_preserves_pending_events_and_recovers() {
     let (base_url, cloud) = spawn_test_cloud().await;
     let client = loopback_sync_client(&base_url);
     let mac_store = open_temp_store();
+    let cid = char_uuid("cloudra");
 
     let ev = EventEnvelope::new(
         Uuid::now_v7(),
-        "cloudra",
+        cid,
         1_700_000_030_000,
         "mac",
         EventPayload::ExperienceCreated {
             experience_id: Uuid::now_v7(),
             title: Some("Offline work".into()),
+            kind: ExperienceKind::Direct {
+                peer_user_id: "owner".into(),
+            },
+            participants: BTreeSet::from(["owner".to_string()]),
+            tags: BTreeSet::new(),
         },
     )
     .unwrap();
@@ -844,29 +917,48 @@ async fn experience_open_pulls_from_cloud_d1_on_demand_without_advancing_global_
 
     let mac_store = open_temp_store();
     let pc_store = open_temp_store();
+    let cid = char_uuid("cloudra");
 
     let exp_id = Uuid::now_v7();
     mac_store
         .append_local_batch(vec![
             EventEnvelope::new(
                 Uuid::now_v7(),
-                "cloudra",
-                1_700_000_000_000,
+                cid,
+                1_699_999_999_000,
                 "mac",
-                EventPayload::ExperienceCreated {
-                    experience_id: exp_id,
-                    title: Some("Archived Mac session".into()),
+                EventPayload::CharacterPolicyUpdated {
+                    policy: CharacterPolicy::new("owner"),
+                    base_revision: 0,
+                    auth_claim: None,
                 },
             )
             .unwrap(),
             EventEnvelope::new(
                 Uuid::now_v7(),
-                "cloudra",
+                cid,
+                1_700_000_000_000,
+                "mac",
+                EventPayload::ExperienceCreated {
+                    experience_id: exp_id,
+                    title: Some("Archived Mac session".into()),
+                    kind: ExperienceKind::Direct {
+                        peer_user_id: "owner".into(),
+                    },
+                    participants: BTreeSet::from(["owner".to_string()]),
+                    tags: BTreeSet::new(),
+                },
+            )
+            .unwrap(),
+            EventEnvelope::new(
+                Uuid::now_v7(),
+                cid,
                 1_700_000_001_000,
                 "mac",
                 EventPayload::InputRecorded {
                     experience_id: exp_id,
                     origin: InputOrigin::UserClient,
+                    speaker_user_id: Some("owner".into()),
                     content: "CLOUD_ARCHIVED_SECRET_LINE".into(),
                 },
             )
@@ -905,10 +997,11 @@ async fn experience_open_pulls_from_cloud_d1_on_demand_without_advancing_global_
     .unwrap();
 
     let opened = plugins_pc
-        .invoke(
+        .invoke_in_experience(
             "experience.open",
             serde_json::json!({ "experience_id": exp_id }),
             Some("cloudra".into()),
+            Some(exp_id),
         )
         .await
         .unwrap();
@@ -936,11 +1029,14 @@ async fn experience_open_pulls_from_cloud_d1_on_demand_without_advancing_global_
 #[tokio::test]
 async fn api_state_auto_fixes_conflicts_and_runs_lease_guarded_dreaming() {
     use animus_node::network::ApiState;
-    use animus_node::runtime::{CharacterConfig, NodeConfig, PluginRegistry};
-    use animus_node::storage::DataPaths;
+    use animus_node::runtime::{NodeConfig, PluginRegistry};
 
     let (base_url, _cloud) = spawn_test_cloud().await;
     let loopback_http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let cid = char_uuid("cloudra");
+    let slot_recent = MemorySlot::PrivateRecent {
+        user_id: "owner".into(),
+    };
 
     let make_state = |device: &str, llm: Arc<dyn LlmProvider>| {
         let dir = std::env::temp_dir().join(format!("animus-bg-{device}-{}", Uuid::now_v7()));
@@ -950,7 +1046,14 @@ async fn api_state_auto_fixes_conflicts_and_runs_lease_guarded_dreaming() {
         cfg.device_id = device.into();
         cfg.cloud.sync_url = Some(base_url.clone());
         cfg.save_atomic(&paths.root().join("config.json")).unwrap();
-        let store = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths).unwrap());
+        let sqlite = SqliteStore::open_in_data_dir(&paths).unwrap();
+        sqlite
+            .vault()
+            .write()
+            .unwrap()
+            .put_dek(cid, 1, TEST_SHARED_DEK)
+            .unwrap();
+        let store = StoreHandle::spawn(sqlite);
         let state = ApiState::new(paths, store, PluginRegistry::new(), cfg)
             .with_cloud_http_client(loopback_http.clone())
             .with_llm_override(llm);
@@ -960,28 +1063,69 @@ async fn api_state_auto_fixes_conflicts_and_runs_lease_guarded_dreaming() {
         (dir, state)
     };
 
-    let merger_llm: Arc<dyn LlmProvider> = Arc::new(MockMergerLlm {
-        merged_text: r#"{"should_update":true,"content":"Dreamed summary from VPS"}"#.into(),
-    });
+    struct DreamOrMergeLlm;
+    impl LlmProvider for DreamOrMergeLlm {
+        fn complete<'a>(
+            &'a self,
+            request: ModelRequest<'a>,
+        ) -> BoxFuture<'a, Result<Vec<ModelOutputItem>, String>> {
+            let prompt = serde_json::to_string(request.input).unwrap();
+            let text = if prompt.contains("PrivateRecent (owner)") {
+                r#"{"should_update":true,"content":"Dreamed summary from VPS"}"#.to_string()
+            } else if prompt.contains("Dreaming") || prompt.contains("skill") {
+                r#"{"should_update":false,"content":null}"#.to_string()
+            } else {
+                "Merged summary from VPS and Mac".to_string()
+            };
+            Box::pin(async move { Ok(vec![ModelOutputItem::Message { text }]) })
+        }
+    }
+
+    let merger_llm: Arc<dyn LlmProvider> = Arc::new(DreamOrMergeLlm);
     let (dir_vps, vps_state) = make_state("vps", merger_llm.clone());
     let (dir_mac, mac_state) = make_state("mac", merger_llm);
 
-    // 1. Seed a Stream event on both nodes so both would want to run Dreaming.
+    // 1. Seed a Direct experience + Stream event on both nodes so both would want to run Dreaming.
     let exp_id = Uuid::now_v7();
+    let created = EventEnvelope::new(
+        Uuid::now_v7(),
+        cid,
+        1_700_000_049_000,
+        "vps",
+        EventPayload::ExperienceCreated {
+            experience_id: exp_id,
+            title: Some("VPS chat".into()),
+            kind: ExperienceKind::Direct {
+                peer_user_id: "owner".into(),
+            },
+            participants: BTreeSet::from(["owner".to_string()]),
+            tags: BTreeSet::new(),
+        },
+    )
+    .unwrap();
     let ev = EventEnvelope::new(
         Uuid::now_v7(),
-        "cloudra",
+        cid,
         1_700_000_050_000,
         "vps",
         EventPayload::InputRecorded {
             experience_id: exp_id,
             origin: InputOrigin::UserClient,
+            speaker_user_id: Some("owner".into()),
             content: "Need to remember this fact".into(),
         },
     )
     .unwrap();
-    vps_state.store.append_local(ev.clone()).await.unwrap();
-    mac_state.store.append_local(ev).await.unwrap();
+    vps_state
+        .store
+        .append_local_batch(vec![created.clone(), ev.clone()])
+        .await
+        .unwrap();
+    mac_state
+        .store
+        .append_local_batch(vec![created, ev])
+        .await
+        .unwrap();
 
     // VPS holds the dream lease while Mac tries to run scheduled dreaming -> Mac skips cleanly.
     let vps_updated = vps_state.run_scheduled_dreaming_once().await.unwrap();
@@ -994,12 +1138,13 @@ async fn api_state_auto_fixes_conflicts_and_runs_lease_guarded_dreaming() {
         .append_local(
             EventEnvelope::new(
                 Uuid::now_v7(),
-                "cloudra",
+                cid,
                 1_700_000_055_000,
                 "vps",
                 EventPayload::InputRecorded {
                     experience_id: exp_id,
                     origin: InputOrigin::UserClient,
+                    speaker_user_id: Some("owner".into()),
                     content: "Follow-up message within same day".into(),
                 },
             )
@@ -1020,7 +1165,7 @@ async fn api_state_auto_fixes_conflicts_and_runs_lease_guarded_dreaming() {
     let mac_updated = mac_state.run_scheduled_dreaming_once().await.unwrap();
     assert_eq!(mac_updated, 0);
 
-    // 2. Create an offline UserRecent conflict: VPS pushes rev 0->1, Mac edits rev 0->1 offline,
+    // 2. Create an offline PrivateRecent conflict: VPS pushes rev 0->1, Mac edits rev 0->1 offline,
     //    then Mac calls `sync_priority_and_fix_once` -> automatically merges and pushes rev 2!
     vps_state.sync_priority_and_fix_once().await.unwrap();
     mac_state
@@ -1028,15 +1173,16 @@ async fn api_state_auto_fixes_conflicts_and_runs_lease_guarded_dreaming() {
         .append_local(
             EventEnvelope::new(
                 Uuid::now_v7(),
-                "cloudra",
+                cid,
                 1_700_000_060_000,
                 "mac",
                 EventPayload::MemoryUpdated {
-                    layer: MemoryLayer::UserRecent,
+                    slot: slot_recent.clone(),
                     content: "Mac offline conflicting edit".into(),
                     base_revision: 0,
                     source: MemoryUpdateSource::AgentTool,
                     digested_event_ids: vec![],
+                    locked: None,
                     resolves_conflict_id: None,
                 },
             )
@@ -1049,11 +1195,11 @@ async fn api_state_auto_fixes_conflicts_and_runs_lease_guarded_dreaming() {
     assert_eq!(resolved, 1);
 
     let mac_folded = CoreState::fold(
-        "cloudra",
+        cid,
         &mac_state.store.load_for_fold("cloudra").await.unwrap(),
     );
     assert!(mac_folded.open_conflicts.is_empty());
-    assert_eq!(mac_folded.memory(MemoryLayer::UserRecent).revision, 2);
+    assert_eq!(mac_folded.memory(&slot_recent).unwrap().revision, 2);
 
     let _ = std::fs::remove_dir_all(dir_vps);
     let _ = std::fs::remove_dir_all(dir_mac);

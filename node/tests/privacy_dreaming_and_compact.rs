@@ -210,6 +210,7 @@ async fn group_turn_rejects_private_write_and_direct_open_but_allows_relationshi
                         peer_user_id: alice_uid.to_string(),
                     },
                     participants: BTreeSet::from([alice_uid.to_string()]),
+                    tags: BTreeSet::new(),
                 },
             ),
             make_event(
@@ -232,6 +233,7 @@ async fn group_turn_rejects_private_write_and_direct_open_but_allows_relationshi
                     title: Some("Alice & Bob Sprint".to_string()),
                     kind: ExperienceKind::Group,
                     participants: BTreeSet::from([alice_uid.to_string(), bob_uid.to_string()]),
+                    tags: BTreeSet::new(),
                 },
             ),
         ])
@@ -372,6 +374,7 @@ async fn group_turn_rejects_private_write_and_direct_open_but_allows_relationshi
                 title: Some("SECRET_DIRECT_TITLE_SHOULD_NOT_LEAK".to_string()),
                 status: None,
                 participants: None,
+                tags: None,
             },
         ))
         .await
@@ -430,6 +433,7 @@ async fn direct_external_turn_with_shared_owner_memory_keeps_owner_private_reado
                     base_revision: 0,
                     digested_event_ids: vec![],
                     resolves_conflict_id: None,
+                    locked: None,
                 },
             ),
             make_event(
@@ -443,6 +447,7 @@ async fn direct_external_turn_with_shared_owner_memory_keeps_owner_private_reado
                         peer_user_id: alice_uid.to_string(),
                     },
                     participants: BTreeSet::from([alice_uid.to_string()]),
+                    tags: BTreeSet::new(),
                 },
             ),
         ])
@@ -610,6 +615,7 @@ async fn auto_compact_on_group_passes_zero_system_prefix_text_to_llm() {
                     base_revision: 0,
                     digested_event_ids: vec![],
                     resolves_conflict_id: None,
+                    locked: None,
                 },
             ),
             make_event(
@@ -625,6 +631,7 @@ async fn auto_compact_on_group_passes_zero_system_prefix_text_to_llm() {
                     base_revision: 0,
                     digested_event_ids: vec![],
                     resolves_conflict_id: None,
+                    locked: None,
                 },
             ),
             make_event(
@@ -640,6 +647,7 @@ async fn auto_compact_on_group_passes_zero_system_prefix_text_to_llm() {
                     base_revision: 0,
                     digested_event_ids: vec![],
                     resolves_conflict_id: None,
+                    locked: None,
                 },
             ),
             make_event(
@@ -655,6 +663,7 @@ async fn auto_compact_on_group_passes_zero_system_prefix_text_to_llm() {
                     base_revision: 0,
                     digested_event_ids: vec![],
                     resolves_conflict_id: None,
+                    locked: None,
                 },
             ),
             make_event(
@@ -666,6 +675,7 @@ async fn auto_compact_on_group_passes_zero_system_prefix_text_to_llm() {
                     title: Some("Group Design".to_string()),
                     kind: ExperienceKind::Group,
                     participants: BTreeSet::from([alice_uid.to_string(), bob_uid.to_string()]),
+                    tags: BTreeSet::new(),
                 },
             ),
             make_event(
@@ -822,6 +832,7 @@ async fn dreaming_splits_direct_vs_group_and_emits_checkpoint_when_no_slot_updat
                     title: Some("Team Sync".to_string()),
                     kind: ExperienceKind::Group,
                     participants: BTreeSet::from([alice_uid.to_string(), bob_uid.to_string()]),
+                    tags: BTreeSet::new(),
                 },
             ),
             make_event(
@@ -924,6 +935,7 @@ async fn dreaming_splits_direct_vs_group_and_emits_checkpoint_when_no_slot_updat
                         peer_user_id: alice_uid.to_string(),
                     },
                     participants: BTreeSet::from([alice_uid.to_string()]),
+                    tags: BTreeSet::new(),
                 },
             ),
             make_event(
@@ -1037,6 +1049,7 @@ async fn dreaming_splits_direct_vs_group_and_emits_checkpoint_when_no_slot_updat
                         peer_user_id: alice_uid.to_string(),
                     },
                     participants: BTreeSet::from([alice_uid.to_string()]),
+                    tags: BTreeSet::new(),
                 },
             ),
             noop_msg,
@@ -1154,6 +1167,7 @@ async fn owner_input_never_leaks_into_group_or_peer_and_guards_fail_closed() {
                     title: Some("Group Room".to_string()),
                     kind: ExperienceKind::Group,
                     participants: BTreeSet::from([alice_uid.to_string(), observer_uid.to_string()]),
+                    tags: BTreeSet::new(),
                 },
             ),
             make_event(
@@ -1167,6 +1181,7 @@ async fn owner_input_never_leaks_into_group_or_peer_and_guards_fail_closed() {
                         peer_user_id: alice_uid.to_string(),
                     },
                     participants: BTreeSet::from([alice_uid.to_string()]),
+                    tags: BTreeSet::new(),
                 },
             ),
         ])

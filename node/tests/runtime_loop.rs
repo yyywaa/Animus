@@ -265,7 +265,14 @@ async fn event_centric_runtime_loop_runs_js_tool_and_survives_restart() {
     let loaded_config = CharacterConfig::load_from_file(&cfg_path).expect("load character config");
     assert_eq!(loaded_config, config);
 
-    let store = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths).expect("open store"));
+    let sqlite = SqliteStore::open_in_data_dir(&paths).expect("open store");
+    sqlite
+        .vault()
+        .write()
+        .unwrap()
+        .ensure_character_dek(config.character_uuid)
+        .unwrap();
+    let store = StoreHandle::spawn(sqlite);
     let plugins = PluginRegistry::new();
     plugins
         .register_plugin("math", None, vec![Arc::new(MathAddCapability)])
@@ -295,13 +302,13 @@ async fn event_centric_runtime_loop_runs_js_tool_and_survives_restart() {
     assert_eq!(outcome.final_message.as_deref(), Some("The answer is 42."));
 
     // Hot-plug notice appends at the tail without mutating the existing prefix.
-    let prefix_before = runtime.context().items().to_vec();
+    let prefix_before = runtime.context().expect("active context").items().to_vec();
     runtime
         .notify_plugin_change("Loaded plugin `whiteboard`: whiteboard.read, whiteboard.post")
         .await
         .expect("notify plugin change");
     assert_eq!(
-        runtime.context().items()[..prefix_before.len()],
+        runtime.context().expect("active context").items()[..prefix_before.len()],
         prefix_before[..]
     );
 
@@ -316,7 +323,7 @@ async fn event_centric_runtime_loop_runs_js_tool_and_survives_restart() {
     assert_eq!(reloaded.state(), &state_before_restart);
     assert_eq!(reloaded.state().resolve_target_experience(), Some(exp_id));
 
-    let ctx_json = serde_json::to_string(reloaded.context().items()).unwrap();
+    let ctx_json = serde_json::to_string(reloaded.context().expect("active context").items()).unwrap();
     assert!(ctx_json.contains("The answer is 42."));
     assert!(ctx_json.contains("whiteboard.read"));
 }
@@ -379,7 +386,14 @@ async fn runtime_read_image_delivers_input_image_and_hydrates_or_falls_back_on_r
     std::fs::write(&img_path, png).unwrap();
 
     let config = CharacterConfig::new("cloudra", "Cloudra", "Be concise.", "gpt-5");
-    let store = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths).unwrap());
+    let sqlite = SqliteStore::open_in_data_dir(&paths).unwrap();
+    sqlite
+        .vault()
+        .write()
+        .unwrap()
+        .ensure_character_dek(config.character_uuid)
+        .unwrap();
+    let store = StoreHandle::spawn(sqlite);
     let plugins = PluginRegistry::new();
     struct LocalOnlyRouter;
     impl animus_node::runtime::RemoteToolRouter for LocalOnlyRouter {
@@ -438,7 +452,7 @@ async fn runtime_read_image_delivers_input_image_and_hydrates_or_falls_back_on_r
     )
     .await
     .unwrap();
-    let has_hydrated_image = reloaded_ok.context().items().iter().any(|item| {
+    let has_hydrated_image = reloaded_ok.context().expect("active context").items().iter().any(|item| {
         matches!(
             item,
             ContextItem::FunctionCallOutput {
@@ -469,7 +483,7 @@ async fn runtime_read_image_delivers_input_image_and_hydrates_or_falls_back_on_r
     )
     .await
     .unwrap();
-    let fallback_ok = reloaded_missing.context().items().iter().any(|item| {
+    let fallback_ok = reloaded_missing.context().expect("active context").items().iter().any(|item| {
         matches!(
             item,
             ContextItem::FunctionCallOutput {
@@ -528,7 +542,14 @@ async fn runtime_read_image_normalizes_self_device_casing_for_reload_hydration()
     std::fs::write(dir.path.join("self.png"), png).unwrap();
 
     let config = CharacterConfig::new("cloudra", "Cloudra", "Be concise.", "gpt-5");
-    let store = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths).unwrap());
+    let sqlite = SqliteStore::open_in_data_dir(&paths).unwrap();
+    sqlite
+        .vault()
+        .write()
+        .unwrap()
+        .ensure_character_dek(config.character_uuid)
+        .unwrap();
+    let store = StoreHandle::spawn(sqlite);
     let plugins = PluginRegistry::new();
     struct LocalOnlyRouter;
     impl animus_node::runtime::RemoteToolRouter for LocalOnlyRouter {
@@ -578,7 +599,7 @@ async fn runtime_read_image_normalizes_self_device_casing_for_reload_hydration()
     let reloaded = CharacterRuntime::load(config, "mac", store, llm, plugins, sandbox)
         .await
         .unwrap();
-    let hydrated = reloaded.context().items().iter().any(|item| {
+    let hydrated = reloaded.context().expect("active context").items().iter().any(|item| {
         matches!(
             item,
             ContextItem::FunctionCallOutput {

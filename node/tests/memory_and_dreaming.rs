@@ -1,19 +1,24 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use animus_node::core::{
-    CompactReference, CompactTrigger, CoreError, CoreState, EventEnvelope, EventPayload,
-    InputOrigin, LocalContext, MemoryLayer, MemoryUpdateSource, ModelOutputItem,
+    CharacterPolicy, CompactReference, CompactTrigger, CoreState, EventEnvelope, EventPayload,
+    ExperienceKind, InputOrigin, LocalContext, MemorySlot, MemoryUpdateSource, ModelOutputItem,
 };
 use animus_node::runtime::{
-    BoxFuture, DreamOutcome, DreamingEngine, JsSandbox, LlmProvider, ModelRequest, PluginRegistry,
-    SandboxConfig, register_memory_tools,
+    BoxFuture, CharacterConfig, DreamOutcome, DreamingEngine, JsSandbox, LlmProvider, ModelRequest,
+    PluginRegistry, SandboxConfig, register_memory_tools,
 };
 use animus_node::storage::{DataPaths, SqliteStore, StoreHandle};
 use serde_json::{Value, json};
 use uuid::Uuid;
+
+fn char_uuid(character_id: &str) -> Uuid {
+    CharacterConfig::new(character_id, character_id, "", "gpt-5").character_uuid
+}
 
 struct TempDir {
     path: PathBuf,
@@ -34,54 +39,62 @@ impl Drop for TempDir {
 }
 
 fn env(character_id: &str, occurred_at: i64, device: &str, payload: EventPayload) -> EventEnvelope {
-    EventEnvelope::new(Uuid::now_v7(), character_id, occurred_at, device, payload)
-        .expect("valid envelope")
+    EventEnvelope::new(
+        Uuid::now_v7(),
+        char_uuid(character_id),
+        occurred_at,
+        device,
+        payload,
+    )
+    .expect("valid envelope")
 }
 
 #[test]
-fn memory_write_permissions_allow_soul_evolution_and_restrict_long_term_from_agent_tool() {
+fn memory_write_permissions_allow_soul_evolution_and_validate_slots() {
     let dreaming_soul = EventPayload::MemoryUpdated {
-        layer: MemoryLayer::Soul,
+        slot: MemorySlot::Soul,
         source: MemoryUpdateSource::Dreaming,
         content: "I now see this world differently.".into(),
         base_revision: 0,
         digested_event_ids: vec![],
+        locked: None,
         resolves_conflict_id: None,
     };
     assert!(dreaming_soul.validate().is_ok());
 
     let agent_soul = EventPayload::MemoryUpdated {
-        layer: MemoryLayer::Soul,
+        slot: MemorySlot::Soul,
         source: MemoryUpdateSource::AgentTool,
         content: "I keep my own taste and judgment.".into(),
         base_revision: 0,
         digested_event_ids: vec![],
+        locked: None,
         resolves_conflict_id: None,
     };
     assert!(agent_soul.validate().is_ok());
 
-    let agent_long = EventPayload::MemoryUpdated {
-        layer: MemoryLayer::UserLongTerm,
+    let empty_user_slot = EventPayload::MemoryUpdated {
+        slot: MemorySlot::PrivateLongTerm {
+            user_id: "   ".into(),
+        },
         source: MemoryUpdateSource::AgentTool,
         content: "should fail".into(),
         base_revision: 0,
         digested_event_ids: vec![],
+        locked: None,
         resolves_conflict_id: None,
     };
-    assert_eq!(
-        agent_long.validate(),
-        Err(CoreError::ForbiddenMemoryWrite {
-            layer: MemoryLayer::UserLongTerm,
-            source: MemoryUpdateSource::AgentTool,
-        })
-    );
+    assert!(empty_user_slot.validate().is_err());
 
     let agent_recent = EventPayload::MemoryUpdated {
-        layer: MemoryLayer::UserRecent,
+        slot: MemorySlot::PrivateRecent {
+            user_id: "owner".into(),
+        },
         source: MemoryUpdateSource::AgentTool,
         content: "User asked to keep files small.".into(),
         base_revision: 0,
         digested_event_ids: vec![],
+        locked: None,
         resolves_conflict_id: None,
     };
     assert!(agent_recent.validate().is_ok());
@@ -91,7 +104,14 @@ fn memory_write_permissions_allow_soul_evolution_and_restrict_long_term_from_age
 async fn lossless_chained_compact_exposes_index_and_expands_for_js_filtering() {
     let dir = TempDir::new("compact-expand");
     let paths = DataPaths::from_root(&dir.path);
-    let store = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths).unwrap());
+    let sqlite = SqliteStore::open_in_data_dir(&paths).unwrap();
+    sqlite
+        .vault()
+        .write()
+        .unwrap()
+        .ensure_character_dek(char_uuid("cloudra"))
+        .unwrap();
+    let store = StoreHandle::spawn(sqlite);
 
     let exp_id = Uuid::now_v7();
     let e_exp = env(
@@ -101,6 +121,11 @@ async fn lossless_chained_compact_exposes_index_and_expands_for_js_filtering() {
         EventPayload::ExperienceCreated {
             experience_id: exp_id,
             title: Some("Chained compact test".into()),
+            kind: ExperienceKind::Direct {
+                peer_user_id: "owner".into(),
+            },
+            participants: BTreeSet::from(["owner".to_string()]),
+            tags: BTreeSet::new(),
         },
     );
     let e_m1 = env(
@@ -110,6 +135,7 @@ async fn lossless_chained_compact_exposes_index_and_expands_for_js_filtering() {
         EventPayload::InputRecorded {
             experience_id: exp_id,
             origin: InputOrigin::UserClient,
+            speaker_user_id: Some("owner".into()),
             content: "EARLY_SECRET_ALPHA".into(),
         },
     );
@@ -134,6 +160,7 @@ async fn lossless_chained_compact_exposes_index_and_expands_for_js_filtering() {
         EventPayload::InputRecorded {
             experience_id: exp_id,
             origin: InputOrigin::UserClient,
+            speaker_user_id: Some("owner".into()),
             content: "MIDDLE_SECRET_BETA".into(),
         },
     );
@@ -162,12 +189,24 @@ async fn lossless_chained_compact_exposes_index_and_expands_for_js_filtering() {
         EventPayload::InputRecorded {
             experience_id: exp_id,
             origin: InputOrigin::UserClient,
+            speaker_user_id: Some("owner".into()),
             content: "UNCOVERED_LIVE_GAMMA".into(),
         },
     );
 
+    let e_policy = env(
+        "cloudra",
+        90,
+        "mac",
+        EventPayload::CharacterPolicyUpdated {
+            policy: CharacterPolicy::new("owner"),
+            base_revision: 0,
+            auth_claim: None,
+        },
+    );
     store
         .append_local_batch(vec![
+            e_policy,
             e_exp.clone(),
             e_m1.clone(),
             e_c1.clone(),
@@ -180,8 +219,15 @@ async fn lossless_chained_compact_exposes_index_and_expands_for_js_filtering() {
 
     // Context exposes C2 index & skips both e_m1 and e_m2.
     let all = store.load_for_fold("cloudra").await.unwrap();
-    let state = CoreState::fold("cloudra", &all);
-    let ctx = LocalContext::build_initial(&state, "Base", 10, Some(exp_id), &all);
+    let state = CoreState::fold(char_uuid("cloudra"), &all);
+    let ctx = LocalContext::build_for_experience(
+        &state,
+        "Base",
+        exp_id,
+        &CharacterPolicy::new("owner"),
+        10,
+        &all,
+    );
     let ctx_json = serde_json::to_string(ctx.items()).unwrap();
     assert!(ctx_json.contains(&e_c2.event_id.to_string()));
     assert!(ctx_json.contains(&e_c1.event_id.to_string()));
@@ -209,21 +255,21 @@ async fn lossless_chained_compact_exposes_index_and_expands_for_js_filtering() {
             e.payload.type === "input_recorded" && e.payload.content.includes("ALPHA")
         );
         const dir = await callTool("experience.list", {{ since: 50, until: 200 }});
-        await callTool("memory.update_recent", {{ content: "User prefers concise code." }});
-        const mem = await callTool("memory.read", {{ layer: "user_recent" }});
+        await callTool("memory.update_private", {{ user_id: "owner", layer: "recent", content: "User prefers concise code." }});
+        const mem = await callTool("memory.read", {{}});
         return {{
             direct_count: direct.total,
             full_count: full.total,
             alpha_hits: filtered.length,
             dir_count: dir.experiences.length,
-            recent: mem.content
+            recent: mem.private_recent
         }};
         "#,
         e_c2.event_id, e_c2.event_id
     );
 
     let out = sandbox
-        .execute(&script, plugins, Some("cloudra".into()))
+        .execute_in_experience(&script, plugins, None, Some("cloudra".into()), Some(exp_id))
         .await
         .unwrap();
     let val: Value = serde_json::from_str(&out.value_json).unwrap();
@@ -246,15 +292,15 @@ impl LlmProvider for CountingDreamLlm {
         let call_idx = self.calls.fetch_add(1, Ordering::SeqCst);
         let prompt_str = serde_json::to_string(request.input).unwrap();
         Box::pin(async move {
-            let body = if call_idx < 3 {
+            let body = if call_idx < 5 {
                 assert!(prompt_str.contains("I love Rust channels"));
-                if prompt_str.contains("Layer 3: UserRecent") {
+                if prompt_str.contains("PrivateRecent (owner)") {
                     json!({
                         "should_update": true,
                         "content": "Designing Animus dreaming and memory tools."
                     })
                     .to_string()
-                } else if prompt_str.contains("Layer 2: UserLongTerm") {
+                } else if prompt_str.contains("PrivateLongTerm (owner)") {
                     json!({
                         "should_update": true,
                         "content": "Builds Rust systems with channel-based concurrency."
@@ -270,7 +316,7 @@ impl LlmProvider for CountingDreamLlm {
                 assert!(prompt_str.contains("PRIOR_CONTEXT"));
                 assert!(prompt_str.contains("LATE_SYNCED_OFFLINE_NOTE"));
                 assert!(prompt_str.contains("[NEW]"));
-                if prompt_str.contains("Layer 3: UserRecent") {
+                if prompt_str.contains("PrivateRecent (owner)") {
                     json!({
                         "should_update": true,
                         "content": "Designing Animus dreaming; also noted offline update."
@@ -289,8 +335,21 @@ impl LlmProvider for CountingDreamLlm {
 async fn dreaming_consolidates_incrementally_skips_when_idle_and_catches_late_events() {
     let dir = TempDir::new("dreaming");
     let paths = DataPaths::from_root(&dir.path);
-    let store = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths).unwrap());
+    let sqlite = SqliteStore::open_in_data_dir(&paths).unwrap();
+    sqlite
+        .vault()
+        .write()
+        .unwrap()
+        .ensure_character_dek(char_uuid("cloudra"))
+        .unwrap();
+    let store = StoreHandle::spawn(sqlite);
 
+    let slot_recent = MemorySlot::PrivateRecent {
+        user_id: "owner".into(),
+    };
+    let slot_long = MemorySlot::PrivateLongTerm {
+        user_id: "owner".into(),
+    };
     let exp_id = Uuid::now_v7();
     store
         .append_local_batch(vec![
@@ -299,11 +358,12 @@ async fn dreaming_consolidates_incrementally_skips_when_idle_and_catches_late_ev
                 10,
                 "mac",
                 EventPayload::MemoryUpdated {
-                    layer: MemoryLayer::Soul,
+                    slot: MemorySlot::Soul,
                     source: MemoryUpdateSource::Manual,
                     content: "Initial Soul.".into(),
                     base_revision: 0,
                     digested_event_ids: vec![],
+                    locked: None,
                     resolves_conflict_id: None,
                 },
             ),
@@ -314,6 +374,11 @@ async fn dreaming_consolidates_incrementally_skips_when_idle_and_catches_late_ev
                 EventPayload::ExperienceCreated {
                     experience_id: exp_id,
                     title: Some("Rust chat".into()),
+                    kind: ExperienceKind::Direct {
+                        peer_user_id: "owner".into(),
+                    },
+                    participants: BTreeSet::from(["owner".to_string()]),
+                    tags: BTreeSet::new(),
                 },
             ),
             env(
@@ -323,6 +388,7 @@ async fn dreaming_consolidates_incrementally_skips_when_idle_and_catches_late_ev
                 EventPayload::InputRecorded {
                     experience_id: exp_id,
                     origin: InputOrigin::UserClient,
+                    speaker_user_id: Some("owner".into()),
                     content: "I love Rust channels".into(),
                 },
             ),
@@ -335,7 +401,7 @@ async fn dreaming_consolidates_incrementally_skips_when_idle_and_catches_late_ev
     });
     let llm: Arc<dyn LlmProvider> = llm_concrete.clone();
 
-    // Pass 1: digests 1 experience (3 per-layer judgment calls) and updates UserRecent & UserLongTerm.
+    // Pass 1: digests 1 experience (4 per-slot judgment calls + 1 skill reflection) and updates PrivateRecent & PrivateLongTerm.
     let res1 = DreamingEngine::run_once("cloudra", "vps", "gpt-5", &store, &llm)
         .await
         .expect("first dream pass");
@@ -344,17 +410,17 @@ async fn dreaming_consolidates_incrementally_skips_when_idle_and_catches_late_ev
         DreamOutcome::Updated {
             digested_count: 1,
             experiences_processed: 1,
-            updated_layers: vec![MemoryLayer::UserRecent, MemoryLayer::UserLongTerm],
+            updated_layers: vec![slot_recent.clone(), slot_long.clone()],
         }
     );
-    assert_eq!(llm_concrete.calls.load(Ordering::SeqCst), 3);
+    assert_eq!(llm_concrete.calls.load(Ordering::SeqCst), 5);
 
     // Pass 2: no new stream events -> skipped with zero LLM calls.
     let res2 = DreamingEngine::run_once("cloudra", "vps", "gpt-5", &store, &llm)
         .await
         .expect("second dream pass");
     assert_eq!(res2, DreamOutcome::SkippedNoNewEvents);
-    assert_eq!(llm_concrete.calls.load(Ordering::SeqCst), 3);
+    assert_eq!(llm_concrete.calls.load(Ordering::SeqCst), 5);
 
     // Late-arriving offline event (even with an older timestamp!) is still caught
     // with full prior experience context intact.
@@ -366,6 +432,7 @@ async fn dreaming_consolidates_incrementally_skips_when_idle_and_catches_late_ev
             EventPayload::InputRecorded {
                 experience_id: exp_id,
                 origin: InputOrigin::UserClient,
+                speaker_user_id: Some("owner".into()),
                 content: "LATE_SYNCED_OFFLINE_NOTE".into(),
             },
         ))
@@ -380,27 +447,28 @@ async fn dreaming_consolidates_incrementally_skips_when_idle_and_catches_late_ev
         DreamOutcome::Updated {
             digested_count: 1,
             experiences_processed: 1,
-            updated_layers: vec![MemoryLayer::UserRecent],
+            updated_layers: vec![slot_recent.clone()],
         }
     );
-    assert_eq!(llm_concrete.calls.load(Ordering::SeqCst), 6);
+    assert_eq!(llm_concrete.calls.load(Ordering::SeqCst), 10);
 
     // Verify Layer 1 Soul remained untouched and last_dreamed_at was recorded.
     let final_events = store.load_for_fold("cloudra").await.unwrap();
-    let final_state = CoreState::fold("cloudra", &final_events);
+    let final_state = CoreState::fold(char_uuid("cloudra"), &final_events);
     assert!(final_state.last_dreamed_at.is_some());
     assert_eq!(
-        final_state.memory(MemoryLayer::Soul).content,
+        final_state.memory(&MemorySlot::Soul).unwrap().content,
         "Initial Soul."
     );
-    assert_eq!(final_state.memory(MemoryLayer::Soul).revision, 1);
+    assert_eq!(final_state.memory(&MemorySlot::Soul).unwrap().revision, 1);
     assert_eq!(
-        final_state.memory(MemoryLayer::UserLongTerm).content,
+        final_state.memory(&slot_long).unwrap().content,
         "Builds Rust systems with channel-based concurrency."
     );
     assert!(
         final_state
-            .memory(MemoryLayer::UserRecent)
+            .memory(&slot_recent)
+            .unwrap()
             .content
             .contains("offline update")
     );
@@ -410,10 +478,43 @@ async fn dreaming_consolidates_incrementally_skips_when_idle_and_catches_late_ev
 async fn soul_bootstrap_guides_character_and_update_soul_tool_persists_evolution() {
     let dir = TempDir::new("soul-evolution");
     let paths = DataPaths::from_root(&dir.path);
-    let store = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths).unwrap());
+    let sqlite = SqliteStore::open_in_data_dir(&paths).unwrap();
+    sqlite
+        .vault()
+        .write()
+        .unwrap()
+        .ensure_character_dek(char_uuid("endra"))
+        .unwrap();
+    let store = StoreHandle::spawn(sqlite);
 
-    let empty_state = CoreState::new("endra");
-    let initial_ctx = LocalContext::build_initial(&empty_state, "You are Endra.", 10, None, []);
+    let exp_id = Uuid::now_v7();
+    store
+        .append_local(env(
+            "endra",
+            10,
+            "mac",
+            EventPayload::ExperienceCreated {
+                experience_id: exp_id,
+                title: Some("Soul bootstrap".into()),
+                kind: ExperienceKind::Direct {
+                    peer_user_id: "owner".into(),
+                },
+                participants: BTreeSet::from(["owner".to_string()]),
+                tags: BTreeSet::new(),
+            },
+        ))
+        .await
+        .unwrap();
+
+    let empty_state = CoreState::new(char_uuid("endra"));
+    let initial_ctx = LocalContext::build_for_experience(
+        &empty_state,
+        "You are Endra.",
+        exp_id,
+        &CharacterPolicy::new("owner"),
+        10,
+        [],
+    );
     match &initial_ctx.items()[0] {
         animus_node::core::ContextItem::Message { content, .. } => {
             let i_base = content.find("You are Endra.").unwrap();
@@ -439,19 +540,31 @@ async fn soul_bootstrap_guides_character_and_update_soul_tool_persists_evolution
     assert_eq!(updated["updated"], json!(true));
 
     let read_back = registry
-        .invoke("memory.read", json!({ "layer": "soul" }), Some("endra".to_string()))
+        .invoke_in_experience(
+            "memory.read",
+            json!({}),
+            Some("endra".to_string()),
+            Some(exp_id),
+        )
         .await
         .expect("memory.read soul succeeds");
     assert_eq!(
-        read_back["content"],
+        read_back["soul"],
         json!("我对人类偶尔也会生出一点耐心，前提是他们问得足够具体。")
     );
 
     let events = store.load_for_fold("endra").await.unwrap();
-    let evolved_state = CoreState::fold("endra", &events);
-    assert_eq!(evolved_state.memory(MemoryLayer::Soul).revision, 1);
+    let evolved_state = CoreState::fold(char_uuid("endra"), &events);
+    assert_eq!(evolved_state.memory(&MemorySlot::Soul).unwrap().revision, 1);
 
-    let evolved_ctx = LocalContext::build_initial(&evolved_state, "You are Endra.", 10, None, []);
+    let evolved_ctx = LocalContext::build_for_experience(
+        &evolved_state,
+        "You are Endra.",
+        exp_id,
+        &CharacterPolicy::new("owner"),
+        10,
+        [],
+    );
     match &evolved_ctx.items()[0] {
         animus_node::core::ContextItem::Message { content, .. } => {
             assert!(content.contains("前提是他们问得足够具体"));
@@ -484,23 +597,24 @@ async fn dreaming_processes_multiple_changed_experiences_in_order_and_uses_compa
             };
             Box::pin(async move {
                 let body = match call_idx {
-                    // Experience 1 (earlier): UserRecent updates, LongTerm & Soul stay untouched.
+                    // Experience 1 (earlier): PrivateRecent updates; LongTerm, Relationship, Soul, Skill stay untouched.
                     0 => {
                         assert!(prompt_str.contains("COMPACT_SUMMARY_E1"));
                         assert!(prompt_str.contains("E1_POST_COMPACT_MSG"));
                         assert!(!prompt_str.contains("E1_COVERED_OLD_MSG"));
                         json!({ "should_update": true, "content": "Recent after E1." })
                     }
-                    1 | 2 => json!({ "should_update": false, "content": null }),
-                    // Experience 2 (later): sees updated UserRecent from E1!
-                    3 => {
+                    1..=4 => json!({ "should_update": false, "content": null }),
+                    // Experience 2 (later): sees updated PrivateRecent from E1!
+                    5 => {
                         assert!(prompt_str.contains("Recent after E1."));
                         assert!(prompt_str.contains("E2_NEW_MSG"));
                         json!({ "should_update": true, "content": "Recent after E1 + E2." })
                     }
-                    // Only E2 triggers a Soul shift; LongTerm still stays untouched.
-                    4 => json!({ "should_update": false, "content": null }),
-                    _ => json!({ "should_update": true, "content": "Evolved Soul from E2." }),
+                    // Only E2 triggers a Soul shift (index 8); LongTerm (6), Relationship (7), Skill (9) untouched.
+                    6 | 7 | 9 => json!({ "should_update": false, "content": null }),
+                    8 => json!({ "should_update": true, "content": "Evolved Soul from E2." }),
+                    _ => json!({ "should_update": false, "content": null }),
                 };
                 Ok(vec![ModelOutputItem::Message {
                     text: body.to_string(),
@@ -510,10 +624,21 @@ async fn dreaming_processes_multiple_changed_experiences_in_order_and_uses_compa
     }
 
     let dir = TempDir::new("dreaming-multi-exp");
-    let store = StoreHandle::spawn(
-        SqliteStore::open_in_data_dir(&DataPaths::from_root(&dir.path)).unwrap(),
-    );
+    let sqlite = SqliteStore::open_in_data_dir(&DataPaths::from_root(&dir.path)).unwrap();
+    sqlite
+        .vault()
+        .write()
+        .unwrap()
+        .ensure_character_dek(char_uuid("cloudra"))
+        .unwrap();
+    let store = StoreHandle::spawn(sqlite);
 
+    let slot_recent = MemorySlot::PrivateRecent {
+        user_id: "owner".into(),
+    };
+    let slot_long = MemorySlot::PrivateLongTerm {
+        user_id: "owner".into(),
+    };
     let e1 = Uuid::now_v7();
     let e2 = Uuid::now_v7();
     let e1_old = env(
@@ -523,6 +648,7 @@ async fn dreaming_processes_multiple_changed_experiences_in_order_and_uses_compa
         EventPayload::InputRecorded {
             experience_id: e1,
             origin: InputOrigin::UserClient,
+            speaker_user_id: Some("owner".into()),
             content: "E1_COVERED_OLD_MSG".into(),
         },
     );
@@ -537,6 +663,11 @@ async fn dreaming_processes_multiple_changed_experiences_in_order_and_uses_compa
                 EventPayload::ExperienceCreated {
                     experience_id: e1,
                     title: Some("First Exp".into()),
+                    kind: ExperienceKind::Direct {
+                        peer_user_id: "owner".into(),
+                    },
+                    participants: BTreeSet::from(["owner".to_string()]),
+                    tags: BTreeSet::new(),
                 },
             ),
             e1_old,
@@ -561,6 +692,7 @@ async fn dreaming_processes_multiple_changed_experiences_in_order_and_uses_compa
                 EventPayload::InputRecorded {
                     experience_id: e1,
                     origin: InputOrigin::UserClient,
+                    speaker_user_id: Some("owner".into()),
                     content: "E1_POST_COMPACT_MSG".into(),
                 },
             ),
@@ -571,6 +703,11 @@ async fn dreaming_processes_multiple_changed_experiences_in_order_and_uses_compa
                 EventPayload::ExperienceCreated {
                     experience_id: e2,
                     title: Some("Second Exp".into()),
+                    kind: ExperienceKind::Direct {
+                        peer_user_id: "owner".into(),
+                    },
+                    participants: BTreeSet::from(["owner".to_string()]),
+                    tags: BTreeSet::new(),
                 },
             ),
             env(
@@ -580,6 +717,7 @@ async fn dreaming_processes_multiple_changed_experiences_in_order_and_uses_compa
                 EventPayload::InputRecorded {
                     experience_id: e2,
                     origin: InputOrigin::UserClient,
+                    speaker_user_id: Some("owner".into()),
                     content: "E2_NEW_MSG".into(),
                 },
             ),
@@ -600,20 +738,23 @@ async fn dreaming_processes_multiple_changed_experiences_in_order_and_uses_compa
         DreamOutcome::Updated {
             digested_count: 4,
             experiences_processed: 2,
-            updated_layers: vec![MemoryLayer::UserRecent, MemoryLayer::Soul],
+            updated_layers: vec![slot_recent.clone(), MemorySlot::Soul],
         }
     );
-    assert_eq!(llm_concrete.prompts.lock().unwrap().len(), 6);
+    assert_eq!(llm_concrete.prompts.lock().unwrap().len(), 10);
 
     let final_events = store.load_for_fold("cloudra").await.unwrap();
-    let final_state = CoreState::fold("cloudra", &final_events);
+    let final_state = CoreState::fold(char_uuid("cloudra"), &final_events);
     assert_eq!(
-        final_state.memory(MemoryLayer::UserRecent).content,
+        final_state.memory(&slot_recent).unwrap().content,
         "Recent after E1 + E2."
     );
-    assert_eq!(final_state.memory(MemoryLayer::UserLongTerm).revision, 0);
     assert_eq!(
-        final_state.memory(MemoryLayer::Soul).content,
+        final_state.memory(&slot_long).map(|m| m.revision).unwrap_or(0),
+        0
+    );
+    assert_eq!(
+        final_state.memory(&MemorySlot::Soul).unwrap().content,
         "Evolved Soul from E2."
     );
 }
