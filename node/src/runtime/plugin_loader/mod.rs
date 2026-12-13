@@ -14,6 +14,9 @@ use crate::core::{
     MAX_SKILL_FILE_BYTES, MAX_SKILL_FILES_PER_SKILL, normalize_skill_slug, parse_skill_frontmatter,
     validate_skill_path,
 };
+use crate::runtime::oauth::{
+    OAuthManager, OAuthOwner, OAuthResolvedCredentials, OAuthSpec, OAuthStatus,
+};
 use crate::runtime::plugin::{
     CapabilitySpec, PluginRegistry, PluginSkillEntry, PluginVisibility,
 };
@@ -114,6 +117,16 @@ fn default_config_field_type() -> PluginConfigFieldType {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginPermissionDecl {
+    pub key: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub default: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginManifest {
     #[serde(default = "default_schema_version")]
     pub schema_version: u32,
@@ -146,6 +159,15 @@ pub struct PluginManifest {
     pub timeout_ms: Option<u64>,
     #[serde(default)]
     pub config_schema: Vec<PluginConfigField>,
+    /// Declarative permission toggles (e.g. `read`, `write`, `webhook`) shown in Plugin Center.
+    #[serde(default)]
+    pub permissions: Vec<PluginPermissionDecl>,
+    /// Maps tool names (short name or `<plugin_id>.<tool>`) to a permission key in `permissions`.
+    #[serde(default)]
+    pub tool_permissions: BTreeMap<String, String>,
+    /// Optional OAuth 2.0 browser / device-code login specification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<OAuthSpec>,
     /// Optional exported JS function name invoked to validate/normalize settings on save.
     #[serde(default)]
     pub configure: Option<String>,
@@ -165,6 +187,8 @@ pub struct PersistedPluginConfig {
     pub character_scope: Option<String>,
     #[serde(default)]
     pub settings: Value,
+    #[serde(default)]
+    pub permissions: BTreeMap<String, bool>,
 }
 
 fn default_true() -> bool {
@@ -177,6 +201,7 @@ impl Default for PersistedPluginConfig {
             enabled: true,
             character_scope: None,
             settings: Value::Object(serde_json::Map::new()),
+            permissions: BTreeMap::new(),
         }
     }
 }
@@ -211,6 +236,12 @@ pub struct PluginRecord {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub configured_secrets: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub permission_schema: Vec<PluginPermissionDecl>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub permissions: BTreeMap<String, bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_status: Option<OAuthStatus>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<String>,
     pub capabilities: Vec<CapabilitySpec>,
 }
@@ -220,6 +251,7 @@ pub struct PluginPatch {
     pub enabled: Option<bool>,
     pub character_scope: Option<Option<String>>,
     pub settings: Option<Value>,
+    pub permissions: Option<BTreeMap<String, bool>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -300,6 +332,7 @@ pub struct PluginManager {
     state_file: PathBuf,
     registry: PluginRegistry,
     guardrails: SecurityGuardrails,
+    oauth: OAuthManager,
     records: Arc<RwLock<BTreeMap<String, PluginRecord>>>,
     persisted: Arc<RwLock<PluginsStateFile>>,
 }
@@ -310,6 +343,16 @@ impl PluginManager {
         registry: PluginRegistry,
         guardrails: SecurityGuardrails,
     ) -> Self {
+        let oauth = OAuthManager::new(data_root);
+        Self::with_oauth(data_root, registry, guardrails, oauth)
+    }
+
+    pub fn with_oauth(
+        data_root: &Path,
+        registry: PluginRegistry,
+        guardrails: SecurityGuardrails,
+        oauth: OAuthManager,
+    ) -> Self {
         let plugins_dir = data_root.join("plugins");
         let state_file = data_root.join("plugins.json");
         let _ = fs::create_dir_all(&plugins_dir);
@@ -319,6 +362,7 @@ impl PluginManager {
             state_file,
             registry,
             guardrails,
+            oauth,
             records: Arc::new(RwLock::new(BTreeMap::new())),
             persisted: Arc::new(RwLock::new(initial_state)),
         }
@@ -426,6 +470,12 @@ impl PluginManager {
                         description: c.description.clone(),
                     })
                     .collect();
+                let effective_permissions =
+                    apply_permission_defaults(&cfg.permissions, &manifest.permissions);
+                let auth_status = manifest
+                    .auth
+                    .as_ref()
+                    .map(|spec| self.oauth.status(&OAuthOwner::Plugin(id.clone()), spec));
                 let (public_settings, configured_secrets) =
                     sanitize_settings_for_api(&cfg.settings, &manifest.config_schema);
                 summary.disabled.push(id.clone());
@@ -447,6 +497,9 @@ impl PluginManager {
                         settings: public_settings,
                         config_schema: manifest.config_schema,
                         configured_secrets,
+                        permission_schema: manifest.permissions,
+                        permissions: effective_permissions,
+                        auth_status,
                         skills: Vec::new(),
                         capabilities: specs,
                     },
@@ -456,10 +509,18 @@ impl PluginManager {
 
             let effective_settings =
                 apply_schema_defaults(&cfg.settings, &manifest.config_schema);
+            let effective_permissions =
+                apply_permission_defaults(&cfg.permissions, &manifest.permissions);
             let mut effective_cfg = cfg.clone();
             effective_cfg.settings = effective_settings;
+            effective_cfg.permissions = effective_permissions.clone();
             let (public_settings, configured_secrets) =
                 sanitize_settings_for_api(&effective_cfg.settings, &manifest.config_schema);
+
+            let auth_status = manifest
+                .auth
+                .as_ref()
+                .map(|spec| self.oauth.status(&OAuthOwner::Plugin(id.clone()), spec));
 
             match self.instantiate_and_register(&dir, &manifest, &effective_cfg).await {
                 Ok((specs, loaded_skills)) => {
@@ -482,6 +543,9 @@ impl PluginManager {
                             settings: public_settings,
                             config_schema: manifest.config_schema,
                             configured_secrets,
+                            permission_schema: manifest.permissions,
+                            permissions: effective_permissions,
+                            auth_status,
                             skills: loaded_skills,
                             capabilities: specs,
                         },
@@ -507,6 +571,9 @@ impl PluginManager {
                             settings: public_settings,
                             config_schema: manifest.config_schema,
                             configured_secrets,
+                            permission_schema: manifest.permissions,
+                            permissions: effective_permissions,
+                            auth_status,
                             skills: Vec::new(),
                             capabilities: Vec::new(),
                         },
@@ -573,6 +640,16 @@ impl PluginManager {
         if manifest.kind == PluginKind::Bundle && caps.is_empty() && skills.is_empty() {
             return Err("bundle plugin package must provide at least one tool integration or skill".into());
         }
+
+        // Gate exposed capabilities strictly by user-enabled permission switches.
+        caps.retain(|cap| {
+            is_tool_permitted(
+                &manifest.id,
+                &cap.spec().name,
+                &manifest.tool_permissions,
+                &cfg.permissions,
+            )
+        });
 
         let specs: Vec<CapabilitySpec> = caps.iter().map(|c| c.spec()).collect();
         if !caps.is_empty() {
@@ -675,11 +752,43 @@ impl PluginManager {
             .mcp
             .as_ref()
             .ok_or_else(|| "MCP plugin manifest missing `mcp` config block".to_string())?;
+        let auth_token = if let Some(spec) = manifest.auth.as_ref() {
+            let owner = OAuthOwner::Plugin(manifest.id.clone());
+            let client_id = spec
+                .client_id_field
+                .as_deref()
+                .and_then(|k| cfg.settings.get(k).and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| spec.client_id.clone())
+                .unwrap_or_default();
+            let client_secret = spec
+                .client_secret_field
+                .as_deref()
+                .and_then(|k| cfg.settings.get(k).and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let creds = OAuthResolvedCredentials {
+                client_id,
+                client_secret,
+            };
+            self.oauth
+                .ensure_fresh_token(&owner, spec, &creds)
+                .await
+                .ok()
+                .flatten()
+                .or_else(|| self.oauth.get_token(&owner))
+        } else {
+            None
+        };
         build_mcp_capabilities(
             &manifest.id,
             dir.to_path_buf(),
             mcp_cfg,
             &cfg.settings,
+            auth_token.as_ref(),
             &self.guardrails,
             manifest.timeout_ms,
         )
@@ -721,6 +830,9 @@ impl PluginManager {
                 settings: Value::Object(serde_json::Map::new()),
                 config_schema: Vec::new(),
                 configured_secrets: Vec::new(),
+                permission_schema: Vec::new(),
+                permissions: BTreeMap::new(),
+                auth_status: None,
                 skills: Vec::new(),
                 capabilities: reg.capabilities,
             });
@@ -794,6 +906,11 @@ impl PluginManager {
             }
             if let Some(settings) = merged_settings {
                 entry.settings = settings;
+            }
+            if let Some(perms) = patch.permissions {
+                for (k, v) in perms {
+                    entry.permissions.insert(k, v);
+                }
             }
             save_state_file(&self.state_file, &guard)?;
         }
@@ -869,6 +986,97 @@ impl PluginManager {
         }
         Ok(removed)
     }
+
+    /// Returns true if the given external plugin is enabled, loaded, and has `permission` turned on.
+    pub fn is_permission_enabled(&self, plugin_id: &str, permission: &str) -> bool {
+        self.records
+            .read()
+            .ok()
+            .and_then(|g| {
+                g.get(plugin_id)
+                    .filter(|rec| rec.enabled && rec.status == PluginStatus::Loaded)
+                    .and_then(|rec| rec.permissions.get(permission).copied())
+            })
+            .unwrap_or(false)
+    }
+
+    /// Reads a raw string setting (including secret values) for an external plugin on this node.
+    pub fn plugin_setting_str(&self, plugin_id: &str, key: &str) -> Option<String> {
+        let dir = self.plugins_dir.join(plugin_id);
+        let manifest = fs::read_to_string(dir.join("manifest.json"))
+            .ok()
+            .and_then(|raw| serde_json::from_str::<PluginManifest>(&raw).ok());
+        let raw_settings = self
+            .persisted
+            .read()
+            .ok()
+            .and_then(|g| g.plugins.get(plugin_id).map(|p| p.settings.clone()))
+            .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+        let effective = match manifest {
+            Some(m) => apply_schema_defaults(&raw_settings, &m.config_schema),
+            None => raw_settings,
+        };
+        effective
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    }
+
+    /// Reads the disk `manifest.json` for a managed plugin if present and valid.
+    pub fn read_manifest(&self, plugin_id: &str) -> Option<PluginManifest> {
+        let id = validate_plugin_id(plugin_id).ok()?;
+        let raw = fs::read_to_string(self.plugins_dir.join(id).join("manifest.json")).ok()?;
+        serde_json::from_str::<PluginManifest>(&raw).ok()
+    }
+
+    /// Returns the effective permission map for a managed plugin (defaults overlaid with persisted choices).
+    pub fn effective_permissions_for(&self, plugin_id: &str) -> BTreeMap<String, bool> {
+        let schema = self
+            .read_manifest(plugin_id)
+            .map(|m| m.permissions)
+            .unwrap_or_default();
+        let persisted = self
+            .persisted
+            .read()
+            .ok()
+            .and_then(|g| g.plugins.get(plugin_id).map(|p| p.permissions.clone()))
+            .unwrap_or_default();
+        apply_permission_defaults(&persisted, &schema)
+    }
+}
+
+fn apply_permission_defaults(
+    persisted: &BTreeMap<String, bool>,
+    schema: &[PluginPermissionDecl],
+) -> BTreeMap<String, bool> {
+    let mut out = BTreeMap::new();
+    for decl in schema {
+        let val = persisted.get(&decl.key).copied().unwrap_or(decl.default);
+        out.insert(decl.key.clone(), val);
+    }
+    for (k, v) in persisted {
+        out.entry(k.clone()).or_insert(*v);
+    }
+    out
+}
+
+fn is_tool_permitted(
+    plugin_id: &str,
+    tool_name: &str,
+    tool_permissions: &BTreeMap<String, String>,
+    effective_permissions: &BTreeMap<String, bool>,
+) -> bool {
+    let prefix = format!("{plugin_id}.");
+    let short_name = tool_name.strip_prefix(&prefix).unwrap_or(tool_name);
+    let required_perm = tool_permissions
+        .get(tool_name)
+        .or_else(|| tool_permissions.get(short_name));
+    match required_perm {
+        Some(perm_key) => effective_permissions.get(perm_key).copied().unwrap_or(false),
+        None => true,
+    }
 }
 
 fn builtin_metadata(plugin_id: &str) -> (&'static str, &'static str) {
@@ -918,6 +1126,9 @@ fn error_record(id: &str, err: String) -> PluginRecord {
         settings: Value::Object(serde_json::Map::new()),
         config_schema: Vec::new(),
         configured_secrets: Vec::new(),
+        permission_schema: Vec::new(),
+        permissions: BTreeMap::new(),
+        auth_status: None,
         skills: Vec::new(),
         capabilities: Vec::new(),
     }
@@ -1200,5 +1411,133 @@ impl crate::runtime::plugin::HostCapability for PluginReloadTool {
                 "plugins": plugins,
             }))
         })
+    }
+}
+
+#[cfg(test)]
+mod permission_gating_tests {
+    use super::*;
+    use crate::runtime::PluginRegistry;
+    use crate::runtime::tools::guardrails::SecurityGuardrails;
+
+    #[test]
+    fn permission_gating_matches_short_and_qualified_tool_names() {
+        let mut map = BTreeMap::new();
+        map.insert("read".to_string(), "read".to_string());
+        map.insert("channels.send".to_string(), "write".to_string());
+
+        let mut perms = BTreeMap::new();
+        perms.insert("read".to_string(), true);
+        perms.insert("write".to_string(), false);
+
+        assert!(is_tool_permitted("channels", "channels.read", &map, &perms));
+        assert!(is_tool_permitted("channels", "read", &map, &perms));
+        assert!(!is_tool_permitted("channels", "channels.send", &map, &perms));
+        // Unmapped tools remain available for backwards compatibility.
+        assert!(is_tool_permitted("channels", "channels.info", &map, &perms));
+    }
+
+    #[tokio::test]
+    async fn permission_gating_reload_registers_and_unregisters_tools() {
+        let root = std::env::temp_dir().join(format!(
+            "animus-perm-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let plugins_dir = root.join("plugins");
+        let plugin_dir = plugins_dir.join("demo_perm");
+        fs::create_dir_all(&plugin_dir).unwrap();
+
+        fs::write(
+            plugin_dir.join("index.js"),
+            r#"
+            export function read_items() { return { ok: true, mode: "read" }; }
+            export function send_item() { return { ok: true, mode: "write" }; }
+            "#,
+        )
+        .unwrap();
+
+        let manifest = serde_json::json!({
+            "schema_version": 1,
+            "id": "demo_perm",
+            "name": "Demo Permission Plugin",
+            "scope": "node",
+            "kind": "js",
+            "entry": "index.js",
+            "permissions": [
+                {"key": "read", "label": "Read", "default": true},
+                {"key": "write", "label": "Write", "default": false}
+            ],
+            "tool_permissions": {
+                "demo_perm.read": "read",
+                "demo_perm.send": "write"
+            },
+            "capabilities": [
+                {"name": "demo_perm.read", "export": "read_items", "signature": "() -> object", "description": "Read items"},
+                {"name": "demo_perm.send", "export": "send_item", "signature": "() -> object", "description": "Send item"}
+            ]
+        });
+        fs::write(
+            plugin_dir.join("manifest.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let registry = PluginRegistry::new();
+        let manager = PluginManager::new(&root, registry.clone(), SecurityGuardrails::default());
+        manager.reload_all().await;
+
+        let specs: Vec<String> = registry
+            .list_specs(None)
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert!(specs.contains(&"demo_perm.read".to_string()));
+        assert!(!specs.contains(&"demo_perm.send".to_string()));
+        assert!(manager.is_permission_enabled("demo_perm", "read"));
+        assert!(!manager.is_permission_enabled("demo_perm", "write"));
+
+        // Enable write -> send tool becomes immediately callable.
+        let mut patch_perms = BTreeMap::new();
+        patch_perms.insert("write".to_string(), true);
+        let rec = manager
+            .patch_plugin(
+                "demo_perm",
+                PluginPatch {
+                    permissions: Some(patch_perms),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(rec.permissions.get("write"), Some(&true));
+        let specs_after_enable: Vec<String> = registry
+            .list_specs(None)
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert!(specs_after_enable.contains(&"demo_perm.send".to_string()));
+
+        // Disable write -> send tool is removed without restarting the node.
+        let mut disable_perms = BTreeMap::new();
+        disable_perms.insert("write".to_string(), false);
+        manager
+            .patch_plugin(
+                "demo_perm",
+                PluginPatch {
+                    permissions: Some(disable_perms),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let specs_after_disable: Vec<String> = registry
+            .list_specs(None)
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert!(specs_after_disable.contains(&"demo_perm.read".to_string()));
+        assert!(!specs_after_disable.contains(&"demo_perm.send".to_string()));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

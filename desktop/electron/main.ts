@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, nativeImage } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, nativeImage, shell } from "electron";
 import { registerCapture } from "./capture";
 import { ChildProcess, spawn } from "node:child_process";
 import crypto from "node:crypto";
@@ -152,6 +152,14 @@ function registerUiPluginIpc(): void {
       return null;
     }
     return picked.filePaths[0];
+  });
+
+  ipcMain.handle("animus:open-external", async (_evt, rawUrl: string) => {
+    const parsed = new URL(String(rawUrl || ""));
+    if (parsed.protocol !== "https:") {
+      throw new Error("Only https:// URLs may be opened in the system browser");
+    }
+    await shell.openExternal(parsed.toString());
   });
 }
 

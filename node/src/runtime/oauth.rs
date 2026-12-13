@@ -1,0 +1,1421 @@
+//! Extensible node-level OAuth 2.0 manager supporting both plugin integrations
+//! (`OAuthOwner::Plugin`) and future model-provider subscription logins
+//! (`OAuthOwner::Provider`, e.g., ChatGPT/Claude/Copilot subscriptions).
+//!
+//! Supported flows:
+//! - Authorization Code + PKCE (S256) with local loopback callback and manual
+//!   callback URL/code paste fallback for headless/remote VPS nodes.
+//! - Device Authorization Grant (RFC 8628) with background polling.
+//! - Single-flight per-owner token refresh lock to protect rotating refresh tokens.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use tokio::sync::Mutex as AsyncMutex;
+use uuid::Uuid;
+
+const DEFAULT_FLOW_TTL: Duration = Duration::from_secs(600);
+const REFRESH_SKEW_SECS: i64 = 60;
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "id", rename_all = "snake_case")]
+pub enum OAuthOwner {
+    Plugin(String),
+    Provider(String),
+}
+
+impl OAuthOwner {
+    pub fn storage_key(&self) -> String {
+        match self {
+            Self::Plugin(id) => format!("plugin:{id}"),
+            Self::Provider(id) => format!("provider:{id}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OAuthFlowKind {
+    #[default]
+    AuthorizationCode,
+    DeviceCode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenRequestFormat {
+    #[default]
+    Form,
+    Json,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OAuthSpec {
+    #[serde(default = "default_oauth_kind")]
+    pub kind: String,
+    pub provider_label: String,
+    #[serde(default)]
+    pub flow: OAuthFlowKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorize_url: Option<String>,
+    pub token_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_authorization_url: Option<String>,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    #[serde(default)]
+    pub scope_by_permission: BTreeMap<String, Vec<String>>,
+    /// Optional embedded public OAuth client_id (for public PKCE/device clients).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    /// Optional plugin setting key holding user-provided client_id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id_field: Option<String>,
+    /// Optional plugin setting key holding user-provided client_secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret_field: Option<String>,
+    #[serde(default = "default_true")]
+    pub pkce: bool,
+    #[serde(default)]
+    pub token_request_format: TokenRequestFormat,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redirect_uri_override: Option<String>,
+    #[serde(default)]
+    pub extra_auth_params: BTreeMap<String, String>,
+    #[serde(default)]
+    pub extra_token_params: BTreeMap<String, String>,
+    #[serde(default)]
+    pub extra_headers: BTreeMap<String, String>,
+}
+
+fn default_oauth_kind() -> String {
+    "oauth2".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl OAuthSpec {
+    pub fn effective_scopes(&self, enabled_permissions: &BTreeMap<String, bool>) -> Vec<String> {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut out = Vec::new();
+        for s in &self.scopes {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                out.push(trimmed.to_string());
+            }
+        }
+        for (perm, scopes) in &self.scope_by_permission {
+            if enabled_permissions.get(perm).copied().unwrap_or(false) {
+                for s in scopes {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                        out.push(trimmed.to_string());
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct OAuthResolvedCredentials {
+    pub client_id: String,
+    pub client_secret: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OAuthTokenRecord {
+    pub access_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id_token: Option<String>,
+    #[serde(default = "default_bearer")]
+    pub token_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+    #[serde(default)]
+    pub granted_scopes: Vec<String>,
+    #[serde(default)]
+    pub metadata: BTreeMap<String, String>,
+}
+
+fn default_bearer() -> String {
+    "Bearer".to_string()
+}
+
+impl OAuthTokenRecord {
+    pub fn is_expired_within(&self, skew_secs: i64) -> bool {
+        let Some(exp) = self.expires_at else {
+            return false;
+        };
+        now_unix_secs() + skew_secs >= exp
+    }
+
+    pub fn account_hint(&self) -> Option<String> {
+        for key in ["email", "preferred_username", "name", "account_id", "sub"] {
+            if let Some(val) = self.metadata.get(key)
+                && !val.trim().is_empty()
+            {
+                return Some(val.clone());
+            }
+        }
+        None
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OAuthStatus {
+    pub provider_label: String,
+    pub flow: OAuthFlowKind,
+    pub connected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub granted_scopes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OAuthStartResult {
+    pub flow_id: String,
+    pub flow: OAuthFlowKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authorize_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verification_uri: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verification_uri_complete: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_code: Option<String>,
+    pub expires_in: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interval: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OAuthFlowStatusKind {
+    Pending,
+    Completed,
+    Failed,
+    Expired,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OAuthFlowStatusView {
+    pub flow_id: String,
+    pub owner: OAuthOwner,
+    pub status: OAuthFlowStatusKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct OAuthTokensFile {
+    #[serde(default)]
+    tokens: BTreeMap<String, OAuthTokenRecord>,
+}
+
+#[derive(Debug, Clone)]
+struct PendingFlow {
+    flow_id: String,
+    owner: OAuthOwner,
+    spec: OAuthSpec,
+    creds: OAuthResolvedCredentials,
+    state: Option<String>,
+    code_verifier: Option<String>,
+    redirect_uri: Option<String>,
+    created_at: Instant,
+    ttl: Duration,
+    status: OAuthFlowStatusKind,
+    error: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct OAuthManager {
+    tokens_file: PathBuf,
+    tokens: Arc<RwLock<OAuthTokensFile>>,
+    flows: Arc<RwLock<HashMap<String, PendingFlow>>>,
+    state_to_flow: Arc<RwLock<HashMap<String, String>>>,
+    refresh_locks: Arc<RwLock<HashMap<String, Arc<AsyncMutex<()>>>>>,
+    http: reqwest::Client,
+}
+
+impl OAuthManager {
+    pub fn new(data_root: &Path) -> Self {
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self::with_client(data_root, http)
+    }
+
+    fn with_client(data_root: &Path, http: reqwest::Client) -> Self {
+        let tokens_file = data_root.join("oauth_tokens.json");
+        let initial = load_tokens_file(&tokens_file);
+        Self {
+            tokens_file,
+            tokens: Arc::new(RwLock::new(initial)),
+            flows: Arc::new(RwLock::new(HashMap::new())),
+            state_to_flow: Arc::new(RwLock::new(HashMap::new())),
+            refresh_locks: Arc::new(RwLock::new(HashMap::new())),
+            http,
+        }
+    }
+
+    pub fn get_token(&self, owner: &OAuthOwner) -> Option<OAuthTokenRecord> {
+        let key = owner.storage_key();
+        self.tokens
+            .read()
+            .ok()
+            .and_then(|g| g.tokens.get(&key).cloned())
+    }
+
+    pub fn status(&self, owner: &OAuthOwner, spec: &OAuthSpec) -> OAuthStatus {
+        match self.get_token(owner) {
+            Some(tok) => OAuthStatus {
+                provider_label: spec.provider_label.clone(),
+                flow: spec.flow,
+                connected: true,
+                account_hint: tok.account_hint(),
+                expires_at: tok.expires_at,
+                granted_scopes: tok.granted_scopes,
+            },
+            None => OAuthStatus {
+                provider_label: spec.provider_label.clone(),
+                flow: spec.flow,
+                connected: false,
+                account_hint: None,
+                expires_at: None,
+                granted_scopes: Vec::new(),
+            },
+        }
+    }
+
+    pub fn disconnect(&self, owner: &OAuthOwner) -> Result<(), String> {
+        let key = owner.storage_key();
+        let mut guard = self
+            .tokens
+            .write()
+            .map_err(|_| "oauth token store lock poisoned".to_string())?;
+        guard.tokens.remove(&key);
+        save_tokens_file(&self.tokens_file, &guard)
+    }
+
+    pub fn flow_status(&self, flow_id: &str) -> Option<OAuthFlowStatusView> {
+        let mut guard = self.flows.write().ok()?;
+        let flow = guard.get_mut(flow_id)?;
+        if flow.status == OAuthFlowStatusKind::Pending && flow.created_at.elapsed() >= flow.ttl {
+            flow.status = OAuthFlowStatusKind::Expired;
+        }
+        Some(OAuthFlowStatusView {
+            flow_id: flow.flow_id.clone(),
+            owner: flow.owner.clone(),
+            status: flow.status.clone(),
+            error: flow.error.clone(),
+        })
+    }
+
+    /// Starts either an Authorization Code (PKCE) or Device Code OAuth flow.
+    pub async fn start_flow(
+        &self,
+        owner: OAuthOwner,
+        spec: OAuthSpec,
+        creds: OAuthResolvedCredentials,
+        scopes: Vec<String>,
+        default_redirect_uri: String,
+    ) -> Result<OAuthStartResult, String> {
+        if creds.client_id.trim().is_empty() {
+            return Err("OAuth client_id is not configured".to_string());
+        }
+        self.prune_expired_flows();
+
+        match spec.flow {
+            OAuthFlowKind::AuthorizationCode => {
+                let auth_base = spec
+                    .authorize_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "OAuth spec missing `authorize_url`".to_string())?;
+                let redirect_uri = spec
+                    .redirect_uri_override
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(default_redirect_uri);
+                let state = random_urlsafe_token(32)?;
+                let (code_verifier, code_challenge) = if spec.pkce {
+                    let v = random_urlsafe_token(48)?;
+                    let c = pkce_s256_challenge(&v);
+                    (Some(v), Some(c))
+                } else {
+                    (None, None)
+                };
+
+                let mut params: Vec<(String, String)> = vec![
+                    ("response_type".into(), "code".into()),
+                    ("client_id".into(), creds.client_id.clone()),
+                    ("redirect_uri".into(), redirect_uri.clone()),
+                    ("state".into(), state.clone()),
+                ];
+                if !scopes.is_empty() {
+                    params.push(("scope".into(), scopes.join(" ")));
+                }
+                if let Some(challenge) = &code_challenge {
+                    params.push(("code_challenge".into(), challenge.clone()));
+                    params.push(("code_challenge_method".into(), "S256".into()));
+                }
+                for (k, v) in &spec.extra_auth_params {
+                    params.push((k.clone(), v.clone()));
+                }
+                let authorize_url = append_query_params(auth_base, &params);
+                let flow_id = Uuid::new_v4().to_string();
+
+                let pending = PendingFlow {
+                    flow_id: flow_id.clone(),
+                    owner,
+                    spec,
+                    creds,
+                    state: Some(state.clone()),
+                    code_verifier,
+                    redirect_uri: Some(redirect_uri),
+                    created_at: Instant::now(),
+                    ttl: DEFAULT_FLOW_TTL,
+                    status: OAuthFlowStatusKind::Pending,
+                    error: None,
+                };
+                if let Ok(mut flows) = self.flows.write() {
+                    flows.insert(flow_id.clone(), pending);
+                }
+                if let Ok(mut map) = self.state_to_flow.write() {
+                    map.insert(state, flow_id.clone());
+                }
+
+                Ok(OAuthStartResult {
+                    flow_id,
+                    flow: OAuthFlowKind::AuthorizationCode,
+                    authorize_url: Some(authorize_url),
+                    verification_uri: None,
+                    verification_uri_complete: None,
+                    user_code: None,
+                    expires_in: DEFAULT_FLOW_TTL.as_secs(),
+                    interval: None,
+                })
+            }
+            OAuthFlowKind::DeviceCode => {
+                let device_url = spec
+                    .device_authorization_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "OAuth spec missing `device_authorization_url`".to_string())?;
+
+                let mut form: Vec<(String, String)> =
+                    vec![("client_id".into(), creds.client_id.clone())];
+                if !scopes.is_empty() {
+                    form.push(("scope".into(), scopes.join(" ")));
+                }
+                for (k, v) in &spec.extra_auth_params {
+                    form.push((k.clone(), v.clone()));
+                }
+
+                let mut req = self.http.post(device_url);
+                for (k, v) in &spec.extra_headers {
+                    req = req.header(k, v);
+                }
+                req = req.header("Accept", "application/json");
+                let resp = match spec.token_request_format {
+                    TokenRequestFormat::Form => req
+                        .header("Content-Type", "application/x-www-form-urlencoded")
+                        .body(encode_form_body(&form))
+                        .send()
+                        .await,
+                    TokenRequestFormat::Json => {
+                        let map: BTreeMap<String, String> = form.into_iter().collect();
+                        req.json(&map).send().await
+                    }
+                }
+                .map_err(|e| format!("device authorization request failed: {e}"))?;
+
+                if !resp.status().is_success() {
+                    let status = resp.status();
+                    let body = resp.text().await.unwrap_or_default();
+                    return Err(format!("device authorization rejected ({status}): {body}"));
+                }
+                let body: Value = resp
+                    .json()
+                    .await
+                    .map_err(|e| format!("invalid device authorization JSON: {e}"))?;
+                let device_code = body["device_code"]
+                    .as_str()
+                    .ok_or_else(|| "device authorization response missing `device_code`".to_string())?
+                    .to_string();
+                let user_code = body["user_code"]
+                    .as_str()
+                    .ok_or_else(|| "device authorization response missing `user_code`".to_string())?
+                    .to_string();
+                let verification_uri = body["verification_uri"]
+                    .as_str()
+                    .or_else(|| body["verification_url"].as_str())
+                    .ok_or_else(|| {
+                        "device authorization response missing `verification_uri`".to_string()
+                    })?
+                    .to_string();
+                let verification_uri_complete = body["verification_uri_complete"]
+                    .as_str()
+                    .map(ToString::to_string);
+                let expires_in = body["expires_in"].as_u64().unwrap_or(600).clamp(30, 1800);
+                let interval = body["interval"].as_u64().unwrap_or(5).clamp(1, 30);
+
+                let flow_id = Uuid::new_v4().to_string();
+                let pending = PendingFlow {
+                    flow_id: flow_id.clone(),
+                    owner: owner.clone(),
+                    spec: spec.clone(),
+                    creds: creds.clone(),
+                    state: None,
+                    code_verifier: None,
+                    redirect_uri: None,
+                    created_at: Instant::now(),
+                    ttl: Duration::from_secs(expires_in),
+                    status: OAuthFlowStatusKind::Pending,
+                    error: None,
+                };
+                if let Ok(mut flows) = self.flows.write() {
+                    flows.insert(flow_id.clone(), pending);
+                }
+
+                // Spawn background poller for RFC 8628 device flow.
+                let mgr = self.clone();
+                let fid = flow_id.clone();
+                tokio::spawn(async move {
+                    mgr.poll_device_flow(fid, owner, spec, creds, device_code, interval, expires_in)
+                        .await;
+                });
+
+                Ok(OAuthStartResult {
+                    flow_id,
+                    flow: OAuthFlowKind::DeviceCode,
+                    authorize_url: verification_uri_complete.clone(),
+                    verification_uri: Some(verification_uri),
+                    verification_uri_complete,
+                    user_code: Some(user_code),
+                    expires_in,
+                    interval: Some(interval),
+                })
+            }
+        }
+    }
+
+    async fn poll_device_flow(
+        self,
+        flow_id: String,
+        owner: OAuthOwner,
+        spec: OAuthSpec,
+        creds: OAuthResolvedCredentials,
+        device_code: String,
+        mut interval_secs: u64,
+        expires_in: u64,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(expires_in);
+        while Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_secs(interval_secs)).await;
+            let mut params: Vec<(String, String)> = vec![
+                (
+                    "grant_type".into(),
+                    "urn:ietf:params:oauth:grant-type:device_code".into(),
+                ),
+                ("device_code".into(), device_code.clone()),
+                ("client_id".into(), creds.client_id.clone()),
+            ];
+            if let Some(secret) = creds.client_secret.as_deref().filter(|s| !s.is_empty()) {
+                params.push(("client_secret".into(), secret.to_string()));
+            }
+            for (k, v) in &spec.extra_token_params {
+                params.push((k.clone(), v.clone()));
+            }
+
+            match self.request_token_raw(&spec, &params).await {
+                Ok(val) => {
+                    if let Some(err_code) = val.get("error").and_then(Value::as_str) {
+                        match err_code {
+                            "authorization_pending" => continue,
+                            "slow_down" => {
+                                interval_secs = (interval_secs + 5).min(30);
+                                continue;
+                            }
+                            other => {
+                                self.mark_flow_failed(&flow_id, format!("OAuth error: {other}"));
+                                return;
+                            }
+                        }
+                    }
+                    match parse_token_response(&val, None) {
+                        Ok(record) => {
+                            if let Err(e) = self.store_token(&owner, record) {
+                                self.mark_flow_failed(&flow_id, e);
+                            } else {
+                                self.mark_flow_completed(&flow_id);
+                            }
+                            return;
+                        }
+                        Err(e) => {
+                            self.mark_flow_failed(&flow_id, e);
+                            return;
+                        }
+                    }
+                }
+                Err(e) => {
+                    self.mark_flow_failed(&flow_id, e);
+                    return;
+                }
+            }
+        }
+        if let Ok(mut flows) = self.flows.write()
+            && let Some(flow) = flows.get_mut(&flow_id)
+            && flow.status == OAuthFlowStatusKind::Pending
+        {
+            flow.status = OAuthFlowStatusKind::Expired;
+        }
+    }
+
+    /// Atomically consumes a one-time `state` and exchanges `code` for tokens.
+    /// Returns the `OAuthOwner` on success so callers can reload plugins if needed.
+    pub async fn complete_callback(&self, state: &str, code: &str) -> Result<OAuthOwner, String> {
+        let state = state.trim();
+        let code = code.trim();
+        if state.is_empty() || code.is_empty() {
+            return Err("Missing `state` or `code`".to_string());
+        }
+        let flow_id = {
+            let mut map = self
+                .state_to_flow
+                .write()
+                .map_err(|_| "oauth state map lock poisoned".to_string())?;
+            map.remove(state)
+                .ok_or_else(|| "Invalid or already used OAuth state".to_string())?
+        };
+        self.exchange_code_for_flow(&flow_id, code).await
+    }
+
+    /// Manual fallback for remote/headless nodes: accepts either a full pasted
+    /// callback URL (`http://127.0.0.1:.../callback?code=...&state=...`) or a raw `code`.
+    pub async fn complete_manual(
+        &self,
+        flow_id: &str,
+        pasted_input: &str,
+    ) -> Result<OAuthOwner, String> {
+        let input = pasted_input.trim();
+        if input.is_empty() {
+            return Err("Callback URL or authorization code is required".to_string());
+        }
+        let (code, pasted_state) = extract_code_and_state(input);
+        let expected_state = {
+            let flows = self
+                .flows
+                .read()
+                .map_err(|_| "oauth flows lock poisoned".to_string())?;
+            let flow = flows
+                .get(flow_id)
+                .ok_or_else(|| "OAuth flow not found".to_string())?;
+            if flow.status != OAuthFlowStatusKind::Pending {
+                return Err("OAuth flow is no longer pending".to_string());
+            }
+            flow.state.clone()
+        };
+        if let (Some(got), Some(expected)) = (pasted_state.as_deref(), expected_state.as_deref())
+            && got != expected
+        {
+            return Err("OAuth state mismatch".to_string());
+        }
+        // Consume state so loopback callback cannot replay it later.
+        if let Some(st) = expected_state
+            && let Ok(mut map) = self.state_to_flow.write()
+        {
+            map.remove(&st);
+        }
+        self.exchange_code_for_flow(flow_id, &code).await
+    }
+
+    async fn exchange_code_for_flow(&self, flow_id: &str, code: &str) -> Result<OAuthOwner, String> {
+        let flow = {
+            let mut flows = self
+                .flows
+                .write()
+                .map_err(|_| "oauth flows lock poisoned".to_string())?;
+            let entry = flows
+                .get_mut(flow_id)
+                .ok_or_else(|| "OAuth flow not found".to_string())?;
+            if entry.status != OAuthFlowStatusKind::Pending {
+                return Err("OAuth flow already finished".to_string());
+            }
+            if entry.created_at.elapsed() >= entry.ttl {
+                entry.status = OAuthFlowStatusKind::Expired;
+                return Err("OAuth state expired".to_string());
+            }
+            entry.clone()
+        };
+
+        let mut params: Vec<(String, String)> = vec![
+            ("grant_type".into(), "authorization_code".into()),
+            ("code".into(), code.to_string()),
+            ("client_id".into(), flow.creds.client_id.clone()),
+        ];
+        if let Some(redirect) = &flow.redirect_uri {
+            params.push(("redirect_uri".into(), redirect.clone()));
+        }
+        if let Some(secret) = flow.creds.client_secret.as_deref().filter(|s| !s.is_empty()) {
+            params.push(("client_secret".into(), secret.to_string()));
+        }
+        if let Some(verifier) = &flow.code_verifier {
+            params.push(("code_verifier".into(), verifier.clone()));
+        }
+        for (k, v) in &flow.spec.extra_token_params {
+            params.push((k.clone(), v.clone()));
+        }
+
+        let res = self.request_token_raw(&flow.spec, &params).await;
+        match res.and_then(|val| parse_token_response(&val, None)) {
+            Ok(record) => {
+                self.store_token(&flow.owner, record)?;
+                self.mark_flow_completed(flow_id);
+                Ok(flow.owner)
+            }
+            Err(err) => {
+                self.mark_flow_failed(flow_id, err.clone());
+                Err(err)
+            }
+        }
+    }
+
+    /// Returns a fresh access token for `owner`, refreshing transparently under a
+    /// per-owner single-flight async mutex when expired or within 60s of expiry.
+    pub async fn ensure_fresh_token(
+        &self,
+        owner: &OAuthOwner,
+        spec: &OAuthSpec,
+        creds: &OAuthResolvedCredentials,
+    ) -> Result<Option<OAuthTokenRecord>, String> {
+        let Some(current) = self.get_token(owner) else {
+            return Ok(None);
+        };
+        if !current.is_expired_within(REFRESH_SKEW_SECS) {
+            return Ok(Some(current));
+        }
+        let Some(_) = current.refresh_token.as_deref().filter(|s| !s.is_empty()) else {
+            return Ok(Some(current));
+        };
+
+        let lock = self.refresh_lock_for(owner);
+        let _guard = lock.lock().await;
+
+        // Re-check after acquiring single-flight lock: another caller may have refreshed it.
+        let Some(latest) = self.get_token(owner) else {
+            return Ok(None);
+        };
+        if !latest.is_expired_within(REFRESH_SKEW_SECS) {
+            return Ok(Some(latest));
+        }
+        let Some(refresh_token) = latest.refresh_token.clone().filter(|s| !s.is_empty()) else {
+            return Ok(Some(latest));
+        };
+
+        let mut params: Vec<(String, String)> = vec![
+            ("grant_type".into(), "refresh_token".into()),
+            ("refresh_token".into(), refresh_token.clone()),
+            ("client_id".into(), creds.client_id.clone()),
+        ];
+        if let Some(secret) = creds.client_secret.as_deref().filter(|s| !s.is_empty()) {
+            params.push(("client_secret".into(), secret.to_string()));
+        }
+        for (k, v) in &spec.extra_token_params {
+            params.push((k.clone(), v.clone()));
+        }
+
+        let val = self.request_token_raw(spec, &params).await?;
+        let refreshed = parse_token_response(&val, Some(&latest))?;
+        self.store_token(owner, refreshed.clone())?;
+        Ok(Some(refreshed))
+    }
+
+    async fn request_token_raw(
+        &self,
+        spec: &OAuthSpec,
+        params: &[(String, String)],
+    ) -> Result<Value, String> {
+        let mut req = self.http.post(&spec.token_url);
+        for (k, v) in &spec.extra_headers {
+            req = req.header(k, v);
+        }
+        req = req.header("Accept", "application/json");
+        let resp = match spec.token_request_format {
+            TokenRequestFormat::Form => req
+                .header("Content-Type", "application/x-www-form-urlencoded")
+                .body(encode_form_body(params))
+                .send()
+                .await,
+            TokenRequestFormat::Json => {
+                let map: BTreeMap<String, String> = params.iter().cloned().collect();
+                req.json(&map).send().await
+            }
+        }
+        .map_err(|e| format!("OAuth token request failed: {e}"))?;
+
+        let status = resp.status();
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| format!("failed to read OAuth token response: {e}"))?;
+        let parsed: Value = serde_json::from_str(&text)
+            .map_err(|_| format!("OAuth token endpoint returned non-JSON ({status})"))?;
+        if !status.is_success() {
+            // For RFC 8628 device polling, 400 with `error: authorization_pending` is expected.
+            if parsed.get("error").and_then(Value::as_str).is_some() {
+                return Ok(parsed);
+            }
+            return Err(format!("OAuth token endpoint rejected request ({status})"));
+        }
+        Ok(parsed)
+    }
+
+    fn store_token(&self, owner: &OAuthOwner, record: OAuthTokenRecord) -> Result<(), String> {
+        let key = owner.storage_key();
+        let mut guard = self
+            .tokens
+            .write()
+            .map_err(|_| "oauth token store lock poisoned".to_string())?;
+        guard.tokens.insert(key, record);
+        save_tokens_file(&self.tokens_file, &guard)
+    }
+
+    fn refresh_lock_for(&self, owner: &OAuthOwner) -> Arc<AsyncMutex<()>> {
+        let key = owner.storage_key();
+        if let Ok(guard) = self.refresh_locks.read()
+            && let Some(lock) = guard.get(&key)
+        {
+            return Arc::clone(lock);
+        }
+        let mut guard = self
+            .refresh_locks
+            .write()
+            .expect("oauth refresh_locks poisoned");
+        Arc::clone(
+            guard
+                .entry(key)
+                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+        )
+    }
+
+    fn mark_flow_completed(&self, flow_id: &str) {
+        if let Ok(mut flows) = self.flows.write()
+            && let Some(flow) = flows.get_mut(flow_id)
+        {
+            flow.status = OAuthFlowStatusKind::Completed;
+            flow.error = None;
+        }
+    }
+
+    fn mark_flow_failed(&self, flow_id: &str, err: String) {
+        if let Ok(mut flows) = self.flows.write()
+            && let Some(flow) = flows.get_mut(flow_id)
+        {
+            flow.status = OAuthFlowStatusKind::Failed;
+            flow.error = Some(err);
+        }
+    }
+
+    fn prune_expired_flows(&self) {
+        let mut expired_states = Vec::new();
+        if let Ok(mut flows) = self.flows.write() {
+            flows.retain(|_, f| {
+                let keep = f.created_at.elapsed() < f.ttl + Duration::from_secs(300);
+                if !keep && let Some(st) = &f.state {
+                    expired_states.push(st.clone());
+                }
+                keep
+            });
+        }
+        if !expired_states.is_empty()
+            && let Ok(mut map) = self.state_to_flow.write()
+        {
+            for st in expired_states {
+                map.remove(&st);
+            }
+        }
+    }
+}
+
+fn parse_token_response(
+    val: &Value,
+    previous: Option<&OAuthTokenRecord>,
+) -> Result<OAuthTokenRecord, String> {
+    if let Some(err) = val.get("error").and_then(Value::as_str) {
+        let desc = val
+            .get("error_description")
+            .and_then(Value::as_str)
+            .unwrap_or(err);
+        return Err(format!("OAuth provider error: {desc}"));
+    }
+    let access_token = val
+        .get("access_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "OAuth token response missing `access_token`".to_string())?
+        .to_string();
+
+    let refresh_token = val
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| previous.and_then(|p| p.refresh_token.clone()));
+
+    let id_token = val
+        .get("id_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| previous.and_then(|p| p.id_token.clone()));
+
+    let token_type = val
+        .get("token_type")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(default_bearer);
+
+    let expires_at = val
+        .get("expires_in")
+        .and_then(Value::as_i64)
+        .map(|secs| now_unix_secs() + secs);
+
+    let granted_scopes = val
+        .get("scope")
+        .and_then(Value::as_str)
+        .map(|s| {
+            s.split_whitespace()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+        })
+        .filter(|v| !v.is_empty())
+        .or_else(|| previous.map(|p| p.granted_scopes.clone()))
+        .unwrap_or_default();
+
+    let mut metadata = previous.map(|p| p.metadata.clone()).unwrap_or_default();
+    if let Some(jwt) = id_token.as_deref() {
+        extract_jwt_claims_metadata(jwt, &mut metadata);
+    }
+
+    Ok(OAuthTokenRecord {
+        access_token,
+        refresh_token,
+        id_token,
+        token_type,
+        expires_at,
+        granted_scopes,
+        metadata,
+    })
+}
+
+fn extract_jwt_claims_metadata(jwt: &str, out: &mut BTreeMap<String, String>) {
+    let mut parts = jwt.split('.');
+    let _header = parts.next();
+    let Some(payload_b64) = parts.next() else {
+        return;
+    };
+    let Ok(bytes) = URL_SAFE_NO_PAD.decode(payload_b64) else {
+        return;
+    };
+    let Ok(claims) = serde_json::from_slice::<Value>(&bytes) else {
+        return;
+    };
+    for key in ["email", "preferred_username", "name", "sub", "account_id", "org_id"] {
+        if let Some(val) = claims.get(key).and_then(Value::as_str)
+            && !val.trim().is_empty()
+        {
+            out.insert(key.to_string(), val.trim().to_string());
+        }
+    }
+    // Also support nested OpenAI/OIDC auth claim objects if present.
+    if let Some(auth_obj) = claims
+        .get("https://api.openai.com/auth")
+        .and_then(Value::as_object)
+    {
+        for (src, dst) in [
+            ("chatgpt_account_id", "account_id"),
+            ("chatgpt_plan_type", "plan_type"),
+        ] {
+            if let Some(val) = auth_obj.get(src).and_then(Value::as_str)
+                && !val.trim().is_empty()
+            {
+                out.insert(dst.to_string(), val.trim().to_string());
+            }
+        }
+    }
+}
+
+fn extract_code_and_state(input: &str) -> (String, Option<String>) {
+    if let Some((_, query)) = input.split_once('?') {
+        let query = query.split('#').next().unwrap_or(query);
+        let mut code = None;
+        let mut state = None;
+        for pair in query.split('&') {
+            let Some((k, v)) = pair.split_once('=') else {
+                continue;
+            };
+            let decoded = percent_decode(v);
+            match k {
+                "code" => code = Some(decoded),
+                "state" => state = Some(decoded),
+                _ => {}
+            }
+        }
+        if let Some(c) = code {
+            return (c, state);
+        }
+    }
+    (input.to_string(), None)
+}
+
+fn random_urlsafe_token(num_bytes: usize) -> Result<String, String> {
+    let mut buf = vec![0u8; num_bytes];
+    getrandom::fill(&mut buf).map_err(|e| format!("CSPRNG failed: {e}"))?;
+    Ok(URL_SAFE_NO_PAD.encode(buf))
+}
+
+pub fn pkce_s256_challenge(verifier: &str) -> String {
+    let digest = Sha256::digest(verifier.as_bytes());
+    URL_SAFE_NO_PAD.encode(digest)
+}
+
+fn append_query_params(base: &str, params: &[(String, String)]) -> String {
+    let sep = if base.contains('?') { '&' } else { '?' };
+    format!("{base}{sep}{}", encode_form_body(params))
+}
+
+fn encode_form_body(params: &[(String, String)]) -> String {
+    params
+        .iter()
+        .map(|(k, v)| format!("{}={}", percent_encode(k), percent_encode(v)))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+fn percent_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(val) = u8::from_str_radix(
+                std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or(""),
+                16,
+            ) {
+                out.push(val);
+                i += 3;
+                continue;
+            }
+            out.push(bytes[i]);
+            i += 1;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn now_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn load_tokens_file(path: &Path) -> OAuthTokensFile {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_tokens_file(path: &Path, data: &OAuthTokensFile) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    let raw = serde_json::to_string_pretty(data).map_err(|e| e.to_string())?;
+    fs::write(&tmp, raw).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::extract::State as AxumState;
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+
+    fn test_root() -> PathBuf {
+        std::env::temp_dir().join(format!("animus-oauth-test-{}", Uuid::new_v4()))
+    }
+
+    fn test_manager(root: &Path) -> OAuthManager {
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+        OAuthManager::with_client(root, http)
+    }
+
+    fn make_mock_id_token(payload: Value) -> String {
+        let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"none","typ":"JWT"}"#);
+        let body = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).unwrap());
+        format!("{header}.{body}.")
+    }
+
+    async fn spawn_mock_oauth_server() -> (String, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let refresh_hits = Arc::new(AtomicUsize::new(0));
+        let device_polls = Arc::new(AtomicUsize::new(0));
+
+        #[derive(Clone)]
+        struct MockState {
+            refresh_hits: Arc<AtomicUsize>,
+            device_polls: Arc<AtomicUsize>,
+        }
+
+        async fn token_ep(
+            AxumState(st): AxumState<MockState>,
+            body: String,
+        ) -> Json<Value> {
+            let mut params = HashMap::new();
+            for pair in body.split('&') {
+                if let Some((k, v)) = pair.split_once('=') {
+                    params.insert(k.to_string(), percent_decode(v));
+                }
+            }
+            match params.get("grant_type").map(String::as_str) {
+                Some("authorization_code") => {
+                    let jwt = make_mock_id_token(serde_json::json!({
+                        "email": "alice@example.com",
+                        "https://api.openai.com/auth": {
+                            "chatgpt_account_id": "acct_123",
+                            "chatgpt_plan_type": "plus"
+                        }
+                    }));
+                    Json(serde_json::json!({
+                        "access_token": "tok_initial",
+                        "refresh_token": "ref_initial",
+                        "id_token": jwt,
+                        "token_type": "Bearer",
+                        "expires_in": 3600,
+                        "scope": "read write"
+                    }))
+                }
+                Some("refresh_token") => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    st.refresh_hits.fetch_add(1, Ordering::SeqCst);
+                    // Intentionally omit refresh_token to verify old refresh_token is preserved.
+                    Json(serde_json::json!({
+                        "access_token": "tok_refreshed",
+                        "token_type": "Bearer",
+                        "expires_in": 3600
+                    }))
+                }
+                Some("urn:ietf:params:oauth:grant-type:device_code") => {
+                    let n = st.device_polls.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        Json(serde_json::json!({ "error": "authorization_pending" }))
+                    } else {
+                        Json(serde_json::json!({
+                            "access_token": "tok_device",
+                            "refresh_token": "ref_device",
+                            "token_type": "Bearer",
+                            "expires_in": 3600
+                        }))
+                    }
+                }
+                _ => Json(serde_json::json!({ "error": "unsupported_grant_type" })),
+            }
+        }
+
+        async fn device_ep() -> Json<Value> {
+            Json(serde_json::json!({
+                "device_code": "dev_code_1",
+                "user_code": "ABCD-1234",
+                "verification_uri": "https://example.com/device",
+                "expires_in": 120,
+                "interval": 1
+            }))
+        }
+
+        let app = Router::new()
+            .route("/token", post(token_ep))
+            .route("/device", post(device_ep))
+            .with_state(MockState {
+                refresh_hits: Arc::clone(&refresh_hits),
+                device_polls: Arc::clone(&device_polls),
+            });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}"), refresh_hits, device_polls)
+    }
+
+    #[tokio::test]
+    async fn pkce_callback_replay_rejection_and_jwt_metadata() {
+        let root = test_root();
+        let (base, _, _) = spawn_mock_oauth_server().await;
+        let mgr = test_manager(&root);
+
+        let mut scope_by_perm = BTreeMap::new();
+        scope_by_perm.insert("read".into(), vec!["gmail.readonly".into()]);
+        scope_by_perm.insert("write".into(), vec!["gmail.send".into()]);
+
+        let spec = OAuthSpec {
+            kind: "oauth2".into(),
+            provider_label: "Google".into(),
+            flow: OAuthFlowKind::AuthorizationCode,
+            authorize_url: Some("https://accounts.example.com/auth".into()),
+            token_url: format!("{base}/token"),
+            device_authorization_url: None,
+            scopes: vec!["openid".into()],
+            scope_by_permission: scope_by_perm,
+            client_id: Some("cid_1".into()),
+            client_id_field: None,
+            client_secret_field: None,
+            pkce: true,
+            token_request_format: TokenRequestFormat::Form,
+            redirect_uri_override: None,
+            extra_auth_params: BTreeMap::new(),
+            extra_token_params: BTreeMap::new(),
+            extra_headers: BTreeMap::new(),
+        };
+        let mut perms = BTreeMap::new();
+        perms.insert("read".into(), true);
+        perms.insert("write".into(), false);
+        let scopes = spec.effective_scopes(&perms);
+        assert_eq!(scopes, vec!["openid", "gmail.readonly"]);
+
+        let owner = OAuthOwner::Plugin("channels".into());
+        let start = mgr
+            .start_flow(
+                owner.clone(),
+                spec.clone(),
+                OAuthResolvedCredentials {
+                    client_id: "cid_1".into(),
+                    client_secret: None,
+                },
+                scopes,
+                "http://127.0.0.1:8787/api/v1/oauth/callback".into(),
+            )
+            .await
+            .unwrap();
+        let auth_url = start.authorize_url.as_deref().unwrap();
+        assert!(auth_url.contains("code_challenge_method=S256"));
+        let (_, state) = extract_code_and_state(&format!("{auth_url}&code=unused"));
+        let state = state.unwrap();
+
+        let completed_owner = mgr.complete_callback(&state, "auth_code_42").await.unwrap();
+        assert_eq!(completed_owner, owner);
+
+        // Replaying the same state must fail.
+        let replay = mgr.complete_callback(&state, "auth_code_42").await;
+        assert!(replay.is_err());
+
+        // Check extracted metadata and redacted status.
+        let tok = mgr.get_token(&owner).unwrap();
+        assert_eq!(tok.access_token, "tok_initial");
+        assert_eq!(tok.metadata.get("email").map(String::as_str), Some("alice@example.com"));
+        assert_eq!(tok.metadata.get("plan_type").map(String::as_str), Some("plus"));
+
+        let status = mgr.status(&owner, &spec);
+        let status_json = serde_json::to_string(&status).unwrap();
+        assert!(status.connected);
+        assert_eq!(status.account_hint.as_deref(), Some("alice@example.com"));
+        assert!(!status_json.contains("tok_initial"));
+        assert!(!status_json.contains("ref_initial"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn manual_callback_paste_and_single_flight_refresh() {
+        let root = test_root();
+        let (base, refresh_hits, _) = spawn_mock_oauth_server().await;
+        let mgr = test_manager(&root);
+
+        let spec = OAuthSpec {
+            kind: "oauth2".into(),
+            provider_label: "OpenAI".into(),
+            flow: OAuthFlowKind::AuthorizationCode,
+            authorize_url: Some("https://auth.openai.example/authorize".into()),
+            token_url: format!("{base}/token"),
+            device_authorization_url: None,
+            scopes: vec!["openid".into()],
+            scope_by_permission: BTreeMap::new(),
+            client_id: Some("cid_openai".into()),
+            client_id_field: None,
+            client_secret_field: None,
+            pkce: true,
+            token_request_format: TokenRequestFormat::Form,
+            redirect_uri_override: None,
+            extra_auth_params: BTreeMap::new(),
+            extra_token_params: BTreeMap::new(),
+            extra_headers: BTreeMap::new(),
+        };
+        let creds = OAuthResolvedCredentials {
+            client_id: "cid_openai".into(),
+            client_secret: None,
+        };
+        let owner = OAuthOwner::Provider("openai".into());
+        let start = mgr
+            .start_flow(
+                owner.clone(),
+                spec.clone(),
+                creds.clone(),
+                vec!["openid".into()],
+                "http://127.0.0.1:8787/api/v1/oauth/callback".into(),
+            )
+            .await
+            .unwrap();
+        let (_, state) = extract_code_and_state(&format!(
+            "{}&code=ignored",
+            start.authorize_url.as_deref().unwrap()
+        ));
+        let pasted = format!(
+            "http://127.0.0.1:8787/api/v1/oauth/callback?code=manual_code&state={}",
+            state.unwrap()
+        );
+        mgr.complete_manual(&start.flow_id, &pasted).await.unwrap();
+
+        // Force token expiry and fire 5 concurrent refreshes -> single-flight must call /token once.
+        {
+            let mut guard = mgr.tokens.write().unwrap();
+            let rec = guard.tokens.get_mut(&owner.storage_key()).unwrap();
+            rec.expires_at = Some(now_unix_secs() - 10);
+        }
+
+        let mut handles = Vec::new();
+        for _ in 0..5 {
+            let m = mgr.clone();
+            let o = owner.clone();
+            let s = spec.clone();
+            let c = creds.clone();
+            handles.push(tokio::spawn(async move {
+                m.ensure_fresh_token(&o, &s, &c).await.unwrap().unwrap()
+            }));
+        }
+        for h in handles {
+            let rec = h.await.unwrap();
+            assert_eq!(rec.access_token, "tok_refreshed");
+            assert_eq!(rec.refresh_token.as_deref(), Some("ref_initial"));
+        }
+        assert_eq!(refresh_hits.load(Ordering::SeqCst), 1);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn device_code_flow_polls_until_completed() {
+        let root = test_root();
+        let (base, _, _) = spawn_mock_oauth_server().await;
+        let mgr = test_manager(&root);
+
+        let spec = OAuthSpec {
+            kind: "oauth2".into(),
+            provider_label: "GitHub".into(),
+            flow: OAuthFlowKind::DeviceCode,
+            authorize_url: None,
+            token_url: format!("{base}/token"),
+            device_authorization_url: Some(format!("{base}/device")),
+            scopes: vec!["read:user".into()],
+            scope_by_permission: BTreeMap::new(),
+            client_id: Some("cid_gh".into()),
+            client_id_field: None,
+            client_secret_field: None,
+            pkce: false,
+            token_request_format: TokenRequestFormat::Form,
+            redirect_uri_override: None,
+            extra_auth_params: BTreeMap::new(),
+            extra_token_params: BTreeMap::new(),
+            extra_headers: BTreeMap::new(),
+        };
+        let owner = OAuthOwner::Provider("copilot".into());
+        let start = mgr
+            .start_flow(
+                owner.clone(),
+                spec,
+                OAuthResolvedCredentials {
+                    client_id: "cid_gh".into(),
+                    client_secret: None,
+                },
+                vec!["read:user".into()],
+                "http://127.0.0.1:8787/api/v1/oauth/callback".into(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(start.user_code.as_deref(), Some("ABCD-1234"));
+
+        let mut completed = false;
+        for _ in 0..10 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if let Some(st) = mgr.flow_status(&start.flow_id)
+                && st.status == OAuthFlowStatusKind::Completed
+            {
+                completed = true;
+                break;
+            }
+        }
+        assert!(completed);
+        assert_eq!(mgr.get_token(&owner).unwrap().access_token, "tok_device");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}

@@ -23,6 +23,9 @@ import type {
   PeerRecord,
   PeerScope,
   PluginMutationResponse,
+  OAuthFlowStatusView,
+  OAuthOwner,
+  OAuthStartResult,
   PluginPatch,
   PluginReloadResponse,
   PluginsOverviewResponse,
@@ -208,20 +211,33 @@ export class AnimusClient {
     return res.tools;
   }
 
-  async channel<T>(
-    action: "profiles" | "read" | "send" | "draft",
-    args: Record<string, unknown> = {},
-    confirmed = false,
-  ) {
-    return this.jsonRequest<T>(
-      "POST",
-      "/api/v1/channels",
-      action === "draft" ? { ...args, action } : { action, args, confirmed },
-    );
-  }
-
   async unregisterPlugin(pluginId: string): Promise<{ plugin_id: string; removed_tools: string[] }> {
     return this.jsonRequest("DELETE", `/api/v1/plugins/${encodeURIComponent(pluginId)}`);
+  }
+
+  async startOAuth(
+    owner: OAuthOwner,
+    extra?: { client_id?: string; client_secret?: string; spec?: Record<string, unknown> },
+  ): Promise<OAuthStartResult> {
+    return this.jsonRequest("POST", "/api/v1/oauth/start", { owner, ...(extra ?? {}) });
+  }
+
+  async completeOAuthManual(
+    flowId: string,
+    callbackInput: string,
+  ): Promise<{ ok: boolean; owner: OAuthOwner }> {
+    return this.jsonRequest("POST", "/api/v1/oauth/complete", {
+      flow_id: flowId,
+      callback_input: callbackInput,
+    });
+  }
+
+  async getOAuthFlowStatus(flowId: string): Promise<OAuthFlowStatusView> {
+    return this.jsonRequest("GET", `/api/v1/oauth/flows/${encodeURIComponent(flowId)}`);
+  }
+
+  async disconnectOAuth(owner: OAuthOwner): Promise<{ ok: boolean }> {
+    return this.jsonRequest("POST", "/api/v1/oauth/disconnect", { owner });
   }
 
   // --- PQC Identity, Trusted Users & Bilateral Territory Rules ---

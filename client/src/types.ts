@@ -449,6 +449,46 @@ export interface PluginConfigField {
   options?: string[];
 }
 
+export type OAuthOwner =
+  | { kind: "plugin"; id: string }
+  | { kind: "provider"; id: string };
+
+export type OAuthFlowKind = "authorization_code" | "device_code";
+
+export interface OAuthStatus {
+  provider_label: string;
+  flow: OAuthFlowKind;
+  connected: boolean;
+  account_hint?: string;
+  expires_at?: number;
+  granted_scopes?: string[];
+}
+
+export interface OAuthStartResult {
+  flow_id: string;
+  flow: OAuthFlowKind;
+  authorize_url?: string;
+  verification_uri?: string;
+  verification_uri_complete?: string;
+  user_code?: string;
+  expires_in: number;
+  interval?: number;
+}
+
+export interface OAuthFlowStatusView {
+  flow_id: string;
+  owner: OAuthOwner;
+  status: "pending" | "completed" | "failed" | "expired";
+  error?: string;
+}
+
+export interface PluginPermissionDecl {
+  key: string;
+  label: string;
+  description?: string;
+  default: boolean;
+}
+
 export interface PluginRecord {
   id: string;
   name: string;
@@ -465,6 +505,9 @@ export interface PluginRecord {
   settings?: Record<string, unknown>;
   config_schema?: PluginConfigField[];
   configured_secrets?: string[];
+  permission_schema?: PluginPermissionDecl[];
+  permissions?: Record<string, boolean>;
+  auth_status?: OAuthStatus;
   skills?: string[];
   capabilities: PluginCapabilitySpec[];
 }
@@ -522,6 +565,7 @@ export interface PluginPatch {
   enabled?: boolean;
   character_scope?: string | null;
   settings?: Record<string, unknown>;
+  permissions?: Record<string, boolean>;
 }
 
 export interface PluginReloadResponse {

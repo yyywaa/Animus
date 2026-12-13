@@ -1,16 +1,17 @@
 import React, { useEffect, useMemo, useState } from "react";
 import type {
   CharacterConfig,
+  OAuthStartResult,
   PluginConfigField,
   PluginNodeGroup,
   PluginPatch,
+  PluginPermissionDecl,
   PluginRecord,
   PluginsOverviewResponse,
 } from "@animus/client";
 import type { AnimusClient } from "@animus/client";
 import type { UiPluginDefinition } from "../plugins/types";
 import type { AppearanceSettings } from "../theme";
-import { Channels } from "./Channels";
 import { CloseIcon } from "./Icons";
 
 type ManagerTab = "global" | "nodes" | "ui";
@@ -208,6 +209,279 @@ const PluginSettingsForm: React.FC<PluginSettingsFormProps> = ({ record, schema,
   );
 };
 
+interface PluginPermissionsPanelProps {
+  record: PluginRecord;
+  schema: PluginPermissionDecl[];
+  onSave: (permissions: Record<string, boolean>) => Promise<void>;
+}
+
+const PluginPermissionsPanel: React.FC<PluginPermissionsPanelProps> = ({
+  record,
+  schema,
+  onSave,
+}) => {
+  const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+
+  async function togglePermission(key: string, nextValue: boolean) {
+    setBusyKey(key);
+    setErr(null);
+    try {
+      const next: Record<string, boolean> = { ...(record.permissions ?? {}), [key]: nextValue };
+      await onSave(next);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  return (
+    <div className="p-2.5 rounded border border-[var(--border)] bg-[var(--surface-muted)] space-y-2">
+      <div className="flex items-center justify-between">
+        <span className="text-[11px] font-medium text-[var(--fg)]">
+          Permissions (Exposed Model Tools)
+        </span>
+        {err && <span className="text-[10px] text-red-500">{err}</span>}
+      </div>
+      <div className="space-y-1.5">
+        {schema.map((perm) => {
+          const checked = record.permissions?.[perm.key] ?? perm.default;
+          return (
+            <label
+              key={perm.key}
+              className="flex items-start justify-between gap-2 cursor-pointer"
+            >
+              <div>
+                <div className="text-[11px] text-[var(--fg)] font-medium">
+                  {perm.label}{" "}
+                  <span className="font-mono text-[10px] text-[var(--fg-muted)]">
+                    ({perm.key})
+                  </span>
+                </div>
+                {perm.description && (
+                  <div className="text-[10px] text-[var(--fg-muted)]">{perm.description}</div>
+                )}
+              </div>
+              <input
+                type="checkbox"
+                checked={checked}
+                disabled={busyKey !== null}
+                onChange={(e) => void togglePermission(perm.key, e.target.checked)}
+                className="mt-0.5 cursor-pointer"
+              />
+            </label>
+          );
+        })}
+      </div>
+    </div>
+  );
+};
+
+interface PluginOAuthPanelProps {
+  client: AnimusClient;
+  record: PluginRecord;
+  onRefresh: () => Promise<void>;
+}
+
+const PluginOAuthPanel: React.FC<PluginOAuthPanelProps> = ({ client, record, onRefresh }) => {
+  const status = record.auth_status;
+  const [busy, setBusy] = useState(false);
+  const [activeFlow, setActiveFlow] = useState<OAuthStartResult | null>(null);
+  const [showManual, setShowManual] = useState(false);
+  const [manualInput, setManualInput] = useState("");
+  const [feedback, setFeedback] = useState<{ ok: boolean; msg: string } | null>(null);
+
+  useEffect(() => {
+    if (!activeFlow) return;
+    let cancelled = false;
+    const timer = window.setInterval(() => {
+      void (async () => {
+        try {
+          const view = await client.getOAuthFlowStatus(activeFlow.flow_id);
+          if (cancelled) return;
+          if (view.status === "completed") {
+            setActiveFlow(null);
+            setManualInput("");
+            setShowManual(false);
+            setFeedback({ ok: true, msg: "Signed in and reloaded." });
+            await onRefresh();
+          } else if (view.status === "failed" || view.status === "expired") {
+            setActiveFlow(null);
+            setFeedback({ ok: false, msg: view.error ?? `OAuth ${view.status}` });
+          }
+        } catch {
+          // Keep waiting while user finishes browser login.
+        }
+      })();
+    }, 2000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [activeFlow, client, onRefresh]);
+
+  if (!status) return null;
+
+  async function openInBrowser(url: string) {
+    if (window.animusDesktop?.openExternal) {
+      await window.animusDesktop.openExternal(url);
+    } else {
+      window.open(url, "_blank", "noopener,noreferrer");
+    }
+  }
+
+  async function handleStart() {
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const started = await client.startOAuth({ kind: "plugin", id: record.id });
+      setActiveFlow(started);
+      const targetUrl =
+        started.authorize_url ?? started.verification_uri_complete ?? started.verification_uri;
+      if (targetUrl) {
+        await openInBrowser(targetUrl);
+      }
+      setFeedback({
+        ok: true,
+        msg:
+          started.flow === "device_code"
+            ? `Enter code ${started.user_code ?? ""} in browser...`
+            : "Browser opened. Complete sign-in to connect.",
+      });
+    } catch (e) {
+      setFeedback({ ok: false, msg: e instanceof Error ? e.message : String(e) });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleManualComplete(e: React.FormEvent) {
+    e.preventDefault();
+    if (!activeFlow || !manualInput.trim()) return;
+    setBusy(true);
+    setFeedback(null);
+    try {
+      await client.completeOAuthManual(activeFlow.flow_id, manualInput.trim());
+      setActiveFlow(null);
+      setManualInput("");
+      setShowManual(false);
+      setFeedback({ ok: true, msg: "Signed in and reloaded." });
+      await onRefresh();
+    } catch (err) {
+      setFeedback({ ok: false, msg: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleDisconnect() {
+    setBusy(true);
+    setFeedback(null);
+    try {
+      await client.disconnectOAuth({ kind: "plugin", id: record.id });
+      setActiveFlow(null);
+      setFeedback({ ok: true, msg: "Disconnected." });
+      await onRefresh();
+    } catch (e) {
+      setFeedback({ ok: false, msg: e instanceof Error ? e.message : String(e) });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="p-2.5 rounded border border-[var(--border)] bg-[var(--surface-muted)] space-y-2">
+      <div className="flex items-center justify-between gap-2">
+        <div>
+          <div className="text-[11px] font-medium text-[var(--fg)]">
+            Account ({status.provider_label})
+          </div>
+          <div className="text-[10px] text-[var(--fg-muted)]">
+            {status.connected
+              ? `Connected${status.account_hint ? ` · ${status.account_hint}` : ""}`
+              : "Not signed in"}
+          </div>
+        </div>
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void handleStart()}
+            className="px-2.5 py-1 rounded text-[11px] border border-[var(--accent)] text-[var(--accent)] hover:bg-[var(--accent-soft)] cursor-pointer disabled:opacity-50"
+          >
+            {status.connected
+              ? `Reconnect ${status.provider_label}`
+              : `Sign in with ${status.provider_label}`}
+          </button>
+          {status.connected && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void handleDisconnect()}
+              className="px-2 py-1 rounded text-[11px] border border-[var(--border)] text-[var(--fg-muted)] hover:text-red-500 cursor-pointer disabled:opacity-50"
+            >
+              Disconnect
+            </button>
+          )}
+        </div>
+      </div>
+
+      {activeFlow?.flow === "device_code" && activeFlow.user_code && (
+        <div className="p-2 rounded border border-[var(--border)] bg-[var(--surface)] space-y-1">
+          <div className="text-[10px] text-[var(--fg-muted)]">Device verification code:</div>
+          <div className="font-mono text-sm font-semibold tracking-wider text-[var(--fg)] select-all">
+            {activeFlow.user_code}
+          </div>
+          {activeFlow.verification_uri && (
+            <div className="text-[10px] font-mono text-[var(--fg-muted)] break-all">
+              {activeFlow.verification_uri}
+            </div>
+          )}
+        </div>
+      )}
+
+      {activeFlow?.flow === "authorization_code" && (
+        <div className="space-y-1.5">
+          <button
+            type="button"
+            onClick={() => setShowManual((v) => !v)}
+            className="text-[10px] text-[var(--fg-muted)] underline cursor-pointer"
+          >
+            {showManual
+              ? "Hide manual callback paste"
+              : "Remote node? Paste callback URL or code manually"}
+          </button>
+          {showManual && (
+            <form onSubmit={(e) => void handleManualComplete(e)} className="flex gap-1.5">
+              <input
+                type="text"
+                value={manualInput}
+                onChange={(e) => setManualInput(e.target.value)}
+                placeholder="Paste http://127.0.0.1:.../callback?code=... or raw code"
+                className="flex-1 px-2 py-1 rounded text-[11px] border border-[var(--border)] bg-[var(--surface)] text-[var(--fg)]"
+              />
+              <button
+                type="submit"
+                disabled={busy || !manualInput.trim()}
+                className="px-2 py-1 rounded text-[11px] border border-[var(--accent)] text-[var(--accent)] cursor-pointer disabled:opacity-50"
+              >
+                Complete
+              </button>
+            </form>
+          )}
+        </div>
+      )}
+
+      {feedback && (
+        <div className={`text-[10px] ${feedback.ok ? "text-emerald-500" : "text-red-500"}`}>
+          {feedback.msg}
+        </div>
+      )}
+    </div>
+  );
+};
+
 export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
   client,
   overview,
@@ -384,6 +658,16 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
               id: {rec.id}
               {rec.character_scope ? ` · character: ${rec.character_scope}` : ""}
             </div>
+            {allowMutate && !rec.builtin && rec.auth_status && (
+              <PluginOAuthPanel client={client} record={rec} onRefresh={onRefresh} />
+            )}
+            {allowMutate && !rec.builtin && rec.permission_schema && rec.permission_schema.length > 0 && (
+              <PluginPermissionsPanel
+                record={rec}
+                schema={rec.permission_schema}
+                onSave={(permissions) => onPatchPlugin(rec.id, { permissions })}
+              />
+            )}
             {allowMutate && !rec.builtin && rec.config_schema && rec.config_schema.length > 0 && (
               <PluginSettingsForm
                 record={rec}
@@ -425,7 +709,6 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
         {/* Header */}
         <div className="h-11 px-4 border-b border-[var(--border)] flex items-center justify-between shrink-0">
           <div className="flex items-center gap-3">
-            <Channels client={client} characters={characters} locale={appearance.locale} />
             <span className="font-semibold text-[var(--fg)]">Plugin Manager</span>
             <div className="flex items-center gap-1">
               {(

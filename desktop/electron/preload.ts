@@ -11,6 +11,7 @@ contextBridge.exposeInMainWorld("animusDesktop", {
   attachCapture: (ticket: string) => ipcRenderer.invoke("animus:capture-attach", ticket),
   forgetCapture: () => ipcRenderer.invoke("animus:capture-forget"),
   pickFolder: () => ipcRenderer.invoke("animus:pick-folder"),
+  openExternal: (url: string) => ipcRenderer.invoke("animus:open-external", url),
   getPathForFile: (file: File) => webUtils.getPathForFile(file),
   apiRequest: (req: {
     path: string;

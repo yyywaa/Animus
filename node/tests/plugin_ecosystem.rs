@@ -609,3 +609,119 @@ for line in sys.stdin:
         .expect("mcp tool sees interpolated env");
     assert!(mcp_out.to_string().contains("sk-mcp-999"));
 }
+
+#[tokio::test]
+async fn plugin_webhook_respects_permission_and_secret() {
+    use animus_node::network::{ApiState, build_api_router};
+    use animus_node::runtime::NodeConfig;
+    use animus_node::storage::{SqliteStore, StoreHandle};
+    use std::collections::BTreeMap;
+
+    let dir = TempDir::new("plugin-webhook");
+    let paths = DataPaths::from_root(&dir.path);
+    paths.ensure_dirs().unwrap();
+    let store = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths).unwrap());
+    let plugins = PluginRegistry::new();
+    let cfg = NodeConfig::default_for_root(dir.path.clone());
+    let state = ApiState::new(paths.clone(), store, plugins, cfg);
+
+    let hook_dir = paths.root().join("plugins").join("hookchan");
+    fs::create_dir_all(&hook_dir).unwrap();
+    fs::write(
+        hook_dir.join("index.js"),
+        r#"
+        module.exports = {
+            handle_webhook: async (args) => ({ received: (args && args.event) || "unknown" })
+        };
+        "#,
+    )
+    .unwrap();
+    fs::write(
+        hook_dir.join("manifest.json"),
+        serde_json::to_string_pretty(&json!({
+            "schema_version": 1,
+            "id": "hookchan",
+            "name": "Hook Channel",
+            "scope": "node",
+            "kind": "js",
+            "entry": "index.js",
+            "config_schema": [
+                { "key": "webhook_secret", "label": "Webhook Secret", "type": "secret" }
+            ],
+            "permissions": [
+                { "key": "webhook", "label": "Webhook", "default": false }
+            ],
+            "tool_permissions": {
+                "hookchan.handle_webhook": "webhook"
+            },
+            "capabilities": [{
+                "name": "hookchan.handle_webhook",
+                "export": "handle_webhook",
+                "signature": "(payload: object) -> object",
+                "description": "Handle inbound webhook."
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    state.plugin_manager.reload_all().await;
+
+    let app = build_api_router(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let url = format!("http://{addr}/api/v1/plugins/hookchan/webhook");
+
+    // 1. Webhook permission disabled -> 404.
+    let resp = client
+        .post(&url)
+        .json(&json!({ "event": "ping" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
+
+    // 2. Enable webhook permission + set webhook_secret.
+    let mut perms = BTreeMap::new();
+    perms.insert("webhook".to_string(), true);
+    state
+        .plugin_manager
+        .patch_plugin(
+            "hookchan",
+            animus_node::runtime::PluginPatch {
+                settings: Some(json!({ "webhook_secret": "top-secret-42" })),
+                permissions: Some(perms),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    // Wrong secret -> 401.
+    let resp_unauth = client
+        .post(&url)
+        .header("X-Animus-Webhook-Secret", "wrong")
+        .json(&json!({ "event": "ping" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // Correct secret -> 200 with handler result.
+    let resp_ok = client
+        .post(&url)
+        .header("X-Animus-Webhook-Secret", "top-secret-42")
+        .json(&json!({ "event": "message.created" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_ok.status(), reqwest::StatusCode::OK);
+    let body: serde_json::Value = resp_ok.json().await.unwrap();
+    assert_eq!(body["ok"], json!(true));
+    assert_eq!(body["result"]["received"], json!("message.created"));
+
+    server.abort();
+}

@@ -1,18 +1,155 @@
 {
   "schema_version": 1,
   "id": "channels",
-  "name": "Communication channels",
-  "version": "0.1.0",
-  "description": "Read and send through fixed, user-configured messaging, mail and CalDAV accounts from the desktop channels panel.",
+  "name": "Communication Channels",
+  "version": "0.2.0",
+  "description": "Connect messaging, mail, and calendar providers via OAuth or credentials, and expose read/write/webhook tools directly to your characters based on enabled permissions.",
   "scope": "node",
   "kind": "mcp",
   "timeout_ms": 45000,
+  "auth": {
+    "kind": "oauth2",
+    "provider_label": "Google",
+    "flow": "authorization_code",
+    "authorize_url": "https://accounts.google.com/o/oauth2/v2/auth",
+    "token_url": "https://oauth2.googleapis.com/token",
+    "scopes": ["openid", "email"],
+    "scope_by_permission": {
+      "read": [
+        "https://www.googleapis.com/auth/gmail.readonly",
+        "https://www.googleapis.com/auth/calendar.readonly"
+      ],
+      "write": [
+        "https://www.googleapis.com/auth/gmail.send",
+        "https://www.googleapis.com/auth/calendar.events"
+      ]
+    },
+    "client_id_field": "oauth_client_id",
+    "client_secret_field": "oauth_client_secret",
+    "pkce": true,
+    "extra_auth_params": {
+      "access_type": "offline",
+      "prompt": "consent"
+    }
+  },
+  "permissions": [
+    {
+      "key": "read",
+      "label": "Read",
+      "description": "Expose channels.read to models for reading recent messages, emails, or upcoming events.",
+      "default": true
+    },
+    {
+      "key": "write",
+      "label": "Write / Send",
+      "description": "Expose channels.send and channels.create_event to models for sending messages, emails, or creating calendar events.",
+      "default": false
+    },
+    {
+      "key": "webhook",
+      "label": "Webhook",
+      "description": "Enable POST /api/v1/plugins/channels/webhook and expose channels.handle_webhook.",
+      "default": false
+    }
+  ],
+  "tool_permissions": {
+    "read": "read",
+    "send": "write",
+    "create_event": "write",
+    "handle_webhook": "webhook"
+  },
   "config_schema": [
-    {"key":"profiles","label":"Channel profiles (JSON)","type":"secret","required":false}
+    {
+      "key": "provider",
+      "label": "Provider",
+      "type": "select",
+      "default": "google_gmail",
+      "options": [
+        "google_gmail",
+        "google_calendar",
+        "telegram",
+        "discord",
+        "feishu",
+        "mail",
+        "caldav"
+      ],
+      "description": "Select the external service handled by this plugin."
+    },
+    {
+      "key": "target",
+      "label": "Default target (chat ID / email / calendar ID)",
+      "type": "string",
+      "placeholder": "primary or chat_id or friend@example.com",
+      "description": "Default recipient, chat ID, or calendar ID (models may also pass target per call)."
+    },
+    {
+      "key": "oauth_client_id",
+      "label": "OAuth Client ID (for Google OAuth)",
+      "type": "string",
+      "placeholder": "xxxx.apps.googleusercontent.com"
+    },
+    {
+      "key": "oauth_client_secret",
+      "label": "OAuth Client Secret (optional for PKCE)",
+      "type": "secret"
+    },
+    {
+      "key": "bot_token",
+      "label": "Bot Token (Telegram / Discord)",
+      "type": "secret"
+    },
+    {
+      "key": "app_id",
+      "label": "App ID (Feishu)",
+      "type": "string"
+    },
+    {
+      "key": "app_secret",
+      "label": "App Secret (Feishu)",
+      "type": "secret"
+    },
+    {
+      "key": "mail_imap",
+      "label": "IMAP Host (mail)",
+      "type": "string",
+      "placeholder": "imap.example.com"
+    },
+    {
+      "key": "mail_smtp",
+      "label": "SMTP Host (mail)",
+      "type": "string",
+      "placeholder": "smtp.example.com"
+    },
+    {
+      "key": "username",
+      "label": "Username / Email (mail / caldav)",
+      "type": "string"
+    },
+    {
+      "key": "password",
+      "label": "App Password (mail / caldav)",
+      "type": "secret"
+    },
+    {
+      "key": "webhook_secret",
+      "label": "Inbound Webhook Secret (X-Animus-Webhook-Secret)",
+      "type": "secret"
+    }
   ],
   "mcp": {
-    "transport":"stdio",
-    "command":["python3","server.py"],
-    "env":{"ANIMUS_CHANNELS":"${settings.profiles}"}
+    "transport": "stdio",
+    "command": ["python3", "server.py"],
+    "env": {
+      "ANIMUS_CHANNEL_PROVIDER": "${settings.provider}",
+      "ANIMUS_CHANNEL_TARGET": "${settings.target}",
+      "ANIMUS_CHANNEL_BOT_TOKEN": "${settings.bot_token}",
+      "ANIMUS_CHANNEL_APP_ID": "${settings.app_id}",
+      "ANIMUS_CHANNEL_APP_SECRET": "${settings.app_secret}",
+      "ANIMUS_CHANNEL_MAIL_IMAP": "${settings.mail_imap}",
+      "ANIMUS_CHANNEL_MAIL_SMTP": "${settings.mail_smtp}",
+      "ANIMUS_CHANNEL_USERNAME": "${settings.username}",
+      "ANIMUS_CHANNEL_PASSWORD": "${settings.password}",
+      "ANIMUS_OAUTH_ACCESS_TOKEN": "${auth.access_token}"
+    }
   }
 }

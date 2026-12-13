@@ -10,6 +10,7 @@ pub mod engine;
 pub mod fix;
 pub mod health;
 pub mod llm;
+pub mod oauth;
 pub mod plugin;
 pub mod plugin_loader;
 pub mod sandbox;
@@ -31,6 +32,11 @@ pub use fix::{ConflictFixEngine, ConflictFixOutcome};
 pub use llm::{
     LlmProvider, ModelCompletion, ModelRequest, RUN_JS_TOOL_NAME, ResponsesClient, StreamDelta,
     StreamDeltaField, TokenUsage, run_js_tool_definition,
+};
+pub use oauth::{
+    OAuthFlowKind, OAuthFlowStatusKind, OAuthFlowStatusView, OAuthManager, OAuthOwner,
+    OAuthResolvedCredentials, OAuthSpec, OAuthStartResult, OAuthStatus, OAuthTokenRecord,
+    TokenRequestFormat,
 };
 pub use plugin::{
     BoxFuture, CapabilitySpec, GET_TOOL_DOCS_NAME, HostCapability, PluginRegistry,

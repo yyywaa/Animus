@@ -39,6 +39,7 @@ declare global {
       attachCapture: (ticket: string) => Promise<string>;
       forgetCapture: () => Promise<void>;
       pickFolder?: () => Promise<string | null>;
+      openExternal?: (url: string) => Promise<void>;
       getPathForFile: (file: File) => string;
       apiRequest?: (req: {
         path: string;

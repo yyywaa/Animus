@@ -20,9 +20,9 @@ use crate::network::p2p::{
 };
 use crate::runtime::{
     BackgroundCoordinator, BoxFuture, CharacterConfig, CharacterRuntime, ConflictFixEngine,
-    DreamOutcome, DreamingEngine, JsSandbox, LlmProvider, NodeConfig, PendingMeteredPrompt,
-    PluginManager, PluginRegistry, ResponsesClient, RuntimeStreamEvent, SecurityGuardrails,
-    StreamUploadOutcome, TaskCompletionNotice, execute_readonly_poll_command,
+    DreamOutcome, DreamingEngine, JsSandbox, LlmProvider, NodeConfig, OAuthManager,
+    PendingMeteredPrompt, PluginManager, PluginRegistry, ResponsesClient, RuntimeStreamEvent,
+    SecurityGuardrails, StreamUploadOutcome, TaskCompletionNotice, execute_readonly_poll_command,
     register_memory_tools_for_uuid, register_plugin_reload_tool, register_skill_tools_for_uuid,
     register_wake_tools,
 };
@@ -71,6 +71,7 @@ pub struct ApiState {
     pub store: StoreHandle,
     pub plugins: PluginRegistry,
     pub plugin_manager: PluginManager,
+    pub oauth: OAuthManager,
     pub config: Arc<RwLock<NodeConfig>>,
     pub budget_gate: Arc<AsyncMutex<()>>,
     pub vault_lock: Arc<AsyncMutex<()>>,
@@ -132,7 +133,9 @@ impl ApiState {
             None,
             config.bash.sandbox_enabled,
         );
-        let plugin_manager = PluginManager::new(paths.root(), plugins.clone(), guardrails);
+        let oauth = OAuthManager::new(paths.root());
+        let plugin_manager =
+            PluginManager::with_oauth(paths.root(), plugins.clone(), guardrails, oauth.clone());
         if personal_node {
             let _ = register_plugin_reload_tool(&plugins, plugin_manager.clone());
         }
@@ -148,6 +151,7 @@ impl ApiState {
             store,
             plugins,
             plugin_manager,
+            oauth,
             budget_gate: Arc::default(),
             vault_lock: Arc::default(),
             health: Default::default(),

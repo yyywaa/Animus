@@ -11,6 +11,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::Mutex;
 
+use crate::runtime::oauth::OAuthTokenRecord;
 use crate::runtime::plugin::{BoxFuture, CapabilitySpec, HostCapability};
 use crate::runtime::tools::guardrails::{SecurityGuardrails, build_guarded_shell_command};
 
@@ -77,6 +78,7 @@ impl McpClient {
         plugin_dir: PathBuf,
         cfg: &McpConfig,
         settings: &Value,
+        auth_token: Option<&OAuthTokenRecord>,
         guardrails: &SecurityGuardrails,
         timeout_ms: Option<u64>,
     ) -> Result<Arc<Self>, String> {
@@ -92,7 +94,7 @@ impl McpClient {
                 let cmd_line = cfg
                     .command
                     .iter()
-                    .map(|a| shell_escape(&interpolate_settings(a, settings)))
+                    .map(|a| shell_escape(&interpolate_template(a, settings, auth_token)))
                     .collect::<Vec<_>>()
                     .join(" ");
                 let mut cmd = build_guarded_shell_command(&cmd_line, guardrails);
@@ -101,7 +103,7 @@ impl McpClient {
                     .stdout(Stdio::piped())
                     .stderr(Stdio::null());
                 for (k, v) in &cfg.env {
-                    cmd.env(k, interpolate_settings(v, settings));
+                    cmd.env(k, interpolate_template(v, settings, auth_token));
                 }
                 let mut child = cmd
                     .spawn()
@@ -127,11 +129,11 @@ impl McpClient {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| "MCP http plugin requires `url`".to_string())?;
-                let url = interpolate_settings(raw_url, settings);
+                let url = interpolate_template(raw_url, settings, auth_token);
                 let headers: BTreeMap<String, String> = cfg
                     .headers
                     .iter()
-                    .map(|(k, v)| (k.clone(), interpolate_settings(v, settings)))
+                    .map(|(k, v)| (k.clone(), interpolate_template(v, settings, auth_token)))
                     .collect();
                 let client = reqwest::Client::builder()
                     .connect_timeout(Duration::from_secs(10))
@@ -370,6 +372,7 @@ pub async fn build_mcp_capabilities(
     plugin_dir: PathBuf,
     cfg: &McpConfig,
     settings: &Value,
+    auth_token: Option<&OAuthTokenRecord>,
     guardrails: &SecurityGuardrails,
     timeout_ms: Option<u64>,
 ) -> Result<Vec<Arc<dyn HostCapability>>, String> {
@@ -378,6 +381,7 @@ pub async fn build_mcp_capabilities(
         plugin_dir,
         cfg,
         settings,
+        auth_token,
         guardrails,
         timeout_ms,
     )
@@ -398,6 +402,40 @@ pub async fn build_mcp_capabilities(
         }));
     }
     Ok(caps)
+}
+
+pub(crate) fn interpolate_template(
+    template: &str,
+    settings: &Value,
+    auth_token: Option<&OAuthTokenRecord>,
+) -> String {
+    let after_settings = interpolate_settings(template, settings);
+    let mut out = String::with_capacity(after_settings.len());
+    let mut rest = after_settings.as_str();
+    while let Some(start) = rest.find("${auth.") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + "${auth.".len()..];
+        if let Some(end) = after.find('}') {
+            let key = &after[..end];
+            if let Some(tok) = auth_token {
+                if key == "access_token" {
+                    out.push_str(&tok.access_token);
+                } else if key == "token_type" {
+                    out.push_str(&tok.token_type);
+                } else if let Some(meta_key) = key.strip_prefix("metadata.")
+                    && let Some(v) = tok.metadata.get(meta_key)
+                {
+                    out.push_str(v);
+                }
+            }
+            rest = &after[end + 1..];
+        } else {
+            out.push_str(&rest[start..]);
+            rest = "";
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 fn interpolate_settings(template: &str, settings: &Value) -> String {
@@ -438,4 +476,38 @@ fn shell_escape(arg: &str) -> String {
         return arg.to_string();
     }
     format!("'{}'", arg.replace('\'', "'\\''"))
+}
+
+#[cfg(test)]
+mod auth_interpolation_tests {
+    use super::*;
+    use crate::runtime::oauth::OAuthTokenRecord;
+
+    #[test]
+    fn plugin_auth_injection_interpolates_settings_and_oauth_tokens() {
+        let settings = json!({ "provider": "google_gmail" });
+        let mut metadata = BTreeMap::new();
+        metadata.insert("email".to_string(), "me@example.com".to_string());
+        let token = OAuthTokenRecord {
+            access_token: "secret_access_123".into(),
+            refresh_token: Some("secret_refresh_456".into()),
+            id_token: None,
+            token_type: "Bearer".into(),
+            expires_at: None,
+            granted_scopes: vec![],
+            metadata,
+        };
+        assert_eq!(
+            interpolate_template(
+                "${auth.token_type} ${auth.access_token} (${settings.provider}/${auth.metadata.email})",
+                &settings,
+                Some(&token),
+            ),
+            "Bearer secret_access_123 (google_gmail/me@example.com)"
+        );
+        assert_eq!(
+            interpolate_template("${auth.access_token}", &settings, None),
+            ""
+        );
+    }
 }
