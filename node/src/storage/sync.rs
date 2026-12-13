@@ -287,8 +287,13 @@ impl CloudSyncClient {
         let pushed_count = wire_events.len();
         let char_uuid = wire_events.first().map(|ev| ev.header.character_uuid);
 
+        let effective_device_id = self
+            .pqc_auth
+            .as_ref()
+            .map(|a| a.delegation.device_id.as_str())
+            .unwrap_or(device_id);
         let payload = SyncRequestWire {
-            device_id,
+            device_id: effective_device_id,
             channel: channel_wire_name(channel),
             since_cloud_seq,
             limit,
@@ -405,8 +410,13 @@ impl CloudSyncClient {
         let pushed_count = wire_events.len();
         let char_uuid = wire_events.first().map(|ev| ev.header.character_uuid);
 
+        let effective_device_id = self
+            .pqc_auth
+            .as_ref()
+            .map(|a| a.delegation.device_id.as_str())
+            .unwrap_or(device_id);
         let payload = SyncRequestWire {
-            device_id,
+            device_id: effective_device_id,
             channel: channel_wire_name(SyncChannel::Stream),
             since_cloud_seq,
             limit,
@@ -567,9 +577,14 @@ impl CloudSyncClient {
     ) -> Result<LeaseStatus, String> {
         let path = "/api/v1/leases/acquire";
         let url = format!("{}{}", self.base_url, path);
+        let effective_device_id = self
+            .pqc_auth
+            .as_ref()
+            .map(|a| a.delegation.device_id.as_str())
+            .unwrap_or(device_id);
         let body_bytes = serde_json::to_vec(&LeaseRequestWire {
             lease_key,
-            device_id,
+            device_id: effective_device_id,
             ttl_ms,
         })
         .map_err(|e| format!("serialize lease payload: {e}"))?;
