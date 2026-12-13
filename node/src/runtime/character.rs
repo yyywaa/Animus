@@ -24,6 +24,10 @@ pub struct CharacterConfig {
     /// Automatic ContextLimit compaction threshold in tokens. `0` disables auto-compact.
     #[serde(default = "default_auto_compact_threshold_tokens")]
     pub auto_compact_threshold_tokens: u64,
+    /// Optional reasoning effort sent to the Responses API (`reasoning.effort`).
+    /// Supported values: `none`, `minimal`, `light`, `low`, `medium`, `high`, `xhigh`, `max`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
 }
 
 fn default_max_steps() -> usize {
@@ -56,6 +60,7 @@ impl CharacterConfig {
             max_steps: default_max_steps(),
             max_recent_experiences: default_max_recent_experiences(),
             auto_compact_threshold_tokens: default_auto_compact_threshold_tokens(),
+            reasoning_effort: None,
         }
     }
 
@@ -74,6 +79,24 @@ impl CharacterConfig {
             max_steps: default_max_steps(),
             max_recent_experiences: default_max_recent_experiences(),
             auto_compact_threshold_tokens: default_auto_compact_threshold_tokens(),
+            reasoning_effort: None,
+        }
+    }
+
+    /// Normalizes and validates a reasoning effort string.
+    /// Empty or whitespace-only input returns `Ok(None)` (use model default).
+    pub fn normalize_reasoning_effort(raw: &str) -> Result<Option<String>, String> {
+        let trimmed = raw.trim().to_ascii_lowercase();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        match trimmed.as_str() {
+            "none" | "minimal" | "light" | "low" | "medium" | "high" | "xhigh" | "max" => {
+                Ok(Some(trimmed))
+            }
+            _ => Err(format!(
+                "invalid reasoning_effort `{raw}`: expected one of low, light, medium, high, xhigh, max, minimal, none"
+            )),
         }
     }
 

@@ -148,6 +148,7 @@ class ChatCache(
                                 displayName = obj.optString("display_name", id),
                                 model = obj.optString("model", ""),
                                 soulPreview = obj.optString("soul_preview", ""),
+                                reasoningEffort = obj.optString("reasoning_effort", ""),
                                 baseInstructions = obj.optString("base_instructions", ""),
                                 characterUuid = uuid,
                                 ownerUserId = obj.optString("owner_user_id", ""),
@@ -175,6 +176,7 @@ class ChatCache(
                     .put("display_name", item.displayName)
                     .put("model", item.model)
                     .put("soul_preview", item.soulPreview)
+                    .put("reasoning_effort", item.reasoningEffort)
                     .put("base_instructions", item.baseInstructions)
             )
         }

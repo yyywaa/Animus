@@ -46,6 +46,7 @@ data class CharacterItem(
     val model: String,
     val baseInstructions: String,
     val soulPreview: String = "",
+    val reasoningEffort: String = "",
     val characterUuid: String = characterId,
     val ownerUserId: String = "",
     val accessRole: CharacterAccessRole = CharacterAccessRole.OWNER,

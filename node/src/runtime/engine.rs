@@ -854,6 +854,7 @@ impl CharacterRuntime {
                             model: &self.config.model,
                             input: &items_snapshot,
                             prompt_cache_key: Some(&cache_key),
+                            reasoning_effort: self.config.reasoning_effort.as_deref(),
                         },
                         &[],
                     )
@@ -882,6 +883,7 @@ impl CharacterRuntime {
                             model: &self.config.model,
                             input: &items_snapshot,
                             prompt_cache_key: Some(&cache_key),
+                            reasoning_effort: self.config.reasoning_effort.as_deref(),
                         },
                         delta_tx,
                     )
@@ -894,6 +896,7 @@ impl CharacterRuntime {
                         model: &self.config.model,
                         input: &items_snapshot,
                         prompt_cache_key: Some(&cache_key),
+                        reasoning_effort: self.config.reasoning_effort.as_deref(),
                     })
                     .await?
             };

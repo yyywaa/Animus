@@ -169,6 +169,7 @@ struct CharacterPatch {
     model: Option<String>,
     max_steps: Option<usize>,
     max_recent_experiences: Option<usize>,
+    reasoning_effort: Option<String>,
 }
 
 async fn patch_character(
@@ -194,6 +195,10 @@ async fn patch_character(
     }
     if let Some(v) = patch.max_recent_experiences {
         cfg.max_recent_experiences = v;
+    }
+    if let Some(v) = patch.reasoning_effort {
+        cfg.reasoning_effort =
+            CharacterConfig::normalize_reasoning_effort(&v).map_err(|e| bad_request(&e))?;
     }
     state.save_character(&cfg).map_err(internal_err)?;
     state.evict_runtime(&id);

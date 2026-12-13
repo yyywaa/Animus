@@ -251,6 +251,7 @@ async fn respond(state: &ApiState, id: Uuid, prompt: Uuid, actor: &str) -> Resul
                 model: &cfg.model,
                 input: &input,
                 prompt_cache_key: Some(&cache),
+                reasoning_effort: None,
             },
             &[
                 action("board_read", "Read recent public posts for this invitation.", false),
@@ -324,6 +325,7 @@ async fn respond(state: &ApiState, id: Uuid, prompt: Uuid, actor: &str) -> Resul
                 model: &cfg.model,
                 input: &input,
                 prompt_cache_key: Some(&cache),
+                reasoning_effort: None,
             },
             &[
                 action("board_post", "Post a public reply as yourself.", true),

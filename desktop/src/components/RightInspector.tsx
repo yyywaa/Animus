@@ -72,6 +72,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   const [instructions, setInstructions] = useState("");
   const [maxSteps, setMaxSteps] = useState("12");
   const [maxExps, setMaxExps] = useState("20");
+  const [reasoningEffort, setReasoningEffort] = useState("");
 
   const [baseUrl, setBaseUrl] = useState("");
   const [apiKey, setApiKey] = useState("");
@@ -90,6 +91,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
     setInstructions(character.base_instructions);
     setMaxSteps(String(character.max_steps ?? 12));
     setMaxExps(String(character.max_recent_experiences ?? 20));
+    setReasoningEffort(character.reasoning_effort ?? "");
   }, [character]);
 
   useEffect(() => {
@@ -112,6 +114,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
           base_instructions: instructions,
           max_steps: Math.max(1, Number(maxSteps) || 12),
           max_recent_experiences: Math.max(1, Number(maxExps) || 20),
+          reasoning_effort: reasoningEffort,
         });
       }
       const cfgPatch: NodeConfigPatch = {
@@ -169,6 +172,23 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                 />
               </label>
             </div>
+            <label className="block space-y-1">
+              <span className="text-[11px] text-[var(--fg-muted)]">
+                {appearance.locale === "zh" ? "思考强度" : appearance.locale === "ja" ? "思考強度" : "Reasoning effort"}
+              </span>
+              <select
+                value={reasoningEffort}
+                onChange={(e) => setReasoningEffort(e.target.value)}
+                className="w-full px-2 py-1 text-xs font-mono rounded border border-[var(--border)] bg-[var(--bg)] text-[var(--fg)] focus:outline-none focus:border-[var(--accent)]"
+              >
+                <option value="">{appearance.locale === "zh" ? "默认（模型决定）" : appearance.locale === "ja" ? "デフォルト" : "Default"}</option>
+                <option value="low">low</option>
+                <option value="medium">medium</option>
+                <option value="high">high</option>
+                <option value="xhigh">xhigh</option>
+                <option value="max">max</option>
+              </select>
+            </label>
 
             <div className="pt-2 border-t border-[var(--border)] space-y-1.5">
               <button

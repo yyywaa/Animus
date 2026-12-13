@@ -436,6 +436,7 @@ impl BashCommandGuard for LlmBashGuard {
                 model: &model,
                 input: &prompt,
                 prompt_cache_key: None,
+                reasoning_effort: None,
             };
 
             let outputs = match tokio::time::timeout(

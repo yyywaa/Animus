@@ -297,6 +297,7 @@ async fn responses_client_parses_upstream_sse_stream_with_field_tags() {
                 model: "gpt-5",
                 input: &[],
                 prompt_cache_key: None,
+                reasoning_effort: None,
             },
             tx,
         )

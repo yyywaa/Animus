@@ -46,6 +46,7 @@ pub struct ModelRequest<'a> {
     pub model: &'a str,
     pub input: &'a [ContextItem],
     pub prompt_cache_key: Option<&'a str>,
+    pub reasoning_effort: Option<&'a str>,
 }
 
 /// Provider abstraction for stateless Responses-style model turns.
@@ -279,6 +280,11 @@ impl ResponsesClient {
             && let Some(obj) = body.as_object_mut()
         {
             obj.insert("prompt_cache_key".to_string(), Value::String(key.to_string()));
+        }
+        if let Some(effort) = request.reasoning_effort.map(str::trim).filter(|s| !s.is_empty())
+            && let Some(obj) = body.as_object_mut()
+        {
+            obj.insert("reasoning".to_string(), json!({ "effort": effort }));
         }
         body
     }
@@ -678,4 +684,28 @@ pub(crate) struct RunJsArgs {
     pub code: String,
     #[serde(default)]
     pub timeout_ms: Option<u64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_body_includes_reasoning_effort_only_when_configured() {
+        let base_req = ModelRequest {
+            model: "deepseek-v4-pro",
+            input: &[],
+            prompt_cache_key: None,
+            reasoning_effort: None,
+        };
+        let without = ResponsesClient::build_request_body(&base_req, true);
+        assert!(without.get("reasoning").is_none());
+
+        let with_req = ModelRequest {
+            reasoning_effort: Some("xhigh"),
+            ..base_req
+        };
+        let with = ResponsesClient::build_request_body(&with_req, true);
+        assert_eq!(with["reasoning"], json!({ "effort": "xhigh" }));
+    }
 }

@@ -90,6 +90,7 @@ export interface CharacterConfig {
   model: string;
   max_steps?: number;
   max_recent_experiences?: number;
+  reasoning_effort?: string | null;
 }
 
 export interface CharacterPatch {
@@ -98,6 +99,7 @@ export interface CharacterPatch {
   model?: string;
   max_steps?: number;
   max_recent_experiences?: number;
+  reasoning_effort?: string | null;
 }
 
 export type MemoryLayerName = "soul" | "user_long_term" | "user_recent";

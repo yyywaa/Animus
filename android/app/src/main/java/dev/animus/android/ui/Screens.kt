@@ -25,6 +25,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -38,6 +39,7 @@ import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -559,6 +561,7 @@ private fun CharacterSettingsScreen(characterId: String, state: AnimusUiState, v
     val character = state.characterById(characterId)
     var displayName by remember(character) { mutableStateOf(character?.displayName ?: characterId) }
     var model by remember(character) { mutableStateOf(character?.model ?: "") }
+    var reasoningEffort by remember(character) { mutableStateOf(character?.reasoningEffort ?: "") }
     var baseInstructions by remember(character) { mutableStateOf(character?.baseInstructions ?: "") }
     var soulText by remember(state.memory.soul.content) { mutableStateOf(state.memory.soul.content) }
     var confirmDelete by remember { mutableStateOf(false) }
@@ -604,6 +607,23 @@ private fun CharacterSettingsScreen(characterId: String, state: AnimusUiState, v
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("Reasoning Effort", fontSize = 12.sp, color = AnimusPalette.TextSecondary)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    listOf("" to "Default", "low" to "low", "medium" to "medium", "high" to "high", "xhigh" to "xhigh", "max" to "max").forEach { (value, label) ->
+                        FilterChip(
+                            selected = reasoningEffort == value,
+                            onClick = { reasoningEffort = value },
+                            label = { Text(label, fontSize = 12.sp) },
+                        )
+                    }
+                }
+            }
             OutlinedTextField(
                 value = baseInstructions,
                 onValueChange = { baseInstructions = it },
@@ -628,6 +648,7 @@ private fun CharacterSettingsScreen(characterId: String, state: AnimusUiState, v
                         displayName = displayName,
                         model = model,
                         baseInstructions = baseInstructions,
+                        reasoningEffort = reasoningEffort,
                         soulContent = soulText,
                     )
                 },

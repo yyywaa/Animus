@@ -167,6 +167,7 @@ async fn responses_client_sends_stateless_request_and_parses_reasoning_and_tool_
             model: "gpt-5",
             input: &items,
             prompt_cache_key: Some("mac:cloudra"),
+            reasoning_effort: None,
         })
         .await
         .expect("responses client call");

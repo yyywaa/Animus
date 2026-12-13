@@ -120,6 +120,7 @@ impl CompactEngine {
                 model,
                 input: &prompt,
                 prompt_cache_key: None,
+                reasoning_effort: None,
             })
             .await?;
 

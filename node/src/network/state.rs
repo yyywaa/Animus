@@ -1570,6 +1570,14 @@ impl ClientRpcHandler for ApiState {
                     if let Some(instr) = payload.get("base_instructions").and_then(|v| v.as_str()) {
                         cfg.base_instructions = instr.to_string();
                     }
+                    if let Some(effort_val) = payload.get("reasoning_effort") {
+                        if effort_val.is_null() {
+                            cfg.reasoning_effort = None;
+                        } else if let Some(effort_str) = effort_val.as_str() {
+                            cfg.reasoning_effort =
+                                CharacterConfig::normalize_reasoning_effort(effort_str)?;
+                        }
+                    }
                     self.save_character(&cfg)?;
                     self.evict_runtime(&cfg.scope_key());
                     self.publish_event(ServerPushEvent::StateChanged {

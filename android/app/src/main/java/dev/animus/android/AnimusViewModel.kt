@@ -216,6 +216,7 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
                                     model = obj.optString("model"),
                                     baseInstructions = obj.optString("base_instructions"),
                                     soulPreview = obj.optString("soul_preview", ""),
+                                    reasoningEffort = obj.optString("reasoning_effort", ""),
                                     characterUuid = cuuid,
                                     ownerUserId = obj.optString("owner_user_id", ""),
                                     accessRole = CharacterAccessRole.parse(
@@ -647,6 +648,7 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
         displayName: String,
         model: String,
         baseInstructions: String,
+        reasoningEffort: String,
         soulContent: String?,
     ) {
         val host = _ui.value.activeHost ?: return
@@ -659,7 +661,8 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
                     .put("character_id", characterId)
                     .put("display_name", displayName)
                     .put("model", model)
-                    .put("base_instructions", baseInstructions),
+                    .put("base_instructions", baseInstructions)
+                    .put("reasoning_effort", reasoningEffort),
                 directAddr = host.directAddr,
             )
             if (patchRes.isFailure) {

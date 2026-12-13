@@ -349,6 +349,7 @@ async fn process_unit(
                 model,
                 input: &prompt_items,
                 prompt_cache_key: None,
+                reasoning_effort: None,
             })
             .await?;
 
@@ -642,6 +643,7 @@ async fn reflect_skills_for_experience(
             model,
             input: &input,
             prompt_cache_key: None,
+            reasoning_effort: None,
         })
         .await?;
 

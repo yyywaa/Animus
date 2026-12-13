@@ -64,6 +64,7 @@ async fn channel(
                     model: &cfg.model,
                     input: &input,
                     prompt_cache_key: None,
+                    reasoning_effort: None,
                 },
                 &[],
             )
