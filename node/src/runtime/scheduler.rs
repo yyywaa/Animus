@@ -4,12 +4,15 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use animus_crypto::DeviceDelegation;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, watch};
 use uuid::Uuid;
 
 use crate::core::SyncChannel;
-use crate::storage::{CloudSyncClient, DataPaths, PendingExperienceSummary, StoreHandle};
+use crate::storage::{
+    CloudSyncClient, DataPaths, LocalVault, PendingExperienceSummary, StoreHandle,
+};
 
 use super::config::{MeteredStreamPolicy, NodeConfig};
 
@@ -87,6 +90,7 @@ pub struct BackgroundCoordinator {
     store: StoreHandle,
     config: Arc<RwLock<NodeConfig>>,
     http_override: Option<reqwest::Client>,
+    pqc_auth: Arc<RwLock<Option<(Arc<RwLock<LocalVault>>, DeviceDelegation)>>>,
     priority_notify: Arc<Notify>,
     pending_prompt: Arc<Mutex<Option<PendingMeteredPrompt>>>,
 }
@@ -98,8 +102,17 @@ impl BackgroundCoordinator {
             store,
             config,
             http_override: None,
+            pqc_auth: Arc::new(RwLock::new(None)),
             priority_notify: Arc::new(Notify::new()),
             pending_prompt: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Attaches the node's local vault and active PQC `DeviceDelegation` so
+    /// outbound cloud sync, lease, and R2 vault requests include signed PQC headers.
+    pub fn set_pqc_auth(&self, vault: Arc<RwLock<LocalVault>>, delegation: DeviceDelegation) {
+        if let Ok(mut guard) = self.pqc_auth.write() {
+            *guard = Some((vault, delegation));
         }
     }
 
@@ -490,10 +503,16 @@ impl BackgroundCoordinator {
             return None;
         }
         let token = cfg.cloud.sync_token.clone();
-        Some(match &self.http_override {
+        let mut client = match &self.http_override {
             Some(http) => CloudSyncClient::with_http_client(http.clone(), url, token),
             None => CloudSyncClient::new(url, token),
-        })
+        };
+        if let Ok(guard) = self.pqc_auth.read()
+            && let Some((vault, delegation)) = guard.as_ref()
+        {
+            client = client.with_pqc_auth(Arc::clone(vault), delegation.clone());
+        }
+        Some(client)
     }
 
     fn backup_meta_path(&self) -> PathBuf {

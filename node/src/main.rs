@@ -176,6 +176,9 @@ async fn main() {
     };
     match p2p_identity_res {
         Ok((_, node_identity)) => {
+            state
+                .coordinator
+                .set_pqc_auth(Arc::clone(&vault_arc), node_identity.delegation.clone());
             match P2pNode::start_with_settings(
                 &config.device_id,
                 &paths.device_key,

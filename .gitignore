@@ -40,3 +40,7 @@ dist-electron/
 /crates/*/target/
 .worktrees/
 .superpowers/
+
+# Local Cloudflare wrangler config with real D1/R2 IDs
+cloud/wrangler.local.toml
+cloud/src/wasm/
