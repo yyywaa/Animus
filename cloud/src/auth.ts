@@ -624,12 +624,23 @@ async function verifyOwnerPolicyHeadSync(
     return forbid("invalid_required_policy_head_event");
   }
 
+  const batchIncludesDevice = syncReq.pending_events.some(
+    (ev) =>
+      ev.event_type === "character_policy_updated" &&
+      ev.channel === "priority" &&
+      isUuid(ev.character_uuid) &&
+      ev.character_uuid.toLowerCase() === params.characterUuid &&
+      isPlainObject(ev.auth_claim) &&
+      Array.isArray(ev.auth_claim.sync_device_ids) &&
+      ev.auth_claim.sync_device_ids.includes(params.deviceId),
+  );
+
   if (
     !isUuid(first.auth_claim.character_uuid) ||
     first.auth_claim.character_uuid.toLowerCase() !== params.characterUuid ||
     first.auth_claim.policy_revision !== params.expectedBaseRevision + 1 ||
     !Array.isArray(first.auth_claim.sync_device_ids) ||
-    !first.auth_claim.sync_device_ids.includes(params.deviceId)
+    (!first.auth_claim.sync_device_ids.includes(params.deviceId) && !batchIncludesDevice)
   ) {
     return forbid("policy_head_claim_mismatch");
   }
