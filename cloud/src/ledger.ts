@@ -246,6 +246,16 @@ export async function handleSync(
       : 0;
   const limit = Math.min(Math.max(req.limit ?? 200, 1), 500);
 
+  const batchAuthorizesDevice = req.pending_events.some(
+    (ev) =>
+      ev.event_type === "character_policy_updated" &&
+      ev.channel === "priority" &&
+      typeof ev.auth_claim === "object" &&
+      ev.auth_claim !== null &&
+      Array.isArray(ev.auth_claim.sync_device_ids) &&
+      ev.auth_claim.sync_device_ids.includes(auth.deviceId),
+  );
+
   for (let idx = 0; idx < req.pending_events.length; idx++) {
     const ev = req.pending_events[idx]!;
     const isRequiredHeadPolicy = mustCommitHeadPolicy && idx === 0;
@@ -257,14 +267,21 @@ export async function handleSync(
       rejected_event_ids.push(ev.event_id ?? "");
       continue;
     }
-    if (!allowedDevices.has(auth.deviceId)) {
+    if (
+      !allowedDevices.has(auth.deviceId) &&
+      !(ev.event_type === "character_policy_updated" && batchAuthorizesDevice)
+    ) {
       if (isRequiredHeadPolicy) {
         throw new ForbiddenLedgerError("device_not_whitelisted_for_policy_head");
       }
       rejected_event_ids.push(ev.event_id);
       continue;
     }
-    if (ev.event_type !== "character_policy_updated" && ev.source_device_id !== auth.deviceId) {
+    if (
+      ev.event_type !== "character_policy_updated" &&
+      ev.source_device_id !== auth.deviceId &&
+      !allowedDevices.has(ev.source_device_id)
+    ) {
       rejected_event_ids.push(ev.event_id);
       continue;
     }
