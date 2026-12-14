@@ -2,7 +2,7 @@
 use animus_crypto::{CharacterAuthClaim, DeviceTrustTier, WrappedDek, unwrap_dek, wrap_dek};
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
 };
 use serde::{Deserialize, Serialize};
@@ -21,17 +21,24 @@ struct Install {
     keys: Vec<(u32, WrappedDek)>,
 }
 
+#[derive(Deserialize)]
+pub(super) struct HostingOptions {
+    #[serde(default)]
+    authorize: bool,
+}
+
 pub(super) async fn host(
     State(state): State<ApiState>,
     Path((id, device)): Path<(String, String)>,
+    Query(options): Query<HostingOptions>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
-    send(&state, &id, &device)
+    send(&state, &id, &device, options.authorize)
         .await
         .map(Json)
         .map_err(|e| (StatusCode::BAD_GATEWAY, e))
 }
 
-async fn send(state: &ApiState, id: &str, device: &str) -> Result<Value, String> {
+async fn send(state: &ApiState, id: &str, device: &str, authorize: bool) -> Result<Value, String> {
     let node = state.p2p.as_ref().ok_or("P2P unavailable")?;
     let peer = state
         .territory
@@ -47,6 +54,38 @@ async fn send(state: &ApiState, id: &str, device: &str) -> Result<Value, String>
     }
     let config = state.load_character(id)?;
     let cid = config.resolved_uuid();
+    if authorize {
+        // Authenticate the exact destination before signing any policy change.
+        let local = &node.identity().delegation;
+        let response = node
+            .call_verified(addr.clone(), |target| {
+                if local.tier != DeviceTrustTier::FullTerritory
+                    || target.tier != DeviceTrustTier::FullTerritory
+                    || target.user_id != local.user_id
+                    || target.device_id != device
+                {
+                    return Err("both endpoints must be same-owner FullTerritory devices".into());
+                }
+                Ok(RpcRequest::GetCapabilities)
+            })
+            .await?;
+        let RpcResponse::Capabilities {
+            device_id,
+            endpoint_id,
+            ..
+        } = response
+        else {
+            return Err("target refused capability check".into());
+        };
+        // Logical source IDs accompany events. Never let a label add a second endpoint.
+        if endpoint_id != device
+            || device_id.trim().is_empty()
+            || (device_id != device && device_id.parse::<iroh::EndpointId>().is_ok())
+        {
+            return Err("invalid target identity".into());
+        }
+        super::routes_characters::grant_host(state, &config, device, device_id).await?;
+    }
     let events = state
         .store
         .load_events(cid)
