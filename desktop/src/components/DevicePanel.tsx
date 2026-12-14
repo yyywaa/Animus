@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { QRCodeSVG } from "qrcode.react";
-import type { AnimusClient, PeerRecord } from "@animus/client";
+import type { AnimusClient, CharacterConfig, PeerRecord } from "@animus/client";
 import type { Locale } from "../i18n";
 
 const labels = {
@@ -9,10 +9,51 @@ const labels = {
   ja: { title: "QRと接続診断", start: "スマホ用QRを発行", help: "Androidのペアリング画面でスキャン。2分間、1回限り有効です。", confirm: "IDを確認して端末情報とチャットのみ許可", cancel: "キャンセル", done: "接続済み", close: "閉じる", online: "オンライン", restricted: "オンライン・権限不足", unreachable: "接続不可", timeout: "タイムアウト", probing: "確認中", capabilities: "ツール", hint: "15秒ごとに再試行。クライアント専用端末は応答しない場合があります。", expired: "期限切れ。再発行してください。" },
 };
 
+const hosting = {
+  zh: {
+    action: "托管当前角色", confirm: "允许此设备读取该角色的历史与后续记忆，发送配置和角色密钥？即使传输失败，已签发的授权仍会保留。",
+    installed: "角色已安装，历史同步进度请在目标设备确认。", pending: "角色已安装，本机云同步未完成。",
+    restricted: "仅同一所有者的完整领地设备可托管角色。",
+  },
+  en: {
+    action: "Host current character", confirm: "Send the config and character keys and grant access to past and future memories? Grants persist if transfer fails.",
+    installed: "Installed. Check history sync on the receiving device.", pending: "Installed. Local cloud sync is incomplete.",
+    restricted: "Hosting requires a FullTerritory device of the same owner.",
+  },
+  ja: {
+    action: "現在のキャラクターを配置", confirm: "設定とキャラクター鍵を送信し、過去と今後の記憶へのアクセスを許可しますか？転送に失敗しても付与済みの権限は残ります。",
+    installed: "配置しました。履歴の同期状況は受信側で確認してください。", pending: "配置しました。クラウド同期が完了していません。",
+    restricted: "同じ所有者の FullTerritory 端末が必要です。",
+  },
+};
+
 type Invitation = Awaited<ReturnType<AnimusClient["createInvitation"]>>;
 type Probe = Awaited<ReturnType<AnimusClient["probePeer"]>>;
 
-function DeviceStatus({ peer, client, locale }: { peer: PeerRecord; client: AnimusClient; locale: Locale }) {
+function DeviceStatus({ peer, client, locale, character }: {
+  peer: PeerRecord; client: AnimusClient; locale: Locale; character: CharacterConfig | null;
+}) {
+  const h = hosting[locale];
+  const [sending, setSending] = useState(false);
+  const [message, setMessage] = useState("");
+
+  async function host() {
+    if (!character || !window.confirm(
+      `${character.display_name} (${character.character_id}) → ${peer.label}\n${peer.peer_id}\n\n${h.confirm}`
+    )) return;
+    setSending(true);
+    setMessage("");
+    try {
+      await client.authorizeAndHost(character.character_id, peer.peer_id);
+      const sync = await client.triggerPrioritySync().catch(() => null);
+      setMessage(sync?.cloud_configured && !sync.rejected_count ? h.installed : h.pending);
+    } catch (error) {
+      setMessage(String(error));
+    } finally {
+      setSending(false);
+    }
+  }
+
   const t = labels[locale];
   const [result, setResult] = useState<Probe>();
   useEffect(() => {
@@ -41,11 +82,18 @@ function DeviceStatus({ peer, client, locale }: { peer: PeerRecord; client: Anim
       <summary className="cursor-pointer">{result.device} · {t.capabilities} ({result.tools.length})</summary>
       <p className="break-words pt-2">{result.tools.join(" · ")}</p>
     </details>}
+    {character && result?.status === "online" && (result.same_owner_territory ?
+      <button type="button" disabled={sending} onClick={() => void host()}
+        className="cursor-pointer text-[var(--accent)] disabled:opacity-50">
+        {h.action} · {character.display_name}{sending ? " …" : ""}
+      </button> : <p className="text-[var(--fg-muted)]">{h.restricted}</p>)}
+    {message && <p role="status" className="break-words">{message}</p>}
     {result?.reason && <span>{result.reason}</span>}
   </div>;
 }
 
-export function DevicePanel({ client, peers, locale, refresh }: {
+export function DevicePanel({ client, peers, locale, refresh, character }: {
+  character: CharacterConfig | null;
   client: AnimusClient; peers: PeerRecord[]; locale: Locale; refresh: () => Promise<void>;
 }) {
   const t = labels[locale];
@@ -134,7 +182,7 @@ export function DevicePanel({ client, peers, locale, refresh }: {
         {invite && <button type="button" disabled={busy} onClick={cancel}>{t.cancel}</button>}
       </div>
       <p className="text-[var(--fg-muted)]">{t.hint}</p>
-      {open && peers.map(peer => <DeviceStatus key={peer.peer_id} peer={peer} client={client} locale={locale} />)}
+      {open && peers.map(peer => <DeviceStatus character={character} key={peer.peer_id + ":" + character?.character_id} peer={peer} client={client} locale={locale} />)}
     </dialog>
   </>;
 }
