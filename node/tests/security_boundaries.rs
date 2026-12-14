@@ -365,7 +365,7 @@ async fn bash_llm_guard_enforces_clean_context_approve_tool_and_fail_closed() {
     fs::create_dir_all(&scratch).unwrap();
     fs::write(scratch.join("junk.txt"), "delete me").unwrap();
 
-    let char_uuid = animus_node::runtime::CharacterConfig::new("cloudra", "Cloudra", "", "gpt-5").character_uuid;
+    let char_uuid = Uuid::now_v7();
     let sqlite = SqliteStore::open_in_data_dir(&paths).unwrap();
     sqlite
         .vault()
@@ -433,12 +433,19 @@ async fn bash_llm_guard_enforces_clean_context_approve_tool_and_fail_closed() {
         saw_poison: Mutex::new(false),
         saw_approve_tool_schema: Mutex::new(false),
     });
-    let guard = Arc::new(LlmBashGuard::with_static_llm(
-        mock_llm.clone(),
-        "gpt-5-mini",
-        Some(store),
-    ));
-    manager.set_guard(Some(guard));
+    let state = ApiState::new(
+        paths,
+        store.clone(),
+        plugins.clone(),
+        NodeConfig::default_for_root(dir.path.clone()),
+    );
+    let mut cfg = animus_node::runtime::CharacterConfig::new("cloudra", "Cloudra", "", "gpt-5");
+    cfg.character_uuid = char_uuid;
+    state.save_character(&cfg).unwrap();
+    manager.set_guard(Some(Arc::new(animus_node::network::state::ConfigAwareBashGuard {
+        state,
+        inner: LlmBashGuard::with_static_llm(mock_llm.clone(), "gpt-5-mini", Some(store)),
+    })));
 
     // 1. Ordinary command does not invoke guard LLM.
     let safe_res = plugins

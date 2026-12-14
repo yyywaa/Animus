@@ -19,6 +19,7 @@ use crate::network::p2p::{
     TrustedUserStore, participants_update_signing_bytes, policy_update_signing_bytes,
 };
 use crate::runtime::{
+    BashCommandGuard, GuardDecision, LlmBashGuard, RiskMatch,
     BackgroundCoordinator, BoxFuture, CharacterConfig, CharacterRuntime, ConflictFixEngine,
     DreamOutcome, DreamingEngine, JsSandbox, LlmProvider, NodeConfig, OAuthManager,
     PendingMeteredPrompt, PluginManager, PluginRegistry, ResponsesClient, RuntimeStreamEvent,
@@ -99,6 +100,35 @@ pub struct ApiState {
     wake_state: Arc<Mutex<HashMap<Uuid, WakeEphemeralState>>>,
     /// Startup timestamp used to avoid retroactively firing stale `Once` timers.
     started_at_ms: i64,
+}
+
+pub struct ConfigAwareBashGuard {
+    pub state: ApiState,
+    pub inner: LlmBashGuard,
+}
+impl BashCommandGuard for ConfigAwareBashGuard {
+    fn review<'a>(
+        &'a self,
+        command: &'a str,
+        cwd: &'a std::path::Path,
+        risks: &'a [RiskMatch],
+        character_id: Option<&'a str>,
+    ) -> BoxFuture<'a, GuardDecision> {
+        if !self.state.config_snapshot().bash.guard_enabled {
+            return Box::pin(async {
+                GuardDecision::Approved {
+                    reason: "bash guard disabled by config".to_string(),
+                }
+            });
+        }
+        Box::pin(async move {
+            let ledger = character_id
+                .and_then(|id| self.state.load_character(id).ok().map(|cfg| cfg.resolved_uuid())
+                    .or_else(|| Uuid::parse_str(id).ok()))
+                .map(|uuid| uuid.to_string());
+            self.inner.review(command, cwd, risks, ledger.as_deref()).await
+        })
+    }
 }
 
 impl ApiState {
