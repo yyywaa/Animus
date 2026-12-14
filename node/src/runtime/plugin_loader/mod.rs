@@ -1544,4 +1544,43 @@ mod permission_gating_tests {
 
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn xuexitong_manifest_parses_with_credentials_auth_and_permission_gates() {
+        let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("plugins")
+            .join("xuexitong")
+            .join("manifest.json");
+        let raw = fs::read_to_string(&manifest_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", manifest_path.display()));
+        let manifest: PluginManifest = serde_json::from_str(&raw).unwrap();
+
+        assert_eq!(manifest.id, "xuexitong");
+        assert!(manifest.auth.as_ref().unwrap().is_credentials());
+
+        let read = manifest
+            .permissions
+            .iter()
+            .find(|p| p.key == "read")
+            .expect("read permission declared");
+        assert!(read.default);
+        let download = manifest
+            .permissions
+            .iter()
+            .find(|p| p.key == "download")
+            .expect("download permission declared");
+        assert!(!download.default);
+
+        assert_eq!(manifest.tool_permissions.len(), 15);
+        assert!(!manifest.tool_permissions.contains_key("login"));
+        assert_eq!(
+            manifest.tool_permissions.get("download_material").map(String::as_str),
+            Some("download")
+        );
+        assert_eq!(
+            manifest.tool_permissions.get("get_profile").map(String::as_str),
+            Some("read")
+        );
+    }
 }
