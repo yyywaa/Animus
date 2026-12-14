@@ -44,6 +44,14 @@ data class AnimusUiState(
     val activeHost: PairedHost?
         get() = hosts.firstOrNull { it.endpointId == activeHostId } ?: hosts.firstOrNull()
 
+    internal fun switchHost(id: String?, cached: List<CharacterItem>) = AnimusUiState(
+        localEndpointId = localEndpointId,
+        irohReady = irohReady,
+        hosts = hosts,
+        activeHostId = id,
+        characters = cached,
+    )
+
     fun characterById(id: String): CharacterItem? =
         characters.firstOrNull { it.characterId == id }
 }
@@ -119,16 +127,7 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
             .filterNot { it.endpointId == cleaned } +
             PairedHost(cleaned, effectiveLabel, directAddr.trim(), relayUrl.trim())
         prefs.saveHosts(updated)
-        prefs.saveActiveHostId(cleaned)
-        _ui.update {
-            it.copy(
-                hosts = updated,
-                activeHostId = cleaned,
-                showPairingSheet = false,
-                errorBanner = null,
-            )
-        }
-        refreshHostAndCharacters()
+        activateHost(cleaned, updated)
     }
 
     fun reconnectIfNeeded() {
@@ -138,48 +137,35 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun selectHost(endpointId: String) {
-        prefs.saveActiveHostId(endpointId)
-        _ui.update {
-            it.copy(
-                activeHostId = endpointId,
-                showPairingSheet = false,
-                route = ScreenRoute.CharacterList,
-                messages = emptyList(),
-                errorBanner = null,
-            )
-        }
+    private var refreshGeneration = 0L
+
+    fun selectHost(endpointId: String) = activateHost(endpointId, _ui.value.hosts)
+
+    private fun activateHost(id: String?, hosts: List<PairedHost>) {
+        prefs.saveActiveHostId(id)
+        val cached = id?.let { cache.loadCharacters(it) }.orEmpty()
+        _ui.update { it.copy(hosts = hosts).switchHost(id, cached) }
         refreshHostAndCharacters()
     }
 
     fun removeHost(endpointId: String) {
         val remaining = _ui.value.hosts.filterNot { it.endpointId == endpointId }
-        val nextActive = if (_ui.value.activeHostId == endpointId) {
-            remaining.firstOrNull()?.endpointId
-        } else {
-            _ui.value.activeHostId
-        }
         prefs.saveHosts(remaining)
-        prefs.saveActiveHostId(nextActive)
-        _ui.update {
-            it.copy(
-                hosts = remaining,
-                activeHostId = nextActive,
-                hostOnline = false,
-                characters = if (nextActive == null) emptyList() else it.characters,
-            )
-        }
-        if (nextActive != null) {
-            refreshHostAndCharacters()
+        if (_ui.value.activeHost?.endpointId == endpointId) {
+            activateHost(remaining.firstOrNull()?.endpointId, remaining)
+        } else {
+            _ui.update { it.copy(hosts = remaining) }
         }
     }
 
     fun refreshHostAndCharacters() {
+        val generation = ++refreshGeneration
         val host = _ui.value.activeHost ?: return
         if (!_ui.value.irohReady) return
         viewModelScope.launch {
             _ui.update { it.copy(loading = true, errorBanner = null) }
             val infoRes = IrohBridge.clientCall(host.endpointId, "get_node_info", directAddr = host.directAddr)
+            if (generation != refreshGeneration) return@launch
             infoRes.onSuccess { info ->
                 if (info.optBoolean("recoverable_chat")) legacyHosts.remove(host.endpointId)
                 else legacyHosts.add(host.endpointId)
@@ -200,7 +186,9 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
                 return@launch
             }
 
-            IrohBridge.clientCall(host.endpointId, "list_characters", directAddr = host.directAddr)
+            val result = IrohBridge.clientCall(host.endpointId, "list_characters", directAddr = host.directAddr)
+            if (generation != refreshGeneration) return@launch
+            result
                 .onSuccess { data ->
                     val arr = data.optJSONArray("characters")
                     val list = mutableListOf<CharacterItem>()
