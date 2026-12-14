@@ -474,6 +474,18 @@ impl CloudSyncClient {
             .list_pending_stream_for_experiences(experience_ids.to_vec(), limit)
             .await
             .map_err(|e| format!("failed to list selected experience pending events: {e}"))?;
+        // An exact multiple of the page size ends with an empty local query.
+        // There is no character to authenticate a further upload against.
+        if pending.is_empty() {
+            return Ok(SyncRoundReport {
+                channel: SyncChannel::Stream,
+                pushed_count: 0,
+                acked_count: 0,
+                rejected_count: 0,
+                pulled_count: 0,
+                next_cursor: store.get_cursor(SyncChannel::Stream).await.map_err(|e| e.to_string())?,
+            });
+        }
         let since_cloud_seq = store
             .get_cursor(SyncChannel::Stream)
             .await

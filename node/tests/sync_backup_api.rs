@@ -56,6 +56,7 @@ async fn mock_cloud_sync(
     State(cloud): State<MockCloud>,
     Json(req): Json<MockSyncReq>,
 ) -> Json<MockSyncResp> {
+    assert!(req.channel != "stream" || !req.pending_events.is_empty());
     let mut seq = cloud.seq.lock().unwrap();
     let mut rec = cloud.received_ids.lock().unwrap();
     let mut acked = Vec::new();
@@ -157,24 +158,27 @@ async fn per_experience_upload_and_metered_backup_prompt_flow_end_to_end() {
             )
             .await
             .unwrap();
-        store
-            .append_local(
-                EventEnvelope::new(
-                    Uuid::now_v7(),
-                    char_uuid,
-                    1_700_000_001_000,
-                    "mac-test",
-                    EventPayload::InputRecorded {
-                        experience_id: exp_id,
-                        origin: InputOrigin::UserClient,
-                        speaker_user_id: Some("owner".into()),
-                        content: msg.into(),
-                    },
+        // Cross a page boundary and finish on an exact page.
+        for _ in 0..if exp_id == exp_a { 100 } else { 1 } {
+            store
+                .append_local(
+                    EventEnvelope::new(
+                        Uuid::now_v7(),
+                        char_uuid,
+                        1_700_000_001_000,
+                        "mac-test",
+                        EventPayload::InputRecorded {
+                            experience_id: exp_id,
+                            origin: InputOrigin::UserClient,
+                            speaker_user_id: Some("owner".into()),
+                            content: msg.into(),
+                        },
+                    )
+                    .unwrap(),
                 )
-                .unwrap(),
-            )
-            .await
-            .unwrap();
+                .await
+                .unwrap();
+        }
     }
 
     // 1. Status lists both pending experiences with titles.
@@ -200,7 +204,7 @@ async fn per_experience_upload_and_metered_backup_prompt_flow_end_to_end() {
         .await
         .unwrap();
     match upload_a {
-        StreamUploadOutcome::Uploaded { acked_count, .. } => assert_eq!(acked_count, 1),
+        StreamUploadOutcome::Uploaded { acked_count, .. } => assert_eq!(acked_count, 100),
         other => panic!("expected Uploaded for exp_a, got {other:?}"),
     }
 
@@ -276,5 +280,5 @@ async fn per_experience_upload_and_metered_backup_prompt_flow_end_to_end() {
     assert!(final_status.pending_metered_prompt.is_none());
     assert!(final_status.last_full_backup_at_ms.is_some());
     assert_eq!(final_status.metered_stream_policy, MeteredStreamPolicy::Allow);
-    assert_eq!(cloud.received_ids.lock().unwrap().len(), 2);
+    assert_eq!(cloud.received_ids.lock().unwrap().len(), 101);
 }
