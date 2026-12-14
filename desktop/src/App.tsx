@@ -118,6 +118,7 @@ export const App: React.FC = () => {
   const [selectedCharId, setSelectedCharId] = useState<string | null>(null);
   const selectedCharRef = useRef<string | null>(null);
   selectedCharRef.current = selectedCharId;
+  const globalRefresh = useRef({ requested: 0, applied: 0 });
   const viewReqSeqRef = useRef(0);
   const [memory, setMemory] = useState<CharacterMemorySnapshot | null>(null);
 
@@ -207,6 +208,7 @@ export const App: React.FC = () => {
   }, [activePlugin]);
 
   const refreshGlobal = useCallback(async () => {
+    const seq = ++globalRefresh.current.requested;
     try {
       const [cfg, chars, id, peerList, sync, rootId, usersList] = await Promise.all([
         client.getConfig(),
@@ -217,6 +219,8 @@ export const App: React.FC = () => {
         client.getRootIdentity().catch(() => null),
         client.listUsers().catch(() => []),
       ]);
+      if (seq < globalRefresh.current.applied) return;
+      globalRefresh.current.applied = seq;
       setNodeOnline(true);
       setNodeConfig(cfg);
       setCharacters(chars);
@@ -230,6 +234,8 @@ export const App: React.FC = () => {
         return chars[0]?.character_id ?? null;
       });
     } catch {
+      if (seq < globalRefresh.current.applied) return;
+      globalRefresh.current.applied = seq;
       setNodeOnline(false);
     }
   }, [client]);
