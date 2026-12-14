@@ -665,7 +665,7 @@ fn apply_sync_batch_rejects_header_payload_mismatch() {
                 payload_enc: ct,
             },
         )],
-        new_cursor: Some(1),
+        new_cursor: Some((character_uuid, 1)),
     };
 
     let err = store

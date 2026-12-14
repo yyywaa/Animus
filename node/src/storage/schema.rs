@@ -28,6 +28,16 @@ pub(crate) fn configure_connection(conn: &Connection) -> Result<(), StorageError
 }
 
 pub(crate) fn init_schema(conn: &Connection) -> Result<(), StorageError> {
+    // A channel-wide high-water mark cannot prove that any one character is
+    // complete. Replay from zero on upgrade; event_id deduplicates existing rows.
+    if conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sync_cursors'))
+            AND NOT EXISTS(SELECT 1 FROM pragma_table_info('sync_cursors') WHERE name='character_uuid')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )? {
+        conn.execute_batch("DROP TABLE sync_cursors")?;
+    }
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS events (
             local_seq            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -101,8 +111,10 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(), StorageError> {
         CREATE INDEX IF NOT EXISTS model_usage_month ON model_usage(month, model);
 
         CREATE TABLE IF NOT EXISTS sync_cursors (
-            channel        TEXT    PRIMARY KEY CHECK (channel IN ('priority', 'stream')),
-            last_cloud_seq INTEGER NOT NULL
+            character_uuid TEXT NOT NULL,
+            channel        TEXT NOT NULL CHECK (channel IN ('priority', 'stream')),
+            last_cloud_seq INTEGER NOT NULL,
+            PRIMARY KEY(character_uuid, channel)
         );",
     )?;
     Ok(())
