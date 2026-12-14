@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::process::Stdio;
-use tokio::io::AsyncWriteExt as _;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::process::Command as TokioCommand;
 use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
@@ -1005,28 +1005,57 @@ async fn verify_credentials_command_with_timeout(
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed to start credential verification: {e}"))?;
-    let mut stdin = child
+    let stdin = child
         .stdin
         .take()
         .ok_or_else(|| "credential verification process missing stdin".to_string())?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "credential verification process missing stdout".to_string())?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "credential verification process missing stderr".to_string())?;
     let payload = serde_json::to_vec(&serde_json::json!({ "fields": fields }))
         .map_err(|e| format!("failed to encode credential verification input: {e}"))?;
 
     let fut = async move {
-        stdin.write_all(&payload).await?;
-        drop(stdin);
-        child.wait_with_output().await
+        let stdin_task = tokio::spawn(async move {
+            let mut stdin = stdin;
+            let _ = stdin.write_all(&payload).await;
+            drop(stdin);
+        });
+        let stderr_task = tokio::spawn(async move {
+            let _ = read_capped(stderr, MAX_VERIFY_OUTPUT_BYTES).await;
+        });
+        let result = match read_capped(stdout, MAX_VERIFY_OUTPUT_BYTES).await {
+            Ok(stdout_bytes) => {
+                let status = child
+                    .wait()
+                    .await
+                    .map_err(|e| format!("credential verification process failed: {e}"))?;
+                let _ = stdin_task.await;
+                stderr_task.abort();
+                Ok((status, stdout_bytes))
+            }
+            Err(err) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                stderr_task.abort();
+                let _ = stdin_task.await;
+                Err(err)
+            }
+        };
+        result
     };
-    let output = match tokio::time::timeout(timeout, fut).await {
-        Ok(Ok(output)) => output,
-        Ok(Err(e)) => return Err(format!("credential verification process failed: {e}")),
+    let (status, stdout_bytes) = match tokio::time::timeout(timeout, fut).await {
+        Ok(Ok(value)) => value,
+        Ok(Err(e)) => return Err(e),
         Err(_) => return Err("Credential verification timed out".to_string()),
     };
 
-    if output.stdout.len() > MAX_VERIFY_OUTPUT_BYTES {
-        return Err("Credential verification output too large".to_string());
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
     let Some(last_line) = stdout
         .lines()
         .rev()
@@ -1038,13 +1067,13 @@ async fn verify_credentials_command_with_timeout(
     let resp: VerifyCommandResponse = match serde_json::from_str(last_line) {
         Ok(resp) => resp,
         Err(_) => {
-            if !output.status.success() {
+            if !status.success() {
                 return Err("Credential verification failed".to_string());
             }
             return Err("Credential verification returned invalid JSON".to_string());
         }
     };
-    if !output.status.success() || !resp.ok {
+    if !status.success() || !resp.ok {
         let raw = resp
             .error
             .unwrap_or_else(|| "Credential verification failed".to_string());
@@ -1069,6 +1098,28 @@ async fn verify_credentials_command_with_timeout(
         metadata,
         secrets,
     })
+}
+
+async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    limit: usize,
+) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = reader
+            .read(&mut chunk)
+            .await
+            .map_err(|e| format!("credential verification process failed: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        if buf.len() + n > limit {
+            return Err("Credential verification output too large".to_string());
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    Ok(buf)
 }
 
 fn redact_credentials(message: &str, fields: &BTreeMap<String, String>) -> String {
@@ -1874,6 +1925,33 @@ sys.exit(1)
                 .await
                 .unwrap_err();
         assert!(err.contains("invalid JSON"), "unexpected error: {err}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn verify_credentials_command_rejects_endless_oversized_output_promptly() {
+        let root = test_root();
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("spam.py"),
+            "import sys, time\nsys.stdout.write('x' * (300 * 1024))\nsys.stdout.flush()\ntime.sleep(5)\n",
+        )
+        .unwrap();
+        let fields = BTreeMap::from([("password".to_string(), "pw".to_string())]);
+        let started = Instant::now();
+        let err = verify_credentials_command_with_timeout(
+            &root,
+            &["python3".into(), "spam.py".into()],
+            &fields,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("too large"), "unexpected error: {err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "oversized output should fail before timeout/child exit"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }
