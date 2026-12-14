@@ -1,10 +1,10 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 
 use crate::core::{
@@ -37,6 +37,14 @@ pub struct TurnOutcome {
 pub enum RuntimeStreamEvent {
     InputAlreadyRecorded {
         experience_id: Uuid,
+    },
+    InputQueued {
+        text: String,
+    },
+    InputInjected {
+        experience_id: Uuid,
+        event_id: Uuid,
+        text: String,
     },
     TurnStarted {
         character_id: String,
@@ -78,9 +86,138 @@ pub enum RuntimeStreamEvent {
         steps_executed: usize,
         final_message: Option<String>,
     },
+    TurnCancelled {
+        experience_id: Uuid,
+        steps_executed: usize,
+    },
     Error {
         message: String,
     },
+}
+
+/// A user message submitted while a character turn is already running.
+/// Drained and committed between steps so the active loop sees it immediately
+/// without waiting for the entire multi-step turn to finish.
+#[derive(Debug, Clone)]
+pub struct PendingInput {
+    pub experience_id: Option<Uuid>,
+    pub speaker_user_id: String,
+    pub text: String,
+    pub request_id: Option<Uuid>,
+}
+
+#[derive(Default)]
+struct TurnControlInner {
+    active_experience_id: Option<Uuid>,
+    cancel_tx: Option<watch::Sender<bool>>,
+    pending_inputs: VecDeque<PendingInput>,
+}
+
+/// Per-character shared control handle enabling lock-free mid-turn input
+/// queuing and cooperative cancellation while `CharacterRuntime` is locked.
+#[derive(Clone, Default)]
+pub struct TurnControl {
+    inner: Arc<StdMutex<TurnControlInner>>,
+}
+
+struct TurnGuard {
+    control: TurnControl,
+    finished: bool,
+}
+
+impl Drop for TurnGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            let mut inner = self.control.inner.lock().unwrap();
+            inner.active_experience_id = None;
+            inner.cancel_tx = None;
+        }
+    }
+}
+
+impl TurnControl {
+    pub fn is_active(&self) -> bool {
+        self.inner.lock().unwrap().active_experience_id.is_some()
+    }
+
+    pub fn try_enqueue_if_active(&self, input: PendingInput) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        let Some(active_exp) = inner.active_experience_id else {
+            return false;
+        };
+        if input.experience_id.is_none() || input.experience_id == Some(active_exp) {
+            inner.pending_inputs.push_back(input);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn cancel(&self) -> bool {
+        let inner = self.inner.lock().unwrap();
+        if let Some(tx) = &inner.cancel_tx {
+            let _ = tx.send(true);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn begin_turn(&self, exp_id: Uuid) -> (TurnGuard, watch::Receiver<bool>) {
+        let (tx, rx) = watch::channel(false);
+        let mut inner = self.inner.lock().unwrap();
+        inner.active_experience_id = Some(exp_id);
+        inner.cancel_tx = Some(tx);
+        (
+            TurnGuard {
+                control: self.clone(),
+                finished: false,
+            },
+            rx,
+        )
+    }
+
+    fn drain_for_experience(&self, exp_id: Uuid) -> Vec<PendingInput> {
+        let mut inner = self.inner.lock().unwrap();
+        drain_matching(&mut inner.pending_inputs, exp_id)
+    }
+
+    fn try_finish_turn(&self, exp_id: Uuid, guard: &mut TurnGuard) -> Vec<PendingInput> {
+        let mut inner = self.inner.lock().unwrap();
+        let drained = drain_matching(&mut inner.pending_inputs, exp_id);
+        if drained.is_empty() {
+            inner.active_experience_id = None;
+            inner.cancel_tx = None;
+            guard.finished = true;
+        }
+        drained
+    }
+}
+
+fn drain_matching(queue: &mut VecDeque<PendingInput>, exp_id: Uuid) -> Vec<PendingInput> {
+    let mut matched = Vec::new();
+    let mut remaining = VecDeque::new();
+    while let Some(item) = queue.pop_front() {
+        if item.experience_id.is_none() || item.experience_id == Some(exp_id) {
+            matched.push(item);
+        } else {
+            remaining.push_back(item);
+        }
+    }
+    *queue = remaining;
+    matched
+}
+
+async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
 }
 
 /// Event-centric single-character runtime.
@@ -98,6 +235,7 @@ pub struct CharacterRuntime {
     contexts: BTreeMap<(Uuid, Uuid), LocalContext>,
     active_experience_id: Option<Uuid>,
     priority_notifier: Option<Arc<dyn Fn() + Send + Sync>>,
+    turn_control: TurnControl,
 }
 
 impl CharacterRuntime {
@@ -179,6 +317,7 @@ impl CharacterRuntime {
             contexts,
             active_experience_id: resume_exp,
             priority_notifier: None,
+            turn_control: TurnControl::default(),
         })
     }
 
@@ -188,6 +327,15 @@ impl CharacterRuntime {
     ) -> Self {
         self.priority_notifier = Some(notifier);
         self
+    }
+
+    pub fn with_turn_control(mut self, control: TurnControl) -> Self {
+        self.turn_control = control;
+        self
+    }
+
+    pub fn turn_control(&self) -> TurnControl {
+        self.turn_control.clone()
     }
 
     pub fn character_uuid(&self) -> Uuid {
@@ -813,6 +961,52 @@ impl CharacterRuntime {
         self.run_step_loop_inner(exp_id, true, false, event_tx).await
     }
 
+    async fn commit_pending_inputs(
+        &mut self,
+        exp_id: Uuid,
+        pending: Vec<PendingInput>,
+        event_tx: Option<&mpsc::Sender<RuntimeStreamEvent>>,
+    ) -> Result<usize, String> {
+        let mut injected = 0usize;
+        for item in pending {
+            let mut input = self.make_envelope(EventPayload::InputRecorded {
+                experience_id: exp_id,
+                origin: InputOrigin::UserClient,
+                content: item.text.clone(),
+                speaker_user_id: Some(item.speaker_user_id),
+            })?;
+            if let Some(id) = item.request_id {
+                input.event_id = id;
+            }
+            let event_id = input.event_id;
+            let batch = vec![input];
+            if item.request_id.is_some() {
+                let existing = self
+                    .store
+                    .accept_chat_input(batch.clone())
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if existing.is_some() {
+                    continue;
+                }
+                self.apply_committed(&batch);
+            } else {
+                self.commit_events(batch).await?;
+            }
+            injected += 1;
+            if let Some(tx) = event_tx {
+                let _ = tx
+                    .send(RuntimeStreamEvent::InputInjected {
+                        experience_id: exp_id,
+                        event_id,
+                        text: item.text,
+                    })
+                    .await;
+            }
+        }
+        Ok(injected)
+    }
+
     async fn run_step_loop_inner(
         &mut self,
         exp_id: Uuid,
@@ -822,11 +1016,27 @@ impl CharacterRuntime {
     ) -> Result<TurnOutcome, String> {
         let character_uuid = self.character_uuid();
         let cache_key = format!("{}:{}:{}", self.device_id, character_uuid, exp_id);
+        let (mut turn_guard, mut cancel_rx) = self.turn_control.begin_turn(exp_id);
         let mut steps_executed = 0;
         let mut final_message = None;
         let mut compacted_prev_step = false;
+        let mut remaining_steps = self.config.max_steps.max(1);
+        let mut step_idx = 0usize;
 
-        for step_idx in 0..self.config.max_steps {
+        while remaining_steps > 0 {
+            if *cancel_rx.borrow() {
+                if let Some(tx) = &event_tx {
+                    let _ = tx
+                        .send(RuntimeStreamEvent::TurnCancelled {
+                            experience_id: exp_id,
+                            steps_executed,
+                        })
+                        .await;
+                }
+                break;
+            }
+            remaining_steps -= 1;
+
             self.ensure_context_for_experience(exp_id).await?;
             if !compacted_prev_step {
                 let pre_est = self
@@ -846,10 +1056,11 @@ impl CharacterRuntime {
                 .items()
                 .to_vec();
 
-            let completion = if !allow_tools {
-                let items = self
-                    .llm
-                    .complete_with_tools(
+            let completion_opt = if !allow_tools {
+                tokio::select! {
+                    biased;
+                    _ = wait_cancelled(&mut cancel_rx) => None,
+                    res = self.llm.complete_with_tools(
                         ModelRequest {
                             model: &self.config.model,
                             input: &items_snapshot,
@@ -857,9 +1068,8 @@ impl CharacterRuntime {
                             reasoning_effort: self.config.reasoning_effort.as_deref(),
                         },
                         &[],
-                    )
-                    .await?;
-                crate::runtime::llm::ModelCompletion { items, usage: None }
+                    ) => Some(crate::runtime::llm::ModelCompletion { items: res?, usage: None }),
+                }
             } else if let Some(tx) = &event_tx {
                 let (delta_tx, mut delta_rx) = mpsc::channel::<StreamDelta>(64);
                 let fwd_tx = tx.clone();
@@ -876,9 +1086,10 @@ impl CharacterRuntime {
                             .await;
                     }
                 });
-                let result = self
-                    .llm
-                    .complete_stream_with_usage(
+                let result_opt = tokio::select! {
+                    biased;
+                    _ = wait_cancelled(&mut cancel_rx) => None,
+                    res = self.llm.complete_stream_with_usage(
                         ModelRequest {
                             model: &self.config.model,
                             input: &items_snapshot,
@@ -886,24 +1097,46 @@ impl CharacterRuntime {
                             reasoning_effort: self.config.reasoning_effort.as_deref(),
                         },
                         delta_tx,
-                    )
-                    .await;
-                let _ = forwarder.await;
-                result?
+                    ) => Some(res),
+                };
+                if result_opt.is_none() {
+                    forwarder.abort();
+                } else {
+                    let _ = forwarder.await;
+                }
+                match result_opt {
+                    Some(res) => Some(res?),
+                    None => None,
+                }
             } else {
-                self.llm
-                    .complete_with_usage(ModelRequest {
+                tokio::select! {
+                    biased;
+                    _ = wait_cancelled(&mut cancel_rx) => None,
+                    res = self.llm.complete_with_usage(ModelRequest {
                         model: &self.config.model,
                         input: &items_snapshot,
                         prompt_cache_key: Some(&cache_key),
                         reasoning_effort: self.config.reasoning_effort.as_deref(),
-                    })
-                    .await?
+                    }) => Some(res?),
+                }
+            };
+
+            let Some(completion) = completion_opt else {
+                if let Some(tx) = &event_tx {
+                    let _ = tx
+                        .send(RuntimeStreamEvent::TurnCancelled {
+                            experience_id: exp_id,
+                            steps_executed,
+                        })
+                        .await;
+                }
+                break;
             };
             let outputs = completion.items;
             let reported_usage = completion.usage;
 
             let mut tool_results = Vec::new();
+            let mut cancelled_in_tool = false;
             for item in &outputs {
                 if let ModelOutputItem::ToolCall {
                     call_id,
@@ -911,6 +1144,10 @@ impl CharacterRuntime {
                     arguments_json,
                 } = item
                 {
+                    if *cancel_rx.borrow() {
+                        cancelled_in_tool = true;
+                        break;
+                    }
                     if !allow_tools {
                         tool_results.push(ToolCallResult {
                             call_id: call_id.clone(),
@@ -930,9 +1167,15 @@ impl CharacterRuntime {
                             })
                             .await;
                     }
-                    let result = self
-                        .execute_tool_call(exp_id, call_id, tool_name, arguments_json)
-                        .await;
+                    let result_opt = tokio::select! {
+                        biased;
+                        _ = wait_cancelled(&mut cancel_rx) => None,
+                        res = self.execute_tool_call(exp_id, call_id, tool_name, arguments_json) => Some(res),
+                    };
+                    let Some(result) = result_opt else {
+                        cancelled_in_tool = true;
+                        break;
+                    };
                     if let Some(tx) = &event_tx {
                         let _ = tx
                             .send(RuntimeStreamEvent::ToolFinished {
@@ -945,6 +1188,18 @@ impl CharacterRuntime {
                     }
                     tool_results.push(result);
                 }
+            }
+
+            if cancelled_in_tool {
+                if let Some(tx) = &event_tx {
+                    let _ = tx
+                        .send(RuntimeStreamEvent::TurnCancelled {
+                            experience_id: exp_id,
+                            steps_executed,
+                        })
+                        .await;
+                }
+                break;
             }
 
             if !tool_results.is_empty() {
@@ -1007,11 +1262,29 @@ impl CharacterRuntime {
                 .maybe_auto_compact(exp_id, observed_tokens, event_tx.as_ref())
                 .await?;
 
-            let has_tool_calls = outputs
-                .iter()
-                .any(|item| matches!(item, ModelOutputItem::ToolCall { .. }));
+            step_idx += 1;
 
-            if !has_tool_calls {
+            if has_tool_calls {
+                let queued = self.turn_control.drain_for_experience(exp_id);
+                if !queued.is_empty() {
+                    let injected = self
+                        .commit_pending_inputs(exp_id, queued, event_tx.as_ref())
+                        .await?;
+                    if injected > 0 {
+                        remaining_steps = self.config.max_steps.max(1);
+                    }
+                }
+            } else {
+                let queued = self.turn_control.try_finish_turn(exp_id, &mut turn_guard);
+                if !queued.is_empty() {
+                    let injected = self
+                        .commit_pending_inputs(exp_id, queued, event_tx.as_ref())
+                        .await?;
+                    if injected > 0 {
+                        remaining_steps = self.config.max_steps.max(1);
+                        continue;
+                    }
+                }
                 final_message = outputs.into_iter().rev().find_map(|item| match item {
                     ModelOutputItem::Message { text } => Some(text),
                     _ => None,

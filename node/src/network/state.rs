@@ -22,8 +22,9 @@ use crate::runtime::{
     BashCommandGuard, GuardDecision, LlmBashGuard, RiskMatch,
     BackgroundCoordinator, BoxFuture, CharacterConfig, CharacterRuntime, ConflictFixEngine,
     DreamOutcome, DreamingEngine, JsSandbox, LlmProvider, NodeConfig, OAuthManager,
-    PendingMeteredPrompt, PluginManager, PluginRegistry, ResponsesClient, RuntimeStreamEvent,
-    SecurityGuardrails, StreamUploadOutcome, TaskCompletionNotice, execute_readonly_poll_command,
+    PendingInput, PendingMeteredPrompt, PluginManager, PluginRegistry, ResponsesClient,
+    RuntimeStreamEvent, SecurityGuardrails, StreamUploadOutcome, TaskCompletionNotice, TurnControl,
+    execute_readonly_poll_command,
     register_memory_tools_for_uuid, register_plugin_reload_tool, register_skill_tools_for_uuid,
     register_wake_tools_for_uuid,
 };
@@ -88,6 +89,8 @@ pub struct ApiState {
     /// Per-character cached live runtimes so append-only `LocalContext` (Prefix Cache)
     /// stays warm across turns and same-character messages/wakeups serialize cleanly.
     runtimes: Arc<Mutex<HashMap<String, Arc<AsyncMutex<CharacterRuntime>>>>>,
+    /// Per-character lock-free control handles for mid-turn input queuing and cancellation.
+    turn_controls: Arc<Mutex<HashMap<String, TurnControl>>>,
     /// Characters marked for reload on next serialized acquisition (never drops the mutex).
     stale_runtimes: Arc<Mutex<HashSet<String>>>,
     events_tx: broadcast::Sender<ServerPushEvent>,
@@ -196,6 +199,7 @@ impl ApiState {
             active_jobs: Arc::default(),
             coordinator,
             runtimes: Arc::new(Mutex::new(HashMap::new())),
+            turn_controls: Arc::new(Mutex::new(HashMap::new())),
             stale_runtimes: Arc::new(Mutex::new(HashSet::new())),
             events_tx,
             llm_override: None,
@@ -342,6 +346,35 @@ impl ApiState {
 
     pub fn publish_event(&self, event: ServerPushEvent) {
         let _ = self.events_tx.send(event);
+    }
+
+    pub fn turn_control(&self, character_id: &str) -> TurnControl {
+        self.turn_controls
+            .lock()
+            .unwrap()
+            .entry(character_id.to_string())
+            .or_default()
+            .clone()
+    }
+
+    pub fn is_character_busy(&self, character_id: &str) -> bool {
+        self.turn_controls
+            .lock()
+            .unwrap()
+            .get(character_id)
+            .is_some_and(TurnControl::is_active)
+    }
+
+    pub fn stop_character_turn(&self, character_id: &str) -> bool {
+        self.turn_controls
+            .lock()
+            .unwrap()
+            .get(character_id)
+            .is_some_and(TurnControl::cancel)
+    }
+
+    pub fn try_enqueue_mid_turn_input(&self, character_id: &str, input: PendingInput) -> bool {
+        self.turn_control(character_id).try_enqueue_if_active(input)
     }
 
     /// Returns the cached live `CharacterRuntime` for `character_id`, loading it
@@ -1361,9 +1394,11 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
             sandbox,
         )
         .await?;
-        Ok(rt.with_priority_notifier(Arc::new(move || {
-            coordinator.notify_priority_change();
-        })))
+        Ok(rt
+            .with_priority_notifier(Arc::new(move || {
+                coordinator.notify_priority_change();
+            }))
+            .with_turn_control(self.turn_control(character_id)))
     }
 }
 

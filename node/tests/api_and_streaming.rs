@@ -1135,3 +1135,377 @@ async fn interrupted_create_recovers_only_the_committed_policy_on_retry() {
     assert!(!dest.exists());
     server.abort();
 }
+
+struct MidTurnSteeringMockLlm {
+    step: AtomicUsize,
+    step0_started: Arc<tokio::sync::Notify>,
+    allow_step0_finish: Arc<tokio::sync::Notify>,
+    step1_saw_injected: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl LlmProvider for MidTurnSteeringMockLlm {
+    fn complete<'a>(
+        &'a self,
+        _request: ModelRequest<'a>,
+    ) -> BoxFuture<'a, Result<Vec<ModelOutputItem>, String>> {
+        Box::pin(async { Ok(vec![]) })
+    }
+
+    fn complete_stream<'a>(
+        &'a self,
+        request: ModelRequest<'a>,
+        delta_tx: mpsc::Sender<StreamDelta>,
+    ) -> BoxFuture<'a, Result<Vec<ModelOutputItem>, String>> {
+        let step = self.step.fetch_add(1, Ordering::SeqCst);
+        let step0_started = Arc::clone(&self.step0_started);
+        let allow_step0_finish = Arc::clone(&self.allow_step0_finish);
+        let step1_saw_injected = Arc::clone(&self.step1_saw_injected);
+        let saw_steering = request.input.iter().any(|item| {
+            serde_json::to_string(item)
+                .map(|s| s.contains("change plan: return 99"))
+                .unwrap_or(false)
+        });
+        Box::pin(async move {
+            if step == 0 {
+                let _ = delta_tx
+                    .send(StreamDelta {
+                        field: StreamDeltaField::ReasoningSummary,
+                        item_id: Some("rs_mid".into()),
+                        call_id: None,
+                        delta: "Running step 0".into(),
+                    })
+                    .await;
+                step0_started.notify_one();
+                allow_step0_finish.notified().await;
+                let code_json = json!({ "code": "return 7 * 6;" }).to_string();
+                Ok(vec![ModelOutputItem::ToolCall {
+                    call_id: "call_mid_0".into(),
+                    tool_name: RUN_JS_TOOL_NAME.into(),
+                    arguments_json: code_json,
+                }])
+            } else {
+                step1_saw_injected.store(saw_steering, Ordering::SeqCst);
+                let reply = if saw_steering {
+                    "Adjusted to 99."
+                } else {
+                    "Missed steering."
+                };
+                let _ = delta_tx
+                    .send(StreamDelta {
+                        field: StreamDeltaField::Message,
+                        item_id: None,
+                        call_id: None,
+                        delta: reply.into(),
+                    })
+                    .await;
+                Ok(vec![ModelOutputItem::Message {
+                    text: reply.into(),
+                }])
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn mid_turn_message_is_injected_before_next_step_and_broadcast_live() {
+    let dir = TempDir::new("api-mid-turn");
+    let paths = DataPaths::from_root(&dir.path);
+    paths.ensure_dirs().unwrap();
+    let workspace = dir.path.join("ws");
+    fs::create_dir_all(&workspace).unwrap();
+
+    let config = NodeConfig::load_or_create(&paths.root().join("config.json"), workspace.clone())
+        .expect("init config");
+    let store = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths).unwrap());
+    let plugins = PluginRegistry::new();
+    register_coding_tools(&plugins, workspace, paths.blobs_dir.clone(), None).unwrap();
+
+    let step0_started = Arc::new(tokio::sync::Notify::new());
+    let allow_step0_finish = Arc::new(tokio::sync::Notify::new());
+    let step1_saw_injected = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    let state = ApiState::new(paths.clone(), store, plugins, config).with_llm_override(Arc::new(
+        MidTurnSteeringMockLlm {
+            step: AtomicUsize::new(0),
+            step0_started: Arc::clone(&step0_started),
+            allow_step0_finish: Arc::clone(&allow_step0_finish),
+            step1_saw_injected: Arc::clone(&step1_saw_injected),
+        },
+    ));
+    let mut broadcast_rx = state.subscribe_events();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, build_api_router(state))
+            .await
+            .unwrap();
+    });
+
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let base = format!("http://{addr}");
+
+    let char_cfg = CharacterConfig::new("cloudra", "Cloudra", "Be direct.", "gpt-5.2");
+    http.post(format!("{base}/api/v1/characters"))
+        .json(&char_cfg)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    // Start turn 1 in the background.
+    let http_turn1 = http.clone();
+    let base_turn1 = base.clone();
+    let turn1_task = tokio::spawn(async move {
+        http_turn1
+            .post(format!("{base_turn1}/api/v1/characters/cloudra/messages/stream"))
+            .json(&json!({ "text": "start long task" }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .await
+            .unwrap()
+    });
+
+    // Wait until step 0 is actively executing inside the LLM call.
+    tokio::time::timeout(std::time::Duration::from_secs(5), step0_started.notified())
+        .await
+        .expect("step 0 should start");
+
+    // Verify active-stream reports active_turn = true while running.
+    let mid_stream: Value = http
+        .get(format!("{base}/api/v1/characters/cloudra/active-stream"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mid_stream["active_turn"], json!(true));
+
+    // Send a mid-turn steering message while turn 1 is still running; it must NOT block.
+    let queued_sse = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        async {
+            http.post(format!("{base}/api/v1/characters/cloudra/messages/stream"))
+                .json(&json!({ "text": "change plan: return 99" }))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .text()
+                .await
+                .unwrap()
+        },
+    )
+    .await
+    .expect("mid-turn message must return immediately without blocking on runtime mutex");
+
+    assert!(
+        queued_sse.contains("\"type\":\"input_queued\""),
+        "expected input_queued frame, got: {queued_sse}"
+    );
+
+    // Let step 0 finish so the loop commits step 0, injects the queued message, and runs step 1.
+    allow_step0_finish.notify_one();
+
+    let turn1_sse = tokio::time::timeout(std::time::Duration::from_secs(5), turn1_task)
+        .await
+        .expect("turn 1 should finish")
+        .unwrap();
+
+    assert!(
+        turn1_sse.contains("\"type\":\"input_injected\""),
+        "turn 1 SSE should emit input_injected, got: {turn1_sse}"
+    );
+    assert!(
+        turn1_sse.contains("Adjusted to 99."),
+        "step 1 should observe mid-turn steering before finishing, got: {turn1_sse}"
+    );
+    assert!(
+        step1_saw_injected.load(Ordering::SeqCst),
+        "step 1 model input must contain the mid-turn user message"
+    );
+
+    // Global broadcast stream should also have received live character_stream events.
+    let mut saw_broadcast_injected = false;
+    let mut saw_broadcast_step = false;
+    while let Ok(ev) = broadcast_rx.try_recv() {
+        if let animus_node::network::ServerPushEvent::CharacterStream { event, .. } = ev {
+            if matches!(event, RuntimeStreamEvent::InputInjected { .. }) {
+                saw_broadcast_injected = true;
+            }
+            if matches!(event, RuntimeStreamEvent::StepCommitted { .. }) {
+                saw_broadcast_step = true;
+            }
+        }
+    }
+    assert!(saw_broadcast_step, "broadcast should include StepCommitted");
+    assert!(
+        saw_broadcast_injected,
+        "broadcast should include InputInjected"
+    );
+
+    // Final active-stream should contain both user inputs and active_turn = false.
+    let final_stream: Value = http
+        .get(format!("{base}/api/v1/characters/cloudra/active-stream"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(final_stream["active_turn"], json!(false));
+    let events_arr = final_stream["events"].as_array().unwrap();
+    let user_texts: Vec<&str> = events_arr
+        .iter()
+        .filter(|e| e["payload"]["type"] == "input_recorded")
+        .filter_map(|e| e["payload"]["content"].as_str())
+        .collect();
+    assert_eq!(user_texts, vec!["start long task", "change plan: return 99"]);
+
+    server.abort();
+}
+
+struct HangingMockLlm {
+    call_count: AtomicUsize,
+    entered: Arc<tokio::sync::Notify>,
+}
+
+impl LlmProvider for HangingMockLlm {
+    fn complete<'a>(
+        &'a self,
+        _request: ModelRequest<'a>,
+    ) -> BoxFuture<'a, Result<Vec<ModelOutputItem>, String>> {
+        Box::pin(async { Ok(vec![]) })
+    }
+
+    fn complete_stream<'a>(
+        &'a self,
+        _request: ModelRequest<'a>,
+        _delta_tx: mpsc::Sender<StreamDelta>,
+    ) -> BoxFuture<'a, Result<Vec<ModelOutputItem>, String>> {
+        let idx = self.call_count.fetch_add(1, Ordering::SeqCst);
+        let entered = Arc::clone(&self.entered);
+        Box::pin(async move {
+            if idx == 0 {
+                entered.notify_one();
+                std::future::pending::<Result<Vec<ModelOutputItem>, String>>().await
+            } else {
+                Ok(vec![ModelOutputItem::Message {
+                    text: "Fresh turn after stop.".into(),
+                }])
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn stop_endpoint_cancels_running_turn_and_releases_runtime_immediately() {
+    let dir = TempDir::new("api-stop-turn");
+    let paths = DataPaths::from_root(&dir.path);
+    paths.ensure_dirs().unwrap();
+    let workspace = dir.path.join("ws");
+    fs::create_dir_all(&workspace).unwrap();
+
+    let config = NodeConfig::load_or_create(&paths.root().join("config.json"), workspace.clone())
+        .expect("init config");
+    let store = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths).unwrap());
+    let plugins = PluginRegistry::new();
+    let entered = Arc::new(tokio::sync::Notify::new());
+
+    let state = ApiState::new(paths.clone(), store, plugins, config).with_llm_override(Arc::new(
+        HangingMockLlm {
+            call_count: AtomicUsize::new(0),
+            entered: Arc::clone(&entered),
+        },
+    ));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, build_api_router(state))
+            .await
+            .unwrap();
+    });
+
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let base = format!("http://{addr}");
+
+    let char_cfg = CharacterConfig::new("cloudra", "Cloudra", "Be direct.", "gpt-5.2");
+    http.post(format!("{base}/api/v1/characters"))
+        .json(&char_cfg)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let http_hang = http.clone();
+    let base_hang = base.clone();
+    let hang_task = tokio::spawn(async move {
+        http_hang
+            .post(format!("{base_hang}/api/v1/characters/cloudra/messages/stream"))
+            .json(&json!({ "text": "hang forever" }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .await
+            .unwrap()
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+        .await
+        .expect("hanging turn should enter LLM");
+
+    let stop_res: Value = http
+        .post(format!("{base}/api/v1/characters/cloudra/stop"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(stop_res["stopped"], json!(true));
+
+    let hang_sse = tokio::time::timeout(std::time::Duration::from_secs(3), hang_task)
+        .await
+        .expect("stopped turn must terminate promptly")
+        .unwrap();
+    assert!(
+        hang_sse.contains("\"type\":\"turn_cancelled\""),
+        "expected turn_cancelled frame, got: {hang_sse}"
+    );
+
+    // Subsequent message should run immediately because the mutex was released.
+    let next_sse = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        async {
+            http.post(format!("{base}/api/v1/characters/cloudra/messages/stream"))
+                .json(&json!({ "text": "next message" }))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .text()
+                .await
+                .unwrap()
+        },
+    )
+    .await
+    .expect("follow-up turn after stop must not block");
+    assert!(next_sse.contains("Fresh turn after stop."));
+
+    server.abort();
+}

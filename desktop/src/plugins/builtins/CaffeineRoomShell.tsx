@@ -96,9 +96,12 @@ export const CaffeineRoomShell: React.FC<AnimusShellProps> = ({
   const [saving, setSaving] = useState(false);
   const [savedHint, setSavedHint] = useState(false);
 
+  const lastChatItem = chatItems[chatItems.length - 1];
+  const scrollSignal = `${chatItems.length}:${lastChatItem?.text.length ?? 0}:${lastChatItem?.toolLog?.length ?? 0}:${isStreaming}`;
+
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "auto" });
-  }, [chatItems.length, isStreaming]);
+  }, [scrollSignal]);
 
   useEffect(() => {
     const el = textareaRef.current;
@@ -255,7 +258,7 @@ export const CaffeineRoomShell: React.FC<AnimusShellProps> = ({
   function submitSend(e?: React.FormEvent) {
     e?.preventDefault();
     const trimmed = draft.trim();
-    if ((!trimmed && attachedFiles.length === 0) || isStreaming) return;
+    if (!trimmed && attachedFiles.length === 0) return;
     onSend(trimmed);
     setDraft("");
   }
@@ -736,16 +739,17 @@ export const CaffeineRoomShell: React.FC<AnimusShellProps> = ({
                   {expandedInput ? t.collapseInput : t.expandInput}
                 </button>
               </div>
-              {isStreaming ? (
-                <button
-                  type="button"
-                  onClick={onStop}
-                  className="px-3 py-1.5 text-[13px] cursor-pointer"
-                  style={{ ...btnStyle, borderColor: p.red, color: p.red }}
-                >
-                  {t.stopAction}
-                </button>
-              ) : (
+              <div className="flex items-center gap-1">
+                {isStreaming && (
+                  <button
+                    type="button"
+                    onClick={onStop}
+                    className="px-2.5 py-1.5 text-[13px] cursor-pointer"
+                    style={{ ...btnStyle, borderColor: p.red, color: p.red }}
+                  >
+                    {t.stopAction}
+                  </button>
+                )}
                 <button
                   type="submit"
                   disabled={!draft.trim() && attachedFiles.length === 0}
@@ -754,7 +758,7 @@ export const CaffeineRoomShell: React.FC<AnimusShellProps> = ({
                 >
                   {t.sendAction}
                 </button>
-              )}
+              </div>
             </div>
           </div>
         </form>

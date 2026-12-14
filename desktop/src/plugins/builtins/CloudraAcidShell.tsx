@@ -132,9 +132,12 @@ export const CloudraAcidShell: React.FC<AnimusShellProps> = ({
   const [saving, setSaving] = useState(false);
   const [savedHint, setSavedHint] = useState(false);
 
+  const lastChatItem = chatItems[chatItems.length - 1];
+  const scrollSignal = `${chatItems.length}:${lastChatItem?.text.length ?? 0}:${lastChatItem?.toolLog?.length ?? 0}:${isStreaming}`;
+
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [chatItems.length, isStreaming]);
+  }, [scrollSignal]);
 
   useEffect(() => {
     const el = textareaRef.current;
@@ -216,7 +219,7 @@ export const CloudraAcidShell: React.FC<AnimusShellProps> = ({
   function submitSend(e?: React.FormEvent) {
     e?.preventDefault();
     const trimmed = draft.trim();
-    if ((!trimmed && attachedFiles.length === 0) || isStreaming) return;
+    if (!trimmed && attachedFiles.length === 0) return;
     onSend(trimmed);
     setDraft("");
   }
@@ -805,21 +808,22 @@ export const CloudraAcidShell: React.FC<AnimusShellProps> = ({
                 </button>
               </div>
 
-              {isStreaming ? (
-                <button
-                  type="button"
-                  onClick={onStop}
-                  className="h-9 px-4 rounded-[10px] text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
-                  style={{
-                    backgroundColor: "#fdf4f4",
-                    border: `1px solid ${ACID.red}`,
-                    color: ACID.red,
-                  }}
-                >
-                  <StopIcon />
-                  <span>{t.stopAction}</span>
-                </button>
-              ) : (
+              <div className="flex items-center gap-2">
+                {isStreaming && (
+                  <button
+                    type="button"
+                    onClick={onStop}
+                    className="h-9 px-4 rounded-[10px] text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                    style={{
+                      backgroundColor: "#fdf4f4",
+                      border: `1px solid ${ACID.red}`,
+                      color: ACID.red,
+                    }}
+                  >
+                    <StopIcon />
+                    <span>{t.stopAction}</span>
+                  </button>
+                )}
                 <button
                   type="submit"
                   disabled={!draft.trim() && attachedFiles.length === 0}
@@ -829,7 +833,7 @@ export const CloudraAcidShell: React.FC<AnimusShellProps> = ({
                   <SendIcon />
                   <span>{t.sendAction}</span>
                 </button>
-              )}
+              </div>
             </div>
           </div>
         </form>

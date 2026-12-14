@@ -852,6 +852,13 @@ export class AnimusClient {
     );
   }
 
+  async stopTurn(characterId: string): Promise<{ character_id: string; stopped: boolean }> {
+    return this.jsonRequest(
+      "POST",
+      `/api/v1/characters/${encodeURIComponent(characterId)}/stop`,
+    );
+  }
+
   /**
    * Streams typed `RuntimeStreamEvent` frames over SSE.
    * Each `delta` frame explicitly tags `field`: `"reasoning_summary" | "message" | "tool_arguments"`.

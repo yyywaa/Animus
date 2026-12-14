@@ -16,6 +16,7 @@ import {
   type PluginsOverviewResponse,
   type PublicNodeConfig,
   type RootIdentityResponse,
+  type RuntimeStreamEvent,
   type TrustedUserRecord,
 } from "@animus/client";
 import { TaskCenter } from "./components/TaskCenter";
@@ -46,6 +47,151 @@ import {
   saveAndApplyAppearance,
   type AppearanceSettings,
 } from "./theme";
+
+interface LiveToolEntry {
+  callId: string;
+  toolName: string;
+  status: "running" | "done" | "error";
+}
+
+interface LiveStepDraft {
+  step: number;
+  eventId?: string;
+  text: string;
+  reasoning: string;
+  tools: LiveToolEntry[];
+}
+
+interface LiveTurnState {
+  active: boolean;
+  pendingUsers: Array<{ id: string; text: string; queued?: boolean }>;
+  steps: LiveStepDraft[];
+  error?: string;
+}
+
+function emptyLiveTurn(): LiveTurnState {
+  return { active: false, pendingUsers: [], steps: [] };
+}
+
+function formatLiveToolLine(tool: LiveToolEntry): string {
+  if (tool.status === "running") return `running ${tool.toolName}…`;
+  if (tool.status === "error") return `failed ${tool.toolName}`;
+  return `done ${tool.toolName}`;
+}
+
+function applyRuntimeEventToLiveTurn(
+  prev: LiveTurnState | undefined,
+  ev: RuntimeStreamEvent,
+): LiveTurnState {
+  const base = prev ?? emptyLiveTurn();
+
+  if (ev.type === "turn_started") {
+    return {
+      ...base,
+      active: true,
+      error: undefined,
+    };
+  }
+
+  if (ev.type === "input_queued") {
+    const alreadyPending = base.pendingUsers.some((u) => u.text === ev.text);
+    return {
+      ...base,
+      active: true,
+      pendingUsers: alreadyPending
+        ? base.pendingUsers.map((u) => (u.text === ev.text ? { ...u, queued: true } : u))
+        : [...base.pendingUsers, { id: `queued-${Date.now()}-${Math.random()}`, text: ev.text, queued: true }],
+    };
+  }
+
+  if (ev.type === "input_injected") {
+    let removed = false;
+    const nextPending = base.pendingUsers.filter((u) => {
+      if (!removed && u.text === ev.text) {
+        removed = true;
+        return false;
+      }
+      return true;
+    });
+    return {
+      ...base,
+      active: true,
+      pendingUsers: nextPending,
+    };
+  }
+
+  if (ev.type === "delta") {
+    const steps = [...base.steps];
+    let idx = steps.findIndex((s) => s.step === ev.step);
+    if (idx === -1) {
+      steps.push({ step: ev.step, text: "", reasoning: "", tools: [] });
+      idx = steps.length - 1;
+    }
+    const target = { ...steps[idx]! };
+    if (ev.field === "message") {
+      target.text += ev.delta;
+    } else if (ev.field === "reasoning_summary") {
+      target.reasoning += ev.delta;
+    }
+    steps[idx] = target;
+    return { ...base, active: true, steps, error: undefined };
+  }
+
+  if (ev.type === "tool_started") {
+    const steps = [...base.steps];
+    let idx = steps.findIndex((s) => s.step === ev.step);
+    if (idx === -1) {
+      steps.push({ step: ev.step, text: "", reasoning: "", tools: [] });
+      idx = steps.length - 1;
+    }
+    const target = { ...steps[idx]!, tools: [...steps[idx]!.tools] };
+    const existingIdx = target.tools.findIndex((t) => t.callId === ev.call_id);
+    if (existingIdx === -1) {
+      target.tools.push({ callId: ev.call_id, toolName: ev.tool_name, status: "running" });
+    } else {
+      target.tools[existingIdx] = { callId: ev.call_id, toolName: ev.tool_name, status: "running" };
+    }
+    steps[idx] = target;
+    return { ...base, active: true, steps, error: undefined };
+  }
+
+  if (ev.type === "tool_finished") {
+    const steps = base.steps.map((s) => {
+      if (s.step !== ev.step) return s;
+      return {
+        ...s,
+        tools: s.tools.map((t) =>
+          t.callId === ev.call_id ? { ...t, status: ev.is_error ? ("error" as const) : ("done" as const) } : t,
+        ),
+      };
+    });
+    return { ...base, active: true, steps };
+  }
+
+  if (ev.type === "step_committed") {
+    const steps = base.steps.map((s) =>
+      s.step === ev.step ? { ...s, eventId: ev.event_id } : s,
+    );
+    return { ...base, active: true, steps };
+  }
+
+  if (ev.type === "turn_completed" || ev.type === "turn_cancelled") {
+    return {
+      ...base,
+      active: false,
+    };
+  }
+
+  if (ev.type === "error") {
+    return {
+      ...base,
+      active: false,
+      error: ev.message,
+    };
+  }
+
+  return base;
+}
 
 function convertStreamToChatItems(res: ActiveStreamResponse): ChatTurnItem[] {
   const revoked = new Set(res.revoked_event_ids);
@@ -123,11 +269,89 @@ export const App: React.FC = () => {
   const [memory, setMemory] = useState<CharacterMemorySnapshot | null>(null);
 
   const [activeExpId, setActiveExpId] = useState<string | null>(null);
-  const [chatItems, setChatItems] = useState<ChatTurnItem[]>([]);
-  const [isStreaming, setIsStreaming] = useState(false);
+  const [committedItems, setCommittedItems] = useState<ChatTurnItem[]>([]);
+  const [liveTurns, setLiveTurns] = useState<Record<string, LiveTurnState>>({});
+  const liveTurnsRef = useRef<Record<string, LiveTurnState>>({});
+  liveTurnsRef.current = liveTurns;
+  const localPrimaryStreamRef = useRef<Record<string, number>>({});
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [attachedFiles, setAttachedFiles] = useState<string[]>([]);
   const abortRef = useRef<AbortController | null>(null);
+
+  const selectedLiveTurn = selectedCharId ? liveTurns[selectedCharId] : undefined;
+  const isStreaming = Boolean(selectedLiveTurn?.active);
+
+  const chatItems = useMemo<ChatTurnItem[]>(() => {
+    if (!selectedLiveTurn) return committedItems;
+
+    const committedEventIds = new Set<string>();
+    for (const item of committedItems) {
+      for (const eid of item.eventIds) committedEventIds.add(eid);
+    }
+
+    const merged: ChatTurnItem[] = [...committedItems];
+
+    // Append uncommitted in-progress assistant steps first, then any still-queued user inputs.
+    const uncommittedSteps = selectedLiveTurn.steps.filter(
+      (s) => !(s.eventId && committedEventIds.has(s.eventId)),
+    );
+    for (const s of uncommittedSteps) {
+      const toolLog = s.tools.map(formatLiveToolLine);
+      merged.push({
+        id: `live-step-${s.step}`,
+        eventIds: s.eventId ? [s.eventId] : [],
+        role: "assistant",
+        text: s.text,
+        reasoning: s.reasoning || undefined,
+        toolLog: toolLog.length > 0 ? toolLog : undefined,
+        streaming: selectedLiveTurn.active && !s.eventId,
+      });
+    }
+
+    // If a turn is active but no delta/tool has arrived yet for the current step, show a live placeholder.
+    const hasActiveUncommittedStep = uncommittedSteps.some((s) => !s.eventId);
+    if (selectedLiveTurn.active && !hasActiveUncommittedStep) {
+      merged.push({
+        id: "live-step-waiting",
+        eventIds: [],
+        role: "assistant",
+        text: "",
+        streaming: true,
+      });
+    }
+
+    // Append optimistic / queued user messages that have not yet appeared at the tail of committedItems.
+    const recentCommittedUserTexts = new Set(
+      committedItems
+        .slice(-6)
+        .filter((i) => i.role === "user")
+        .map((i) => i.text),
+    );
+    for (const u of selectedLiveTurn.pendingUsers) {
+      if (!u.queued && recentCommittedUserTexts.has(u.text)) {
+        continue;
+      }
+      merged.push({
+        id: u.id,
+        eventIds: [],
+        role: "user",
+        text: u.text,
+        streaming: Boolean(u.queued),
+      });
+    }
+
+    if (selectedLiveTurn.error) {
+      merged.push({
+        id: "live-error",
+        eventIds: [],
+        role: "assistant",
+        text: `[Error] ${selectedLiveTurn.error}`,
+        streaming: false,
+      });
+    }
+
+    return merged;
+  }, [committedItems, selectedLiveTurn]);
 
   const [sections, setSections] = useState<InspectorSectionsState>({
     rightOpen: true,
@@ -251,9 +475,49 @@ export const App: React.FC = () => {
         if (viewReqSeqRef.current !== seq || selectedCharRef.current !== cid) {
           return;
         }
+        const nextCommitted = convertStreamToChatItems(stream);
+        const committedIds = new Set<string>();
+        for (const item of nextCommitted) {
+          for (const eid of item.eventIds) committedIds.add(eid);
+        }
         setMemory(mem);
         setActiveExpId(stream.experience_id);
-        setChatItems(convertStreamToChatItems(stream));
+        setCommittedItems(nextCommitted);
+        setLiveTurns((prev) => {
+          const cur = prev[cid];
+          const backendBusy = Boolean(stream.active_turn);
+          if (!cur) {
+            if (!backendBusy) return prev;
+            return { ...prev, [cid]: { ...emptyLiveTurn(), active: true } };
+          }
+          const remainingSteps = cur.steps.filter(
+            (s) => !(s.eventId && committedIds.has(s.eventId)),
+          );
+          const recentCommittedUserTexts = new Set(
+            nextCommitted
+              .slice(-8)
+              .filter((i) => i.role === "user")
+              .map((i) => i.text),
+          );
+          const remainingUsers = cur.pendingUsers.filter(
+            (u) => u.queued || !recentCommittedUserTexts.has(u.text),
+          );
+          const stillActive = cur.active || backendBusy;
+          if (!stillActive && remainingSteps.length === 0 && remainingUsers.length === 0 && !cur.error) {
+            const next = { ...prev };
+            delete next[cid];
+            return next;
+          }
+          return {
+            ...prev,
+            [cid]: {
+              ...cur,
+              active: stillActive,
+              steps: remainingSteps,
+              pendingUsers: remainingUsers,
+            },
+          };
+        });
       } catch {
         // ignore if character deleted
       }
@@ -279,10 +543,33 @@ export const App: React.FC = () => {
       void refreshCharacterView(selectedCharId);
     } else {
       setMemory(null);
-      setChatItems([]);
+      setCommittedItems([]);
       setActiveExpId(null);
     }
   }, [selectedCharId, refreshCharacterView]);
+
+  const handleRuntimeEvent = useCallback(
+    (cid: string, ev: RuntimeStreamEvent) => {
+      if (ev.type === "error" && cid === selectedCharRef.current) {
+        setErrorBanner(ev.message);
+      }
+      setLiveTurns((prev) => ({
+        ...prev,
+        [cid]: applyRuntimeEventToLiveTurn(prev[cid], ev),
+      }));
+      if (
+        cid === selectedCharRef.current &&
+        (ev.type === "turn_started" ||
+          ev.type === "step_committed" ||
+          ev.type === "input_injected" ||
+          ev.type === "turn_completed" ||
+          ev.type === "turn_cancelled")
+      ) {
+        void refreshCharacterView(cid);
+      }
+    },
+    [refreshCharacterView],
+  );
 
   // Subscribe to global proactive server SSE events with automatic reconnect
   useEffect(() => {
@@ -299,13 +586,12 @@ export const App: React.FC = () => {
               if (activeId && (!ev.character_id || ev.character_id === activeId)) {
                 void refreshCharacterView(activeId);
               }
-            } else if (
-              ev.type === "character_stream" &&
-              ev.character_id === selectedCharRef.current
-            ) {
-              if (ev.event.type === "turn_started" || ev.event.type === "turn_completed") {
-                void refreshCharacterView(ev.character_id);
+            } else if (ev.type === "character_stream") {
+              // Skip duplicate delivery when this tab already holds the direct primary SSE stream.
+              if (localPrimaryStreamRef.current[ev.character_id]) {
+                continue;
               }
+              handleRuntimeEvent(ev.character_id, ev.event);
             }
           }
         } catch {
@@ -316,7 +602,7 @@ export const App: React.FC = () => {
       }
     })();
     return () => controller.abort();
-  }, [client, refreshGlobal, refreshCharacterView]);
+  }, [client, refreshGlobal, refreshCharacterView, handleRuntimeEvent]);
 
   async function runWithErrorSurface(fn: () => Promise<void>) {
     setErrorBanner(null);
@@ -354,7 +640,7 @@ export const App: React.FC = () => {
       setCharacters(remaining);
       if (selectedCharId === id) {
         setSelectedCharId(remaining[0]?.character_id ?? null);
-        setChatItems([]);
+        setCommittedItems([]);
         setMemory(null);
       }
       await refreshGlobal();
@@ -388,7 +674,8 @@ export const App: React.FC = () => {
   }, [handleAddAttachedFiles]);
 
   async function handleSend(rawText: string) {
-    if (!selectedCharId) return;
+    const targetCharId = selectedCharId;
+    if (!targetCharId) return;
     const trimmed = rawText.trim();
     const filesToSend = attachedFiles;
     if (!trimmed && filesToSend.length === 0) return;
@@ -401,80 +688,99 @@ export const App: React.FC = () => {
 
     setAttachedFiles([]);
     setErrorBanner(null);
-    const tempUserId = `tmp-u-${Date.now()}`;
-    const tempAsstId = `tmp-a-${Date.now()}`;
 
-    setChatItems((prev) => [
-      ...prev,
-      { id: tempUserId, eventIds: [], role: "user", text },
-      { id: tempAsstId, eventIds: [], role: "assistant", text: "", reasoning: "", toolLog: [], streaming: true },
-    ]);
-    setIsStreaming(true);
+    const alreadyActive = Boolean(liveTurnsRef.current[targetCharId]?.active);
+    const tempUserId = `tmp-u-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+
+    setLiveTurns((prev) => {
+      const cur = prev[targetCharId] ?? emptyLiveTurn();
+      return {
+        ...prev,
+        [targetCharId]: {
+          ...cur,
+          active: true,
+          error: undefined,
+          pendingUsers: [
+            ...cur.pendingUsers,
+            { id: tempUserId, text, queued: alreadyActive },
+          ],
+        },
+      };
+    });
 
     const controller = new AbortController();
-    abortRef.current = controller;
+    const streamToken = Date.now() + Math.random();
+    const ownsPrimaryStream = !alreadyActive && !localPrimaryStreamRef.current[targetCharId];
+    if (ownsPrimaryStream) {
+      localPrimaryStreamRef.current[targetCharId] = streamToken;
+      abortRef.current = controller;
+    }
+
+    let wasQueued = false;
     let streamError: string | null = null;
 
     try {
-      for await (const ev of client.streamMessage(selectedCharId, text, controller.signal)) {
-        if (ev.type === "delta") {
-          setChatItems((prev) =>
-            prev.map((item) => {
-              if (item.id !== tempAsstId) return item;
-              if (ev.field === "message") {
-                return { ...item, text: item.text + ev.delta };
-              }
-              if (ev.field === "reasoning_summary") {
-                return { ...item, reasoning: (item.reasoning || "") + ev.delta };
-              }
-              return item;
-            }),
-          );
-        } else if (ev.type === "tool_started") {
-          setChatItems((prev) =>
-            prev.map((item) =>
-              item.id === tempAsstId
-                ? { ...item, toolLog: [...(item.toolLog || []), `running ${ev.tool_name}…`] }
-                : item,
-            ),
-          );
-        } else if (ev.type === "error") {
-          streamError = ev.message;
-          setErrorBanner(ev.message);
-          setChatItems((prev) =>
-            prev.map((item) =>
-              item.id === tempAsstId
-                ? { ...item, text: `[Error] ${ev.message}`, streaming: false }
-                : item,
-            ),
-          );
+      for await (const ev of client.streamMessage(targetCharId, text, controller.signal)) {
+        if (ev.type === "input_queued") {
+          wasQueued = true;
+          handleRuntimeEvent(targetCharId, ev);
+          break;
         }
+        if (ev.type === "error") {
+          streamError = ev.message;
+        }
+        handleRuntimeEvent(targetCharId, ev);
       }
     } catch (err) {
       if ((err as Error).name !== "AbortError") {
         const msg = err instanceof Error ? err.message : String(err);
         streamError = msg;
         setErrorBanner(msg);
-        setChatItems((prev) =>
-          prev.map((item) =>
-            item.id === tempAsstId
-              ? { ...item, text: `[Error] ${msg}`, streaming: false }
-              : item,
-          ),
-        );
+        setLiveTurns((prev) => {
+          const cur = prev[targetCharId] ?? emptyLiveTurn();
+          return {
+            ...prev,
+            [targetCharId]: {
+              ...cur,
+              active: wasQueued ? cur.active : false,
+              pendingUsers: cur.pendingUsers.filter((u) => u.id !== tempUserId),
+              error: msg,
+            },
+          };
+        });
       }
     } finally {
-      setIsStreaming(false);
-      abortRef.current = null;
-      if (!streamError && selectedCharRef.current === selectedCharId) {
-        await refreshCharacterView(selectedCharId);
+      if (ownsPrimaryStream && localPrimaryStreamRef.current[targetCharId] === streamToken) {
+        delete localPrimaryStreamRef.current[targetCharId];
       }
-      void refreshGlobal();
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+      }
+      if (!wasQueued) {
+        setLiveTurns((prev) => {
+          const cur = prev[targetCharId];
+          if (!cur) return prev;
+          return {
+            ...prev,
+            [targetCharId]: {
+              ...cur,
+              active: false,
+              pendingUsers: cur.pendingUsers.filter((u) => u.id !== tempUserId),
+            },
+          };
+        });
+        if (!streamError && selectedCharRef.current === targetCharId) {
+          await refreshCharacterView(targetCharId);
+        }
+        void refreshGlobal();
+      }
     }
   }
 
   function handleStop() {
-    abortRef.current?.abort();
+    if (selectedCharId) {
+      void client.stopTurn(selectedCharId).catch(() => {});
+    }
   }
 
   async function handleRevoke(eventIds: string[]) {

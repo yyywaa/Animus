@@ -18,7 +18,7 @@ use crate::core::{
     CharacterPolicy, CompactReference, CompactTrigger, CoreState, EventEnvelope, EventPayload,
     ExperienceKind, GroupAccessRole, MemorySlot, MemoryUpdateSource,
 };
-use crate::runtime::{CharacterConfig, DreamingEngine, RuntimeStreamEvent};
+use crate::runtime::{CharacterConfig, DreamingEngine, PendingInput, RuntimeStreamEvent};
 
 use super::p2p::{AuthResult, CharacterTarget};
 use super::state::ApiState;
@@ -94,6 +94,7 @@ pub fn router() -> Router<ApiState> {
             "/api/v1/characters/{id}/messages/stream",
             post(send_message_stream),
         )
+        .route("/api/v1/characters/{id}/stop", post(stop_character_turn))
 }
 
 fn now_unix_ms() -> i64 {
@@ -1118,12 +1119,14 @@ async fn get_active_stream(
         None => Vec::new(),
     };
     let revoked_event_ids: Vec<Uuid> = core.revoked_event_ids.into_iter().collect();
+    let active_turn = state.is_character_busy(&id);
     Ok(Json(json!({
         "character_id": id,
         "character_uuid": char_uuid,
         "experience_id": exp_id,
         "events": events,
         "revoked_event_ids": revoked_event_ids,
+        "active_turn": active_turn,
     })))
 }
 
@@ -1277,12 +1280,25 @@ async fn send_message(
     Ok(Json(json!(outcome)))
 }
 
+async fn stop_character_turn(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if let Err(err) = CharacterConfig::validate_id(&id) {
+        return Err(bad_request(&err));
+    }
+    let stopped = state.stop_character_turn(&id);
+    Ok(Json(json!({
+        "character_id": id,
+        "stopped": stopped,
+    })))
+}
+
 async fn send_message_stream(
     State(state): State<ApiState>,
     Path(id): Path<String>,
     Json(body): Json<SendMessageBody>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, (StatusCode, Json<Value>)> {
-    let rt_arc = state.get_or_load_runtime(&id).await.map_err(not_found)?;
     let owner_uid = state
         .store
         .vault()
@@ -1291,21 +1307,61 @@ async fn send_message_stream(
         .and_then(|v| v.read().unwrap().user_id())
         .unwrap_or_else(|| "owner".to_string());
 
-    let (tx, rx) = mpsc::channel::<RuntimeStreamEvent>(64);
-    tokio::spawn(async move {
-        let mut rt = rt_arc.lock().await;
-        let res = if let Some(exp_id) = body.experience_id {
-            rt.handle_experience_input_stream(exp_id, owner_uid, body.text, tx.clone(), None)
-                .await
-        } else {
-            rt.handle_user_input_stream(body.text, tx.clone()).await
-        };
-        if let Err(err) = res {
-            let _ = tx.send(RuntimeStreamEvent::Error { message: err }).await;
-        }
-    });
+    let (sse_tx, sse_rx) = mpsc::channel::<RuntimeStreamEvent>(64);
 
-    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+    // Fast path: if this character already has an active turn for the same
+    // experience, enqueue the message lock-free so the running step loop
+    // commits and injects it before the next LLM step instead of blocking
+    // behind the runtime mutex until the whole turn finishes.
+    if state.try_enqueue_mid_turn_input(
+        &id,
+        PendingInput {
+            experience_id: body.experience_id,
+            speaker_user_id: owner_uid.clone(),
+            text: body.text.clone(),
+            request_id: None,
+        },
+    ) {
+        let queued_ev = RuntimeStreamEvent::InputQueued { text: body.text };
+        state.publish_event(super::state::ServerPushEvent::CharacterStream {
+            character_id: id,
+            event: queued_ev.clone(),
+        });
+        let _ = sse_tx.send(queued_ev).await;
+        drop(sse_tx);
+    } else {
+        let rt_arc = state.get_or_load_runtime(&id).await.map_err(not_found)?;
+        let (raw_tx, mut raw_rx) = mpsc::channel::<RuntimeStreamEvent>(64);
+        let broadcast_state = state.clone();
+        let broadcast_cid = id.clone();
+
+        tokio::spawn(async move {
+            while let Some(ev) = raw_rx.recv().await {
+                broadcast_state.publish_event(super::state::ServerPushEvent::CharacterStream {
+                    character_id: broadcast_cid.clone(),
+                    event: ev.clone(),
+                });
+                let _ = sse_tx.send(ev).await;
+            }
+        });
+
+        tokio::spawn(async move {
+            let mut rt = rt_arc.lock().await;
+            let res = if let Some(exp_id) = body.experience_id {
+                rt.handle_experience_input_stream(exp_id, owner_uid, body.text, raw_tx.clone(), None)
+                    .await
+            } else {
+                rt.handle_user_input_stream(body.text, raw_tx.clone()).await
+            };
+            if let Err(err) = res {
+                let _ = raw_tx
+                    .send(RuntimeStreamEvent::Error { message: err })
+                    .await;
+            }
+        });
+    }
+
+    let stream = futures_util::stream::unfold(sse_rx, |mut rx| async move {
         let ev = rx.recv().await?;
         let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".to_string());
         Some((Ok(Event::default().data(data)), rx))

@@ -73,9 +73,12 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   const bottomRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
+  const lastItem = items[items.length - 1];
+  const scrollSignal = `${items.length}:${lastItem?.text.length ?? 0}:${lastItem?.toolLog?.length ?? 0}:${isStreaming}`;
+
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [items.length, isStreaming]);
+  }, [scrollSignal]);
 
   // Auto-grow textarea cleanly for long messages
   useEffect(() => {
@@ -93,7 +96,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   function handleSubmit(e?: React.FormEvent) {
     e?.preventDefault();
     const trimmed = draft.trim();
-    if ((!trimmed && attachedFiles.length === 0) || isStreaming) return;
+    if (!trimmed && attachedFiles.length === 0) return;
     onSend(trimmed);
     setDraft("");
   }
@@ -362,16 +365,17 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                   {expandedInput ? t.collapseInput : t.expandInput}
                 </button>
               </div>
-              {isStreaming ? (
-                <button
-                  type="button"
-                  onClick={onStop}
-                  className="h-8 px-2.5 rounded-md border border-[var(--danger)] text-[var(--danger)] hover:bg-[var(--surface-muted)] flex items-center justify-center gap-1 text-xs cursor-pointer"
-                >
-                  <StopIcon />
-                  <span>{t.stopAction}</span>
-                </button>
-              ) : (
+              <div className="flex items-center gap-1.5">
+                {isStreaming && (
+                  <button
+                    type="button"
+                    onClick={onStop}
+                    className="h-8 px-2.5 rounded-md border border-[var(--danger)] text-[var(--danger)] hover:bg-[var(--surface-muted)] flex items-center justify-center gap-1 text-xs cursor-pointer"
+                  >
+                    <StopIcon />
+                    <span>{t.stopAction}</span>
+                  </button>
+                )}
                 <button
                   type="submit"
                   disabled={!draft.trim() && attachedFiles.length === 0}
@@ -380,7 +384,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                   <SendIcon />
                   <span>{t.sendAction}</span>
                 </button>
-              )}
+              </div>
             </div>
           </div>
         </div>

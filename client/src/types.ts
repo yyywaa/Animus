@@ -198,6 +198,7 @@ export interface ActiveStreamResponse {
     payload: Record<string, unknown> & { type: string };
   }>;
   revoked_event_ids: string[];
+  active_turn?: boolean;
 }
 
 export interface RevokeEventsResponse {
@@ -360,6 +361,13 @@ export type StreamDeltaField =
 
 export type RuntimeStreamEvent =
   | { type: "input_already_recorded"; experience_id: string }
+  | { type: "input_queued"; text: string }
+  | {
+      type: "input_injected";
+      experience_id: string;
+      event_id: string;
+      text: string;
+    }
   | {
       type: "turn_started";
       character_id: string;
@@ -393,10 +401,22 @@ export type RuntimeStreamEvent =
       event_id: string;
     }
   | {
+      type: "compacted";
+      experience_id: string;
+      checkpoint_event_id: string;
+      covered_count: number;
+      trigger: string;
+    }
+  | {
       type: "turn_completed";
       experience_id: string;
       steps_executed: number;
       final_message: string | null;
+    }
+  | {
+      type: "turn_cancelled";
+      experience_id: string;
+      steps_executed: number;
     }
   | {
       type: "error";

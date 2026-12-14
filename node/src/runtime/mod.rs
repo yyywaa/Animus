@@ -27,7 +27,7 @@ pub use config::{
     SandboxSettingsPatch,
 };
 pub use dreaming::{DreamOutcome, DreamingEngine};
-pub use engine::{CharacterRuntime, RuntimeStreamEvent, TurnOutcome};
+pub use engine::{CharacterRuntime, PendingInput, RuntimeStreamEvent, TurnControl, TurnOutcome};
 pub use fix::{ConflictFixEngine, ConflictFixOutcome};
 pub use llm::{
     LlmProvider, ModelCompletion, ModelRequest, RUN_JS_TOOL_NAME, ResponsesClient, StreamDelta,
