@@ -1,5 +1,6 @@
 //! Local HTTP/SSE server for desktop/CLI clients and embedded Iroh P2P transport.
 
+mod hosting;
 pub mod jobs;
 pub mod p2p;
 mod routes_boards;

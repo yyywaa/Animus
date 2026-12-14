@@ -47,6 +47,10 @@ pub fn router() -> Router<ApiState> {
                 .delete(delete_character),
         )
         .route(
+            "/api/v1/characters/{id}/host/{device}",
+            post(super::hosting::host),
+        )
+        .route(
             "/api/v1/characters/{id}/policy",
             get(get_policy).put(put_policy),
         )

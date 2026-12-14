@@ -2444,7 +2444,20 @@ async fn create_character_bootstraps_dek_and_policy_and_resolves_custom_slug_wit
     let friend_user = HybridSigningKey::generate().unwrap();
 
     let id_host = make_identity(&paths_host.device_key, &owner_user, DeviceTrustTier::FullTerritory);
-    let id_pc = make_identity(&paths_pc.device_key, &owner_user, DeviceTrustTier::FullTerritory);
+    let (vault_pc, store_pc) = open_test_vault_and_store(&paths_pc, 0x92);
+    vault_pc.write().unwrap().clear_user_signing_key().unwrap();
+    let id_pc = {
+        let vault = vault_pc.read().unwrap();
+        let device = load_or_create_secret_key(&paths_pc.device_key).unwrap().public().to_string();
+        let delegation = DeviceDelegation::sign(
+            &owner_user, device, vault.device_sig_key().verify_key().clone(),
+            vault.device_kem_key().public_key(), DeviceTrustTier::FullTerritory,
+            now_ms() - 1000, None,
+        ).unwrap();
+        P2pNodeIdentity::new(
+            vault.device_sig_key().clone(), vault.device_kem_key().public_key(), delegation,
+        ).unwrap()
+    };
     let id_phone = make_identity(&paths_phone.device_key, &owner_user, DeviceTrustTier::StandardDevice);
     let id_friend = make_identity(&paths_friend.device_key, &friend_user, DeviceTrustTier::FullTerritory);
 
@@ -2484,7 +2497,7 @@ async fn create_character_bootstraps_dek_and_policy_and_resolves_custom_slug_wit
             owner_user.user_id(),
             None,
             CharacterTarget::AnyOfOwner,
-            [PeerScope::Capabilities, PeerScope::RpcTool],
+            [PeerScope::Capabilities, PeerScope::RpcTool, PeerScope::ClientAdmin],
         )
         .unwrap();
     let terr_phone =
@@ -2518,9 +2531,9 @@ async fn create_character_bootstraps_dek_and_policy_and_resolves_custom_slug_wit
         id_pc,
         users_pc,
         terr_pc,
-        None,
-        None,
-        plugins_pc,
+        Some(store_pc.clone()),
+        Some(vault_pc.clone()),
+        plugins_pc.clone(),
         None,
         false,
     )
@@ -2625,6 +2638,24 @@ async fn create_character_bootstraps_dek_and_policy_and_resolves_custom_slug_wit
         vault_host.read().unwrap().active_dek(slug_uuid).is_ok(),
         "create_character must provision initial CharacterDek"
     );
+
+    // A blank, explicitly authorized device receives the slug and DEK, never user.key.
+    use tower::ServiceExt;
+    let pc = ApiState::new(
+        paths_pc.clone(), store_pc, plugins_pc, NodeConfig::default_for_root(dir_pc.path.clone()),
+    ).with_p2p(node_pc.clone());
+    let router = animus_node::network::build_api_router(_api_host.clone());
+    let install = || axum::http::Request::post(format!(
+        "/api/v1/characters/{slug_id}/host/{}", node_pc.endpoint_id()
+    )).body(axum::body::Body::empty()).unwrap();
+    let response = router.clone().oneshot(install()).await.unwrap();
+    assert!(response.status().is_success(), "{:?}",
+        axum::body::to_bytes(response.into_body(), 8192).await.unwrap());
+    assert_eq!(pc.load_character(slug_id).unwrap().resolved_uuid(), slug_uuid);
+    assert!(vault_pc.read().unwrap().user_signing_key().is_none());
+    assert!(vault_pc.read().unwrap().active_dek(slug_uuid).unwrap()
+        == vault_host.read().unwrap().active_dek(slug_uuid).unwrap());
+    assert!(!router.oneshot(install()).await.unwrap().status().is_success());
 
     // 3. Immediately visible in list_characters.
     let list_resp = node_pc
