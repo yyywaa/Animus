@@ -485,9 +485,16 @@ impl ApiState {
             }
         }
 
-        if total_resolved > 0 {
-            let _ = self.coordinator.sync_priority_once().await?;
-        }
+        // Even if publishing the fix fails, the first pull is already committed.
+        let follow_up = if total_resolved > 0 {
+            self.coordinator.sync_priority_once().await
+        } else {
+            Ok(None)
+        };
+        let pulled = pulled + match &follow_up {
+            Ok(Some((_, _, count))) => *count,
+            _ => 0,
+        };
 
         // Refresh warm cached runtimes so remote Memory updates rebuild context
         // and remote Experience updates append directory hints (AGENTS.md §6.3).
@@ -509,6 +516,10 @@ impl ApiState {
                 }
             }
         }
+        if pulled > 0 || total_resolved > 0 {
+            self.publish_event(ServerPushEvent::StateChanged { character_id: None });
+        }
+        follow_up?;
         Ok(total_resolved)
     }
 
