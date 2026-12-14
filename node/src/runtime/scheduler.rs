@@ -229,14 +229,14 @@ impl BackgroundCoordinator {
             return Ok(blocked_or_prompt);
         }
 
-        // Loop until all selected pending stream events are pushed in batches.
+        const PAGE_SIZE: usize = 50;
         let mut total_pushed = 0usize;
         let mut total_acked = 0usize;
         let mut total_pulled = 0usize;
         let mut bootstrapped_priority = false;
         loop {
             let report = match client
-                .sync_selected_experiences(&self.store, &cfg.device_id, &experience_ids, 50)
+                .sync_selected_experiences(&self.store, &cfg.device_id, &experience_ids, PAGE_SIZE)
                 .await
             {
                 Ok(r) => r,
@@ -260,7 +260,7 @@ impl BackgroundCoordinator {
                             &self.store,
                             &cfg.device_id,
                             &experience_ids,
-                            50,
+                            PAGE_SIZE,
                         )
                         .await?
                 }
@@ -269,7 +269,9 @@ impl BackgroundCoordinator {
             total_pushed += report.pushed_count;
             total_acked += report.acked_count;
             total_pulled += report.pulled_count;
-            if report.pushed_count < 200 || (report.acked_count == 0 && report.rejected_count == 0) {
+            if report.pushed_count < PAGE_SIZE
+                || (report.acked_count == 0 && report.rejected_count == 0)
+            {
                 break;
             }
         }
