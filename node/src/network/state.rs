@@ -445,13 +445,25 @@ impl ApiState {
     /// conflicts via isolated `ConflictFixEngine`, evicting affected cached runtimes
     /// and pushing the atomic resolution back to the cloud ledger.
     pub async fn sync_priority_and_fix_once(&self) -> Result<usize, String> {
-        let Some((_acked, rejected, pulled)) = self.coordinator.sync_priority_once().await? else {
-            return Ok(0);
+        Ok(self.sync_and_refresh().await?.map_or(0, |(_, resolved)| resolved))
+    }
+
+    pub(super) async fn sync_and_refresh(
+        &self,
+    ) -> Result<Option<(crate::storage::SyncRoundReport, usize)>, String> {
+        let Some(report) = self.coordinator.priority_report().await? else {
+            return Ok(None);
         };
-        if rejected == 0 && pulled == 0 {
-            return Ok(0);
+        // Successful characters already committed, even when a sibling was refused.
+        let resolved = if report.rejected_count > 0 || report.pulled_count > 0 {
+            self.run_post_sync_fix_and_refresh(report.pulled_count).await?
+        } else {
+            0
+        };
+        if !report.failures.is_empty() {
+            return Err(report.failures.join("; "));
         }
-        self.run_post_sync_fix_and_refresh(pulled).await
+        Ok(Some((report, resolved)))
     }
 
     pub async fn run_post_sync_fix_and_refresh(&self, pulled: usize) -> Result<usize, String> {
@@ -630,7 +642,8 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
                         prio_state.health.service("sync", true);
                         backoff_secs = 5;
                     }
-                    Err(_) => {
+                    Err(err) => {
+                        eprintln!("warning: priority sync failed: {err}");
                         prio_state.health.service("sync", false);
                         tokio::select! {
                             _ = prio_shutdown.changed() => break,

@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use crate::core::SyncChannel;
 use crate::storage::{
-    CloudSyncClient, DataPaths, LocalVault, PendingExperienceSummary, StoreHandle,
+    CloudSyncClient, DataPaths, LocalVault, PendingExperienceSummary, StoreHandle, SyncRoundReport,
 };
 
 use super::config::{MeteredStreamPolicy, NodeConfig};
@@ -176,6 +176,16 @@ impl BackgroundCoordinator {
 
     /// Runs one immediate Priority channel sync (Memory + Experience Index + Conflicts).
     pub async fn sync_priority_once(&self) -> Result<Option<(usize, usize, usize)>, String> {
+        let Some(report) = self.priority_report().await? else {
+            return Ok(None);
+        };
+        if !report.failures.is_empty() {
+            return Err(report.failures.join("; "));
+        }
+        Ok(Some((report.acked_count, report.rejected_count, report.pulled_count)))
+    }
+
+    pub(crate) async fn priority_report(&self) -> Result<Option<SyncRoundReport>, String> {
         let cfg = self.config.read().unwrap().clone();
         let Some(client) = self.build_cloud_client(&cfg) else {
             return Ok(None);
@@ -190,11 +200,7 @@ impl BackgroundCoordinator {
                 &char_uuids,
             )
             .await?;
-        Ok(Some((
-            report.acked_count,
-            report.rejected_count,
-            report.pulled_count,
-        )))
+        Ok(Some(report))
     }
 
     /// Uploads local pending `stream` events for the selected `experience_ids` only.

@@ -566,10 +566,13 @@ async fn scoped_pull_keeps_each_characters_cursor_across_rounds() {
             async move {
                 let id = Uuid::parse_str(headers["x-animus-character-uuid"].to_str().unwrap()).unwrap();
                 requests.lock().unwrap().push((id, req.since_cloud_seq));
-                Json(serde_json::json!({
+                if id == Uuid::from_u128(3) {
+                    return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error":"device_not_whitelisted"})));
+                }
+                (StatusCode::OK, Json(serde_json::json!({
                     "acked": [], "rejected_event_ids": [], "remote_events": [],
                     "next_cursor": if id == a { 104 } else { 102 }
-                }))
+                })))
             }
         },
     ));
@@ -582,8 +585,14 @@ async fn scoped_pull_keeps_each_characters_cursor_across_rounds() {
         client.sync_channel_for_characters(&store, "pc", SyncChannel::Priority, 200, ids)
             .await.unwrap();
     }
-    server.abort();
     assert_eq!(*seen.lock().unwrap(), [(a, 0), (b, 0), (a, 104), (b, 102)]);
+    let denied = Uuid::from_u128(3);
+    let report = client.sync_channel_for_characters(&store, "pc", SyncChannel::Priority, 200, &[a, denied])
+        .await.unwrap();
+    assert_eq!(report.failures.len(), 1);
+    assert!(report.failures[0].contains(&denied.to_string()));
+    assert!(report.failures[0].contains("device_not_whitelisted"));
+    server.abort();
 }
 
 #[tokio::test]
