@@ -34,7 +34,7 @@ pub use tasks::{
 };
 pub use truncate::{DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, HeadSlice, TailSlice};
 pub use wake::{
-    CORE_WAKE_PLUGIN_ID, MAX_WAKE_STDOUT_BYTES, execute_readonly_poll_command, register_wake_tools,
+    CORE_WAKE_PLUGIN_ID, MAX_WAKE_STDOUT_BYTES, execute_readonly_poll_command, register_wake_tools, register_wake_tools_for_uuid,
     validate_wake_poll_command,
 };
 

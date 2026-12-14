@@ -31,7 +31,26 @@ pub fn register_wake_tools(
     priority_notifier: Option<Arc<dyn Fn() + Send + Sync>>,
 ) -> Result<(), String> {
     let character_id = character_id.into();
+    register_wake_tools_for_uuid(
+        registry,
+        crate::legacy_character_uuid(&character_id),
+        character_id,
+        device_id,
+        store,
+        priority_notifier,
+    )
+}
+
+pub fn register_wake_tools_for_uuid(
+    registry: &PluginRegistry,
+    character_uuid: Uuid,
+    character_id: String,
+    device_id: impl Into<String>,
+    store: StoreHandle,
+    priority_notifier: Option<Arc<dyn Fn() + Send + Sync>>,
+) -> Result<(), String> {
     let ctx = WakeToolContext {
+        character_uuid,
         character_id: character_id.clone(),
         device_id: device_id.into(),
         store,
@@ -91,6 +110,7 @@ pub async fn execute_readonly_poll_command(
 
 #[derive(Clone)]
 struct WakeToolContext {
+    character_uuid: Uuid,
     character_id: String,
     device_id: String,
     store: StoreHandle,
@@ -101,10 +121,10 @@ impl WakeToolContext {
     async fn load_state(&self) -> Result<CoreState, String> {
         let events = self
             .store
-            .load_for_fold(&self.character_id)
+            .load_events(self.character_uuid)
             .await
             .map_err(|e| format!("failed to load events: {e}"))?;
-        Ok(CoreState::fold(crate::legacy_character_uuid(&self.character_id), &events))
+        Ok(CoreState::fold(self.character_uuid, &events))
     }
 
     fn now_ms() -> i64 {
@@ -117,7 +137,7 @@ impl WakeToolContext {
     fn make_envelope(&self, payload: EventPayload) -> Result<EventEnvelope, String> {
         EventEnvelope::new(
             Uuid::now_v7(),
-            crate::legacy_character_uuid(&self.character_id),
+            self.character_uuid,
             Self::now_ms(),
             self.device_id.clone(),
             payload,
