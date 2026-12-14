@@ -781,14 +781,14 @@ impl SqliteStore {
             )?;
         }
 
-        if let Some(new_cursor) = batch.new_cursor {
+        if let Some((cid, new_cursor)) = batch.new_cursor {
             let cursor_i64 = to_sqlite_seq(new_cursor)?;
             tx.execute(
-                "INSERT INTO sync_cursors (channel, last_cloud_seq)
-                 VALUES (?1, ?2)
-                 ON CONFLICT(channel) DO UPDATE SET
+                "INSERT INTO sync_cursors (character_uuid, channel, last_cloud_seq)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(character_uuid, channel) DO UPDATE SET
                     last_cloud_seq = MAX(last_cloud_seq, excluded.last_cloud_seq)",
-                params![channel_as_str(batch.channel), cursor_i64],
+                params![cid.to_string(), channel_as_str(batch.channel), cursor_i64],
             )?;
         }
 
@@ -1060,12 +1060,12 @@ impl SqliteStore {
         Ok(None)
     }
 
-    pub fn get_cursor(&self, channel: SyncChannel) -> Result<u64, StorageError> {
+    pub fn get_cursor(&self, cid: Uuid, channel: SyncChannel) -> Result<u64, StorageError> {
         let raw: Option<i64> = self
             .conn
             .query_row(
-                "SELECT last_cloud_seq FROM sync_cursors WHERE channel = ?1",
-                params![channel_as_str(channel)],
+                "SELECT last_cloud_seq FROM sync_cursors WHERE character_uuid = ?1 AND channel = ?2",
+                params![cid.to_string(), channel_as_str(channel)],
                 |row| row.get(0),
             )
             .optional()?;

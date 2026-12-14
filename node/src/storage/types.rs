@@ -100,7 +100,7 @@ pub struct SyncBatch {
     pub acked: Vec<SyncedAck>,
     pub rejected_event_ids: Vec<Uuid>,
     pub remote_events: Vec<(u64, EncryptedEventRecord)>,
-    pub new_cursor: Option<u64>,
+    pub new_cursor: Option<(Uuid, u64)>,
 }
 
 #[derive(Debug)]
