@@ -2646,8 +2646,15 @@ async fn create_character_bootstraps_dek_and_policy_and_resolves_custom_slug_wit
     ).with_p2p(node_pc.clone());
     let router = animus_node::network::build_api_router(_api_host.clone());
     let install = || axum::http::Request::post(format!(
-        "/api/v1/characters/{slug_id}/host/{}", node_pc.endpoint_id()
+        "/api/v1/characters/{slug_id}/host/{}?authorize=true", node_pc.endpoint_id()
     )).body(axum::body::Body::empty()).unwrap();
+    terr_host.upsert_device(
+        node_phone.endpoint_id(), "phone", Some(owner_user.user_id()), Some(node_phone.endpoint_addr()),
+    ).unwrap();
+    let phone = axum::http::Request::post(format!(
+        "/api/v1/characters/{slug_id}/host/{}?authorize=true", node_phone.endpoint_id()
+    )).body(axum::body::Body::empty()).unwrap();
+    assert!(!router.clone().oneshot(phone).await.unwrap().status().is_success());
     let response = router.clone().oneshot(install()).await.unwrap();
     assert!(response.status().is_success(), "{:?}",
         axum::body::to_bytes(response.into_body(), 8192).await.unwrap());
@@ -2656,6 +2663,12 @@ async fn create_character_bootstraps_dek_and_policy_and_resolves_custom_slug_wit
     assert!(vault_pc.read().unwrap().active_dek(slug_uuid).unwrap()
         == vault_host.read().unwrap().active_dek(slug_uuid).unwrap());
     assert!(!router.oneshot(install()).await.unwrap().status().is_success());
+
+    let events = store_host.load_events(slug_uuid).await.unwrap();
+    let authorized = animus_node::core::CoreState::fold(slug_uuid, &events);
+    assert!(authorized.policy.sync_device_ids.contains("pc-full"));
+    assert!(!authorized.policy.sync_device_ids.contains(&node_phone.endpoint_id()));
+    assert_eq!(authorized.policy_revision, 2, "retry must not reissue a grant");
 
     // 3. Immediately visible in list_characters.
     let list_resp = node_pc
@@ -2724,7 +2737,7 @@ async fn create_character_bootstraps_dek_and_policy_and_resolves_custom_slug_wit
     let claim_with_pc_tool = CharacterAuthClaim::sign_with_default_expiry(
         &owner_user,
         slug_uuid,
-        2,
+        3,
         1,
         policy_with_pc_tool.sync_device_ids.clone(),
         policy_with_pc_tool.territory_grants.clone(),
@@ -2733,7 +2746,7 @@ async fn create_character_bootstraps_dek_and_policy_and_resolves_custom_slug_wit
     .unwrap();
     let policy_sig = owner_user.sign(&policy_update_signing_bytes(
         slug_uuid,
-        1,
+        2,
         &policy_with_pc_tool,
     ));
     let pol_res = node_pc
@@ -2743,7 +2756,7 @@ async fn create_character_bootstraps_dek_and_policy_and_resolves_custom_slug_wit
                 action: "update_character_policy".into(),
                 payload_json: json!({
                     "character_id": slug_id,
-                    "base_revision": 1,
+                    "base_revision": 2,
                     "policy": policy_with_pc_tool,
                     "auth_claim": claim_with_pc_tool,
                     "policy_signature": policy_sig,
