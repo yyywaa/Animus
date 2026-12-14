@@ -461,10 +461,18 @@ export class AnimusClient {
     return this.jsonRequest<boolean>("POST", "/api/v1/network/confirm", { token, accept });
   }
 
+  async authorizeAndHost(characterId: string, endpoint: string) {
+    return this.jsonRequest<{ installed: string }>(
+      "POST",
+      `/api/v1/characters/${encodeURIComponent(characterId)}/host/${encodeURIComponent(endpoint)}?authorize=true`,
+    );
+  }
+
   async probePeer(id: string) {
     return this.jsonRequest<{
       status: "online" | "restricted" | "unreachable" | "timeout";
       latency_ms?: number;
+      same_owner_territory?: boolean;
       device?: string;
       tools?: string[];
       reason?: string;

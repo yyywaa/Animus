@@ -558,9 +558,18 @@ impl P2pNode {
         target: EndpointAddr,
         request: RpcRequest,
     ) -> Result<RpcResponse, String> {
+        self.call_verified(target, |_| Ok(request)).await
+    }
+
+    pub(crate) async fn call_verified(
+        &self,
+        target: EndpointAddr,
+        build: impl FnOnce(&VerifiedPeer) -> Result<RpcRequest, String>,
+    ) -> Result<RpcResponse, String> {
         tokio::time::timeout(Duration::from_secs(30), async {
-            let (conn, mut send, mut recv, mut send_cipher, mut recv_cipher, _) =
+            let (conn, mut send, mut recv, mut send_cipher, mut recv_cipher, peer) =
                 self.open_authenticated_stream(target).await?;
+            let request = build(&peer)?;
 
             let req_bytes = serde_json::to_vec(&request)
                 .map_err(|e| format!("serialize RPC request: {e}"))?;
@@ -1468,7 +1477,13 @@ async fn dispatch_client_call(
                 };
             }
         };
-        let owner_uid = resolve_character_owner(ctx.store.as_ref(), char_uuid).await;
+        // Initial install has no local ledger. The handler verifies the signed
+        // owner claim before persisting anything.
+        let owner_uid = if action == "install_character" {
+            Some(caller.user_id.clone())
+        } else {
+            resolve_character_owner(ctx.store.as_ref(), char_uuid).await
+        };
         if ctx.territory.check_character_scope(
             &caller.user_id,
             &caller.device_id,
