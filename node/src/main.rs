@@ -4,14 +4,15 @@ use std::sync::Arc;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use animus_node::network::state::ConfigAwareBashGuard;
 use animus_node::network::{
     ApiState, P2pNode, TerritoryPolicyStore, TrustedUserStore, attach_p2p_routing,
     bootstrap_owner_trust, build_api_router, load_or_create_node_identity,
     register_plugin_discover_tool,
 };
 use animus_node::runtime::{
-    BashCommandGuard, GuardDecision, LlmBashGuard, LlmProvider, NodeConfig, PluginRegistry,
-    ResponsesClient, RiskMatch, SecurityGuardrails, register_coding_tools_with_guardrails,
+    LlmBashGuard, LlmProvider, NodeConfig, PluginRegistry,
+    ResponsesClient, SecurityGuardrails, register_coding_tools_with_guardrails,
 };
 use animus_node::storage::{DataPaths, SqliteStore, StoreHandle};
 use tokio::net::TcpListener;
@@ -116,28 +117,6 @@ async fn main() {
     {
         let state_for_guard = state.clone();
         let store_for_guard = store.clone();
-        struct ConfigAwareBashGuard {
-            state: ApiState,
-            inner: LlmBashGuard,
-        }
-        impl BashCommandGuard for ConfigAwareBashGuard {
-            fn review<'a>(
-                &'a self,
-                command: &'a str,
-                cwd: &'a std::path::Path,
-                risks: &'a [RiskMatch],
-                character_id: Option<&'a str>,
-            ) -> animus_node::runtime::BoxFuture<'a, GuardDecision> {
-                if !self.state.config_snapshot().bash.guard_enabled {
-                    return Box::pin(async {
-                        GuardDecision::Approved {
-                            reason: "bash guard disabled by config".to_string(),
-                        }
-                    });
-                }
-                self.inner.review(command, cwd, risks, character_id)
-            }
-        }
         let state_for_resolver = state_for_guard.clone();
         let resolver = Arc::new(move || -> Option<(Arc<dyn LlmProvider>, String)> {
             let cfg = state_for_resolver.config_snapshot();
