@@ -48,13 +48,17 @@ async fn receive_webhook(
         )
     })?;
 
-    let events = state.store.load_for_fold(&character_id).await.map_err(|e| {
+    let character_uuid = state
+        .load_character(&character_id)
+        .map_err(|_| (StatusCode::NOT_FOUND, Json(json!({ "error": "wake rule not found" }))))?
+        .resolved_uuid();
+    let events = state.store.load_events(character_uuid).await.map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": format!("failed to load character state: {e}") })),
         )
     })?;
-    let core = CoreState::fold(crate::legacy_character_uuid(&character_id), &events);
+    let core = CoreState::fold(character_uuid, &events);
     let Some(rule) = core.wake_rules.get(&rule_id) else {
         return Err((
             StatusCode::NOT_FOUND,

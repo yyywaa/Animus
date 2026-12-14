@@ -9,7 +9,7 @@ use animus_node::core::{
 use animus_node::network::{ApiState, ServerPushEvent, build_api_router};
 use animus_node::runtime::{
     BoxFuture, CharacterConfig, LlmProvider, ModelRequest, NodeConfig, PluginRegistry,
-    RuntimeStreamEvent, register_wake_tools, validate_wake_poll_command,
+    RuntimeStreamEvent, validate_wake_poll_command,
 };
 use animus_node::storage::{DataPaths, SqliteStore, StoreHandle};
 use serde_json::{Value, json};
@@ -72,7 +72,10 @@ async fn wake_tools_persist_priority_events_and_evaluate_bash_edge_and_once_time
     let paths = DataPaths::from_root(&dir.path);
     paths.ensure_dirs().unwrap();
     let sqlite = SqliteStore::open_in_data_dir(&paths).unwrap();
-    let char_cfg = CharacterConfig::new("endra", "Endra", "You are Endra.", "deepseek-v4");
+    let char_cfg = CharacterConfig {
+        character_uuid: Uuid::now_v7(),
+        ..CharacterConfig::new("endra", "Endra", "You are Endra.", "deepseek-v4")
+    };
     sqlite
         .vault()
         .write()
@@ -92,7 +95,7 @@ async fn wake_tools_persist_priority_events_and_evaluate_bash_edge_and_once_time
 
     state.save_character(&char_cfg).unwrap();
 
-    register_wake_tools(&plugins, "endra", "ws", store.clone(), None).unwrap();
+    state.open_character_runtime("endra").await.unwrap();
 
     // 1. Create a read-only bash condition pinned to `ws`.
     let created = plugins
@@ -117,7 +120,7 @@ async fn wake_tools_persist_priority_events_and_evaluate_bash_edge_and_once_time
     let bash_rule_id = created["rule_id"].as_str().unwrap().to_string();
 
     // Verify it is recorded as a Priority event for cloud sync.
-    let events = store.load_for_fold("endra").await.unwrap();
+    let events = store.load_events(char_cfg.character_uuid).await.unwrap();
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].payload.sync_channel(), SyncChannel::Priority);
     let folded = CoreState::fold(events[0].character_uuid, &events);
@@ -160,7 +163,7 @@ async fn wake_tools_persist_priority_events_and_evaluate_bash_edge_and_once_time
         .unwrap();
     assert_eq!(fired_once, 1);
 
-    let events_after = store.load_for_fold("endra").await.unwrap();
+    let events_after = store.load_events(char_cfg.character_uuid).await.unwrap();
     let folded_after = CoreState::fold(events_after[0].character_uuid, &events_after);
     assert!(!folded_after.wake_rules.contains_key(&once_id));
 
@@ -188,7 +191,10 @@ async fn webhook_endpoint_respects_peer_target_device_per_rule_token_and_cooldow
     let paths = DataPaths::from_root(&dir.path);
     paths.ensure_dirs().unwrap();
     let sqlite = SqliteStore::open_in_data_dir(&paths).unwrap();
-    let char_cfg = CharacterConfig::new("endra", "Endra", "You are Endra.", "deepseek-v4");
+    let char_cfg = CharacterConfig {
+        character_uuid: Uuid::now_v7(),
+        ..CharacterConfig::new("endra", "Endra", "You are Endra.", "deepseek-v4")
+    };
     sqlite
         .vault()
         .write()
@@ -208,7 +214,7 @@ async fn webhook_endpoint_respects_peer_target_device_per_rule_token_and_cooldow
         .with_llm_override(llm_concrete.clone());
 
     state.save_character(&char_cfg).unwrap();
-    register_wake_tools(&plugins, "endra", "mac", store.clone(), None).unwrap();
+    state.open_character_runtime("endra").await.unwrap();
 
     // Webhook 1: targeted to `mac` (this peer).
     let mac_hook = plugins
@@ -226,6 +232,7 @@ async fn webhook_endpoint_respects_peer_target_device_per_rule_token_and_cooldow
         .await
         .unwrap();
     let mac_path = mac_hook["webhook_path"].as_str().unwrap().to_string();
+    assert!(mac_path.starts_with("/api/v1/webhooks/endra/"));
     let mac_token = mac_hook["webhook_token"].as_str().unwrap().to_string();
 
     // Webhook 2: targeted to `vps` (a different peer) -> must 404 on `mac`.
