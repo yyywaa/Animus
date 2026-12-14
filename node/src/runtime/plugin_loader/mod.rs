@@ -754,7 +754,10 @@ impl PluginManager {
             .ok_or_else(|| "MCP plugin manifest missing `mcp` config block".to_string())?;
         let auth_token = if let Some(spec) = manifest.auth.as_ref() {
             let owner = OAuthOwner::Plugin(manifest.id.clone());
-            let client_id = spec
+            if spec.is_credentials() {
+                self.oauth.get_token(&owner)
+            } else {
+                let client_id = spec
                 .client_id_field
                 .as_deref()
                 .and_then(|k| cfg.settings.get(k).and_then(Value::as_str))
@@ -774,12 +777,13 @@ impl PluginManager {
                 client_id,
                 client_secret,
             };
-            self.oauth
-                .ensure_fresh_token(&owner, spec, &creds)
-                .await
-                .ok()
-                .flatten()
-                .or_else(|| self.oauth.get_token(&owner))
+                self.oauth
+                    .ensure_fresh_token(&owner, spec, &creds)
+                    .await
+                    .ok()
+                    .flatten()
+                    .or_else(|| self.oauth.get_token(&owner))
+            }
         } else {
             None
         };

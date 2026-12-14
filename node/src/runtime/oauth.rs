@@ -19,11 +19,17 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::process::Stdio;
+use tokio::io::AsyncWriteExt as _;
+use tokio::process::Command as TokioCommand;
 use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
 
 const DEFAULT_FLOW_TTL: Duration = Duration::from_secs(600);
 const REFRESH_SKEW_SECS: i64 = 60;
+const VERIFY_COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
+const MAX_VERIFY_OUTPUT_BYTES: usize = 256 * 1024;
+const MAX_VERIFY_ERROR_CHARS: usize = 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "id", rename_all = "snake_case")]
@@ -942,6 +948,149 @@ impl OAuthManager {
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct VerifyCommandResponse {
+    #[serde(default)]
+    ok: bool,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    account_hint: Option<String>,
+    #[serde(default)]
+    access_token: Option<String>,
+    #[serde(default)]
+    secrets: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    metadata: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    expires_at: Option<i64>,
+}
+
+/// Runs a plugin-owned credential verification command in `plugin_dir`.
+///
+/// The command receives one JSON line on stdin (`{"fields": {...}}`) and must
+/// print a JSON object on stdout with at least `{"ok": true}`. Only a bounded,
+/// secret-redacted error string ever leaves this function.
+pub async fn verify_credentials_command(
+    plugin_dir: &Path,
+    command: &[String],
+    fields: &BTreeMap<String, String>,
+) -> Result<OAuthTokenRecord, String> {
+    verify_credentials_command_with_timeout(plugin_dir, command, fields, VERIFY_COMMAND_TIMEOUT)
+        .await
+}
+
+async fn verify_credentials_command_with_timeout(
+    plugin_dir: &Path,
+    command: &[String],
+    fields: &BTreeMap<String, String>,
+    timeout: Duration,
+) -> Result<OAuthTokenRecord, String> {
+    if command.is_empty() {
+        return Err("Credential verification command is empty".to_string());
+    }
+    let mut cmd = TokioCommand::new(&command[0]);
+    cmd.args(&command[1..])
+        .current_dir(plugin_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .env_clear();
+    for key in ["PATH", "HOME", "LANG", "LC_ALL", "TMPDIR"] {
+        if let Ok(val) = std::env::var(key) {
+            cmd.env(key, val);
+        }
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to start credential verification: {e}"))?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "credential verification process missing stdin".to_string())?;
+    let payload = serde_json::to_vec(&serde_json::json!({ "fields": fields }))
+        .map_err(|e| format!("failed to encode credential verification input: {e}"))?;
+
+    let fut = async move {
+        stdin.write_all(&payload).await?;
+        drop(stdin);
+        child.wait_with_output().await
+    };
+    let output = match tokio::time::timeout(timeout, fut).await {
+        Ok(Ok(output)) => output,
+        Ok(Err(e)) => return Err(format!("credential verification process failed: {e}")),
+        Err(_) => return Err("Credential verification timed out".to_string()),
+    };
+
+    if output.stdout.len() > MAX_VERIFY_OUTPUT_BYTES {
+        return Err("Credential verification output too large".to_string());
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let Some(last_line) = stdout
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+    else {
+        return Err("Credential verification returned no output".to_string());
+    };
+    let resp: VerifyCommandResponse = match serde_json::from_str(last_line) {
+        Ok(resp) => resp,
+        Err(_) => {
+            if !output.status.success() {
+                return Err("Credential verification failed".to_string());
+            }
+            return Err("Credential verification returned invalid JSON".to_string());
+        }
+    };
+    if !output.status.success() || !resp.ok {
+        let raw = resp
+            .error
+            .unwrap_or_else(|| "Credential verification failed".to_string());
+        return Err(truncate_error(redact_credentials(&raw, fields)));
+    }
+    let mut metadata = resp.metadata.unwrap_or_default();
+    if let Some(hint) = resp
+        .account_hint
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        metadata.insert("account_hint".to_string(), hint);
+    }
+    let secrets = resp.secrets.unwrap_or_else(|| fields.clone());
+    Ok(OAuthTokenRecord {
+        access_token: resp.access_token.unwrap_or_default(),
+        refresh_token: None,
+        id_token: None,
+        token_type: "Bearer".to_string(),
+        expires_at: resp.expires_at,
+        granted_scopes: Vec::new(),
+        metadata,
+        secrets,
+    })
+}
+
+fn redact_credentials(message: &str, fields: &BTreeMap<String, String>) -> String {
+    let mut out = message.to_string();
+    for value in fields.values() {
+        if !value.is_empty() && out.contains(value) {
+            out = out.replace(value, "[redacted]");
+        }
+    }
+    out
+}
+
+fn truncate_error(message: String) -> String {
+    if message.chars().count() <= MAX_VERIFY_ERROR_CHARS {
+        message
+    } else {
+        let mut out: String = message.chars().take(MAX_VERIFY_ERROR_CHARS).collect();
+        out.push('…');
+        out
+    }
+}
+
 fn parse_token_response(
     val: &Value,
     previous: Option<&OAuthTokenRecord>,
@@ -1600,6 +1749,131 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(out.secrets.get("phone").map(String::as_str), Some("13800000000"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn verify_credentials_command_succeeds_and_returns_record() {
+        let root = test_root();
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("auth_helper.py"),
+            r#"import json, sys
+payload = json.load(sys.stdin)
+fields = payload["fields"]
+print(json.dumps({
+    "ok": True,
+    "account_hint": "Bob · CSUST",
+    "access_token": "",
+    "secrets": {
+        "phone": fields["phone"],
+        "password": fields["password"],
+        "cookies_json": "[{\"name\":\"UID\",\"value\":\"u1\"}]",
+    },
+    "metadata": {"name": "Bob", "school": "CSUST"},
+}, ensure_ascii=False))
+"#,
+        )
+        .unwrap();
+        let fields = BTreeMap::from([
+            ("phone".to_string(), "138".to_string()),
+            ("password".to_string(), "pw".to_string()),
+        ]);
+        let rec = verify_credentials_command(
+            &root,
+            &["python3".into(), "auth_helper.py".into()],
+            &fields,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rec.account_hint().as_deref(), Some("Bob · CSUST"));
+        assert_eq!(rec.metadata.get("name").map(String::as_str), Some("Bob"));
+        assert_eq!(
+            rec.metadata.get("school").map(String::as_str),
+            Some("CSUST")
+        );
+        assert_eq!(rec.access_token, "");
+        assert_eq!(rec.secrets.get("phone").map(String::as_str), Some("138"));
+        assert_eq!(rec.secrets.get("password").map(String::as_str), Some("pw"));
+        assert_eq!(
+            rec.secrets.get("cookies_json").map(String::as_str),
+            Some("[{\"name\":\"UID\",\"value\":\"u1\"}]")
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn verify_credentials_command_rejects_failure_and_redacts_secrets() {
+        let root = test_root();
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("auth_helper.py"),
+            r#"import json, sys
+payload = json.load(sys.stdin)
+pw = payload["fields"]["password"]
+sys.stderr.write("stderr leaked " + pw + "\n")
+print(json.dumps({"ok": False, "error": "bad credentials: " + pw}))
+sys.exit(1)
+"#,
+        )
+        .unwrap();
+        let secret = "s3cr3t-pass-9!";
+        let fields = BTreeMap::from([
+            ("phone".to_string(), "138".to_string()),
+            ("password".to_string(), secret.to_string()),
+        ]);
+        let err = verify_credentials_command(
+            &root,
+            &["python3".into(), "auth_helper.py".into()],
+            &fields,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("bad credentials"), "unexpected error: {err}");
+        assert!(!err.contains(secret), "secret leaked in error: {err}");
+        assert!(!err.contains("s3cr3t"), "secret leaked in error: {err}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn verify_credentials_command_enforces_timeout_and_output_cap() {
+        let root = test_root();
+        fs::create_dir_all(&root).unwrap();
+        let fields = BTreeMap::from([("password".to_string(), "pw".to_string())]);
+
+        fs::write(root.join("hang.py"), "import time\ntime.sleep(5)\n").unwrap();
+        let started = Instant::now();
+        let err = verify_credentials_command_with_timeout(
+            &root,
+            &["python3".into(), "hang.py".into()],
+            &fields,
+            Duration::from_millis(200),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("timed out"), "unexpected error: {err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "timeout was not enforced"
+        );
+
+        fs::write(
+            root.join("huge.py"),
+            "import sys\nsys.stdout.write('x' * (300 * 1024))\n",
+        )
+        .unwrap();
+        let err = verify_credentials_command(&root, &["python3".into(), "huge.py".into()], &fields)
+            .await
+            .unwrap_err();
+        assert!(err.contains("too large"), "unexpected error: {err}");
+        assert!(!err.contains("xxxxx"), "oversized body leaked into error");
+
+        fs::write(root.join("bad_json.py"), "print('not json')\n").unwrap();
+        let err =
+            verify_credentials_command(&root, &["python3".into(), "bad_json.py".into()], &fields)
+                .await
+                .unwrap_err();
+        assert!(err.contains("invalid JSON"), "unexpected error: {err}");
         let _ = fs::remove_dir_all(&root);
     }
 }
