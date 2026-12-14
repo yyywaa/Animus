@@ -47,6 +47,7 @@ pub enum OAuthFlowKind {
     #[default]
     AuthorizationCode,
     DeviceCode,
+    Credentials,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -55,6 +56,25 @@ pub enum TokenRequestFormat {
     #[default]
     Form,
     Json,
+}
+
+/// Declarative login form field for plugin-driven `credentials` auth.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthFieldDecl {
+    pub key: String,
+    pub label: String,
+    #[serde(rename = "type", default = "default_auth_field_type")]
+    pub field_type: String,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placeholder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+fn default_auth_field_type() -> String {
+    "string".to_string()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,7 +86,8 @@ pub struct OAuthSpec {
     pub flow: OAuthFlowKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authorize_url: Option<String>,
-    pub token_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_authorization_url: Option<String>,
     #[serde(default)]
@@ -94,6 +115,12 @@ pub struct OAuthSpec {
     pub extra_token_params: BTreeMap<String, String>,
     #[serde(default)]
     pub extra_headers: BTreeMap<String, String>,
+    /// Login form fields for `kind: "credentials"`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<AuthFieldDecl>,
+    /// Optional plugin-owned verification command for `kind: "credentials"`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verify_command: Vec<String>,
 }
 
 fn default_oauth_kind() -> String {
@@ -105,6 +132,10 @@ fn default_true() -> bool {
 }
 
 impl OAuthSpec {
+    pub fn is_credentials(&self) -> bool {
+        self.kind.eq_ignore_ascii_case("credentials")
+    }
+
     pub fn effective_scopes(&self, enabled_permissions: &BTreeMap<String, bool>) -> Vec<String> {
         let mut seen = std::collections::BTreeSet::new();
         let mut out = Vec::new();
@@ -136,6 +167,7 @@ pub struct OAuthResolvedCredentials {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OAuthTokenRecord {
+    #[serde(default)]
     pub access_token: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refresh_token: Option<String>,
@@ -149,6 +181,8 @@ pub struct OAuthTokenRecord {
     pub granted_scopes: Vec<String>,
     #[serde(default)]
     pub metadata: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub secrets: BTreeMap<String, String>,
 }
 
 fn default_bearer() -> String {
@@ -164,7 +198,14 @@ impl OAuthTokenRecord {
     }
 
     pub fn account_hint(&self) -> Option<String> {
-        for key in ["email", "preferred_username", "name", "account_id", "sub"] {
+        for key in [
+            "account_hint",
+            "email",
+            "preferred_username",
+            "name",
+            "account_id",
+            "sub",
+        ] {
             if let Some(val) = self.metadata.get(key)
                 && !val.trim().is_empty()
             {
@@ -179,6 +220,8 @@ impl OAuthTokenRecord {
 pub struct OAuthStatus {
     pub provider_label: String,
     pub flow: OAuthFlowKind,
+    #[serde(default = "default_oauth_kind")]
+    pub auth_kind: String,
     pub connected: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_hint: Option<String>,
@@ -186,6 +229,8 @@ pub struct OAuthStatus {
     pub expires_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub granted_scopes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<AuthFieldDecl>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -286,22 +331,36 @@ impl OAuthManager {
     }
 
     pub fn status(&self, owner: &OAuthOwner, spec: &OAuthSpec) -> OAuthStatus {
+        let flow = if spec.is_credentials() {
+            OAuthFlowKind::Credentials
+        } else {
+            spec.flow
+        };
+        let fields = if spec.is_credentials() {
+            spec.fields.clone()
+        } else {
+            Vec::new()
+        };
         match self.get_token(owner) {
             Some(tok) => OAuthStatus {
                 provider_label: spec.provider_label.clone(),
-                flow: spec.flow,
+                flow,
+                auth_kind: spec.kind.clone(),
                 connected: true,
                 account_hint: tok.account_hint(),
                 expires_at: tok.expires_at,
                 granted_scopes: tok.granted_scopes,
+                fields,
             },
             None => OAuthStatus {
                 provider_label: spec.provider_label.clone(),
-                flow: spec.flow,
+                flow,
+                auth_kind: spec.kind.clone(),
                 connected: false,
                 account_hint: None,
                 expires_at: None,
                 granted_scopes: Vec::new(),
+                fields,
             },
         }
     }
@@ -339,6 +398,18 @@ impl OAuthManager {
         scopes: Vec<String>,
         default_redirect_uri: String,
     ) -> Result<OAuthStartResult, String> {
+        if spec.is_credentials() {
+            return Err("Credentials auth does not use OAuth flow start".to_string());
+        }
+        if spec
+            .token_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
+        {
+            return Err("OAuth2 spec missing token_url".to_string());
+        }
         if creds.client_id.trim().is_empty() {
             return Err("OAuth client_id is not configured".to_string());
         }
@@ -517,6 +588,9 @@ impl OAuthManager {
                     expires_in,
                     interval: Some(interval),
                 })
+            }
+            OAuthFlowKind::Credentials => {
+                Err("Credentials auth does not use OAuth flow start".to_string())
             }
         }
     }
@@ -710,6 +784,9 @@ impl OAuthManager {
         spec: &OAuthSpec,
         creds: &OAuthResolvedCredentials,
     ) -> Result<Option<OAuthTokenRecord>, String> {
+        if spec.is_credentials() {
+            return Ok(self.get_token(owner));
+        }
         let Some(current) = self.get_token(owner) else {
             return Ok(None);
         };
@@ -757,7 +834,13 @@ impl OAuthManager {
         spec: &OAuthSpec,
         params: &[(String, String)],
     ) -> Result<Value, String> {
-        let mut req = self.http.post(&spec.token_url);
+        let token_url = spec
+            .token_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "OAuth2 spec missing token_url".to_string())?;
+        let mut req = self.http.post(token_url);
         for (k, v) in &spec.extra_headers {
             req = req.header(k, v);
         }
@@ -792,7 +875,7 @@ impl OAuthManager {
         Ok(parsed)
     }
 
-    fn store_token(&self, owner: &OAuthOwner, record: OAuthTokenRecord) -> Result<(), String> {
+    pub fn store_token(&self, owner: &OAuthOwner, record: OAuthTokenRecord) -> Result<(), String> {
         let key = owner.storage_key();
         let mut guard = self
             .tokens
@@ -932,6 +1015,7 @@ fn parse_token_response(
         expires_at,
         granted_scopes,
         metadata,
+        secrets: previous.map(|p| p.secrets.clone()).unwrap_or_default(),
     })
 }
 
@@ -1223,7 +1307,7 @@ mod tests {
             provider_label: "Google".into(),
             flow: OAuthFlowKind::AuthorizationCode,
             authorize_url: Some("https://accounts.example.com/auth".into()),
-            token_url: format!("{base}/token"),
+            token_url: Some(format!("{base}/token")),
             device_authorization_url: None,
             scopes: vec!["openid".into()],
             scope_by_permission: scope_by_perm,
@@ -1236,6 +1320,8 @@ mod tests {
             extra_auth_params: BTreeMap::new(),
             extra_token_params: BTreeMap::new(),
             extra_headers: BTreeMap::new(),
+            fields: Vec::new(),
+            verify_command: Vec::new(),
         };
         let mut perms = BTreeMap::new();
         perms.insert("read".into(), true);
@@ -1296,7 +1382,7 @@ mod tests {
             provider_label: "OpenAI".into(),
             flow: OAuthFlowKind::AuthorizationCode,
             authorize_url: Some("https://auth.openai.example/authorize".into()),
-            token_url: format!("{base}/token"),
+            token_url: Some(format!("{base}/token")),
             device_authorization_url: None,
             scopes: vec!["openid".into()],
             scope_by_permission: BTreeMap::new(),
@@ -1309,6 +1395,8 @@ mod tests {
             extra_auth_params: BTreeMap::new(),
             extra_token_params: BTreeMap::new(),
             extra_headers: BTreeMap::new(),
+            fields: Vec::new(),
+            verify_command: Vec::new(),
         };
         let creds = OAuthResolvedCredentials {
             client_id: "cid_openai".into(),
@@ -1373,7 +1461,7 @@ mod tests {
             provider_label: "GitHub".into(),
             flow: OAuthFlowKind::DeviceCode,
             authorize_url: None,
-            token_url: format!("{base}/token"),
+            token_url: Some(format!("{base}/token")),
             device_authorization_url: Some(format!("{base}/device")),
             scopes: vec!["read:user".into()],
             scope_by_permission: BTreeMap::new(),
@@ -1386,6 +1474,8 @@ mod tests {
             extra_auth_params: BTreeMap::new(),
             extra_token_params: BTreeMap::new(),
             extra_headers: BTreeMap::new(),
+            fields: Vec::new(),
+            verify_command: Vec::new(),
         };
         let owner = OAuthOwner::Provider("copilot".into());
         let start = mgr
@@ -1416,6 +1506,100 @@ mod tests {
         assert!(completed);
         assert_eq!(mgr.get_token(&owner).unwrap().access_token, "tok_device");
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn credentials_spec_and_legacy_oauth_spec_both_deserialize() {
+        let legacy = r#"{
+            "provider_label": "Google",
+            "token_url": "https://oauth2.googleapis.com/token"
+        }"#;
+        let parsed_legacy: OAuthSpec = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed_legacy.kind, "oauth2");
+        assert!(!parsed_legacy.is_credentials());
+        assert_eq!(
+            parsed_legacy.token_url.as_deref(),
+            Some("https://oauth2.googleapis.com/token")
+        );
+
+        let creds = r#"{
+            "kind": "credentials",
+            "provider_label": "Xuexitong",
+            "fields": [
+                { "key": "phone", "label": "Phone", "type": "string", "required": true },
+                { "key": "password", "label": "Password", "type": "secret", "required": true }
+            ],
+            "verify_command": ["python3", "auth_helper.py"]
+        }"#;
+        let parsed_creds: OAuthSpec = serde_json::from_str(creds).unwrap();
+        assert!(parsed_creds.is_credentials());
+        assert!(parsed_creds.token_url.is_none());
+        assert_eq!(parsed_creds.fields.len(), 2);
+        assert_eq!(parsed_creds.verify_command, vec!["python3", "auth_helper.py"]);
+    }
+
+    #[test]
+    fn legacy_tokens_file_without_secrets_loads_and_status_redacts_secrets() {
+        let root = test_root();
+        std::fs::create_dir_all(&root).unwrap();
+        let legacy_json = r#"{"tokens":{"plugin:channels":{"access_token":"tok123","token_type":"Bearer","metadata":{"email":"a@b.com"}}}}"#;
+        std::fs::write(root.join("oauth_tokens.json"), legacy_json).unwrap();
+
+        let mgr = OAuthManager::new(&root);
+        let loaded = mgr.get_token(&OAuthOwner::Plugin("channels".into())).unwrap();
+        assert_eq!(loaded.access_token, "tok123");
+        assert!(loaded.secrets.is_empty());
+
+        let spec: OAuthSpec = serde_json::from_str(r#"{
+            "kind": "credentials",
+            "provider_label": "Xuexitong",
+            "fields": [{ "key": "password", "label": "Password", "type": "secret", "required": true }]
+        }"#).unwrap();
+        let rec = OAuthTokenRecord {
+            access_token: String::new(),
+            refresh_token: None,
+            id_token: None,
+            token_type: "Bearer".into(),
+            expires_at: None,
+            granted_scopes: Vec::new(),
+            metadata: BTreeMap::from([("account_hint".into(), "Alice · CSUST".into())]),
+            secrets: BTreeMap::from([("password".into(), "super-secret-pw".into())]),
+        };
+        mgr.store_token(&OAuthOwner::Plugin("xuexitong".into()), rec.clone()).unwrap();
+        let status = mgr.status(&OAuthOwner::Plugin("xuexitong".into()), &spec);
+        assert!(status.connected);
+        assert_eq!(status.auth_kind, "credentials");
+        assert_eq!(status.flow, OAuthFlowKind::Credentials);
+        assert_eq!(status.account_hint.as_deref(), Some("Alice · CSUST"));
+        let serialized = serde_json::to_string(&status).unwrap();
+        assert!(!serialized.contains("super-secret-pw"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn ensure_fresh_token_returns_stored_credentials_without_http_refresh() {
+        let root = test_root();
+        let mgr = OAuthManager::new(&root);
+        let owner = OAuthOwner::Plugin("xuexitong".into());
+        let spec: OAuthSpec = serde_json::from_str(r#"{"kind":"credentials","provider_label":"Xuexitong"}"#).unwrap();
+        let rec = OAuthTokenRecord {
+            access_token: String::new(),
+            refresh_token: None,
+            id_token: None,
+            token_type: "Bearer".into(),
+            expires_at: Some(1), // already past
+            granted_scopes: Vec::new(),
+            metadata: BTreeMap::new(),
+            secrets: BTreeMap::from([("phone".into(), "13800000000".into())]),
+        };
+        mgr.store_token(&owner, rec.clone()).unwrap();
+        let out = mgr
+            .ensure_fresh_token(&owner, &spec, &OAuthResolvedCredentials::default())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(out.secrets.get("phone").map(String::as_str), Some("13800000000"));
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -496,6 +496,7 @@ mod auth_interpolation_tests {
             expires_at: None,
             granted_scopes: vec![],
             metadata,
+            secrets: BTreeMap::new(),
         };
         assert_eq!(
             interpolate_template(
