@@ -1590,6 +1590,7 @@ impl ClientRpcHandler for ApiState {
                     }
                     serde_json::json!({ "characters": items })
                 }
+                "install_character" => super::hosting::install(self, caller, payload).await?,
                 "create_character" => {
                     require_full_territory(caller, action)?;
                     let char_uuid = match payload.get("character_uuid").and_then(|v| v.as_str()) {

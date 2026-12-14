@@ -699,6 +699,7 @@ export const App: React.FC = () => {
           trustedUsers={trustedUsers}
           devicePanel={
             <DevicePanel
+              character={rootIdentity?.has_root_key ? selectedChar : null}
               client={client}
               peers={peers}
               locale={appearance.locale}

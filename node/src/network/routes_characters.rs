@@ -47,6 +47,10 @@ pub fn router() -> Router<ApiState> {
                 .delete(delete_character),
         )
         .route(
+            "/api/v1/characters/{id}/host/{device}",
+            post(super::hosting::host),
+        )
+        .route(
             "/api/v1/characters/{id}/policy",
             get(get_policy).put(put_policy),
         )
@@ -273,6 +277,7 @@ async fn put_policy(
     Path(id): Path<String>,
     Json(body): Json<PutPolicyBody>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let _creation = state.character_creation.lock().await;
     let char_uuid = resolve_character_uuid(&state, &id);
     let store_key = char_uuid.to_string();
     let events = state
@@ -281,7 +286,55 @@ async fn put_policy(
         .await
         .map_err(|e| internal_err(e.to_string()))?;
     let core = CoreState::fold(char_uuid, &events);
-    let base_revision = core.policy_revision;
+    write_policy(&state, &id, char_uuid, core.policy_revision, body).await
+}
+
+pub(super) async fn grant_host(
+    state: &ApiState,
+    config: &CharacterConfig,
+    endpoint: &str,
+    device: String,
+) -> Result<(), String> {
+    let _creation = state.character_creation.lock().await;
+    let cid = config.resolved_uuid();
+    let events = state.store.load_events(cid).await.map_err(|e| e.to_string())?;
+    let core = CoreState::fold(cid, &events);
+    let mut policy = core.policy;
+    let node = state.p2p.as_ref().ok_or("P2P unavailable")?;
+    let owner = state.store.vault().await.map_err(|e| e.to_string())?
+        .read().unwrap().user_id().ok_or("owner key required")?;
+    if node.identity().delegation.user_id != owner
+        || (core.policy_revision > 0 && !policy.is_owner(&owner))
+    {
+        return Err("only the character owner can authorize hosting".into());
+    }
+    let ids = [node.endpoint_id(), state.config_snapshot().device_id, endpoint.to_owned(), device];
+    if ids.iter().any(|id| policy.revoked_device_ids.contains(id)) {
+        return Err("device previously revoked; refusing automatic reauthorization".into());
+    }
+    if ids.iter().all(|id| policy.sync_device_ids.contains(id)) {
+        return Ok(());
+    }
+    policy.sync_device_ids.extend(ids);
+    let body = PutPolicyBody {
+        direct_chat_users: policy.direct_chat_users,
+        group_members: policy.group_members,
+        share_owner_private_memory_externally: policy.share_owner_private_memory_externally,
+        sync_device_ids: policy.sync_device_ids,
+        territory_grants: policy.territory_grants,
+        revoked_device_ids: policy.revoked_device_ids,
+    };
+    write_policy(state, &config.character_id, cid, core.policy_revision, body).await
+        .map(|_| ()).map_err(|(_, Json(e))| e.to_string())
+}
+
+async fn write_policy(
+    state: &ApiState,
+    id: &str,
+    char_uuid: Uuid,
+    base_revision: u64,
+    body: PutPolicyBody,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let new_revision = base_revision.saturating_add(1);
     let now_ms = now_unix_ms();
     let device_id = state.config_snapshot().device_id;
@@ -346,7 +399,7 @@ async fn put_policy(
         .append_local(envelope)
         .await
         .map_err(|e| internal_err(e.to_string()))?;
-    state.evict_runtime(&id);
+    state.evict_runtime(id);
     state.coordinator.notify_priority_change();
 
     Ok(Json(json!({
