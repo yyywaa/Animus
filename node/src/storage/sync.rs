@@ -28,6 +28,7 @@ pub struct SyncRoundReport {
     pub rejected_count: usize,
     pub pulled_count: usize,
     pub next_cursor: u64,
+    pub failures: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -355,7 +356,7 @@ impl CloudSyncClient {
         let mut total_rejected = 0usize;
         let mut total_pulled = 0usize;
         let mut max_cursor = 0;
-        let mut last_err: Option<String> = None;
+        let mut failures = Vec::new();
         let batch_count = batches.len();
 
         for (char_uuid, wire_events) in batches {
@@ -383,20 +384,16 @@ impl CloudSyncClient {
                 .body(body_bytes.clone());
             let req = self.apply_auth_headers(req, "POST", path, char_uuid, &body_bytes)?;
 
-            let resp = req
-                .send()
-                .await
-                .map_err(|e| format!("cloud sync request failed: {e}"))?;
-
+            let resp = req.send().await.map_err(|e| format!("cloud sync request failed: {e}"))?;
             let status = resp.status();
             if !status.is_success() {
-                let body = resp.text().await.unwrap_or_default();
-                let err_msg = format!("cloud sync rejected with HTTP {status}: {body}");
-                if batch_count > 1 {
-                    last_err = Some(err_msg);
-                    continue;
-                }
-                return Err(err_msg);
+                // Only log the Worker's error code, never an arbitrary response body.
+                let body = resp.json::<serde_json::Value>().await.unwrap_or_default();
+                let code = body["error"].as_str()
+                    .filter(|s| s.len() <= 96 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+                    .unwrap_or("unknown");
+                failures.push(format!("character {cid}: cloud sync rejected with HTTP {status}: {code}"));
+                continue;
             }
 
             let wire: SyncResponseWire = resp
@@ -441,8 +438,8 @@ impl CloudSyncClient {
             max_cursor = max_cursor.max(next_cursor);
         }
 
-        if total_pushed == 0 && total_pulled == 0 && let Some(err) = last_err {
-            return Err(err);
+        if !failures.is_empty() && (failures.len() == batch_count || channel == SyncChannel::Stream) {
+            return Err(failures.join("; "));
         }
 
         Ok(SyncRoundReport {
@@ -452,6 +449,7 @@ impl CloudSyncClient {
             rejected_count: total_rejected,
             pulled_count: total_pulled,
             next_cursor: max_cursor,
+            failures,
         })
     }
 
@@ -495,6 +493,7 @@ impl CloudSyncClient {
                 rejected_count: 0,
                 pulled_count: 0,
                 next_cursor: 0,
+                failures: Vec::new(),
             });
         }
         self.sync_pending(store, device_id, SyncChannel::Stream, limit, &[], pending)
