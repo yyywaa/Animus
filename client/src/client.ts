@@ -26,6 +26,7 @@ import type {
   OAuthFlowStatusView,
   OAuthOwner,
   OAuthStartResult,
+  OAuthStatus,
   PluginPatch,
   PluginReloadResponse,
   PluginsOverviewResponse,
@@ -238,6 +239,13 @@ export class AnimusClient {
 
   async disconnectOAuth(owner: OAuthOwner): Promise<{ ok: boolean }> {
     return this.jsonRequest("POST", "/api/v1/oauth/disconnect", { owner });
+  }
+
+  async submitAuthCredentials(
+    owner: OAuthOwner,
+    fields: Record<string, string>,
+  ): Promise<{ ok: boolean; status: OAuthStatus }> {
+    return this.jsonRequest("POST", "/api/v1/oauth/credentials", { owner, fields });
   }
 
   // --- PQC Identity, Trusted Users & Bilateral Territory Rules ---
