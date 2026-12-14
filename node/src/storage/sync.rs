@@ -28,6 +28,7 @@ pub struct SyncRoundReport {
     pub rejected_count: usize,
     pub pulled_count: usize,
     pub next_cursor: u64,
+    pub failures: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -286,11 +287,19 @@ impl CloudSyncClient {
             .list_pending(channel, limit)
             .await
             .map_err(|e| format!("failed to list pending events: {e}"))?;
-        let since_cloud_seq = store
-            .get_cursor(channel)
+        self.sync_pending(store, device_id, channel, limit, pull_character_uuids, pending)
             .await
-            .map_err(|e| format!("failed to read sync cursor: {e}"))?;
+    }
 
+    async fn sync_pending(
+        &self,
+        store: &StoreHandle,
+        device_id: &str,
+        channel: SyncChannel,
+        limit: usize,
+        pull_character_uuids: &[Uuid],
+        pending: Vec<StoredEvent>,
+    ) -> Result<SyncRoundReport, String> {
         let vault_opt = store.vault().await.ok();
         let all_wire_events: Vec<EncryptedEventWire> = pending
             .iter()
@@ -314,7 +323,7 @@ impl CloudSyncClient {
                         .push(ev);
                 }
                 if grouped.is_empty() {
-                    vec![(None, Vec::new())]
+                    Vec::new()
                 } else {
                     let mut out = Vec::with_capacity(grouped.len());
                     for (cid, mut evs) in grouped {
@@ -331,8 +340,7 @@ impl CloudSyncClient {
                     out
                 }
             } else {
-                let first_cid = all_wire_events.first().map(|ev| ev.header.character_uuid);
-                vec![(first_cid, all_wire_events)]
+                vec![(None, all_wire_events)]
             };
 
         let effective_device_id = self
@@ -347,16 +355,22 @@ impl CloudSyncClient {
         let mut total_acked = 0usize;
         let mut total_rejected = 0usize;
         let mut total_pulled = 0usize;
-        let mut last_cursor = since_cloud_seq;
-        let mut last_err: Option<String> = None;
+        let mut max_cursor = 0;
+        let mut failures = Vec::new();
         let batch_count = batches.len();
 
         for (char_uuid, wire_events) in batches {
+            // Only the unscoped transport uses the nil namespace.
+            let cid = char_uuid.unwrap_or_default();
+            let since_cloud_seq = store
+                .get_cursor(cid, channel)
+                .await
+                .map_err(|e| format!("failed to read sync cursor: {e}"))?;
             let pushed_count = wire_events.len();
             let payload = SyncRequestWire {
                 device_id: effective_device_id,
                 channel: channel_wire_name(channel),
-                since_cloud_seq: last_cursor,
+                since_cloud_seq,
                 limit,
                 pending_events: &wire_events,
             };
@@ -370,20 +384,16 @@ impl CloudSyncClient {
                 .body(body_bytes.clone());
             let req = self.apply_auth_headers(req, "POST", path, char_uuid, &body_bytes)?;
 
-            let resp = req
-                .send()
-                .await
-                .map_err(|e| format!("cloud sync request failed: {e}"))?;
-
+            let resp = req.send().await.map_err(|e| format!("cloud sync request failed: {e}"))?;
             let status = resp.status();
             if !status.is_success() {
-                let body = resp.text().await.unwrap_or_default();
-                let err_msg = format!("cloud sync rejected with HTTP {status}: {body}");
-                if batch_count > 1 {
-                    last_err = Some(err_msg);
-                    continue;
-                }
-                return Err(err_msg);
+                // Only log the Worker's error code, never an arbitrary response body.
+                let body = resp.json::<serde_json::Value>().await.unwrap_or_default();
+                let code = body["error"].as_str()
+                    .filter(|s| s.len() <= 96 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+                    .unwrap_or("unknown");
+                failures.push(format!("character {cid}: cloud sync rejected with HTTP {status}: {code}"));
+                continue;
             }
 
             let wire: SyncResponseWire = resp
@@ -413,7 +423,7 @@ impl CloudSyncClient {
                     .collect(),
                 rejected_event_ids: wire.rejected_event_ids,
                 remote_events,
-                new_cursor: (next_cursor > last_cursor).then_some(next_cursor),
+                new_cursor: (next_cursor > since_cloud_seq).then_some((cid, next_cursor)),
             };
 
             store
@@ -425,13 +435,11 @@ impl CloudSyncClient {
             total_acked += acked_count;
             total_rejected += rejected_count;
             total_pulled += pulled_count;
-            if next_cursor > last_cursor {
-                last_cursor = next_cursor;
-            }
+            max_cursor = max_cursor.max(next_cursor);
         }
 
-        if total_pushed == 0 && total_pulled == 0 && let Some(err) = last_err {
-            return Err(err);
+        if !failures.is_empty() && (failures.len() == batch_count || channel == SyncChannel::Stream) {
+            return Err(failures.join("; "));
         }
 
         Ok(SyncRoundReport {
@@ -440,7 +448,8 @@ impl CloudSyncClient {
             acked_count: total_acked,
             rejected_count: total_rejected,
             pulled_count: total_pulled,
-            next_cursor: last_cursor,
+            next_cursor: max_cursor,
+            failures,
         })
     }
 
@@ -483,100 +492,12 @@ impl CloudSyncClient {
                 acked_count: 0,
                 rejected_count: 0,
                 pulled_count: 0,
-                next_cursor: store.get_cursor(SyncChannel::Stream).await.map_err(|e| e.to_string())?,
+                next_cursor: 0,
+                failures: Vec::new(),
             });
         }
-        let since_cloud_seq = store
-            .get_cursor(SyncChannel::Stream)
+        self.sync_pending(store, device_id, SyncChannel::Stream, limit, &[], pending)
             .await
-            .map_err(|e| format!("failed to read stream cursor: {e}"))?;
-
-        let vault_opt = store.vault().await.ok();
-        let wire_events: Vec<EncryptedEventWire> = pending
-            .iter()
-            .map(|ev| EncryptedEventWire::from_stored_with_vault(ev, vault_opt.as_ref()))
-            .collect();
-        let pushed_count = wire_events.len();
-        let char_uuid = wire_events.first().map(|ev| ev.header.character_uuid);
-
-        let effective_device_id = self
-            .pqc_auth
-            .as_ref()
-            .map(|a| a.delegation.device_id.as_str())
-            .unwrap_or(device_id);
-        let payload = SyncRequestWire {
-            device_id: effective_device_id,
-            channel: channel_wire_name(SyncChannel::Stream),
-            since_cloud_seq,
-            limit,
-            pending_events: &wire_events,
-        };
-        let body_bytes =
-            serde_json::to_vec(&payload).map_err(|e| format!("serialize sync payload: {e}"))?;
-
-        let path = "/api/v1/sync";
-        let url = format!("{}{}", self.base_url, path);
-        let req = self
-            .http
-            .post(&url)
-            .header("content-type", "application/json")
-            .body(body_bytes.clone());
-        let req = self.apply_auth_headers(req, "POST", path, char_uuid, &body_bytes)?;
-
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| format!("cloud sync request failed: {e}"))?;
-
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            return Err(format!("cloud sync rejected with HTTP {status}: {body}"));
-        }
-
-        let wire: SyncResponseWire = resp
-            .json()
-            .await
-            .map_err(|e| format!("invalid cloud sync response JSON: {e}"))?;
-
-        let acked_count = wire.acked.len();
-        let rejected_count = wire.rejected_event_ids.len();
-        let pulled_count = wire.remote_events.len();
-        let next_cursor = wire.next_cursor;
-
-        let mut remote_events = Vec::with_capacity(wire.remote_events.len());
-        for record in wire.remote_events {
-            remote_events.push((record.cloud_seq, record.event.into_record()?));
-        }
-
-        let batch = SyncBatch {
-            channel: SyncChannel::Stream,
-            acked: wire
-                .acked
-                .into_iter()
-                .map(|a| SyncedAck {
-                    event_id: a.event_id,
-                    cloud_seq: a.cloud_seq,
-                })
-                .collect(),
-            rejected_event_ids: wire.rejected_event_ids,
-            remote_events,
-            new_cursor: (next_cursor > since_cloud_seq).then_some(next_cursor),
-        };
-
-        store
-            .apply_sync_batch(batch)
-            .await
-            .map_err(|e| format!("failed to apply sync batch locally: {e}"))?;
-
-        Ok(SyncRoundReport {
-            channel: SyncChannel::Stream,
-            pushed_count,
-            acked_count,
-            rejected_count,
-            pulled_count,
-            next_cursor,
-        })
     }
 
     /// Pulls a single experience's authoritative encrypted `stream` events on demand from

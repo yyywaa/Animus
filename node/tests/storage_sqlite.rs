@@ -299,10 +299,10 @@ fn sync_batch_is_atomic_separates_channel_cursors_and_orders_synced_before_pendi
         }],
         rejected_event_ids: vec![e_local_rejected.event_id],
         remote_events: vec![(11, seal_remote(&store, &bad_remote))],
-        new_cursor: Some(11),
+        new_cursor: Some((char_uuid("cloudra"), 11)),
     };
     assert!(store.apply_sync_batch(&bad_batch).is_err());
-    assert_eq!(store.get_cursor(SyncChannel::Priority).unwrap(), 0);
+    assert_eq!(store.get_cursor(char_uuid("cloudra"), SyncChannel::Priority).unwrap(), 0);
     assert_eq!(store.list_pending(SyncChannel::Priority, 10).unwrap().len(), 3);
 
     // Valid batch succeeds atomically.
@@ -327,13 +327,15 @@ fn sync_batch_is_atomic_separates_channel_cursors_and_orders_synced_before_pendi
         }],
         rejected_event_ids: vec![e_local_rejected.event_id],
         remote_events: vec![(11, seal_remote(&store, &e_remote_recent))],
-        new_cursor: Some(11),
+        new_cursor: Some((char_uuid("cloudra"), 11)),
     };
     store.apply_sync_batch(&good_batch).unwrap();
 
     // Priority cursor advanced; Stream cursor untouched.
-    assert_eq!(store.get_cursor(SyncChannel::Priority).unwrap(), 11);
-    assert_eq!(store.get_cursor(SyncChannel::Stream).unwrap(), 0);
+    assert_eq!(store.get_cursor(char_uuid("cloudra"), SyncChannel::Priority).unwrap(), 11);
+    assert_eq!(store.get_cursor(char_uuid("cloudra"), SyncChannel::Stream).unwrap(), 0);
+
+    assert_eq!(store.get_cursor(char_uuid("other"), SyncChannel::Priority).unwrap(), 0);
 
     // Fold order: synced (cloud_seq 10, 11) first, then pending; rejected excluded.
     let loaded = store.load_for_fold("cloudra").unwrap();
@@ -390,7 +392,7 @@ fn online_backup_restores_synced_pending_and_cursors_identically() {
             acked: vec![],
             rejected_event_ids: vec![],
             remote_events: vec![(42, seal_remote(&store, &e_synced))],
-            new_cursor: Some(42),
+            new_cursor: Some((char_uuid("cloudra"), 42)),
         })
         .unwrap();
     store.append_local(&e_pending).unwrap();
@@ -402,8 +404,8 @@ fn online_backup_restores_synced_pending_and_cursors_identically() {
     let db_key = store.vault().read().unwrap().db_key();
     let restored =
         SqliteStore::open_encrypted(&backup_path, db_key, store.vault()).expect("open backup as fresh store");
-    assert_eq!(restored.get_cursor(SyncChannel::Priority).unwrap(), 42);
-    assert_eq!(restored.get_cursor(SyncChannel::Stream).unwrap(), 0);
+    assert_eq!(restored.get_cursor(char_uuid("cloudra"), SyncChannel::Priority).unwrap(), 42);
+    assert_eq!(restored.get_cursor(char_uuid("cloudra"), SyncChannel::Stream).unwrap(), 0);
     assert_eq!(
         CoreState::fold(char_uuid("cloudra"), &restored.load_for_fold("cloudra").unwrap()),
         CoreState::fold(char_uuid("cloudra"), &store.load_for_fold("cloudra").unwrap())

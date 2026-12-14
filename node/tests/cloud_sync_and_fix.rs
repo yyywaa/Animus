@@ -548,6 +548,54 @@ impl LlmProvider for MockMergerLlm {
 }
 
 #[tokio::test]
+async fn scoped_pull_keeps_each_characters_cursor_across_rounds() {
+    let store = open_temp_store();
+    let vault = store.vault().await.unwrap();
+    let (_, identity) = animus_node::network::load_or_create_node_identity(
+        &store.dir.join("device.key"),
+        &store.dir.join("device_delegation.json"),
+        &vault.read().unwrap(),
+    ).unwrap();
+    let a = Uuid::from_u128(1);
+    let b = Uuid::from_u128(2);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let requests = seen.clone();
+    let app = Router::new().route("/api/v1/sync", post(
+        move |headers: axum::http::HeaderMap, Json(req): Json<SyncReq>| {
+            let requests = requests.clone();
+            async move {
+                let id = Uuid::parse_str(headers["x-animus-character-uuid"].to_str().unwrap()).unwrap();
+                requests.lock().unwrap().push((id, req.since_cloud_seq));
+                if id == Uuid::from_u128(3) {
+                    return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error":"device_not_whitelisted"})));
+                }
+                (StatusCode::OK, Json(serde_json::json!({
+                    "acked": [], "rejected_event_ids": [], "remote_events": [],
+                    "next_cursor": if id == a { 104 } else { 102 }
+                })))
+            }
+        },
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = loopback_sync_client(&format!("http://{addr}"))
+        .with_pqc_auth(vault, identity.delegation);
+    for ids in [&[][..], &[a, b], &[a, b]] {
+        client.sync_channel_for_characters(&store, "pc", SyncChannel::Priority, 200, ids)
+            .await.unwrap();
+    }
+    assert_eq!(*seen.lock().unwrap(), [(a, 0), (b, 0), (a, 104), (b, 102)]);
+    let denied = Uuid::from_u128(3);
+    let report = client.sync_channel_for_characters(&store, "pc", SyncChannel::Priority, 200, &[a, denied])
+        .await.unwrap();
+    assert_eq!(report.failures.len(), 1);
+    assert!(report.failures[0].contains(&denied.to_string()));
+    assert!(report.failures[0].contains("device_not_whitelisted"));
+    server.abort();
+}
+
+#[tokio::test]
 async fn bidirectional_sync_and_independent_channel_cursors() {
     let (base_url, _cloud) = spawn_test_cloud().await;
     let client = loopback_sync_client(&base_url);
@@ -601,7 +649,7 @@ async fn bidirectional_sync_and_independent_channel_cursors() {
         .await
         .unwrap();
     assert_eq!(p_vps.pulled_count, 1);
-    assert_eq!(vps_store.get_cursor(SyncChannel::Stream).await.unwrap(), 0);
+    assert_eq!(vps_store.get_cursor(Uuid::nil(), SyncChannel::Stream).await.unwrap(), 0);
     assert_eq!(
         vps_store
             .load_experience_stream("cloudra", exp_id)
@@ -975,7 +1023,7 @@ async fn experience_open_pulls_from_cloud_d1_on_demand_without_advancing_global_
         .sync_channel(&pc_store, "pc", SyncChannel::Priority, 100)
         .await
         .unwrap();
-    assert_eq!(pc_store.get_cursor(SyncChannel::Stream).await.unwrap(), 0);
+    assert_eq!(pc_store.get_cursor(Uuid::nil(), SyncChannel::Stream).await.unwrap(), 0);
     assert!(
         pc_store
             .load_experience_stream("cloudra", exp_id)
@@ -1023,7 +1071,7 @@ async fn experience_open_pulls_from_cloud_d1_on_demand_without_advancing_global_
             .len(),
         1
     );
-    assert_eq!(pc_store.get_cursor(SyncChannel::Stream).await.unwrap(), 0);
+    assert_eq!(pc_store.get_cursor(Uuid::nil(), SyncChannel::Stream).await.unwrap(), 0);
 }
 
 #[tokio::test]
