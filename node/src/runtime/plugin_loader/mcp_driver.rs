@@ -426,6 +426,10 @@ pub(crate) fn interpolate_template(
                     && let Some(v) = tok.metadata.get(meta_key)
                 {
                     out.push_str(v);
+                } else if let Some(secret_key) = key.strip_prefix("secret.")
+                    && let Some(v) = tok.secrets.get(secret_key)
+                {
+                    out.push_str(v);
                 }
             }
             rest = &after[end + 1..];
@@ -508,6 +512,40 @@ mod auth_interpolation_tests {
         );
         assert_eq!(
             interpolate_template("${auth.access_token}", &settings, None),
+            ""
+        );
+    }
+
+    #[test]
+    fn interpolate_template_resolves_auth_secrets_and_missing_keys_cleanly() {
+        let tok = OAuthTokenRecord {
+            access_token: "acc".into(),
+            refresh_token: None,
+            id_token: None,
+            token_type: "Bearer".into(),
+            expires_at: None,
+            granted_scopes: Vec::new(),
+            metadata: BTreeMap::from([("name".into(), "Alice".into())]),
+            secrets: BTreeMap::from([
+                ("phone".into(), "13800000000".into()),
+                ("cookies_json".into(), "[{\"name\":\"UID\"}]".into()),
+            ]),
+        };
+        let settings = serde_json::json!({ "download_dir": "/tmp/xxt" });
+        assert_eq!(
+            interpolate_template("${auth.secret.phone}", &settings, Some(&tok)),
+            "13800000000"
+        );
+        assert_eq!(
+            interpolate_template("${auth.secret.cookies_json}", &settings, Some(&tok)),
+            "[{\"name\":\"UID\"}]"
+        );
+        assert_eq!(
+            interpolate_template("${auth.secret.missing}", &settings, Some(&tok)),
+            ""
+        );
+        assert_eq!(
+            interpolate_template("${auth.secret.phone}", &settings, None),
             ""
         );
     }
