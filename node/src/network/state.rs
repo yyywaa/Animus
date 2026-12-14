@@ -463,8 +463,8 @@ impl ApiState {
         let mut total_resolved = 0usize;
 
         for ch in characters {
-            match ConflictFixEngine::resolve_open_conflicts(
-                &ch.character_id,
+            match ConflictFixEngine::resolve_open_conflicts_for_uuid(
+                ch.resolved_uuid(),
                 &device_id,
                 &ch.model,
                 &self.store,
@@ -530,7 +530,7 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
     /// Runs incremental Dreaming for all characters that have undigested Stream
     /// events and have not run Dreaming within the last 24 hours.
     /// When cloud sync is configured, acquires a global exclusive
-    /// `LeaseGuard` (`dream:<character_id>`) so only one online device runs Dreaming.
+    /// `LeaseGuard` (`dream:<character_uuid>`) so only one online device runs Dreaming.
     pub async fn run_scheduled_dreaming_once(&self) -> Result<usize, String> {
         let characters = self.list_characters()?;
         let device_id = self.config_snapshot().device_id;
@@ -543,13 +543,14 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
         let mut updated_characters = 0usize;
 
         for ch in characters {
+            let char_uuid = ch.resolved_uuid();
             // Fast local idle & 24h cooldown check: skip without touching cloud leases.
             let events = self
                 .store
-                .load_for_fold(&ch.character_id)
+                .load_events(char_uuid)
                 .await
                 .map_err(|e| format!("dream pre-check load failed: {e}"))?;
-            let folded = CoreState::fold(crate::legacy_character_uuid(&ch.character_id), &events);
+            let folded = CoreState::fold(char_uuid, &events);
             if let Some(last_dreamed_at) = folded.last_dreamed_at
                 && now_ms.saturating_sub(last_dreamed_at) < Self::DREAMING_INTERVAL_MS
             {
@@ -565,8 +566,15 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
                 continue;
             }
 
+            let dream = DreamingEngine::run_dreaming_for_character(
+                char_uuid,
+                &device_id,
+                &ch.model,
+                &self.store,
+                &llm,
+            );
             let outcome = if let Some(client) = &cloud_client {
-                let lease_key = format!("dream:{}", ch.character_id);
+                let lease_key = format!("dream:{char_uuid}");
                 let Some(mut guard) = client
                     .acquire_lease_with_watchdog(
                         lease_key,
@@ -585,23 +593,10 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
                         // Watchdog detected lease loss; abort Dreaming cleanly.
                         continue;
                     }
-                    res = DreamingEngine::run_once(
-                        &ch.character_id,
-                        &device_id,
-                        &ch.model,
-                        &self.store,
-                        &llm,
-                    ) => res?,
+                    res = dream => res?,
                 }
             } else {
-                DreamingEngine::run_once(
-                    &ch.character_id,
-                    &device_id,
-                    &ch.model,
-                    &self.store,
-                    &llm,
-                )
-                .await?
+                dream.await?
             };
 
             if matches!(outcome, DreamOutcome::Updated { .. }) {

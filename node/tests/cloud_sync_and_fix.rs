@@ -1033,7 +1033,7 @@ async fn api_state_auto_fixes_conflicts_and_runs_lease_guarded_dreaming() {
 
     let (base_url, _cloud) = spawn_test_cloud().await;
     let loopback_http = reqwest::Client::builder().no_proxy().build().unwrap();
-    let cid = char_uuid("cloudra");
+    let cid = Uuid::now_v7();
     let slot_recent = MemorySlot::PrivateRecent {
         user_id: "owner".into(),
     };
@@ -1058,7 +1058,10 @@ async fn api_state_auto_fixes_conflicts_and_runs_lease_guarded_dreaming() {
             .with_cloud_http_client(loopback_http.clone())
             .with_llm_override(llm);
         state
-            .save_character(&CharacterConfig::new("cloudra", "Cloudra", "Be direct.", "mock"))
+            .save_character(&CharacterConfig {
+                character_uuid: cid,
+                ..CharacterConfig::new(device, "Cloudra", "Be direct.", "mock")
+            })
             .unwrap();
         (dir, state)
     };
@@ -1158,7 +1161,7 @@ async fn api_state_auto_fixes_conflicts_and_runs_lease_guarded_dreaming() {
     // Hold lease explicitly for VPS to prove Mac skips when another device holds it.
     let cloud_client = loopback_sync_client(&base_url);
     let lease = cloud_client
-        .acquire_lease("dream:cloudra", "vps", 30_000)
+        .acquire_lease(&format!("dream:{cid}"), "vps", 30_000)
         .await
         .unwrap();
     assert!(lease.acquired);
@@ -1202,7 +1205,7 @@ async fn api_state_auto_fixes_conflicts_and_runs_lease_guarded_dreaming() {
 
     let mac_folded = CoreState::fold(
         cid,
-        &mac_state.store.load_for_fold("cloudra").await.unwrap(),
+        &mac_state.store.load_events(cid).await.unwrap(),
     );
     assert!(mac_folded.open_conflicts.is_empty());
     assert_eq!(mac_folded.memory(&slot_recent).unwrap().revision, 2);
