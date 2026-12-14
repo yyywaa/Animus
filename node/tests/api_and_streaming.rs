@@ -1089,3 +1089,49 @@ async fn api_users_delegation_policy_memory_slots_experiences_and_bilateral_gran
 
     server.abort();
 }
+
+#[tokio::test]
+async fn interrupted_create_recovers_only_the_committed_policy_on_retry() {
+    let dir = TempDir::new("api-create-retry");
+    let paths = DataPaths::from_root(&dir.path);
+    paths.ensure_dirs().unwrap();
+    let store = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths).unwrap());
+    let state = ApiState::new(
+        paths.clone(),
+        store.clone(),
+        PluginRegistry::new(),
+        NodeConfig::default_for_root(dir.path.clone()),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/api/v1/characters", listener.local_addr().unwrap());
+    let router = build_api_router(state.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let mut cfg = CharacterConfig::new("cloudra", "Cloudra", "Be direct.", "mock");
+    cfg.character_uuid = Uuid::nil();
+    let create = || http.post(&url).json(&cfg).send();
+    let saved: CharacterConfig = create().await.unwrap().error_for_status().unwrap()
+        .json().await.unwrap();
+    let uuid = saved.resolved_uuid();
+    let events = store.load_events(uuid).await.unwrap();
+    assert_eq!(events.len(), 1);
+
+    // Recreate the disk state between SQLite commit and the final rename.
+    let dest = CharacterConfig::default_config_path(paths.root(), "cloudra");
+    let pending = dest.with_file_name(format!("{}.pending", events[0].event_id));
+    fs::rename(&dest, &pending).unwrap();
+    assert!(state.list_characters().unwrap().is_empty());
+    let retry: CharacterConfig = create().await.unwrap().error_for_status().unwrap()
+        .json().await.unwrap();
+    assert_eq!(retry.resolved_uuid(), uuid);
+    assert_eq!(store.load_events(uuid).await.unwrap().len(), 1);
+    assert!(!pending.exists());
+
+    // A different event ID never committed, even though this ledger has a policy.
+    let uncommitted = dest.with_file_name(format!("{}.pending", Uuid::now_v7()));
+    fs::rename(&dest, &uncommitted).unwrap();
+    state.recover_character_creations().await.unwrap();
+    assert!(!uncommitted.exists());
+    assert!(!dest.exists());
+    server.abort();
+}

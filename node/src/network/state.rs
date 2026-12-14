@@ -1092,11 +1092,52 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
             .map_err(|e| format!("character `{character_id}` not found: {e}"))
     }
 
-    pub(super) async fn initialize_character_policy(
+    pub async fn recover_character_creations(&self) -> Result<(), String> {
+        let _creation = self.character_creation.lock().await;
+        self.recover_pending_locked().await
+    }
+
+    /// Run before serving requests and under the creation lock before retries.
+    /// Only publish a staged config if its exact initial policy was committed.
+    pub(super) async fn recover_pending_locked(&self) -> Result<(), String> {
+        let dir = self.paths.root().join("characters");
+        if !dir.try_exists().map_err(|e| e.to_string())? {
+            return Ok(());
+        }
+        for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
+            let path = entry.map_err(|e| e.to_string())?.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("pending") {
+                continue;
+            }
+            let Some(id) = path.file_stem().and_then(|s| s.to_str())
+                .and_then(|s| Uuid::parse_str(s).ok()) else {
+                continue;
+            };
+            let cfg = CharacterConfig::load_from_file(&path).map_err(|e| e.to_string())?;
+            CharacterConfig::validate_id(&cfg.character_id)?;
+            let dest = CharacterConfig::default_config_path(self.paths.root(), &cfg.character_id);
+            let events = self.store.load_events(cfg.resolved_uuid()).await.map_err(|e| e.to_string())?;
+            let committed = events.iter().any(|ev| {
+                ev.event_id == id && matches!(ev.payload, EventPayload::CharacterPolicyUpdated {
+                    base_revision: 0, auth_claim: Some(_), ..
+                })
+            });
+            if committed && !dest.try_exists().map_err(|e| e.to_string())? {
+                fs::rename(path, dest).map_err(|e| format!("recover character: {e}"))?;
+            } else {
+                fs::remove_file(path).map_err(|e| format!("discard staged character: {e}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn save_character_with_policy(
         &self,
-        char_uuid: Uuid,
+        cfg: &CharacterConfig,
         caller: Option<&CallerIdentity>,
     ) -> Result<(), String> {
+        CharacterConfig::validate_id(&cfg.character_id)?;
+        let char_uuid = cfg.resolved_uuid();
         let existing_events = self
             .store
             .load_events(char_uuid)
@@ -1105,7 +1146,7 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
         let folded = CoreState::fold(char_uuid, &existing_events);
         if folded.policy_revision > 0 {
             if caller.is_none() {
-                return Ok(());
+                return self.save_character(cfg);
             }
             return Err(format!(
                 "forbidden: character `{char_uuid}` ledger policy already initialized"
@@ -1194,19 +1235,17 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
             },
         )
         .map_err(|e| e.to_string())?;
-        self.store
-            .append_local(env)
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok(())
+        let dest = CharacterConfig::default_config_path(self.paths.root(), &cfg.character_id);
+        let pending = dest.with_file_name(format!("{}.pending", env.event_id));
+        super::p2p::identity::save_json_atomic(&pending, cfg, "pending character")?;
+        self.store.append_local(env).await.map_err(|e| e.to_string())?;
+        fs::rename(pending, dest).map_err(|e| format!("publish character: {e}"))
     }
 
     pub fn save_character(&self, config: &CharacterConfig) -> Result<(), String> {
         CharacterConfig::validate_id(&config.character_id)?;
         let path = CharacterConfig::default_config_path(self.paths.root(), &config.character_id);
-        config
-            .save_to_file(&path)
-            .map_err(|e| format!("failed to save character `{}`: {e}", config.character_id))
+        super::p2p::identity::save_json_atomic(&path, config, "character")
     }
 
     pub fn delete_character(&self, character_id: &str) -> Result<bool, String> {
@@ -1562,8 +1601,10 @@ impl ClientRpcHandler for ApiState {
                     }
 
                     let _creation = self.character_creation.lock().await;
+                    self.recover_pending_locked().await?;
                     let existing = self.list_characters()?;
-                    if existing.iter().any(|c| {
+                    let dest = CharacterConfig::default_config_path(self.paths.root(), &cfg.character_id);
+                    if dest.try_exists().map_err(|e| e.to_string())? || existing.iter().any(|c| {
                         c.resolved_uuid() == char_uuid || c.character_id == cfg.character_id
                     }) {
                         return Err(format!(
@@ -1571,8 +1612,7 @@ impl ClientRpcHandler for ApiState {
                             cfg.character_id
                         ));
                     }
-                    self.initialize_character_policy(char_uuid, Some(caller)).await?;
-                    self.save_character(&cfg)?;
+                    self.save_character_with_policy(&cfg, Some(caller)).await?;
                     self.coordinator.notify_priority_change();
                     self.publish_event(ServerPushEvent::StateChanged {
                         character_id: Some(cfg.scope_key()),
