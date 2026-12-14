@@ -1,0 +1,85 @@
+{
+  "schema_version": 1,
+  "id": "xuexitong",
+  "name": "Xuexitong (学习通)",
+  "version": "0.1.0",
+  "description": "Read-only Xuexitong/Chaoxing course schedule, homework, exams, chapters, notices, cloud drive and controlled material downloads.",
+  "author": "Animus",
+  "license": "GPL-3.0-or-later",
+  "scope": "node",
+  "kind": "mcp",
+  "timeout_ms": 60000,
+  "auth": {
+    "kind": "credentials",
+    "provider_label": "Xuexitong (学习通)",
+    "fields": [
+      {
+        "key": "phone",
+        "label": "Phone",
+        "type": "string",
+        "required": true,
+        "placeholder": "13800000000",
+        "description": "Chaoxing / Xuexitong account phone number."
+      },
+      {
+        "key": "password",
+        "label": "Password",
+        "type": "secret",
+        "required": true,
+        "description": "Chaoxing / Xuexitong account password."
+      }
+    ],
+    "verify_command": ["python3", "auth_helper.py"]
+  },
+  "permissions": [
+    {
+      "key": "read",
+      "label": "Read",
+      "description": "Expose read-only Xuexitong query tools to models.",
+      "default": true
+    },
+    {
+      "key": "download",
+      "label": "Download",
+      "description": "Expose download_material and export_schedule_ics; files stay inside download_dir.",
+      "default": false
+    }
+  ],
+  "tool_permissions": {
+    "get_profile": "read",
+    "get_schedule": "read",
+    "list_courses": "read",
+    "list_materials": "read",
+    "find_materials": "read",
+    "list_homework": "read",
+    "get_homework_detail": "read",
+    "get_homework_deadlines": "read",
+    "list_exams": "read",
+    "list_chapters": "read",
+    "get_progress_overview": "read",
+    "list_notices": "read",
+    "list_pan_files": "read",
+    "download_material": "download",
+    "export_schedule_ics": "download"
+  },
+  "config_schema": [
+    {
+      "key": "download_dir",
+      "label": "Download directory",
+      "type": "string",
+      "default": "~/Downloads/animus-xuexitong",
+      "placeholder": "~/Downloads/animus-xuexitong",
+      "description": "Only download_material and export_schedule_ics write here; paths are restricted to this directory."
+    }
+  ],
+  "mcp": {
+    "transport": "stdio",
+    "command": ["python3", "server.py"],
+    "env": {
+      "ANIMUS_XXT_PHONE": "${auth.secret.phone}",
+      "ANIMUS_XXT_PASSWORD": "${auth.secret.password}",
+      "ANIMUS_XXT_COOKIES": "${auth.secret.cookies_json}",
+      "ANIMUS_XXT_DOWNLOAD_DIR": "${settings.download_dir}"
+    }
+  }
+}

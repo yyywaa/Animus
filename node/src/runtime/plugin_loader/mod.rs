@@ -754,7 +754,10 @@ impl PluginManager {
             .ok_or_else(|| "MCP plugin manifest missing `mcp` config block".to_string())?;
         let auth_token = if let Some(spec) = manifest.auth.as_ref() {
             let owner = OAuthOwner::Plugin(manifest.id.clone());
-            let client_id = spec
+            if spec.is_credentials() {
+                self.oauth.get_token(&owner)
+            } else {
+                let client_id = spec
                 .client_id_field
                 .as_deref()
                 .and_then(|k| cfg.settings.get(k).and_then(Value::as_str))
@@ -774,12 +777,13 @@ impl PluginManager {
                 client_id,
                 client_secret,
             };
-            self.oauth
-                .ensure_fresh_token(&owner, spec, &creds)
-                .await
-                .ok()
-                .flatten()
-                .or_else(|| self.oauth.get_token(&owner))
+                self.oauth
+                    .ensure_fresh_token(&owner, spec, &creds)
+                    .await
+                    .ok()
+                    .flatten()
+                    .or_else(|| self.oauth.get_token(&owner))
+            }
         } else {
             None
         };
@@ -1539,5 +1543,44 @@ mod permission_gating_tests {
         assert!(!specs_after_disable.contains(&"demo_perm.send".to_string()));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn xuexitong_manifest_parses_with_credentials_auth_and_permission_gates() {
+        let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("plugins")
+            .join("xuexitong")
+            .join("manifest.json");
+        let raw = fs::read_to_string(&manifest_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", manifest_path.display()));
+        let manifest: PluginManifest = serde_json::from_str(&raw).unwrap();
+
+        assert_eq!(manifest.id, "xuexitong");
+        assert!(manifest.auth.as_ref().unwrap().is_credentials());
+
+        let read = manifest
+            .permissions
+            .iter()
+            .find(|p| p.key == "read")
+            .expect("read permission declared");
+        assert!(read.default);
+        let download = manifest
+            .permissions
+            .iter()
+            .find(|p| p.key == "download")
+            .expect("download permission declared");
+        assert!(!download.default);
+
+        assert_eq!(manifest.tool_permissions.len(), 15);
+        assert!(!manifest.tool_permissions.contains_key("login"));
+        assert_eq!(
+            manifest.tool_permissions.get("download_material").map(String::as_str),
+            Some("download")
+        );
+        assert_eq!(
+            manifest.tool_permissions.get("get_profile").map(String::as_str),
+            Some("read")
+        );
     }
 }

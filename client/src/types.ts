@@ -453,15 +453,26 @@ export type OAuthOwner =
   | { kind: "plugin"; id: string }
   | { kind: "provider"; id: string };
 
-export type OAuthFlowKind = "authorization_code" | "device_code";
+export type OAuthFlowKind = "authorization_code" | "device_code" | "credentials";
+
+export interface AuthFieldDecl {
+  key: string;
+  label: string;
+  type: "string" | "secret";
+  required?: boolean;
+  placeholder?: string;
+  description?: string;
+}
 
 export interface OAuthStatus {
   provider_label: string;
   flow: OAuthFlowKind;
+  auth_kind?: "oauth2" | "credentials";
   connected: boolean;
   account_hint?: string;
   expires_at?: number;
   granted_scopes?: string[];
+  fields?: AuthFieldDecl[];
 }
 
 export interface OAuthStartResult {

@@ -3,10 +3,15 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use std::collections::BTreeMap;
+
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::runtime::oauth::{OAuthOwner, OAuthResolvedCredentials, OAuthSpec};
+use crate::runtime::oauth::{
+    OAuthOwner, OAuthResolvedCredentials, OAuthSpec, OAuthTokenRecord, verify_credentials_command,
+};
+use crate::runtime::plugin_loader::validate_plugin_id;
 
 use super::state::ApiState;
 
@@ -16,6 +21,7 @@ pub fn router() -> Router<ApiState> {
         .route("/api/v1/oauth/complete", post(complete_oauth_manual))
         .route("/api/v1/oauth/flows/{flow_id}", get(get_oauth_flow_status))
         .route("/api/v1/oauth/disconnect", post(disconnect_oauth))
+        .route("/api/v1/oauth/credentials", post(submit_credentials))
 }
 
 /// Public browser callback route mounted outside `guard_local_api`.
@@ -200,6 +206,87 @@ async fn get_oauth_flow_status(
 }
 
 #[derive(Debug, Deserialize)]
+struct SubmitCredentialsRequest {
+    owner: OAuthOwner,
+    #[serde(default)]
+    fields: BTreeMap<String, String>,
+}
+
+async fn submit_credentials(
+    State(state): State<ApiState>,
+    Json(req): Json<SubmitCredentialsRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let OAuthOwner::Plugin(plugin_id_raw) = &req.owner else {
+        return Err(bad_request(
+            "Credentials login is only supported for plugins".into(),
+        ));
+    };
+    let plugin_id = validate_plugin_id(plugin_id_raw).map_err(bad_request)?;
+    let manifest = state
+        .plugin_manager
+        .read_manifest(&plugin_id)
+        .ok_or_else(|| bad_request(format!("Plugin `{plugin_id}` manifest not found")))?;
+    let spec = manifest
+        .auth
+        .ok_or_else(|| bad_request(format!("Plugin `{plugin_id}` does not declare auth")))?;
+    if !spec.is_credentials() {
+        return Err(bad_request(format!(
+            "Plugin `{plugin_id}` does not use credentials auth"
+        )));
+    }
+
+    let mut fields = BTreeMap::new();
+    for decl in &spec.fields {
+        let raw = req.fields.get(&decl.key).cloned().unwrap_or_default();
+        if decl.required && raw.trim().is_empty() {
+            return Err(bad_request(format!(
+                "Missing required credential field `{}`",
+                decl.key
+            )));
+        }
+        if !raw.is_empty() {
+            fields.insert(decl.key.clone(), raw);
+        }
+    }
+
+    let record = if !spec.verify_command.is_empty() {
+        let plugin_dir = state.plugin_manager.plugins_dir().join(&plugin_id);
+        verify_credentials_command(&plugin_dir, &spec.verify_command, &fields)
+            .await
+            .map_err(bad_request)?
+    } else {
+        let mut metadata = BTreeMap::new();
+        if let Some(hint) = spec
+            .fields
+            .iter()
+            .find(|f| !f.field_type.eq_ignore_ascii_case("secret"))
+            .and_then(|f| fields.get(&f.key))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            metadata.insert("account_hint".to_string(), hint);
+        }
+        OAuthTokenRecord {
+            access_token: String::new(),
+            refresh_token: None,
+            id_token: None,
+            token_type: "Bearer".to_string(),
+            expires_at: None,
+            granted_scopes: Vec::new(),
+            metadata,
+            secrets: fields.clone(),
+        }
+    };
+
+    state.oauth.store_token(&req.owner, record).map_err(bad_request)?;
+    let _ = state.plugin_manager.reload_all().await;
+    Ok(Json(json!({
+        "ok": true,
+        "status": state.oauth.status(&req.owner, &spec),
+    })))
+}
+
+#[derive(Debug, Deserialize)]
 struct DisconnectOAuthRequest {
     owner: OAuthOwner,
 }
@@ -234,4 +321,229 @@ fn render_callback_html(ok: bool, message: &str) -> String {
          h1{{font-size:16px;margin:0 0 10px;color:{color};}}p{{font-size:13px;line-height:1.5;margin:0;color:#d4d4d8;}}</style>\
          </head><body><div class=\"card\"><h1>{title}</h1><p>{escaped}</p></div></body></html>"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::{Body, to_bytes};
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    use std::sync::{Arc, RwLock};
+
+    use crate::network::build_api_router;
+    use crate::runtime::{NodeConfig, PluginRegistry};
+    use crate::storage::{
+        DataPaths, LocalVault, SqliteStore, StoreHandle, VaultUnlockMode,
+    };
+
+    fn temp_root(prefix: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("animus-{prefix}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn test_state(root: &std::path::Path) -> ApiState {
+        let paths = DataPaths::from_root(root);
+        paths.ensure_dirs().unwrap();
+        let mut cfg =
+            NodeConfig::load_or_create(&root.join("config.json"), root.to_path_buf()).unwrap();
+        // The test environment may not allow nesting an OS sandbox inside an
+        // already-sandboxed test runner; plugin loading itself is what we cover.
+        cfg.bash.sandbox_enabled = false;
+        let vault = LocalVault::unlock_or_init(
+            &paths.root().join("vault.enc"),
+            VaultUnlockMode::HexKey([7u8; 32]),
+        )
+        .unwrap();
+        let db_key = vault.db_key();
+        let store = StoreHandle::spawn(
+            SqliteStore::open_encrypted(
+                &paths.ledger_db,
+                db_key,
+                Arc::new(RwLock::new(vault)),
+            )
+            .unwrap(),
+        );
+        ApiState::new(paths, store, PluginRegistry::new(), cfg)
+    }
+
+    fn write_credentials_mcp_plugin(state: &ApiState, plugin_id: &str) {
+        let dir = state.plugin_manager.plugins_dir().join(plugin_id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_string_pretty(&json!({
+                "schema_version": 1,
+                "id": plugin_id,
+                "name": "Demo Credentials Plugin",
+                "version": "0.1.0",
+                "scope": "node",
+                "kind": "mcp",
+                "auth": {
+                    "kind": "credentials",
+                    "provider_label": "DemoXXT",
+                    "fields": [
+                        { "key": "phone", "label": "Phone", "type": "string", "required": true },
+                        { "key": "password", "label": "Password", "type": "secret", "required": true }
+                    ],
+                    "verify_command": ["python3", "auth_helper.py"]
+                },
+                "permissions": [
+                    { "key": "read", "label": "Read", "default": true },
+                    { "key": "download", "label": "Download", "default": false }
+                ],
+                "tool_permissions": { "ping": "read" },
+                "mcp": { "transport": "stdio", "command": ["python3", "-u", "server.py"] }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("auth_helper.py"),
+            r#"import json, sys
+payload = json.load(sys.stdin)
+fields = payload["fields"]
+print(json.dumps({
+    "ok": True,
+    "account_hint": "张三 · 长沙理工大学",
+    "secrets": {
+        "phone": fields["phone"],
+        "password": fields["password"],
+        "cookies_json": "COOKIE-SECRET-42"
+    },
+    "metadata": {"name": "张三", "school": "长沙理工大学"}
+}, ensure_ascii=False))
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("server.py"),
+            r#"import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    if "id" not in req:
+        continue
+    method = req.get("method")
+    if method == "initialize":
+        result = {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "demo", "version": "0.1"}}
+    elif method == "tools/list":
+        result = {"tools": [{"name": "ping", "description": "Ping", "inputSchema": {"type": "object"}}]}
+    else:
+        result = {"content": [{"type": "text", "text": "pong"}]}
+    print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": result}), flush=True)
+"#,
+        )
+        .unwrap();
+    }
+
+    async fn post_json(app: &Router, uri: &str, body: Value) -> (StatusCode, Vec<u8>) {
+        let req = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        (status, bytes.to_vec())
+    }
+
+    #[tokio::test]
+    async fn routes_oauth_credentials_login_persists_redacted_status_and_reloads_plugin() {
+        let root = temp_root("oauth-creds-route");
+        let state = test_state(&root);
+        write_credentials_mcp_plugin(&state, "demo_creds");
+        let app = build_api_router(state.clone());
+
+        let (status, bytes) = post_json(
+            &app,
+            "/api/v1/oauth/credentials",
+            json!({
+                "owner": { "kind": "plugin", "id": "demo_creds" },
+                "fields": {
+                    "phone": "13800000000",
+                    "password": "route-secret-pw-42"
+                }
+            }),
+        )
+        .await;
+        let raw = String::from_utf8_lossy(&bytes).to_string();
+        assert_eq!(status, StatusCode::OK, "body: {raw}");
+        assert!(
+            !raw.contains("route-secret-pw-42"),
+            "password leaked: {raw}"
+        );
+        assert!(!raw.contains("COOKIE-SECRET-42"), "cookies leaked: {raw}");
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["status"]["connected"], true);
+        assert_eq!(body["status"]["auth_kind"], "credentials");
+        assert_eq!(body["status"]["flow"], "credentials");
+        assert_eq!(body["status"]["account_hint"], "张三 · 长沙理工大学");
+        assert_eq!(body["status"]["fields"].as_array().unwrap().len(), 2);
+        assert!(body["status"].get("secrets").is_none());
+        assert!(body["status"].get("access_token").is_none());
+
+        let req = Request::builder()
+            .uri("/api/v1/plugins")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = to_bytes(resp.into_body(), 4 * 1024 * 1024).await.unwrap();
+        let raw = String::from_utf8_lossy(&bytes).to_string();
+        assert!(
+            !raw.contains("route-secret-pw-42"),
+            "password leaked: {raw}"
+        );
+        assert!(!raw.contains("COOKIE-SECRET-42"), "cookies leaked: {raw}");
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        let plugin = body["nodes"][0]["plugins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == "demo_creds")
+            .expect("demo_creds plugin listed");
+        assert_eq!(plugin["status"], "loaded", "plugin record: {plugin}");
+        assert_eq!(plugin["auth_status"]["connected"], true);
+        assert_eq!(plugin["auth_status"]["auth_kind"], "credentials");
+        assert_eq!(plugin["auth_status"]["account_hint"], "张三 · 长沙理工大学");
+        assert!(plugin["auth_status"].get("secrets").is_none());
+        assert!(plugin["settings"].get("password").is_none());
+
+        let (status, bytes) = post_json(
+            &app,
+            "/api/v1/oauth/credentials",
+            json!({
+                "owner": { "kind": "plugin", "id": "demo_creds" },
+                "fields": { "phone": "13800000000" }
+            }),
+        )
+        .await;
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(
+            body["error"].as_str().unwrap_or("").contains("password"),
+            "unexpected error body: {body}"
+        );
+
+        let (status, _) = post_json(
+            &app,
+            "/api/v1/oauth/credentials",
+            json!({
+                "owner": { "kind": "provider", "id": "demo" },
+                "fields": {}
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

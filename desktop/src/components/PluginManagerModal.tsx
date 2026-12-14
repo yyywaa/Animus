@@ -286,10 +286,12 @@ interface PluginOAuthPanelProps {
 
 const PluginOAuthPanel: React.FC<PluginOAuthPanelProps> = ({ client, record, onRefresh }) => {
   const status = record.auth_status;
+  const isCredentials = status?.auth_kind === "credentials" || status?.flow === "credentials";
   const [busy, setBusy] = useState(false);
   const [activeFlow, setActiveFlow] = useState<OAuthStartResult | null>(null);
   const [showManual, setShowManual] = useState(false);
   const [manualInput, setManualInput] = useState("");
+  const [credentialValues, setCredentialValues] = useState<Record<string, string>>({});
   const [feedback, setFeedback] = useState<{ ok: boolean; msg: string } | null>(null);
 
   useEffect(() => {
@@ -375,12 +377,37 @@ const PluginOAuthPanel: React.FC<PluginOAuthPanelProps> = ({ client, record, onR
     }
   }
 
+  async function handleCredentialsLogin(e: React.FormEvent) {
+    e.preventDefault();
+    if (!status) return;
+    setBusy(true);
+    setFeedback(null);
+    try {
+      await client.submitAuthCredentials({ kind: "plugin", id: record.id }, credentialValues);
+      setCredentialValues({});
+      setFeedback({ ok: true, msg: "Signed in and reloaded." });
+      await onRefresh();
+    } catch (err) {
+      setFeedback({ ok: false, msg: err instanceof Error ? err.message : String(err) });
+      setCredentialValues((prev) => {
+        const next = { ...prev };
+        for (const field of status.fields ?? []) {
+          if (field.type === "secret") next[field.key] = "";
+        }
+        return next;
+      });
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function handleDisconnect() {
     setBusy(true);
     setFeedback(null);
     try {
       await client.disconnectOAuth({ kind: "plugin", id: record.id });
       setActiveFlow(null);
+      setCredentialValues({});
       setFeedback({ ok: true, msg: "Disconnected." });
       await onRefresh();
     } catch (e) {
@@ -404,16 +431,18 @@ const PluginOAuthPanel: React.FC<PluginOAuthPanelProps> = ({ client, record, onR
           </div>
         </div>
         <div className="flex items-center gap-1.5">
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => void handleStart()}
-            className="px-2.5 py-1 rounded text-[11px] border border-[var(--accent)] text-[var(--accent)] hover:bg-[var(--accent-soft)] cursor-pointer disabled:opacity-50"
-          >
-            {status.connected
-              ? `Reconnect ${status.provider_label}`
-              : `Sign in with ${status.provider_label}`}
-          </button>
+          {!isCredentials && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void handleStart()}
+              className="px-2.5 py-1 rounded text-[11px] border border-[var(--accent)] text-[var(--accent)] hover:bg-[var(--accent-soft)] cursor-pointer disabled:opacity-50"
+            >
+              {status.connected
+                ? `Reconnect ${status.provider_label}`
+                : `Sign in with ${status.provider_label}`}
+            </button>
+          )}
           {status.connected && (
             <button
               type="button"
@@ -427,7 +456,55 @@ const PluginOAuthPanel: React.FC<PluginOAuthPanelProps> = ({ client, record, onR
         </div>
       </div>
 
-      {activeFlow?.flow === "device_code" && activeFlow.user_code && (
+      {isCredentials && !status.connected && (
+        <form onSubmit={(e) => void handleCredentialsLogin(e)} className="space-y-2">
+          {(status.fields ?? []).map((field) => (
+            <label key={field.key} className="block space-y-0.5">
+              <span className="text-[10px] text-[var(--fg-muted)]">
+                {field.label}
+                {field.required ? " *" : ""}
+              </span>
+              <input
+                type={field.type === "secret" ? "password" : "text"}
+                autoComplete="off"
+                required={field.required}
+                placeholder={field.placeholder}
+                value={credentialValues[field.key] ?? ""}
+                disabled={busy}
+                onChange={(e) =>
+                  setCredentialValues((prev) => ({ ...prev, [field.key]: e.target.value }))
+                }
+                className="w-full px-2 py-1 rounded text-[11px] border border-[var(--border)] bg-[var(--surface)] text-[var(--fg)]"
+              />
+              {field.description && (
+                <span className="block text-[10px] text-[var(--fg-muted)]">
+                  {field.description}
+                </span>
+              )}
+            </label>
+          ))}
+          <button
+            type="submit"
+            disabled={busy}
+            className="px-2.5 py-1 rounded text-[11px] border border-[var(--accent)] text-[var(--accent)] hover:bg-[var(--accent-soft)] cursor-pointer disabled:opacity-50"
+          >
+            Sign in
+          </button>
+        </form>
+      )}
+
+      {isCredentials && status.connected && (
+        <div className="flex items-center gap-1.5">
+          <span className="inline-flex items-center gap-1 text-[10px] font-medium text-emerald-500">
+            <span aria-hidden="true">●</span> Connected
+          </span>
+          {status.account_hint && (
+            <span className="text-[10px] text-[var(--fg-muted)]">{status.account_hint}</span>
+          )}
+        </div>
+      )}
+
+      {!isCredentials && activeFlow?.flow === "device_code" && activeFlow.user_code && (
         <div className="p-2 rounded border border-[var(--border)] bg-[var(--surface)] space-y-1">
           <div className="text-[10px] text-[var(--fg-muted)]">Device verification code:</div>
           <div className="font-mono text-sm font-semibold tracking-wider text-[var(--fg)] select-all">
@@ -441,7 +518,7 @@ const PluginOAuthPanel: React.FC<PluginOAuthPanelProps> = ({ client, record, onR
         </div>
       )}
 
-      {activeFlow?.flow === "authorization_code" && (
+      {!isCredentials && activeFlow?.flow === "authorization_code" && (
         <div className="space-y-1.5">
           <button
             type="button"

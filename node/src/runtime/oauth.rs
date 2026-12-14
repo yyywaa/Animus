@@ -19,11 +19,17 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::process::Stdio;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::process::Command as TokioCommand;
 use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
 
 const DEFAULT_FLOW_TTL: Duration = Duration::from_secs(600);
 const REFRESH_SKEW_SECS: i64 = 60;
+const VERIFY_COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
+const MAX_VERIFY_OUTPUT_BYTES: usize = 256 * 1024;
+const MAX_VERIFY_ERROR_CHARS: usize = 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "id", rename_all = "snake_case")]
@@ -47,6 +53,7 @@ pub enum OAuthFlowKind {
     #[default]
     AuthorizationCode,
     DeviceCode,
+    Credentials,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -55,6 +62,25 @@ pub enum TokenRequestFormat {
     #[default]
     Form,
     Json,
+}
+
+/// Declarative login form field for plugin-driven `credentials` auth.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthFieldDecl {
+    pub key: String,
+    pub label: String,
+    #[serde(rename = "type", default = "default_auth_field_type")]
+    pub field_type: String,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placeholder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+fn default_auth_field_type() -> String {
+    "string".to_string()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,7 +92,8 @@ pub struct OAuthSpec {
     pub flow: OAuthFlowKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authorize_url: Option<String>,
-    pub token_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_authorization_url: Option<String>,
     #[serde(default)]
@@ -94,6 +121,12 @@ pub struct OAuthSpec {
     pub extra_token_params: BTreeMap<String, String>,
     #[serde(default)]
     pub extra_headers: BTreeMap<String, String>,
+    /// Login form fields for `kind: "credentials"`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<AuthFieldDecl>,
+    /// Optional plugin-owned verification command for `kind: "credentials"`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verify_command: Vec<String>,
 }
 
 fn default_oauth_kind() -> String {
@@ -105,6 +138,10 @@ fn default_true() -> bool {
 }
 
 impl OAuthSpec {
+    pub fn is_credentials(&self) -> bool {
+        self.kind.eq_ignore_ascii_case("credentials")
+    }
+
     pub fn effective_scopes(&self, enabled_permissions: &BTreeMap<String, bool>) -> Vec<String> {
         let mut seen = std::collections::BTreeSet::new();
         let mut out = Vec::new();
@@ -136,6 +173,7 @@ pub struct OAuthResolvedCredentials {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OAuthTokenRecord {
+    #[serde(default)]
     pub access_token: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refresh_token: Option<String>,
@@ -149,6 +187,8 @@ pub struct OAuthTokenRecord {
     pub granted_scopes: Vec<String>,
     #[serde(default)]
     pub metadata: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub secrets: BTreeMap<String, String>,
 }
 
 fn default_bearer() -> String {
@@ -164,7 +204,14 @@ impl OAuthTokenRecord {
     }
 
     pub fn account_hint(&self) -> Option<String> {
-        for key in ["email", "preferred_username", "name", "account_id", "sub"] {
+        for key in [
+            "account_hint",
+            "email",
+            "preferred_username",
+            "name",
+            "account_id",
+            "sub",
+        ] {
             if let Some(val) = self.metadata.get(key)
                 && !val.trim().is_empty()
             {
@@ -179,6 +226,8 @@ impl OAuthTokenRecord {
 pub struct OAuthStatus {
     pub provider_label: String,
     pub flow: OAuthFlowKind,
+    #[serde(default = "default_oauth_kind")]
+    pub auth_kind: String,
     pub connected: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_hint: Option<String>,
@@ -186,6 +235,8 @@ pub struct OAuthStatus {
     pub expires_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub granted_scopes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<AuthFieldDecl>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -286,22 +337,36 @@ impl OAuthManager {
     }
 
     pub fn status(&self, owner: &OAuthOwner, spec: &OAuthSpec) -> OAuthStatus {
+        let flow = if spec.is_credentials() {
+            OAuthFlowKind::Credentials
+        } else {
+            spec.flow
+        };
+        let fields = if spec.is_credentials() {
+            spec.fields.clone()
+        } else {
+            Vec::new()
+        };
         match self.get_token(owner) {
             Some(tok) => OAuthStatus {
                 provider_label: spec.provider_label.clone(),
-                flow: spec.flow,
+                flow,
+                auth_kind: spec.kind.clone(),
                 connected: true,
                 account_hint: tok.account_hint(),
                 expires_at: tok.expires_at,
                 granted_scopes: tok.granted_scopes,
+                fields,
             },
             None => OAuthStatus {
                 provider_label: spec.provider_label.clone(),
-                flow: spec.flow,
+                flow,
+                auth_kind: spec.kind.clone(),
                 connected: false,
                 account_hint: None,
                 expires_at: None,
                 granted_scopes: Vec::new(),
+                fields,
             },
         }
     }
@@ -339,6 +404,18 @@ impl OAuthManager {
         scopes: Vec<String>,
         default_redirect_uri: String,
     ) -> Result<OAuthStartResult, String> {
+        if spec.is_credentials() {
+            return Err("Credentials auth does not use OAuth flow start".to_string());
+        }
+        if spec
+            .token_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
+        {
+            return Err("OAuth2 spec missing token_url".to_string());
+        }
         if creds.client_id.trim().is_empty() {
             return Err("OAuth client_id is not configured".to_string());
         }
@@ -517,6 +594,9 @@ impl OAuthManager {
                     expires_in,
                     interval: Some(interval),
                 })
+            }
+            OAuthFlowKind::Credentials => {
+                Err("Credentials auth does not use OAuth flow start".to_string())
             }
         }
     }
@@ -710,6 +790,9 @@ impl OAuthManager {
         spec: &OAuthSpec,
         creds: &OAuthResolvedCredentials,
     ) -> Result<Option<OAuthTokenRecord>, String> {
+        if spec.is_credentials() {
+            return Ok(self.get_token(owner));
+        }
         let Some(current) = self.get_token(owner) else {
             return Ok(None);
         };
@@ -757,7 +840,13 @@ impl OAuthManager {
         spec: &OAuthSpec,
         params: &[(String, String)],
     ) -> Result<Value, String> {
-        let mut req = self.http.post(&spec.token_url);
+        let token_url = spec
+            .token_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "OAuth2 spec missing token_url".to_string())?;
+        let mut req = self.http.post(token_url);
         for (k, v) in &spec.extra_headers {
             req = req.header(k, v);
         }
@@ -792,7 +881,7 @@ impl OAuthManager {
         Ok(parsed)
     }
 
-    fn store_token(&self, owner: &OAuthOwner, record: OAuthTokenRecord) -> Result<(), String> {
+    pub fn store_token(&self, owner: &OAuthOwner, record: OAuthTokenRecord) -> Result<(), String> {
         let key = owner.storage_key();
         let mut guard = self
             .tokens
@@ -856,6 +945,200 @@ impl OAuthManager {
                 map.remove(&st);
             }
         }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct VerifyCommandResponse {
+    #[serde(default)]
+    ok: bool,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    account_hint: Option<String>,
+    #[serde(default)]
+    access_token: Option<String>,
+    #[serde(default)]
+    secrets: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    metadata: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    expires_at: Option<i64>,
+}
+
+/// Runs a plugin-owned credential verification command in `plugin_dir`.
+///
+/// The command receives one JSON line on stdin (`{"fields": {...}}`) and must
+/// print a JSON object on stdout with at least `{"ok": true}`. Only a bounded,
+/// secret-redacted error string ever leaves this function.
+pub async fn verify_credentials_command(
+    plugin_dir: &Path,
+    command: &[String],
+    fields: &BTreeMap<String, String>,
+) -> Result<OAuthTokenRecord, String> {
+    verify_credentials_command_with_timeout(plugin_dir, command, fields, VERIFY_COMMAND_TIMEOUT)
+        .await
+}
+
+async fn verify_credentials_command_with_timeout(
+    plugin_dir: &Path,
+    command: &[String],
+    fields: &BTreeMap<String, String>,
+    timeout: Duration,
+) -> Result<OAuthTokenRecord, String> {
+    if command.is_empty() {
+        return Err("Credential verification command is empty".to_string());
+    }
+    let mut cmd = TokioCommand::new(&command[0]);
+    cmd.args(&command[1..])
+        .current_dir(plugin_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .env_clear();
+    for key in ["PATH", "HOME", "LANG", "LC_ALL", "TMPDIR"] {
+        if let Ok(val) = std::env::var(key) {
+            cmd.env(key, val);
+        }
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to start credential verification: {e}"))?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "credential verification process missing stdin".to_string())?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "credential verification process missing stdout".to_string())?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "credential verification process missing stderr".to_string())?;
+    let payload = serde_json::to_vec(&serde_json::json!({ "fields": fields }))
+        .map_err(|e| format!("failed to encode credential verification input: {e}"))?;
+
+    let fut = async move {
+        let stdin_task = tokio::spawn(async move {
+            let mut stdin = stdin;
+            let _ = stdin.write_all(&payload).await;
+            drop(stdin);
+        });
+        let stderr_task = tokio::spawn(async move {
+            let _ = read_capped(stderr, MAX_VERIFY_OUTPUT_BYTES).await;
+        });
+        let result = match read_capped(stdout, MAX_VERIFY_OUTPUT_BYTES).await {
+            Ok(stdout_bytes) => {
+                let status = child
+                    .wait()
+                    .await
+                    .map_err(|e| format!("credential verification process failed: {e}"))?;
+                let _ = stdin_task.await;
+                stderr_task.abort();
+                Ok((status, stdout_bytes))
+            }
+            Err(err) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                stderr_task.abort();
+                let _ = stdin_task.await;
+                Err(err)
+            }
+        };
+        result
+    };
+    let (status, stdout_bytes) = match tokio::time::timeout(timeout, fut).await {
+        Ok(Ok(value)) => value,
+        Ok(Err(e)) => return Err(e),
+        Err(_) => return Err("Credential verification timed out".to_string()),
+    };
+
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
+    let Some(last_line) = stdout
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+    else {
+        return Err("Credential verification returned no output".to_string());
+    };
+    let resp: VerifyCommandResponse = match serde_json::from_str(last_line) {
+        Ok(resp) => resp,
+        Err(_) => {
+            if !status.success() {
+                return Err("Credential verification failed".to_string());
+            }
+            return Err("Credential verification returned invalid JSON".to_string());
+        }
+    };
+    if !status.success() || !resp.ok {
+        let raw = resp
+            .error
+            .unwrap_or_else(|| "Credential verification failed".to_string());
+        return Err(truncate_error(redact_credentials(&raw, fields)));
+    }
+    let mut metadata = resp.metadata.unwrap_or_default();
+    if let Some(hint) = resp
+        .account_hint
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        metadata.insert("account_hint".to_string(), hint);
+    }
+    let secrets = resp.secrets.unwrap_or_else(|| fields.clone());
+    Ok(OAuthTokenRecord {
+        access_token: resp.access_token.unwrap_or_default(),
+        refresh_token: None,
+        id_token: None,
+        token_type: "Bearer".to_string(),
+        expires_at: resp.expires_at,
+        granted_scopes: Vec::new(),
+        metadata,
+        secrets,
+    })
+}
+
+async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    limit: usize,
+) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = reader
+            .read(&mut chunk)
+            .await
+            .map_err(|e| format!("credential verification process failed: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        if buf.len() + n > limit {
+            return Err("Credential verification output too large".to_string());
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    Ok(buf)
+}
+
+fn redact_credentials(message: &str, fields: &BTreeMap<String, String>) -> String {
+    let mut out = message.to_string();
+    for value in fields.values() {
+        if !value.is_empty() && out.contains(value) {
+            out = out.replace(value, "[redacted]");
+        }
+    }
+    out
+}
+
+fn truncate_error(message: String) -> String {
+    if message.chars().count() <= MAX_VERIFY_ERROR_CHARS {
+        message
+    } else {
+        let mut out: String = message.chars().take(MAX_VERIFY_ERROR_CHARS).collect();
+        out.push('…');
+        out
     }
 }
 
@@ -932,6 +1215,7 @@ fn parse_token_response(
         expires_at,
         granted_scopes,
         metadata,
+        secrets: previous.map(|p| p.secrets.clone()).unwrap_or_default(),
     })
 }
 
@@ -1223,7 +1507,7 @@ mod tests {
             provider_label: "Google".into(),
             flow: OAuthFlowKind::AuthorizationCode,
             authorize_url: Some("https://accounts.example.com/auth".into()),
-            token_url: format!("{base}/token"),
+            token_url: Some(format!("{base}/token")),
             device_authorization_url: None,
             scopes: vec!["openid".into()],
             scope_by_permission: scope_by_perm,
@@ -1236,6 +1520,8 @@ mod tests {
             extra_auth_params: BTreeMap::new(),
             extra_token_params: BTreeMap::new(),
             extra_headers: BTreeMap::new(),
+            fields: Vec::new(),
+            verify_command: Vec::new(),
         };
         let mut perms = BTreeMap::new();
         perms.insert("read".into(), true);
@@ -1296,7 +1582,7 @@ mod tests {
             provider_label: "OpenAI".into(),
             flow: OAuthFlowKind::AuthorizationCode,
             authorize_url: Some("https://auth.openai.example/authorize".into()),
-            token_url: format!("{base}/token"),
+            token_url: Some(format!("{base}/token")),
             device_authorization_url: None,
             scopes: vec!["openid".into()],
             scope_by_permission: BTreeMap::new(),
@@ -1309,6 +1595,8 @@ mod tests {
             extra_auth_params: BTreeMap::new(),
             extra_token_params: BTreeMap::new(),
             extra_headers: BTreeMap::new(),
+            fields: Vec::new(),
+            verify_command: Vec::new(),
         };
         let creds = OAuthResolvedCredentials {
             client_id: "cid_openai".into(),
@@ -1373,7 +1661,7 @@ mod tests {
             provider_label: "GitHub".into(),
             flow: OAuthFlowKind::DeviceCode,
             authorize_url: None,
-            token_url: format!("{base}/token"),
+            token_url: Some(format!("{base}/token")),
             device_authorization_url: Some(format!("{base}/device")),
             scopes: vec!["read:user".into()],
             scope_by_permission: BTreeMap::new(),
@@ -1386,6 +1674,8 @@ mod tests {
             extra_auth_params: BTreeMap::new(),
             extra_token_params: BTreeMap::new(),
             extra_headers: BTreeMap::new(),
+            fields: Vec::new(),
+            verify_command: Vec::new(),
         };
         let owner = OAuthOwner::Provider("copilot".into());
         let start = mgr
@@ -1416,6 +1706,252 @@ mod tests {
         assert!(completed);
         assert_eq!(mgr.get_token(&owner).unwrap().access_token, "tok_device");
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn credentials_spec_and_legacy_oauth_spec_both_deserialize() {
+        let legacy = r#"{
+            "provider_label": "Google",
+            "token_url": "https://oauth2.googleapis.com/token"
+        }"#;
+        let parsed_legacy: OAuthSpec = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed_legacy.kind, "oauth2");
+        assert!(!parsed_legacy.is_credentials());
+        assert_eq!(
+            parsed_legacy.token_url.as_deref(),
+            Some("https://oauth2.googleapis.com/token")
+        );
+
+        let creds = r#"{
+            "kind": "credentials",
+            "provider_label": "Xuexitong",
+            "fields": [
+                { "key": "phone", "label": "Phone", "type": "string", "required": true },
+                { "key": "password", "label": "Password", "type": "secret", "required": true }
+            ],
+            "verify_command": ["python3", "auth_helper.py"]
+        }"#;
+        let parsed_creds: OAuthSpec = serde_json::from_str(creds).unwrap();
+        assert!(parsed_creds.is_credentials());
+        assert!(parsed_creds.token_url.is_none());
+        assert_eq!(parsed_creds.fields.len(), 2);
+        assert_eq!(parsed_creds.verify_command, vec!["python3", "auth_helper.py"]);
+    }
+
+    #[test]
+    fn legacy_tokens_file_without_secrets_loads_and_status_redacts_secrets() {
+        let root = test_root();
+        std::fs::create_dir_all(&root).unwrap();
+        let legacy_json = r#"{"tokens":{"plugin:channels":{"access_token":"tok123","token_type":"Bearer","metadata":{"email":"a@b.com"}}}}"#;
+        std::fs::write(root.join("oauth_tokens.json"), legacy_json).unwrap();
+
+        let mgr = OAuthManager::new(&root);
+        let loaded = mgr.get_token(&OAuthOwner::Plugin("channels".into())).unwrap();
+        assert_eq!(loaded.access_token, "tok123");
+        assert!(loaded.secrets.is_empty());
+
+        let spec: OAuthSpec = serde_json::from_str(r#"{
+            "kind": "credentials",
+            "provider_label": "Xuexitong",
+            "fields": [{ "key": "password", "label": "Password", "type": "secret", "required": true }]
+        }"#).unwrap();
+        let rec = OAuthTokenRecord {
+            access_token: String::new(),
+            refresh_token: None,
+            id_token: None,
+            token_type: "Bearer".into(),
+            expires_at: None,
+            granted_scopes: Vec::new(),
+            metadata: BTreeMap::from([("account_hint".into(), "Alice · CSUST".into())]),
+            secrets: BTreeMap::from([("password".into(), "super-secret-pw".into())]),
+        };
+        mgr.store_token(&OAuthOwner::Plugin("xuexitong".into()), rec.clone()).unwrap();
+        let status = mgr.status(&OAuthOwner::Plugin("xuexitong".into()), &spec);
+        assert!(status.connected);
+        assert_eq!(status.auth_kind, "credentials");
+        assert_eq!(status.flow, OAuthFlowKind::Credentials);
+        assert_eq!(status.account_hint.as_deref(), Some("Alice · CSUST"));
+        let serialized = serde_json::to_string(&status).unwrap();
+        assert!(!serialized.contains("super-secret-pw"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn ensure_fresh_token_returns_stored_credentials_without_http_refresh() {
+        let root = test_root();
+        let mgr = OAuthManager::new(&root);
+        let owner = OAuthOwner::Plugin("xuexitong".into());
+        let spec: OAuthSpec = serde_json::from_str(r#"{"kind":"credentials","provider_label":"Xuexitong"}"#).unwrap();
+        let rec = OAuthTokenRecord {
+            access_token: String::new(),
+            refresh_token: None,
+            id_token: None,
+            token_type: "Bearer".into(),
+            expires_at: Some(1), // already past
+            granted_scopes: Vec::new(),
+            metadata: BTreeMap::new(),
+            secrets: BTreeMap::from([("phone".into(), "13800000000".into())]),
+        };
+        mgr.store_token(&owner, rec.clone()).unwrap();
+        let out = mgr
+            .ensure_fresh_token(&owner, &spec, &OAuthResolvedCredentials::default())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(out.secrets.get("phone").map(String::as_str), Some("13800000000"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn verify_credentials_command_succeeds_and_returns_record() {
+        let root = test_root();
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("auth_helper.py"),
+            r#"import json, sys
+payload = json.load(sys.stdin)
+fields = payload["fields"]
+print(json.dumps({
+    "ok": True,
+    "account_hint": "Bob · CSUST",
+    "access_token": "",
+    "secrets": {
+        "phone": fields["phone"],
+        "password": fields["password"],
+        "cookies_json": "[{\"name\":\"UID\",\"value\":\"u1\"}]",
+    },
+    "metadata": {"name": "Bob", "school": "CSUST"},
+}, ensure_ascii=False))
+"#,
+        )
+        .unwrap();
+        let fields = BTreeMap::from([
+            ("phone".to_string(), "138".to_string()),
+            ("password".to_string(), "pw".to_string()),
+        ]);
+        let rec = verify_credentials_command(
+            &root,
+            &["python3".into(), "auth_helper.py".into()],
+            &fields,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rec.account_hint().as_deref(), Some("Bob · CSUST"));
+        assert_eq!(rec.metadata.get("name").map(String::as_str), Some("Bob"));
+        assert_eq!(
+            rec.metadata.get("school").map(String::as_str),
+            Some("CSUST")
+        );
+        assert_eq!(rec.access_token, "");
+        assert_eq!(rec.secrets.get("phone").map(String::as_str), Some("138"));
+        assert_eq!(rec.secrets.get("password").map(String::as_str), Some("pw"));
+        assert_eq!(
+            rec.secrets.get("cookies_json").map(String::as_str),
+            Some("[{\"name\":\"UID\",\"value\":\"u1\"}]")
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn verify_credentials_command_rejects_failure_and_redacts_secrets() {
+        let root = test_root();
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("auth_helper.py"),
+            r#"import json, sys
+payload = json.load(sys.stdin)
+pw = payload["fields"]["password"]
+sys.stderr.write("stderr leaked " + pw + "\n")
+print(json.dumps({"ok": False, "error": "bad credentials: " + pw}))
+sys.exit(1)
+"#,
+        )
+        .unwrap();
+        let secret = "s3cr3t-pass-9!";
+        let fields = BTreeMap::from([
+            ("phone".to_string(), "138".to_string()),
+            ("password".to_string(), secret.to_string()),
+        ]);
+        let err = verify_credentials_command(
+            &root,
+            &["python3".into(), "auth_helper.py".into()],
+            &fields,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("bad credentials"), "unexpected error: {err}");
+        assert!(!err.contains(secret), "secret leaked in error: {err}");
+        assert!(!err.contains("s3cr3t"), "secret leaked in error: {err}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn verify_credentials_command_enforces_timeout_and_output_cap() {
+        let root = test_root();
+        fs::create_dir_all(&root).unwrap();
+        let fields = BTreeMap::from([("password".to_string(), "pw".to_string())]);
+
+        fs::write(root.join("hang.py"), "import time\ntime.sleep(5)\n").unwrap();
+        let started = Instant::now();
+        let err = verify_credentials_command_with_timeout(
+            &root,
+            &["python3".into(), "hang.py".into()],
+            &fields,
+            Duration::from_millis(200),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("timed out"), "unexpected error: {err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "timeout was not enforced"
+        );
+
+        fs::write(
+            root.join("huge.py"),
+            "import sys\nsys.stdout.write('x' * (300 * 1024))\n",
+        )
+        .unwrap();
+        let err = verify_credentials_command(&root, &["python3".into(), "huge.py".into()], &fields)
+            .await
+            .unwrap_err();
+        assert!(err.contains("too large"), "unexpected error: {err}");
+        assert!(!err.contains("xxxxx"), "oversized body leaked into error");
+
+        fs::write(root.join("bad_json.py"), "print('not json')\n").unwrap();
+        let err =
+            verify_credentials_command(&root, &["python3".into(), "bad_json.py".into()], &fields)
+                .await
+                .unwrap_err();
+        assert!(err.contains("invalid JSON"), "unexpected error: {err}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn verify_credentials_command_rejects_endless_oversized_output_promptly() {
+        let root = test_root();
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("spam.py"),
+            "import sys, time\nsys.stdout.write('x' * (300 * 1024))\nsys.stdout.flush()\ntime.sleep(5)\n",
+        )
+        .unwrap();
+        let fields = BTreeMap::from([("password".to_string(), "pw".to_string())]);
+        let started = Instant::now();
+        let err = verify_credentials_command_with_timeout(
+            &root,
+            &["python3".into(), "spam.py".into()],
+            &fields,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("too large"), "unexpected error: {err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "oversized output should fail before timeout/child exit"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }
