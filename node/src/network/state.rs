@@ -74,6 +74,7 @@ pub struct ApiState {
     pub oauth: OAuthManager,
     pub config: Arc<RwLock<NodeConfig>>,
     pub budget_gate: Arc<AsyncMutex<()>>,
+    pub(super) character_creation: Arc<AsyncMutex<()>>,
     pub vault_lock: Arc<AsyncMutex<()>>,
     pub health: crate::runtime::health::Monitor,
     pub shell_observer: crate::runtime::tools::tasks::ShellObserver,
@@ -153,6 +154,7 @@ impl ApiState {
             plugin_manager,
             oauth,
             budget_gate: Arc::default(),
+            character_creation: Arc::default(),
             vault_lock: Arc::default(),
             health: Default::default(),
             shell_observer: Default::default(),
@@ -1084,6 +1086,115 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
             .map_err(|e| format!("character `{character_id}` not found: {e}"))
     }
 
+    pub(super) async fn initialize_character_policy(
+        &self,
+        char_uuid: Uuid,
+        caller: Option<&CallerIdentity>,
+    ) -> Result<(), String> {
+        let existing_events = self
+            .store
+            .load_events(char_uuid)
+            .await
+            .map_err(|e| e.to_string())?;
+        let folded = CoreState::fold(char_uuid, &existing_events);
+        if folded.policy_revision > 0 {
+            if caller.is_none() {
+                return Ok(());
+            }
+            return Err(format!(
+                "forbidden: character `{char_uuid}` ledger policy already initialized"
+            ));
+        }
+
+        let vault_arc = self
+            .store
+            .vault()
+            .await
+            .map_err(|e| format!("forbidden: node vault unavailable: {e}"))?;
+        let owner_sk = {
+            let guard = vault_arc
+                .read()
+                .map_err(|_| "vault lock poisoned".to_string())?;
+            guard.user_signing_key().cloned().ok_or_else(|| {
+                "forbidden: node vault has no owner user_signing_key".to_string()
+            })?
+        };
+        if let Some(caller) = caller
+            && owner_sk.user_id() != caller.user_id
+        {
+            return Err(format!(
+                "forbidden: caller `{}` is not node owner `{}`",
+                caller.user_id,
+                owner_sk.user_id()
+            ));
+        }
+        let (dek_version, _) = {
+            let mut guard = vault_arc
+                .write()
+                .map_err(|_| "vault lock poisoned".to_string())?;
+            guard
+                .ensure_character_dek(char_uuid)
+                .map_err(|e| format!("failed to provision CharacterDek: {e}"))?
+        };
+
+        let mut sync_device_ids = BTreeSet::new();
+        if let Some(ref p2p) = self.p2p {
+            sync_device_ids.insert(p2p.endpoint_id());
+        }
+        if let Some(caller) = caller
+            && !caller.device_id.trim().is_empty()
+        {
+            sync_device_ids.insert(caller.device_id.clone());
+        }
+        let node_device_id = self.config_snapshot().device_id;
+        if !node_device_id.trim().is_empty() {
+            sync_device_ids.insert(node_device_id.clone());
+        }
+
+        let mut policy = CharacterPolicy::new(owner_sk.user_id());
+        policy.sync_device_ids = sync_device_ids.clone();
+        policy.active_dek_version = dek_version;
+
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let auth_claim = CharacterAuthClaim::sign_with_default_expiry(
+            &owner_sk,
+            char_uuid,
+            1,
+            dek_version,
+            sync_device_ids,
+            BTreeMap::new(),
+            now_ms,
+        )
+        .map_err(|e| format!("sign initial CharacterAuthClaim: {e}"))?;
+
+        let env_device_id = self
+            .p2p
+            .as_ref()
+            .map(|p| p.endpoint_id())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(node_device_id);
+        let env = EventEnvelope::new(
+            Uuid::now_v7(),
+            char_uuid,
+            now_ms,
+            env_device_id,
+            EventPayload::CharacterPolicyUpdated {
+                policy,
+                base_revision: 0,
+                auth_claim: Some(auth_claim),
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        self.store
+            .append_local(env)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     pub fn save_character(&self, config: &CharacterConfig) -> Result<(), String> {
         CharacterConfig::validate_id(&config.character_id)?;
         let path = CharacterConfig::default_config_path(self.paths.root(), &config.character_id);
@@ -1405,26 +1516,6 @@ impl ClientRpcHandler for ApiState {
                 }
                 "create_character" => {
                     require_full_territory(caller, action)?;
-                    let vault_arc = self
-                        .store
-                        .vault()
-                        .await
-                        .map_err(|e| format!("forbidden: node vault unavailable: {e}"))?;
-                    let owner_sk = {
-                        let guard = vault_arc
-                            .read()
-                            .map_err(|_| "vault lock poisoned".to_string())?;
-                        guard.user_signing_key().cloned().ok_or_else(|| {
-                            "forbidden: node vault has no owner user_signing_key".to_string()
-                        })?
-                    };
-                    if owner_sk.user_id() != caller.user_id {
-                        return Err(format!(
-                            "forbidden: caller `{}` is not node owner `{}`",
-                            caller.user_id,
-                            owner_sk.user_id()
-                        ));
-                    }
                     let char_uuid = match payload.get("character_uuid").and_then(|v| v.as_str()) {
                         Some(raw) => Uuid::parse_str(raw)
                             .map_err(|e| format!("invalid character_uuid `{raw}`: {e}"))?,
@@ -1463,6 +1554,7 @@ impl ClientRpcHandler for ApiState {
                         cfg.character_id = custom_id.to_string();
                     }
 
+                    let _creation = self.character_creation.lock().await;
                     let existing = self.list_characters()?;
                     if existing.iter().any(|c| {
                         c.resolved_uuid() == char_uuid || c.character_id == cfg.character_id
@@ -1472,80 +1564,7 @@ impl ClientRpcHandler for ApiState {
                             cfg.character_id
                         ));
                     }
-                    let existing_events = self
-                        .store
-                        .load_events(char_uuid)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    let folded = CoreState::fold(char_uuid, &existing_events);
-                    if folded.policy_revision > 0 {
-                        return Err(format!(
-                            "forbidden: character `{char_uuid}` ledger policy already initialized"
-                        ));
-                    }
-
-                    let (dek_version, _) = {
-                        let mut guard = vault_arc
-                            .write()
-                            .map_err(|_| "vault lock poisoned".to_string())?;
-                        guard
-                            .ensure_character_dek(char_uuid)
-                            .map_err(|e| format!("failed to provision CharacterDek: {e}"))?
-                    };
-
-                    let mut sync_device_ids = BTreeSet::new();
-                    if let Some(ref p2p) = self.p2p {
-                        sync_device_ids.insert(p2p.endpoint_id());
-                    }
-                    if !caller.device_id.trim().is_empty() {
-                        sync_device_ids.insert(caller.device_id.clone());
-                    }
-                    let node_device_id = self.config_snapshot().device_id;
-                    if !node_device_id.trim().is_empty() {
-                        sync_device_ids.insert(node_device_id.clone());
-                    }
-
-                    let mut policy = CharacterPolicy::new(owner_sk.user_id());
-                    policy.sync_device_ids = sync_device_ids.clone();
-                    policy.active_dek_version = dek_version;
-
-                    let now_ms = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map(|d| d.as_millis() as i64)
-                        .unwrap_or(0);
-                    let auth_claim = CharacterAuthClaim::sign_with_default_expiry(
-                        &owner_sk,
-                        char_uuid,
-                        1,
-                        dek_version,
-                        sync_device_ids,
-                        BTreeMap::new(),
-                        now_ms,
-                    )
-                    .map_err(|e| format!("sign initial CharacterAuthClaim: {e}"))?;
-
-                    let env_device_id = self
-                        .p2p
-                        .as_ref()
-                        .map(|p| p.endpoint_id())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(node_device_id);
-                    let env = EventEnvelope::new(
-                        Uuid::now_v7(),
-                        char_uuid,
-                        now_ms,
-                        env_device_id,
-                        EventPayload::CharacterPolicyUpdated {
-                            policy,
-                            base_revision: 0,
-                            auth_claim: Some(auth_claim),
-                        },
-                    )
-                    .map_err(|e| e.to_string())?;
-                    self.store
-                        .append_local(env)
-                        .await
-                        .map_err(|e| e.to_string())?;
+                    self.initialize_character_policy(char_uuid, Some(caller)).await?;
                     self.save_character(&cfg)?;
                     self.coordinator.notify_priority_change();
                     self.publish_event(ServerPushEvent::StateChanged {

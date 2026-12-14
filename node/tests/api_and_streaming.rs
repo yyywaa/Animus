@@ -821,6 +821,22 @@ async fn api_users_delegation_policy_memory_slots_experiences_and_bilateral_gran
         .error_for_status()
         .unwrap();
 
+    // A repeated desktop upsert must not emit another revision-zero policy.
+    http.post(format!("{base}/api/v1/characters"))
+        .json(&char_cfg)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let initial: Value = http
+        .get(format!("{base}/api/v1/characters/{char_uuid}/policy"))
+        .send().await.unwrap().json().await.unwrap();
+    assert_eq!(initial["policy_revision"], 1);
+    assert_eq!(initial["policy"]["owner_user_id"], owner_user_id);
+    let claim: CharacterAuthClaim = serde_json::from_value(initial["auth_claim"].clone()).unwrap();
+    claim.verify(&owner_pk, now_ms).unwrap();
+
     let policy_resp: Value = http
         .put(format!("{base}/api/v1/characters/{char_uuid}/policy"))
         .json(&json!({
@@ -840,7 +856,7 @@ async fn api_users_delegation_policy_memory_slots_experiences_and_bilateral_gran
         .json()
         .await
         .unwrap();
-    assert_eq!(policy_resp["policy_revision"], json!(1));
+    assert_eq!(policy_resp["policy_revision"], json!(2));
     assert_eq!(
         policy_resp["policy"]["share_owner_private_memory_externally"],
         json!(true)
