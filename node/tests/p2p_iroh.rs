@@ -2662,7 +2662,42 @@ async fn create_character_bootstraps_dek_and_policy_and_resolves_custom_slug_wit
     assert!(vault_pc.read().unwrap().user_signing_key().is_none());
     assert!(vault_pc.read().unwrap().active_dek(slug_uuid).unwrap()
         == vault_host.read().unwrap().active_dek(slug_uuid).unwrap());
-    assert!(!router.oneshot(install()).await.unwrap().status().is_success());
+    let mut local = pc.load_character(slug_id).unwrap();
+    local.model = "vps-local-model".into();
+    pc.save_character(&local).unwrap();
+    let retry = || async {
+        let response = router.clone().oneshot(install()).await.unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 8192).await.unwrap();
+        assert!(status.is_success(), "{status}: {body:?}");
+        serde_json::from_slice::<Value>(&body).unwrap()
+    };
+    let before = retry().await;
+    assert_eq!(before["installed"], slug_uuid.to_string());
+    assert_eq!(before["policy_ready"], false);
+    assert_eq!(before["cloud_configured"], false);
+    assert_eq!(pc.load_character(slug_id).unwrap().model, local.model);
+
+    // A name collision must not silently bind the other ledger to this UUID.
+    let mut other = local.clone();
+    other.character_uuid = Uuid::now_v7();
+    pc.save_character(&other).unwrap();
+    let collision = router.clone().oneshot(install()).await.unwrap();
+    assert!(!collision.status().is_success());
+    let body = axum::body::to_bytes(collision.into_body(), 8192).await.unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("different UUID"));
+    assert_eq!(pc.load_character(slug_id).unwrap().resolved_uuid(), other.character_uuid);
+    pc.save_character(&local).unwrap();
+
+    // Even for the same UUID, a conflicting key is never replaced.
+    let (version, key) = vault_pc.read().unwrap().active_dek(slug_uuid).unwrap();
+    let mut different = key;
+    different[0] ^= 1;
+    vault_pc.write().unwrap().put_dek(slug_uuid, version, different).unwrap();
+    let conflict = router.clone().oneshot(install()).await.unwrap();
+    assert!(!conflict.status().is_success());
+    assert!(vault_pc.read().unwrap().get_dek(slug_uuid, version).unwrap() == different);
+    vault_pc.write().unwrap().put_dek(slug_uuid, version, key).unwrap();
 
     let events = store_host.load_events(slug_uuid).await.unwrap();
     let authorized = animus_node::core::CoreState::fold(slug_uuid, &events);
@@ -2700,6 +2735,7 @@ async fn create_character_bootstraps_dek_and_policy_and_resolves_custom_slug_wit
         remote_events,
         new_cursor: None,
     }).await.unwrap();
+    assert_eq!(retry().await["policy_ready"], true);
     let visible = list_on_pc().await;
     assert_eq!(visible["characters"].as_array().unwrap().len(), 1);
     assert_eq!(visible["characters"][0]["character_uuid"], slug_uuid.to_string());
