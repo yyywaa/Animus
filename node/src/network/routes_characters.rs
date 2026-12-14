@@ -1154,8 +1154,8 @@ async fn trigger_dream(
         None
     };
 
-    let outcome = DreamingEngine::run_once(
-        &char_uuid.to_string(),
+    let outcome = DreamingEngine::run_dreaming_for_character(
+        char_uuid,
         &node_cfg.device_id,
         &char_cfg.model,
         &state.store,
