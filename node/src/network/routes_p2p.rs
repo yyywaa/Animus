@@ -542,10 +542,17 @@ async fn probe_peer(
     if target.id != endpoint {
         return Err(StatusCode::BAD_REQUEST);
     }
+    let mut same_owner_territory = false;
     let start = std::time::Instant::now();
     let response = tokio::time::timeout(
         std::time::Duration::from_secs(8),
-        node.call_peer(target, RpcRequest::GetCapabilities),
+        node.call_verified(target, |remote| {
+            let local = &node.identity().delegation;
+            same_owner_territory = remote.user_id == local.user_id
+                && remote.tier == DeviceTrustTier::FullTerritory
+                && local.tier == DeviceTrustTier::FullTerritory;
+            Ok(RpcRequest::GetCapabilities)
+        }),
     )
     .await;
     let ms = start.elapsed().as_millis() as u64;
@@ -557,6 +564,7 @@ async fn probe_peer(
             ..
         })) if endpoint_id == id => json!({
             "status": "online",
+            "same_owner_territory": same_owner_territory,
             "device": device_id,
             "tools": tools,
             "latency_ms": ms,
