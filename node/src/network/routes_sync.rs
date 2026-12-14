@@ -105,17 +105,19 @@ async fn stream_server_events(
     State(state): State<ApiState>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let rx = state.subscribe_events();
-    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
-        loop {
+    // Subscribe before asking for a snapshot so changes during the read stay queued.
+    let stream = futures_util::stream::unfold((rx, true), |(mut rx, first)| async move {
+        let ev = if first {
+            ServerPushEvent::StateChanged { character_id: None }
+        } else {
             match rx.recv().await {
-                Ok(ev) => {
-                    let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".to_string());
-                    return Some((Ok(Event::default().data(data)), rx));
-                }
-                Err(RecvError::Lagged(_)) => continue,
+                Ok(ev) => ev,
+                Err(RecvError::Lagged(_)) => ServerPushEvent::StateChanged { character_id: None },
                 Err(RecvError::Closed) => return None,
             }
-        }
+        };
+        let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".to_string());
+        Some((Ok(Event::default().data(data)), (rx, false)))
     });
     Sse::new(stream).keep_alive(KeepAlive::default())
 }
