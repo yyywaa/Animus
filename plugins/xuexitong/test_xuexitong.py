@@ -6,11 +6,14 @@ import os
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import aes_cbc  # noqa: E402
+import auth_helper  # noqa: E402
 import chaoxing  # noqa: E402
+import server  # noqa: E402
 
 
 class FakeResponse:
@@ -317,3 +320,142 @@ class ParserTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Task6PluginTests(unittest.TestCase):
+    def test_manifest_schema_and_tool_permissions_match_server(self):
+        manifest_path = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "manifest.json"
+        )
+        with open(manifest_path, encoding="utf-8") as fh:
+            manifest = json.load(fh)
+        self.assertEqual(manifest["id"], "xuexitong")
+        self.assertEqual(manifest["auth"]["kind"], "credentials")
+        self.assertEqual(
+            manifest["auth"]["verify_command"], ["python3", "auth_helper.py"]
+        )
+        self.assertNotIn("login", manifest["tool_permissions"])
+
+        server_names = [tool["name"] for tool in server.TOOLS]
+        self.assertEqual(len(server_names), 15)
+        self.assertNotIn("login", server_names)
+        self.assertEqual(len(set(server_names)), 15)
+        self.assertEqual(len(manifest["tool_permissions"]), 15)
+        for name in server_names:
+            self.assertIn(manifest["tool_permissions"].get(name), ("read", "download"))
+
+        perms = {p["key"]: p for p in manifest["permissions"]}
+        self.assertTrue(perms["read"]["default"])
+        self.assertFalse(perms["download"]["default"])
+        self.assertEqual(manifest["mcp"]["env"]["ANIMUS_XXT_PHONE"], "${auth.secret.phone}")
+        self.assertEqual(manifest["mcp"]["env"]["ANIMUS_XXT_COOKIES"], "${auth.secret.cookies_json}")
+        self.assertEqual(
+            manifest["mcp"]["env"]["ANIMUS_XXT_DOWNLOAD_DIR"], "${settings.download_dir}"
+        )
+
+    def test_auth_helper_handle_payload_success_and_error(self):
+        class StubClient:
+            def __init__(self, phone, password):
+                self.phone = phone
+                self.password = password
+
+            def login(self):
+                return {"ok": True, "status": True}
+
+            def fetch_profile(self):
+                return {
+                    "name": "张三",
+                    "school": "长沙理工大学",
+                    "uid": "1",
+                    "fid": "2",
+                }
+
+            def export_cookies_json(self):
+                return json.dumps(
+                    [
+                        {
+                            "name": "UID",
+                            "value": "cookie-u1",
+                            "domain": ".chaoxing.com",
+                            "path": "/",
+                        }
+                    ]
+                )
+
+        ok = auth_helper.handle_login_payload(
+            {"fields": {"phone": "138", "password": "pw"}},
+            client_factory=StubClient,
+        )
+        self.assertTrue(ok["ok"])
+        self.assertEqual(ok["account_hint"], "张三 · 长沙理工大学")
+        self.assertIn("cookies_json", ok["secrets"])
+        self.assertIn("cookie-u1", ok["secrets"]["cookies_json"])
+        self.assertEqual(ok["secrets"]["phone"], "138")
+        self.assertEqual(ok["metadata"]["uid"], "1")
+        self.assertEqual(ok["metadata"]["fid"], "2")
+
+        class FailingClient(StubClient):
+            def login(self):
+                return {"ok": False, "message": "bad password super-secret-pw-9"}
+
+        failed = auth_helper.handle_login_payload(
+            {"fields": {"phone": "138", "password": "super-secret-pw-9"}},
+            client_factory=FailingClient,
+        )
+        self.assertFalse(failed["ok"])
+        self.assertNotIn("super-secret-pw-9", failed["error"])
+        self.assertNotIn("pw", failed["error"])
+
+    def test_mcp_server_jsonrpc_handshake_and_tool_call(self):
+        init = server.handle_request(
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
+        )
+        self.assertEqual(init["protocolVersion"], "2024-11-05")
+        self.assertIn("tools", init["capabilities"])
+
+        listed = server.handle_request(
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}
+        )
+        names = [tool["name"] for tool in listed["tools"]]
+        self.assertEqual(len(names), 15)
+        self.assertNotIn("login", names)
+
+        class StubToolClient:
+            def fetch_profile(self):
+                return {"name": "张三", "school": "长沙理工大学"}
+
+        called = server.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "get_profile", "arguments": {}},
+            },
+            client=StubToolClient(),
+        )
+        self.assertNotIn("isError", called)
+        self.assertIn("张三", called["content"][0]["text"])
+
+        with unittest.mock.patch.dict(
+            os.environ,
+            {
+                "ANIMUS_XXT_PHONE": "",
+                "ANIMUS_XXT_PASSWORD": "",
+                "ANIMUS_XXT_COOKIES": "",
+                "ANIMUS_XXT_DOWNLOAD_DIR": "",
+            },
+            clear=False,
+        ):
+            unauthenticated = server.handle_request(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": {"name": "get_profile", "arguments": {}},
+                }
+            )
+        self.assertTrue(unauthenticated.get("isError"))
+        self.assertEqual(
+            unauthenticated["content"][0]["text"],
+            "Not signed in. Sign in from Plugin Center first.",
+        )
