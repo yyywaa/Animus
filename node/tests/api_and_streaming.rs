@@ -453,6 +453,18 @@ async fn cached_runtime_eviction_and_background_bash_proactive_wakeup_stream() {
     assert!(sse_resp.status().is_success());
     let mut sse_stream = sse_resp.bytes_stream();
 
+    // A newly connected subscriber must reconcile even when the node is idle.
+    let mut initial = String::new();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !initial.contains("\n\n") {
+            let chunk = sse_stream.next().await.unwrap().unwrap();
+            initial.push_str(&String::from_utf8_lossy(&chunk));
+        }
+    })
+    .await
+    .unwrap();
+    assert!(initial.contains(r#""type":"state_changed""#));
+
     // Trigger a turn that starts a slow bash command (moves to background after 40ms).
     http.post(format!("{base}/api/v1/characters/cloudra/messages"))
         .json(&json!({ "text": "start_bg_job" }))
