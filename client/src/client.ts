@@ -462,7 +462,7 @@ export class AnimusClient {
   }
 
   async authorizeAndHost(characterId: string, endpoint: string) {
-    return this.jsonRequest<{ installed: string }>(
+    return this.jsonRequest<{ installed: string; policy_ready?: boolean; cloud_configured?: boolean }>(
       "POST",
       `/api/v1/characters/${encodeURIComponent(characterId)}/host/${encodeURIComponent(endpoint)}?authorize=true`,
     );

@@ -13,16 +13,22 @@ const hosting = {
   zh: {
     action: "托管当前角色", confirm: "允许此设备读取该角色的历史与后续记忆，发送配置和角色密钥？即使传输失败，已签发的授权仍会保留。",
     installed: "角色已安装，历史同步进度请在目标设备确认。", pending: "角色已安装，本机云同步未完成。",
+    noCloud: "目标节点未配置云同步。请在目标节点配置同一 Cloudflare 账本。",
+    waiting: "目标节点尚未收到最新角色策略。请稍后刷新手机列表，若仍为空请检查目标节点同步状态。",
     restricted: "仅同一所有者的完整领地设备可托管角色。",
   },
   en: {
     action: "Host current character", confirm: "Send the config and character keys and grant access to past and future memories? Grants persist if transfer fails.",
     installed: "Installed. Check history sync on the receiving device.", pending: "Installed. Local cloud sync is incomplete.",
+    noCloud: "Cloud sync is off on the target. Configure the same Cloudflare ledger there.",
+    waiting: "The target is waiting for the latest character policy. Refresh the phone list shortly, then check target sync if still empty.",
     restricted: "Hosting requires a FullTerritory device of the same owner.",
   },
   ja: {
     action: "現在のキャラクターを配置", confirm: "設定とキャラクター鍵を送信し、過去と今後の記憶へのアクセスを許可しますか？転送に失敗しても付与済みの権限は残ります。",
     installed: "配置しました。履歴の同期状況は受信側で確認してください。", pending: "配置しました。クラウド同期が完了していません。",
+    noCloud: "対象ノードのクラウド同期が未設定です。同じ Cloudflare 台帳を設定してください。",
+    waiting: "対象ノードは最新のキャラクターポリシーを待っています。少し待ってスマホで更新し、空のままなら対象の同期状態を確認してください。",
     restricted: "同じ所有者の FullTerritory 端末が必要です。",
   },
 };
@@ -44,9 +50,13 @@ function DeviceStatus({ peer, client, locale, character }: {
     setSending(true);
     setMessage("");
     try {
-      await client.authorizeAndHost(character.character_id, peer.peer_id);
+      const target = await client.authorizeAndHost(character.character_id, peer.peer_id);
       const sync = await client.triggerPrioritySync().catch(() => null);
-      setMessage(sync?.cloud_configured && !sync.rejected_count ? h.installed : h.pending);
+      const notices = [];
+      if (!sync?.cloud_configured || sync.rejected_count) notices.push(h.pending);
+      if (target.cloud_configured === false) notices.push(h.noCloud);
+      else if (target.policy_ready === false) notices.push(h.waiting);
+      setMessage(notices.join(" ") || h.installed);
     } catch (error) {
       setMessage(String(error));
     } finally {

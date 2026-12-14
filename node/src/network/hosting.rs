@@ -178,13 +178,19 @@ pub(super) async fn install(
     let _creation = state.character_creation.lock().await;
     state.recover_pending_locked().await?;
     let dest = CharacterConfig::default_config_path(state.paths.root(), &config.character_id);
-    if dest.try_exists().map_err(|e| e.to_string())? || state
-        .list_characters()?
-        .iter()
-        .any(|c| c.character_id == config.character_id || c.resolved_uuid() == cid)
-    {
-        return Err("character already installed; refusing to overwrite".into());
-    }
+    let installed = if dest.try_exists().map_err(|e| e.to_string())? {
+        let local = state.load_character(&config.character_id)?;
+        if local.resolved_uuid() != cid {
+            return Err(format!(
+                "character `{}` already exists with a different UUID (target {}, source {cid})",
+                config.character_id, local.resolved_uuid()
+            ));
+        }
+        true
+    } else {
+        // A different local name for the same ledger is valid.
+        state.list_characters()?.iter().any(|c| c.resolved_uuid() == cid)
+    };
     if keys.is_empty() || keys.len() != claim.active_dek_version as usize {
         return Err("incomplete character keys".into());
     }
@@ -206,13 +212,12 @@ pub(super) async fn install(
                 )
                 .map_err(|e| e.to_string())?,
             );
-            if guard
-                .get_dek(cid, *version)
-                .is_ok_and(|existing| existing != *key)
-            {
-                return Err("conflicting local key".into());
+            match guard.get_dek(cid, *version) {
+                Ok(existing) if existing != *key => return Err("conflicting local key".into()),
+                Ok(_) => {}
+                Err(crate::storage::StorageError::MissingDek { .. }) => decoded.push((*version, key)),
+                Err(e) => return Err(e.to_string()),
             }
-            decoded.push((*version, key));
         }
         for (version, key) in decoded {
             guard
@@ -220,8 +225,19 @@ pub(super) async fn install(
                 .map_err(|e| e.to_string())?;
         }
     }
-    state.save_character(&config)?;
+    if !installed {
+        state.save_character(&config)?;
+    }
+    drop(_creation);
     state.coordinator.notify_priority_change();
     state.publish_event(ServerPushEvent::StateChanged { character_id: None });
-    Ok(json!({ "installed": cid }))
+    let events = state.store.load_events(cid).await.map_err(|e| e.to_string())?;
+    let core = crate::core::CoreState::fold(cid, &events);
+    let cloud = state.config_snapshot().cloud;
+    Ok(json!({
+        "installed": cid,
+        "cloud_configured": cloud.sync_url.is_some_and(|url| !url.trim().is_empty()),
+        "policy_ready": core.policy.is_owner(&claim.owner_user_id)
+            && core.policy_revision >= claim.policy_revision,
+    }))
 }
