@@ -134,21 +134,34 @@ async fn list_characters(
 
 async fn upsert_character(
     State(state): State<ApiState>,
-    Json(cfg): Json<CharacterConfig>,
+    Json(mut cfg): Json<CharacterConfig>,
 ) -> Result<Json<CharacterConfig>, (StatusCode, Json<Value>)> {
     if let Err(err) = CharacterConfig::validate_id(&cfg.character_id) {
         return Err(bad_request(&err));
     }
-    let char_uuid = cfg.resolved_uuid();
-    if let Ok(vault) = state.store.vault().await {
-        vault
-            .write()
-            .unwrap()
-            .ensure_character_dek(char_uuid)
-            .map_err(|e| internal_err(e.to_string()))?;
+    let _creation = state.character_creation.lock().await;
+    if let Ok(existing) = state.load_character(&cfg.character_id) {
+        if !cfg.character_uuid.is_nil() && cfg.character_uuid != existing.resolved_uuid() {
+            return Err(bad_request("character_uuid is immutable"));
+        }
+        cfg.character_uuid = existing.resolved_uuid();
+    } else if state.list_characters().map_err(internal_err)?.iter()
+        .any(|other| other.resolved_uuid() == cfg.character_uuid)
+    {
+        return Err(bad_request("character_uuid already exists"));
+    } else if cfg.character_uuid.is_nil() {
+        cfg.character_uuid = Uuid::now_v7();
     }
+    state
+        .initialize_character_policy(cfg.character_uuid, None)
+        .await
+        .map_err(internal_err)?;
     state.save_character(&cfg).map_err(internal_err)?;
     state.evict_runtime(&cfg.character_id);
+    state.coordinator.notify_priority_change();
+    state.publish_event(super::state::ServerPushEvent::StateChanged {
+        character_id: Some(cfg.scope_key()),
+    });
     Ok(Json(cfg))
 }
 
