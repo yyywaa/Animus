@@ -1191,8 +1191,14 @@ async fn api_state_auto_fixes_conflicts_and_runs_lease_guarded_dreaming() {
         .await
         .unwrap();
 
+    let mut updates = mac_state.subscribe_events();
     let resolved = mac_state.sync_priority_and_fix_once().await.unwrap();
     assert_eq!(resolved, 1);
+
+    assert!(matches!(
+        updates.try_recv().unwrap(),
+        animus_node::network::ServerPushEvent::StateChanged { character_id: None }
+    ));
 
     let mac_folded = CoreState::fold(
         cid,
