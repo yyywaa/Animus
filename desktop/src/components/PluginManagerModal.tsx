@@ -13,6 +13,8 @@ import type { AnimusClient } from "@animus/client";
 import type { UiPluginDefinition } from "../plugins/types";
 import type { AppearanceSettings } from "../theme";
 import { CloseIcon } from "./Icons";
+import { PluginAccountsPanel } from "./PluginAccountsPanel";
+import { PluginWebhookPanel } from "./PluginWebhookPanel";
 
 type ManagerTab = "global" | "nodes" | "ui";
 
@@ -736,8 +738,17 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
               {rec.character_scope ? ` · character: ${rec.character_scope}` : ""}
             </div>
             {allowMutate && !rec.builtin && rec.auth_status && (
-              <PluginOAuthPanel client={client} record={rec} onRefresh={onRefresh} />
+              rec.auth_status.multi_account ? (
+                <PluginAccountsPanel client={client} record={rec} onRefresh={onRefresh} />
+              ) : (
+                <PluginOAuthPanel client={client} record={rec} onRefresh={onRefresh} />
+              )
             )}
+            {allowMutate &&
+              !rec.builtin &&
+              rec.permission_schema?.some((p) => p.key === "webhook") && (
+                <PluginWebhookPanel client={client} record={rec} characters={characters} />
+              )}
             {allowMutate && !rec.builtin && rec.permission_schema && rec.permission_schema.length > 0 && (
               <PluginPermissionsPanel
                 record={rec}
