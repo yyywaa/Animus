@@ -646,8 +646,9 @@ async fn execute_plugin_webhook(
     dry_run: bool,
 ) -> Result<(PluginWebhookResult, WebhookDeliveryRecord), (StatusCode, String)> {
     let plugin_scope = state.plugin_manager.character_scope_for(plugin_id);
+    let auth_mode = state.plugin_manager.webhook_auth_mode_for(plugin_id);
     let tool_name = format!("{plugin_id}.handle_webhook");
-    let args = json!({
+    let mut args = json!({
         "method": method,
         "channel": channel,
         "is_test": is_test,
@@ -657,6 +658,14 @@ async fn execute_plugin_webhook(
         "raw_body_base64": raw_body_base64,
         "json_body": json_body,
     });
+    if auth_mode != "plugin"
+        && let Some(Value::Object(src_obj)) = json_body.as_ref()
+        && let Some(dst_obj) = args.as_object_mut()
+    {
+        for (k, v) in src_obj {
+            dst_obj.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+    }
 
     let invoked = state
         .plugins
