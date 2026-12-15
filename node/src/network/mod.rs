@@ -3,6 +3,7 @@
 mod hosting;
 pub mod jobs;
 pub mod p2p;
+pub mod plugin_webhooks;
 mod routes_boards;
 pub mod routes_characters;
 pub mod routes_config;
@@ -72,7 +73,7 @@ pub fn build_api_router(state: ApiState) -> Router {
 
     guarded
         .merge(routes_oauth::public_router())
-        .merge(routes_plugins::public_router())
+        .merge(plugin_webhooks::public_router())
         .merge(routes_webhooks::router())
         .with_state(state)
 }

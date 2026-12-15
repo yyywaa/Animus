@@ -165,6 +165,9 @@ pub struct PluginManifest {
     /// Maps tool names (short name or `<plugin_id>.<tool>`) to a permission key in `permissions`.
     #[serde(default)]
     pub tool_permissions: BTreeMap<String, String>,
+    /// Optional webhook auth mode (`"node"` default, or `"plugin"` when the plugin verifies signatures itself).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook_auth_mode: Option<String>,
     /// Optional OAuth 2.0 browser / device-code login specification.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth: Option<OAuthSpec>,
@@ -1033,6 +1036,29 @@ impl PluginManager {
         let id = validate_plugin_id(plugin_id).ok()?;
         let raw = fs::read_to_string(self.plugins_dir.join(id).join("manifest.json")).ok()?;
         serde_json::from_str::<PluginManifest>(&raw).ok()
+    }
+
+    /// Returns the plugin's `character_scope` if it is restricted to a single character.
+    pub fn character_scope_for(&self, plugin_id: &str) -> Option<String> {
+        self.records
+            .read()
+            .ok()
+            .and_then(|g| g.get(plugin_id).and_then(|r| r.character_scope.clone()))
+            .or_else(|| {
+                self.persisted
+                    .read()
+                    .ok()
+                    .and_then(|g| g.plugins.get(plugin_id).and_then(|p| p.character_scope.clone()))
+            })
+    }
+
+    /// Returns the plugin's declared `webhook_auth_mode` (`"node"` by default, or `"plugin"`).
+    pub fn webhook_auth_mode_for(&self, plugin_id: &str) -> String {
+        self.read_manifest(plugin_id)
+            .and_then(|m| m.webhook_auth_mode)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "node".to_string())
     }
 
     /// Returns the effective permission map for a managed plugin (defaults overlaid with persisted choices).
