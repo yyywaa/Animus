@@ -79,6 +79,7 @@ impl McpClient {
         cfg: &McpConfig,
         settings: &Value,
         auth_token: Option<&OAuthTokenRecord>,
+        accounts_file: Option<&std::path::Path>,
         guardrails: &SecurityGuardrails,
         timeout_ms: Option<u64>,
     ) -> Result<Arc<Self>, String> {
@@ -94,7 +95,14 @@ impl McpClient {
                 let cmd_line = cfg
                     .command
                     .iter()
-                    .map(|a| shell_escape(&interpolate_template(a, settings, auth_token)))
+                    .map(|a| {
+                        shell_escape(&interpolate_template_with_accounts(
+                            a,
+                            settings,
+                            auth_token,
+                            accounts_file,
+                        ))
+                    })
                     .collect::<Vec<_>>()
                     .join(" ");
                 let mut cmd = build_guarded_shell_command(&cmd_line, guardrails);
@@ -103,7 +111,10 @@ impl McpClient {
                     .stdout(Stdio::piped())
                     .stderr(Stdio::null());
                 for (k, v) in &cfg.env {
-                    cmd.env(k, interpolate_template(v, settings, auth_token));
+                    cmd.env(
+                        k,
+                        interpolate_template_with_accounts(v, settings, auth_token, accounts_file),
+                    );
                 }
                 let mut child = cmd
                     .spawn()
@@ -129,11 +140,22 @@ impl McpClient {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| "MCP http plugin requires `url`".to_string())?;
-                let url = interpolate_template(raw_url, settings, auth_token);
+                let url =
+                    interpolate_template_with_accounts(raw_url, settings, auth_token, accounts_file);
                 let headers: BTreeMap<String, String> = cfg
                     .headers
                     .iter()
-                    .map(|(k, v)| (k.clone(), interpolate_template(v, settings, auth_token)))
+                    .map(|(k, v)| {
+                        (
+                            k.clone(),
+                            interpolate_template_with_accounts(
+                                v,
+                                settings,
+                                auth_token,
+                                accounts_file,
+                            ),
+                        )
+                    })
                     .collect();
                 let client = reqwest::Client::builder()
                     .connect_timeout(Duration::from_secs(10))
@@ -349,10 +371,13 @@ impl McpClient {
     }
 }
 
+pub type PreInvokeHook = Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
+
 pub struct McpPluginCapability {
     spec: CapabilitySpec,
     raw_tool_name: String,
     client: Arc<McpClient>,
+    pre_invoke: Option<PreInvokeHook>,
 }
 
 impl HostCapability for McpPluginCapability {
@@ -363,16 +388,25 @@ impl HostCapability for McpPluginCapability {
     fn invoke(&self, args: Value) -> BoxFuture<'_, Result<Value, String>> {
         let client = Arc::clone(&self.client);
         let raw_name = self.raw_tool_name.clone();
-        Box::pin(async move { client.call_tool(&raw_name, args).await })
+        let pre_invoke = self.pre_invoke.clone();
+        Box::pin(async move {
+            if let Some(hook) = pre_invoke {
+                hook().await;
+            }
+            client.call_tool(&raw_name, args).await
+        })
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn build_mcp_capabilities(
     plugin_id: &str,
     plugin_dir: PathBuf,
     cfg: &McpConfig,
     settings: &Value,
     auth_token: Option<&OAuthTokenRecord>,
+    accounts_file: Option<&std::path::Path>,
+    pre_invoke: Option<PreInvokeHook>,
     guardrails: &SecurityGuardrails,
     timeout_ms: Option<u64>,
 ) -> Result<Vec<Arc<dyn HostCapability>>, String> {
@@ -382,6 +416,7 @@ pub async fn build_mcp_capabilities(
         cfg,
         settings,
         auth_token,
+        accounts_file,
         guardrails,
         timeout_ms,
     )
@@ -399,15 +434,26 @@ pub async fn build_mcp_capabilities(
             spec,
             raw_tool_name,
             client: Arc::clone(&client),
+            pre_invoke: pre_invoke.clone(),
         }));
     }
     Ok(caps)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn interpolate_template(
     template: &str,
     settings: &Value,
     auth_token: Option<&OAuthTokenRecord>,
+) -> String {
+    interpolate_template_with_accounts(template, settings, auth_token, None)
+}
+
+pub(crate) fn interpolate_template_with_accounts(
+    template: &str,
+    settings: &Value,
+    auth_token: Option<&OAuthTokenRecord>,
+    accounts_file: Option<&std::path::Path>,
 ) -> String {
     let after_settings = interpolate_settings(template, settings);
     let mut out = String::with_capacity(after_settings.len());
@@ -417,7 +463,11 @@ pub(crate) fn interpolate_template(
         let after = &rest[start + "${auth.".len()..];
         if let Some(end) = after.find('}') {
             let key = &after[..end];
-            if let Some(tok) = auth_token {
+            if key == "accounts_file" {
+                if let Some(p) = accounts_file {
+                    out.push_str(&p.to_string_lossy());
+                }
+            } else if let Some(tok) = auth_token {
                 if key == "access_token" {
                     out.push_str(&tok.access_token);
                 } else if key == "token_type" {
@@ -501,6 +551,8 @@ mod auth_interpolation_tests {
             granted_scopes: vec![],
             metadata,
             secrets: BTreeMap::new(),
+            profile_id: None,
+            is_default: false,
         };
         assert_eq!(
             interpolate_template(
@@ -530,6 +582,8 @@ mod auth_interpolation_tests {
                 ("phone".into(), "13800000000".into()),
                 ("cookies_json".into(), "[{\"name\":\"UID\"}]".into()),
             ]),
+            profile_id: None,
+            is_default: false,
         };
         let settings = serde_json::json!({ "download_dir": "/tmp/xxt" });
         assert_eq!(

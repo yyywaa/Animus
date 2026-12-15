@@ -31,18 +31,121 @@ const VERIFY_COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_VERIFY_OUTPUT_BYTES: usize = 256 * 1024;
 const MAX_VERIFY_ERROR_CHARS: usize = 1024;
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "id", rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum OAuthOwner {
     Plugin(String),
+    PluginAccount {
+        plugin_id: String,
+        account_id: String,
+    },
     Provider(String),
+}
+
+pub fn validate_account_id(raw: &str) -> Result<String, String> {
+    let id = raw.trim();
+    if id.is_empty() || id.len() > 64 {
+        return Err("account_id must be 1..=64 characters".to_string());
+    }
+    if !id
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        || id.contains("..")
+    {
+        return Err("account_id may only contain ASCII alphanumeric, '.', '_', '-'".to_string());
+    }
+    Ok(id.to_string())
+}
+
+impl Serialize for OAuthOwner {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        match self {
+            Self::Plugin(id) => {
+                let mut m = serializer.serialize_map(Some(2))?;
+                m.serialize_entry("kind", "plugin")?;
+                m.serialize_entry("id", id)?;
+                m.end()
+            }
+            Self::PluginAccount {
+                plugin_id,
+                account_id,
+            } => {
+                let mut m = serializer.serialize_map(Some(3))?;
+                m.serialize_entry("kind", "plugin_account")?;
+                m.serialize_entry("plugin_id", plugin_id)?;
+                m.serialize_entry("account_id", account_id)?;
+                m.end()
+            }
+            Self::Provider(id) => {
+                let mut m = serializer.serialize_map(Some(2))?;
+                m.serialize_entry("kind", "provider")?;
+                m.serialize_entry("id", id)?;
+                m.end()
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for OAuthOwner {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let v = Value::deserialize(deserializer)?;
+        let kind = v
+            .get("kind")
+            .and_then(Value::as_str)
+            .ok_or_else(|| serde::de::Error::missing_field("kind"))?;
+        match kind {
+            "plugin" => {
+                let id = v
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| serde::de::Error::missing_field("id"))?;
+                Ok(Self::Plugin(id.to_string()))
+            }
+            "plugin_account" => {
+                let plugin_id = v
+                    .get("plugin_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| serde::de::Error::missing_field("plugin_id"))?;
+                let account_id = v
+                    .get("account_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| serde::de::Error::missing_field("account_id"))?;
+                Ok(Self::PluginAccount {
+                    plugin_id: plugin_id.to_string(),
+                    account_id: account_id.to_string(),
+                })
+            }
+            "provider" => {
+                let id = v
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| serde::de::Error::missing_field("id"))?;
+                Ok(Self::Provider(id.to_string()))
+            }
+            other => Err(serde::de::Error::custom(format!(
+                "unknown OAuthOwner kind `{other}`"
+            ))),
+        }
+    }
 }
 
 impl OAuthOwner {
     pub fn storage_key(&self) -> String {
         match self {
             Self::Plugin(id) => format!("plugin:{id}"),
+            Self::PluginAccount {
+                plugin_id,
+                account_id,
+            } => format!("plugin:{plugin_id}:account:{account_id}"),
             Self::Provider(id) => format!("provider:{id}"),
+        }
+    }
+
+    pub fn plugin_id(&self) -> Option<&str> {
+        match self {
+            Self::Plugin(id) => Some(id.as_str()),
+            Self::PluginAccount { plugin_id, .. } => Some(plugin_id.as_str()),
+            Self::Provider(_) => None,
         }
     }
 }
@@ -127,6 +230,107 @@ pub struct OAuthSpec {
     /// Optional plugin-owned verification command for `kind: "credentials"`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub verify_command: Vec<String>,
+    /// When true, this plugin supports binding multiple independent accounts.
+    #[serde(default)]
+    pub multi_account: bool,
+    /// Optional list of auth profiles (e.g. `imap_smtp`, `gmail_oauth`, `outlook_oauth`, `webhook_only`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub profiles: Vec<AuthProfileSpec>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthProfileSpec {
+    pub id: String,
+    pub label: String,
+    #[serde(default = "default_oauth_kind")]
+    pub kind: String,
+    #[serde(default)]
+    pub flow: OAuthFlowKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorize_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_authorization_url: Option<String>,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    #[serde(default)]
+    pub scope_by_permission: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id_field: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret_field: Option<String>,
+    #[serde(default = "default_true")]
+    pub pkce: bool,
+    #[serde(default)]
+    pub token_request_format: TokenRequestFormat,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redirect_uri_override: Option<String>,
+    #[serde(default)]
+    pub extra_auth_params: BTreeMap<String, String>,
+    #[serde(default)]
+    pub extra_token_params: BTreeMap<String, String>,
+    #[serde(default)]
+    pub extra_headers: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<AuthFieldDecl>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verify_command: Vec<String>,
+}
+
+impl AuthProfileSpec {
+    pub fn to_oauth_spec(&self) -> OAuthSpec {
+        OAuthSpec {
+            kind: self.kind.clone(),
+            provider_label: self.label.clone(),
+            flow: self.flow,
+            authorize_url: self.authorize_url.clone(),
+            token_url: self.token_url.clone(),
+            device_authorization_url: self.device_authorization_url.clone(),
+            scopes: self.scopes.clone(),
+            scope_by_permission: self.scope_by_permission.clone(),
+            client_id: self.client_id.clone(),
+            client_id_field: self.client_id_field.clone(),
+            client_secret_field: self.client_secret_field.clone(),
+            pkce: self.pkce,
+            token_request_format: self.token_request_format,
+            redirect_uri_override: self.redirect_uri_override.clone(),
+            extra_auth_params: self.extra_auth_params.clone(),
+            extra_token_params: self.extra_token_params.clone(),
+            extra_headers: self.extra_headers.clone(),
+            fields: self.fields.clone(),
+            verify_command: self.verify_command.clone(),
+            multi_account: false,
+            profiles: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthProfileView {
+    pub id: String,
+    pub label: String,
+    pub auth_kind: String,
+    pub flow: OAuthFlowKind,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<AuthFieldDecl>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginAccountSummary {
+    pub account_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
+    pub connected: bool,
+    pub is_default: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub metadata: BTreeMap<String, String>,
 }
 
 fn default_oauth_kind() -> String {
@@ -140,6 +344,43 @@ fn default_true() -> bool {
 impl OAuthSpec {
     pub fn is_credentials(&self) -> bool {
         self.kind.eq_ignore_ascii_case("credentials")
+    }
+
+    pub fn resolve_profile(&self, profile_id: Option<&str>) -> Result<OAuthSpec, String> {
+        if self.profiles.is_empty() {
+            return Ok(self.clone());
+        }
+        let wanted = profile_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.profiles.first().map(|p| p.id.as_str()))
+            .ok_or_else(|| "no auth profile available".to_string())?;
+        self.profiles
+            .iter()
+            .find(|p| p.id == wanted)
+            .map(AuthProfileSpec::to_oauth_spec)
+            .ok_or_else(|| format!("unknown auth profile `{wanted}`"))
+    }
+
+    pub fn profile_views(&self) -> Vec<AuthProfileView> {
+        self.profiles
+            .iter()
+            .map(|p| AuthProfileView {
+                id: p.id.clone(),
+                label: p.label.clone(),
+                auth_kind: p.kind.clone(),
+                flow: if p.kind.eq_ignore_ascii_case("credentials") {
+                    OAuthFlowKind::Credentials
+                } else {
+                    p.flow
+                },
+                fields: if p.kind.eq_ignore_ascii_case("credentials") {
+                    p.fields.clone()
+                } else {
+                    Vec::new()
+                },
+            })
+            .collect()
     }
 
     pub fn effective_scopes(&self, enabled_permissions: &BTreeMap<String, bool>) -> Vec<String> {
@@ -189,6 +430,10 @@ pub struct OAuthTokenRecord {
     pub metadata: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub secrets: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
+    #[serde(default)]
+    pub is_default: bool,
 }
 
 fn default_bearer() -> String {
@@ -237,6 +482,12 @@ pub struct OAuthStatus {
     pub granted_scopes: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fields: Vec<AuthFieldDecl>,
+    #[serde(default)]
+    pub multi_account: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub profiles: Vec<AuthProfileView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accounts: Vec<PluginAccountSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -347,6 +598,31 @@ impl OAuthManager {
         } else {
             Vec::new()
         };
+        let profiles = spec.profile_views();
+        if spec.multi_account
+            && let Some(pid) = owner.plugin_id()
+        {
+            let accounts = self.list_plugin_accounts(pid);
+            let connected = !accounts.is_empty();
+            let account_hint = accounts
+                .iter()
+                .find(|a| a.is_default)
+                .or_else(|| accounts.first())
+                .and_then(|a| a.account_hint.clone().or_else(|| Some(a.account_id.clone())));
+            return OAuthStatus {
+                provider_label: spec.provider_label.clone(),
+                flow,
+                auth_kind: spec.kind.clone(),
+                connected,
+                account_hint,
+                expires_at: None,
+                granted_scopes: Vec::new(),
+                fields,
+                multi_account: true,
+                profiles,
+                accounts,
+            };
+        }
         match self.get_token(owner) {
             Some(tok) => OAuthStatus {
                 provider_label: spec.provider_label.clone(),
@@ -357,6 +633,9 @@ impl OAuthManager {
                 expires_at: tok.expires_at,
                 granted_scopes: tok.granted_scopes,
                 fields,
+                multi_account: spec.multi_account,
+                profiles,
+                accounts: Vec::new(),
             },
             None => OAuthStatus {
                 provider_label: spec.provider_label.clone(),
@@ -367,8 +646,66 @@ impl OAuthManager {
                 expires_at: None,
                 granted_scopes: Vec::new(),
                 fields,
+                multi_account: spec.multi_account,
+                profiles,
+                accounts: Vec::new(),
             },
         }
+    }
+
+    pub fn list_plugin_accounts(&self, plugin_id: &str) -> Vec<PluginAccountSummary> {
+        let prefix = format!("plugin:{plugin_id}:account:");
+        let Ok(guard) = self.tokens.read() else {
+            return Vec::new();
+        };
+        let mut out: Vec<PluginAccountSummary> = guard
+            .tokens
+            .iter()
+            .filter_map(|(k, rec)| {
+                let account_id = k.strip_prefix(&prefix)?;
+                Some(PluginAccountSummary {
+                    account_id: account_id.to_string(),
+                    profile_id: rec.profile_id.clone(),
+                    connected: true,
+                    is_default: rec.is_default,
+                    account_hint: rec.account_hint(),
+                    expires_at: rec.expires_at,
+                    metadata: rec.metadata.clone(),
+                })
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            b.is_default
+                .cmp(&a.is_default)
+                .then_with(|| a.account_id.cmp(&b.account_id))
+        });
+        out
+    }
+
+    pub fn set_default_plugin_account(
+        &self,
+        plugin_id: &str,
+        account_id: &str,
+    ) -> Result<(), String> {
+        let target_key = OAuthOwner::PluginAccount {
+            plugin_id: plugin_id.to_string(),
+            account_id: account_id.to_string(),
+        }
+        .storage_key();
+        let prefix = format!("plugin:{plugin_id}:account:");
+        let mut guard = self
+            .tokens
+            .write()
+            .map_err(|_| "oauth token store lock poisoned".to_string())?;
+        if !guard.tokens.contains_key(&target_key) {
+            return Err(format!("account `{account_id}` not found for plugin `{plugin_id}`"));
+        }
+        for (k, rec) in guard.tokens.iter_mut() {
+            if k.starts_with(&prefix) {
+                rec.is_default = k == &target_key;
+            }
+        }
+        save_tokens_file(&self.tokens_file, &guard)
     }
 
     pub fn disconnect(&self, owner: &OAuthOwner) -> Result<(), String> {
@@ -377,8 +714,134 @@ impl OAuthManager {
             .tokens
             .write()
             .map_err(|_| "oauth token store lock poisoned".to_string())?;
-        guard.tokens.remove(&key);
+        let removed = guard.tokens.remove(&key);
+        if let OAuthOwner::PluginAccount { plugin_id, .. } = owner
+            && removed.as_ref().is_some_and(|r| r.is_default)
+        {
+            let prefix = format!("plugin:{plugin_id}:account:");
+            if let Some((_, first)) = guard
+                .tokens
+                .iter_mut()
+                .find(|(k, _)| k.starts_with(&prefix))
+            {
+                first.is_default = true;
+            }
+        }
         save_tokens_file(&self.tokens_file, &guard)
+    }
+
+    /// Refreshes any expiring OAuth accounts for `plugin_id` and atomically writes
+    /// a `0600` runtime snapshot file at `data_root/runtime_auth/{plugin_id}_accounts.json`.
+    pub async fn sync_plugin_accounts_snapshot(
+        &self,
+        plugin_id: &str,
+        spec: &OAuthSpec,
+        settings: &Value,
+    ) -> Result<PathBuf, String> {
+        let prefix = format!("plugin:{plugin_id}:account:");
+        let account_ids: Vec<(String, Option<String>)> = {
+            let guard = self
+                .tokens
+                .read()
+                .map_err(|_| "oauth token store lock poisoned".to_string())?;
+            guard
+                .tokens
+                .iter()
+                .filter_map(|(k, rec)| {
+                    let aid = k.strip_prefix(&prefix)?;
+                    Some((aid.to_string(), rec.profile_id.clone()))
+                })
+                .collect()
+        };
+
+        for (aid, prof_id) in &account_ids {
+            if let Ok(resolved) = spec.resolve_profile(prof_id.as_deref())
+                && !resolved.is_credentials()
+            {
+                let owner = OAuthOwner::PluginAccount {
+                    plugin_id: plugin_id.to_string(),
+                    account_id: aid.clone(),
+                };
+                let client_id = resolved
+                    .client_id_field
+                    .as_deref()
+                    .and_then(|k| settings.get(k).and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .or_else(|| resolved.client_id.clone())
+                    .unwrap_or_default();
+                let client_secret = resolved
+                    .client_secret_field
+                    .as_deref()
+                    .and_then(|k| settings.get(k).and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let creds = OAuthResolvedCredentials {
+                    client_id,
+                    client_secret,
+                };
+                let _ = self.ensure_fresh_token(&owner, &resolved, &creds).await;
+            }
+        }
+
+        let accounts_json: Vec<Value> = {
+            let guard = self
+                .tokens
+                .read()
+                .map_err(|_| "oauth token store lock poisoned".to_string())?;
+            let mut items: Vec<(bool, String, Value)> = guard
+                .tokens
+                .iter()
+                .filter_map(|(k, rec)| {
+                    let aid = k.strip_prefix(&prefix)?;
+                    let val = serde_json::json!({
+                        "account_id": aid,
+                        "profile_id": rec.profile_id,
+                        "is_default": rec.is_default,
+                        "account_hint": rec.account_hint(),
+                        "access_token": rec.access_token,
+                        "token_type": rec.token_type,
+                        "expires_at": rec.expires_at,
+                        "granted_scopes": rec.granted_scopes,
+                        "metadata": rec.metadata,
+                        "secrets": rec.secrets,
+                    });
+                    Some((rec.is_default, aid.to_string(), val))
+                })
+                .collect();
+            items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            items.into_iter().map(|(_, _, v)| v).collect()
+        };
+
+        let snapshot_dir = self
+            .tokens_file
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("runtime_auth");
+        fs::create_dir_all(&snapshot_dir)
+            .map_err(|e| format!("failed to create runtime_auth dir: {e}"))?;
+        let target = snapshot_dir.join(format!("{plugin_id}_accounts.json"));
+        let tmp = snapshot_dir.join(format!(
+            ".{plugin_id}_accounts.{}.tmp",
+            Uuid::new_v4().simple()
+        ));
+        let payload = serde_json::json!({
+            "plugin_id": plugin_id,
+            "accounts": accounts_json,
+        });
+        let bytes = serde_json::to_vec_pretty(&payload)
+            .map_err(|e| format!("failed to serialize accounts snapshot: {e}"))?;
+        fs::write(&tmp, &bytes).map_err(|e| format!("failed to write accounts snapshot: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        }
+        fs::rename(&tmp, &target)
+            .map_err(|e| format!("failed to replace accounts snapshot: {e}"))?;
+        Ok(target)
     }
 
     pub fn flow_status(&self, flow_id: &str) -> Option<OAuthFlowStatusView> {
@@ -881,12 +1344,34 @@ impl OAuthManager {
         Ok(parsed)
     }
 
-    pub fn store_token(&self, owner: &OAuthOwner, record: OAuthTokenRecord) -> Result<(), String> {
+    pub fn store_token(&self, owner: &OAuthOwner, mut record: OAuthTokenRecord) -> Result<(), String> {
         let key = owner.storage_key();
         let mut guard = self
             .tokens
             .write()
             .map_err(|_| "oauth token store lock poisoned".to_string())?;
+        if let OAuthOwner::PluginAccount { plugin_id, .. } = owner {
+            let prefix = format!("plugin:{plugin_id}:account:");
+            let existing = guard.tokens.get(&key);
+            let any_default = guard
+                .tokens
+                .iter()
+                .any(|(k, r)| k.starts_with(&prefix) && k != &key && r.is_default);
+            if !any_default {
+                record.is_default = true;
+            } else if record.is_default {
+                for (k, r) in guard.tokens.iter_mut() {
+                    if k.starts_with(&prefix) && k != &key {
+                        r.is_default = false;
+                    }
+                }
+            } else if let Some(prev) = existing {
+                record.is_default = prev.is_default;
+                if record.profile_id.is_none() {
+                    record.profile_id = prev.profile_id.clone();
+                }
+            }
+        }
         guard.tokens.insert(key, record);
         save_tokens_file(&self.tokens_file, &guard)
     }
@@ -1097,6 +1582,8 @@ async fn verify_credentials_command_with_timeout(
         granted_scopes: Vec::new(),
         metadata,
         secrets,
+        profile_id: fields.get("_profile_id").cloned(),
+        is_default: false,
     })
 }
 
@@ -1216,6 +1703,8 @@ fn parse_token_response(
         granted_scopes,
         metadata,
         secrets: previous.map(|p| p.secrets.clone()).unwrap_or_default(),
+        profile_id: previous.and_then(|p| p.profile_id.clone()),
+        is_default: previous.map(|p| p.is_default).unwrap_or(false),
     })
 }
 
@@ -1522,6 +2011,8 @@ mod tests {
             extra_headers: BTreeMap::new(),
             fields: Vec::new(),
             verify_command: Vec::new(),
+            multi_account: false,
+            profiles: Vec::new(),
         };
         let mut perms = BTreeMap::new();
         perms.insert("read".into(), true);
@@ -1597,6 +2088,8 @@ mod tests {
             extra_headers: BTreeMap::new(),
             fields: Vec::new(),
             verify_command: Vec::new(),
+            multi_account: false,
+            profiles: Vec::new(),
         };
         let creds = OAuthResolvedCredentials {
             client_id: "cid_openai".into(),
@@ -1676,6 +2169,8 @@ mod tests {
             extra_headers: BTreeMap::new(),
             fields: Vec::new(),
             verify_command: Vec::new(),
+            multi_account: false,
+            profiles: Vec::new(),
         };
         let owner = OAuthOwner::Provider("copilot".into());
         let start = mgr
@@ -1765,6 +2260,8 @@ mod tests {
             granted_scopes: Vec::new(),
             metadata: BTreeMap::from([("account_hint".into(), "Alice · CSUST".into())]),
             secrets: BTreeMap::from([("password".into(), "super-secret-pw".into())]),
+            profile_id: None,
+            is_default: false,
         };
         mgr.store_token(&OAuthOwner::Plugin("xuexitong".into()), rec.clone()).unwrap();
         let status = mgr.status(&OAuthOwner::Plugin("xuexitong".into()), &spec);
@@ -1792,6 +2289,8 @@ mod tests {
             granted_scopes: Vec::new(),
             metadata: BTreeMap::new(),
             secrets: BTreeMap::from([("phone".into(), "13800000000".into())]),
+            profile_id: None,
+            is_default: false,
         };
         mgr.store_token(&owner, rec.clone()).unwrap();
         let out = mgr
@@ -1952,6 +2451,96 @@ sys.exit(1)
             started.elapsed() < Duration::from_secs(2),
             "oversized output should fail before timeout/child exit"
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn multi_account_plugin_storage_defaults_promotion_and_snapshot() {
+        let root = test_root();
+        let mgr = OAuthManager::new(&root);
+
+        let owner_a = OAuthOwner::PluginAccount {
+            plugin_id: "mail".into(),
+            account_id: "qq".into(),
+        };
+        let owner_b = OAuthOwner::PluginAccount {
+            plugin_id: "mail".into(),
+            account_id: "work".into(),
+        };
+        let serialized_owner = serde_json::to_value(&owner_a).unwrap();
+        assert_eq!(serialized_owner["kind"], "plugin_account");
+        assert_eq!(serialized_owner["plugin_id"], "mail");
+        assert_eq!(serialized_owner["account_id"], "qq");
+        assert_eq!(
+            serde_json::from_value::<OAuthOwner>(serialized_owner).unwrap(),
+            owner_a
+        );
+        // Backwards compatible single-account owner serde
+        let legacy: OAuthOwner =
+            serde_json::from_str(r#"{"kind":"plugin","id":"xuexitong"}"#).unwrap();
+        assert_eq!(legacy, OAuthOwner::Plugin("xuexitong".into()));
+
+        let rec_a = OAuthTokenRecord {
+            access_token: String::new(),
+            refresh_token: None,
+            id_token: None,
+            token_type: "Bearer".into(),
+            expires_at: None,
+            granted_scopes: Vec::new(),
+            metadata: BTreeMap::from([("account_hint".into(), "me@qq.com".into())]),
+            secrets: BTreeMap::from([("password".into(), "secret-qq".into())]),
+            profile_id: Some("imap_smtp".into()),
+            is_default: false,
+        };
+        let rec_b = OAuthTokenRecord {
+            access_token: String::new(),
+            refresh_token: None,
+            id_token: None,
+            token_type: "Bearer".into(),
+            expires_at: None,
+            granted_scopes: Vec::new(),
+            metadata: BTreeMap::from([("account_hint".into(), "me@lab.edu".into())]),
+            secrets: BTreeMap::from([("password".into(), "secret-work".into())]),
+            profile_id: Some("imap_smtp".into()),
+            is_default: false,
+        };
+        mgr.store_token(&owner_a, rec_a).unwrap();
+        mgr.store_token(&owner_b, rec_b).unwrap();
+
+        let accounts = mgr.list_plugin_accounts("mail");
+        assert_eq!(accounts.len(), 2);
+        assert_eq!(accounts[0].account_id, "qq");
+        assert!(accounts[0].is_default);
+        assert!(!serde_json::to_string(&accounts).unwrap().contains("secret-qq"));
+
+        mgr.set_default_plugin_account("mail", "work").unwrap();
+        let accounts2 = mgr.list_plugin_accounts("mail");
+        assert_eq!(accounts2[0].account_id, "work");
+        assert!(accounts2[0].is_default);
+
+        // Removing default promotes remaining account
+        mgr.disconnect(&owner_b).unwrap();
+        let accounts3 = mgr.list_plugin_accounts("mail");
+        assert_eq!(accounts3.len(), 1);
+        assert_eq!(accounts3[0].account_id, "qq");
+        assert!(accounts3[0].is_default);
+
+        let spec: OAuthSpec = serde_json::from_str(
+            r#"{"kind":"credentials","provider_label":"Mail","multi_account":true}"#,
+        )
+        .unwrap();
+        let snap = mgr
+            .sync_plugin_accounts_snapshot("mail", &spec, &serde_json::json!({}))
+            .await
+            .unwrap();
+        let snap_raw = fs::read_to_string(&snap).unwrap();
+        assert!(snap_raw.contains("secret-qq"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&snap).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
         let _ = fs::remove_dir_all(&root);
     }
 }

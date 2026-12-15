@@ -755,37 +755,63 @@ impl PluginManager {
             .mcp
             .as_ref()
             .ok_or_else(|| "MCP plugin manifest missing `mcp` config block".to_string())?;
+        let mut accounts_file: Option<PathBuf> = None;
+        let mut pre_invoke: Option<mcp_driver::PreInvokeHook> = None;
         let auth_token = if let Some(spec) = manifest.auth.as_ref() {
-            let owner = OAuthOwner::Plugin(manifest.id.clone());
-            if spec.is_credentials() {
-                self.oauth.get_token(&owner)
-            } else {
-                let client_id = spec
-                .client_id_field
-                .as_deref()
-                .and_then(|k| cfg.settings.get(k).and_then(Value::as_str))
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-                .or_else(|| spec.client_id.clone())
-                .unwrap_or_default();
-            let client_secret = spec
-                .client_secret_field
-                .as_deref()
-                .and_then(|k| cfg.settings.get(k).and_then(Value::as_str))
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string);
-            let creds = OAuthResolvedCredentials {
-                client_id,
-                client_secret,
-            };
-                self.oauth
-                    .ensure_fresh_token(&owner, spec, &creds)
+            if spec.multi_account {
+                if let Ok(path) = self
+                    .oauth
+                    .sync_plugin_accounts_snapshot(&manifest.id, spec, &cfg.settings)
                     .await
-                    .ok()
-                    .flatten()
-                    .or_else(|| self.oauth.get_token(&owner))
+                {
+                    accounts_file = Some(path);
+                }
+                let oauth_clone = self.oauth.clone();
+                let pid_clone = manifest.id.clone();
+                let spec_clone = spec.clone();
+                let settings_clone = cfg.settings.clone();
+                pre_invoke = Some(Arc::new(move || {
+                    let oauth = oauth_clone.clone();
+                    let pid = pid_clone.clone();
+                    let sp = spec_clone.clone();
+                    let st = settings_clone.clone();
+                    Box::pin(async move {
+                        let _ = oauth.sync_plugin_accounts_snapshot(&pid, &sp, &st).await;
+                    })
+                }));
+                None
+            } else {
+                let owner = OAuthOwner::Plugin(manifest.id.clone());
+                if spec.is_credentials() {
+                    self.oauth.get_token(&owner)
+                } else {
+                    let client_id = spec
+                        .client_id_field
+                        .as_deref()
+                        .and_then(|k| cfg.settings.get(k).and_then(Value::as_str))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .or_else(|| spec.client_id.clone())
+                        .unwrap_or_default();
+                    let client_secret = spec
+                        .client_secret_field
+                        .as_deref()
+                        .and_then(|k| cfg.settings.get(k).and_then(Value::as_str))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string);
+                    let creds = OAuthResolvedCredentials {
+                        client_id,
+                        client_secret,
+                    };
+                    self.oauth
+                        .ensure_fresh_token(&owner, spec, &creds)
+                        .await
+                        .ok()
+                        .flatten()
+                        .or_else(|| self.oauth.get_token(&owner))
+                }
             }
         } else {
             None
@@ -796,6 +822,8 @@ impl PluginManager {
             mcp_cfg,
             &cfg.settings,
             auth_token.as_ref(),
+            accounts_file.as_deref(),
+            pre_invoke,
             &self.guardrails,
             manifest.timeout_ms,
         )
