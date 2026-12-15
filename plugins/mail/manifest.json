@@ -1,0 +1,260 @@
+{
+  "schema_version": 1,
+  "id": "mail",
+  "name": "Multi-Account Mail",
+  "version": "0.1.0",
+  "description": "Zero-dependency multi-account email router supporting IMAP/SMTP, Gmail OAuth, Outlook OAuth, and inbound webhooks (Cloudflare Email Routing, Resend, Mailgun, Postmark, RFC822 MIME) with granular user-controlled permissions.",
+  "author": "Animus",
+  "license": "GPL-3.0-or-later",
+  "scope": "node",
+  "kind": "mcp",
+  "timeout_ms": 60000,
+  "webhook_auth_mode": "plugin",
+  "auth": {
+    "kind": "credentials",
+    "provider_label": "Mail Accounts",
+    "multi_account": true,
+    "profiles": [
+      {
+        "id": "imap_smtp",
+        "label": "IMAP / SMTP",
+        "kind": "credentials",
+        "fields": [
+          {
+            "key": "preset",
+            "label": "Provider Preset",
+            "type": "string",
+            "required": false,
+            "placeholder": "custom | qq | 163 | 126 | gmail_app | outlook_app | icloud | fastmail",
+            "description": "Optional preset to auto-fill IMAP/SMTP hosts and ports."
+          },
+          {
+            "key": "email",
+            "label": "Email Address",
+            "type": "string",
+            "required": true,
+            "placeholder": "you@example.com"
+          },
+          {
+            "key": "password",
+            "label": "Password / App Password",
+            "type": "secret",
+            "required": true,
+            "description": "IMAP/SMTP password or provider authorization code."
+          },
+          {
+            "key": "imap_host",
+            "label": "IMAP Host",
+            "type": "string",
+            "required": false,
+            "placeholder": "imap.example.com"
+          },
+          {
+            "key": "imap_port",
+            "label": "IMAP Port",
+            "type": "string",
+            "required": false,
+            "placeholder": "993"
+          },
+          {
+            "key": "smtp_host",
+            "label": "SMTP Host",
+            "type": "string",
+            "required": false,
+            "placeholder": "smtp.example.com"
+          },
+          {
+            "key": "smtp_port",
+            "label": "SMTP Port",
+            "type": "string",
+            "required": false,
+            "placeholder": "465"
+          },
+          {
+            "key": "smtp_security",
+            "label": "SMTP Security",
+            "type": "string",
+            "required": false,
+            "placeholder": "ssl | starttls"
+          }
+        ],
+        "verify_command": ["python3", "auth_helper.py"]
+      },
+      {
+        "id": "gmail_oauth",
+        "label": "Gmail (Google OAuth)",
+        "kind": "oauth2",
+        "flow": "authorization_code",
+        "authorize_url": "https://accounts.google.com/o/oauth2/v2/auth",
+        "token_url": "https://oauth2.googleapis.com/token",
+        "scopes": ["openid", "email"],
+        "scope_by_permission": {
+          "read": ["https://www.googleapis.com/auth/gmail.readonly"],
+          "draft": ["https://www.googleapis.com/auth/gmail.compose"],
+          "send": ["https://www.googleapis.com/auth/gmail.send"],
+          "manage": ["https://www.googleapis.com/auth/gmail.modify"],
+          "download": ["https://www.googleapis.com/auth/gmail.readonly"]
+        },
+        "client_id_field": "google_oauth_client_id",
+        "client_secret_field": "google_oauth_client_secret",
+        "pkce": true,
+        "extra_auth_params": {
+          "access_type": "offline",
+          "prompt": "consent"
+        }
+      },
+      {
+        "id": "outlook_oauth",
+        "label": "Outlook / Microsoft 365 (OAuth)",
+        "kind": "oauth2",
+        "flow": "authorization_code",
+        "authorize_url": "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
+        "token_url": "https://login.microsoftonline.com/common/oauth2/v2.0/token",
+        "scopes": ["openid", "email", "offline_access", "User.Read"],
+        "scope_by_permission": {
+          "read": ["Mail.Read"],
+          "draft": ["Mail.ReadWrite"],
+          "send": ["Mail.Send"],
+          "manage": ["Mail.ReadWrite"],
+          "download": ["Mail.Read"]
+        },
+        "client_id_field": "microsoft_oauth_client_id",
+        "client_secret_field": "microsoft_oauth_client_secret",
+        "pkce": true
+      },
+      {
+        "id": "webhook_only",
+        "label": "Inbound Webhook Channel",
+        "kind": "credentials",
+        "fields": [
+          {
+            "key": "email",
+            "label": "Recipient Address / Domain",
+            "type": "string",
+            "required": true,
+            "placeholder": "inbox@yourdomain.com"
+          },
+          {
+            "key": "provider",
+            "label": "Webhook Provider",
+            "type": "string",
+            "required": false,
+            "placeholder": "auto | cloudflare | resend | mailgun | postmark | generic"
+          },
+          {
+            "key": "signing_secret",
+            "label": "Account Signing Secret (optional)",
+            "type": "secret",
+            "required": false,
+            "description": "Per-account webhook secret/signing key. Falls back to global webhook_secret when blank."
+          }
+        ],
+        "verify_command": ["python3", "auth_helper.py"]
+      }
+    ]
+  },
+  "permissions": [
+    {
+      "key": "read",
+      "label": "Read",
+      "description": "Allow models to list accounts/folders, read messages, and search mailboxes.",
+      "default": true
+    },
+    {
+      "key": "draft",
+      "label": "Draft",
+      "description": "Allow models to create and update email drafts without sending.",
+      "default": false
+    },
+    {
+      "key": "send",
+      "label": "Send",
+      "description": "Allow models to send, reply to, and forward emails.",
+      "default": false
+    },
+    {
+      "key": "manage",
+      "label": "Manage",
+      "description": "Allow models to mark read/unread, flag, move, archive, or delete messages.",
+      "default": false
+    },
+    {
+      "key": "download",
+      "label": "Download Attachments",
+      "description": "Allow models to save attachments strictly inside download_dir.",
+      "default": false
+    },
+    {
+      "key": "webhook",
+      "label": "Inbound Webhook",
+      "description": "Enable POST /api/v1/plugins/mail/webhook[/{account}] and event-driven character triggers.",
+      "default": false
+    }
+  ],
+  "tool_permissions": {
+    "list_accounts": "read",
+    "list_folders": "read",
+    "list_messages": "read",
+    "get_message": "read",
+    "search_messages": "read",
+    "create_draft": "draft",
+    "update_draft": "draft",
+    "send_email": "send",
+    "reply_email": "send",
+    "forward_email": "send",
+    "mark_read": "manage",
+    "mark_unread": "manage",
+    "flag_message": "manage",
+    "move_message": "manage",
+    "archive_message": "manage",
+    "delete_message": "manage",
+    "download_attachment": "download",
+    "handle_webhook": "webhook"
+  },
+  "config_schema": [
+    {
+      "key": "webhook_secret",
+      "label": "Global Webhook Secret",
+      "type": "secret",
+      "description": "Default secret used to verify inbound webhooks when an account has no dedicated signing_secret."
+    },
+    {
+      "key": "download_dir",
+      "label": "Attachment Download Directory",
+      "type": "string",
+      "default": "~/Downloads/animus-mail",
+      "placeholder": "~/Downloads/animus-mail",
+      "description": "Attachments downloaded by download_attachment are strictly restricted to this directory."
+    },
+    {
+      "key": "google_oauth_client_id",
+      "label": "Google OAuth Client ID",
+      "type": "string",
+      "placeholder": "xxxx.apps.googleusercontent.com"
+    },
+    {
+      "key": "google_oauth_client_secret",
+      "label": "Google OAuth Client Secret (optional for PKCE)",
+      "type": "secret"
+    },
+    {
+      "key": "microsoft_oauth_client_id",
+      "label": "Microsoft OAuth Client ID",
+      "type": "string"
+    },
+    {
+      "key": "microsoft_oauth_client_secret",
+      "label": "Microsoft OAuth Client Secret (optional for PKCE)",
+      "type": "secret"
+    }
+  ],
+  "mcp": {
+    "transport": "stdio",
+    "command": ["python3", "server.py"],
+    "env": {
+      "ANIMUS_MAIL_ACCOUNTS_FILE": "${auth.accounts_file}",
+      "ANIMUS_MAIL_WEBHOOK_SECRET": "${settings.webhook_secret}",
+      "ANIMUS_MAIL_DOWNLOAD_DIR": "${settings.download_dir}"
+    }
+  }
+}

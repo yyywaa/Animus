@@ -1637,4 +1637,31 @@ mod permission_gating_tests {
             Some("read")
         );
     }
+
+    #[test]
+    fn mail_manifest_parses_multi_account_profiles_and_permission_gates() {
+        let manifest_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("plugins")
+            .join("mail")
+            .join("manifest.json");
+        let raw = fs::read_to_string(&manifest_path).expect("read plugins/mail/manifest.json");
+        let manifest: PluginManifest =
+            serde_json::from_str(&raw).expect("parse plugins/mail/manifest.json");
+        assert_eq!(manifest.id, "mail");
+        assert_eq!(manifest.webhook_auth_mode.as_deref(), Some("plugin"));
+        let auth = manifest.auth.as_ref().expect("mail declares auth");
+        assert!(auth.multi_account);
+        assert_eq!(auth.profiles.len(), 4);
+        assert_eq!(manifest.permissions.len(), 6);
+        assert_eq!(manifest.tool_permissions.len(), 18);
+        assert_eq!(
+            manifest.tool_permissions.get("send_email").map(String::as_str),
+            Some("send")
+        );
+        assert_eq!(
+            manifest.tool_permissions.get("handle_webhook").map(String::as_str),
+            Some("webhook")
+        );
+    }
 }
