@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -41,6 +42,9 @@ pub fn register_wake_tools(
     )
 }
 
+/// Returns the plugin's `character_scope` if it is restricted to a single character.
+pub type PluginScopeChecker = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
 pub fn register_wake_tools_for_uuid(
     registry: &PluginRegistry,
     character_uuid: Uuid,
@@ -49,12 +53,33 @@ pub fn register_wake_tools_for_uuid(
     store: StoreHandle,
     priority_notifier: Option<Arc<dyn Fn() + Send + Sync>>,
 ) -> Result<(), String> {
+    register_wake_tools_for_uuid_with_scope_checker(
+        registry,
+        character_uuid,
+        character_id,
+        device_id,
+        store,
+        priority_notifier,
+        None,
+    )
+}
+
+pub fn register_wake_tools_for_uuid_with_scope_checker(
+    registry: &PluginRegistry,
+    character_uuid: Uuid,
+    character_id: String,
+    device_id: impl Into<String>,
+    store: StoreHandle,
+    priority_notifier: Option<Arc<dyn Fn() + Send + Sync>>,
+    plugin_scope_checker: Option<PluginScopeChecker>,
+) -> Result<(), String> {
     let ctx = WakeToolContext {
         character_uuid,
         character_id: character_id.clone(),
         device_id: device_id.into(),
         store,
         priority_notifier,
+        plugin_scope_checker,
     };
     let capabilities: Vec<Arc<dyn HostCapability>> = vec![
         Arc::new(WakeListTool(ctx.clone())),
@@ -115,6 +140,7 @@ struct WakeToolContext {
     device_id: String,
     store: StoreHandle,
     priority_notifier: Option<Arc<dyn Fn() + Send + Sync>>,
+    plugin_scope_checker: Option<PluginScopeChecker>,
 }
 
 impl WakeToolContext {
@@ -206,8 +232,8 @@ impl HostCapability for WakeCreateTool {
     fn spec(&self) -> CapabilitySpec {
         CapabilitySpec {
             name: "wake.create".into(),
-            signature: "{ name: string, prompt: string, kind: 'once'|'interval'|'webhook'|'bash_condition', delay_secs?: number, fire_at_ms?: number, every_secs?: number, command?: string, interval_secs?: number, match_mode?: 'contains'|'not_contains'|'equals'|'non_empty'|'glob', pattern?: string, edge_triggered?: boolean, target_device?: string, cooldown_secs?: number } -> { rule_id, ... }".into(),
-            description: "Create a cloud-synced self-wakeup rule: one-shot/interval timer, incoming webhook on a chosen peer device, or read-only bash stdout polling condition.".into(),
+            signature: "{ name: string, prompt: string, kind: 'once'|'interval'|'webhook'|'bash_condition'|'plugin_event', delay_secs?: number, fire_at_ms?: number, every_secs?: number, command?: string, interval_secs?: number, match_mode?: 'contains'|'not_contains'|'equals'|'non_empty'|'glob', pattern?: string, edge_triggered?: boolean, plugin_id?: string, event_type?: string, source?: string, channel?: string, filters?: Record<string,string>, target_device?: string, cooldown_secs?: number } -> { rule_id, ... }".into(),
+            description: "Create a cloud-synced self-wakeup rule: one-shot/interval timer, incoming webhook, plugin event subscription, or read-only bash stdout polling condition.".into(),
         }
     }
 
@@ -340,6 +366,63 @@ impl HostCapability for WakeCreateTool {
                         edge_triggered,
                     }
                 }
+                "plugin_event" => {
+                    let plugin_id = args
+                        .get("plugin_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| "`plugin_event` requires non-empty string `plugin_id`".to_string())?
+                        .to_string();
+
+                    if let Some(checker) = &ctx.plugin_scope_checker
+                        && let Some(scoped_char) = checker(&plugin_id)
+                        && scoped_char != ctx.character_id
+                    {
+                        return Err(format!(
+                            "plugin `{plugin_id}` is scoped to character `{scoped_char}` and cannot be subscribed by `{}`",
+                            ctx.character_id
+                        ));
+                    }
+
+                    let event_type = args
+                        .get("event_type")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string);
+                    let source = args
+                        .get("source")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string);
+                    let channel = args
+                        .get("channel")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string);
+                    let mut filters = BTreeMap::new();
+                    if let Some(obj) = args.get("filters").and_then(Value::as_object) {
+                        for (k, v) in obj {
+                            let Some(s) = v.as_str() else {
+                                return Err(format!("`filters.{k}` must be a string"));
+                            };
+                            if !k.trim().is_empty() && !s.trim().is_empty() {
+                                filters.insert(k.trim().to_string(), s.trim().to_string());
+                            }
+                        }
+                    }
+
+                    WakeTriggerKind::PluginEvent {
+                        plugin_id,
+                        event_type,
+                        source,
+                        channel,
+                        filters,
+                    }
+                }
                 other => return Err(format!("unknown wake `kind`: {other}")),
             };
 
@@ -410,5 +493,78 @@ impl HostCapability for WakeDeleteTool {
 
             Ok(json!({ "rule_id": rule_id, "deleted": true }))
         })
+    }
+}
+
+#[cfg(test)]
+mod plugin_event_wake_tests {
+    use super::*;
+    use crate::storage::DataPaths;
+    use crate::storage::SqliteStore;
+
+    #[tokio::test]
+    async fn wake_create_plugin_event_enforces_character_scope() {
+        let dir = std::env::temp_dir().join(format!("animus-wake-test-{}", Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = DataPaths::from_root(dir.clone());
+        let store = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths).unwrap());
+        let registry = PluginRegistry::new();
+        let char_uuid = Uuid::now_v7();
+        store
+            .vault()
+            .await
+            .unwrap()
+            .write()
+            .unwrap()
+            .ensure_character_dek(char_uuid)
+            .unwrap();
+        let checker: PluginScopeChecker = Arc::new(|pid| {
+            if pid == "private_mail" {
+                Some("char_other".to_string())
+            } else {
+                None
+            }
+        });
+        register_wake_tools_for_uuid_with_scope_checker(
+            &registry,
+            char_uuid,
+            "char_self".to_string(),
+            "dev-1",
+            store,
+            None,
+            Some(checker),
+        )
+        .unwrap();
+
+        let ok_res = registry
+            .invoke(
+                "wake.create",
+                json!({
+                    "name": "Mail alert",
+                    "prompt": "Check mail",
+                    "kind": "plugin_event",
+                    "plugin_id": "mail",
+                    "event_type": "mail.received",
+                    "filters": { "subject": "*urgent*" }
+                }),
+                Some("char_self".to_string()),
+            )
+            .await;
+        assert!(ok_res.is_ok(), "expected ok, got {ok_res:?}");
+
+        let denied = registry
+            .invoke(
+                "wake.create",
+                json!({
+                    "name": "Cross scope",
+                    "prompt": "Should fail",
+                    "kind": "plugin_event",
+                    "plugin_id": "private_mail"
+                }),
+                Some("char_self".to_string()),
+            )
+            .await;
+        assert!(denied.is_err());
+        assert!(denied.unwrap_err().contains("scoped to character"));
     }
 }

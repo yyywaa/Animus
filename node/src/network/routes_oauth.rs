@@ -1,7 +1,7 @@
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse};
-use axum::routing::{get, post};
+use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use std::collections::BTreeMap;
 
@@ -9,7 +9,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::runtime::oauth::{
-    OAuthOwner, OAuthResolvedCredentials, OAuthSpec, OAuthTokenRecord, verify_credentials_command,
+    OAuthOwner, OAuthResolvedCredentials, OAuthSpec, OAuthTokenRecord, validate_account_id,
+    verify_credentials_command,
 };
 use crate::runtime::plugin_loader::validate_plugin_id;
 
@@ -22,6 +23,14 @@ pub fn router() -> Router<ApiState> {
         .route("/api/v1/oauth/flows/{flow_id}", get(get_oauth_flow_status))
         .route("/api/v1/oauth/disconnect", post(disconnect_oauth))
         .route("/api/v1/oauth/credentials", post(submit_credentials))
+        .route(
+            "/api/v1/oauth/accounts/{plugin_id}",
+            get(list_plugin_accounts),
+        )
+        .route(
+            "/api/v1/oauth/accounts/{plugin_id}/{account_id}/default",
+            patch(set_default_plugin_account),
+        )
 }
 
 /// Public browser callback route mounted outside `guard_local_api`.
@@ -33,6 +42,9 @@ pub fn public_router() -> Router<ApiState> {
 #[derive(Debug, Deserialize)]
 struct StartOAuthRequest {
     owner: OAuthOwner,
+    /// Optional auth profile ID for multi-account plugins (e.g. `gmail_oauth`, `outlook_oauth`).
+    #[serde(default)]
+    profile_id: Option<String>,
     /// Optional explicit spec (used for model providers or custom flows).
     /// When omitted for `OAuthOwner::Plugin(id)`, loaded from the plugin's `manifest.json`.
     #[serde(default)]
@@ -49,15 +61,25 @@ async fn start_oauth(
     Json(req): Json<StartOAuthRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let (spec, creds, scopes) = match &req.owner {
-        OAuthOwner::Plugin(plugin_id) => {
+        OAuthOwner::Plugin(plugin_id) | OAuthOwner::PluginAccount { plugin_id, .. } => {
+            if let OAuthOwner::PluginAccount { account_id, .. } = &req.owner {
+                validate_account_id(account_id).map_err(bad_request)?;
+            }
             let manifest = state
                 .plugin_manager
                 .read_manifest(plugin_id)
                 .ok_or_else(|| bad_request(format!("Plugin `{plugin_id}` manifest not found")))?;
-            let spec = req
+            let base_spec = req
                 .spec
                 .or(manifest.auth)
                 .ok_or_else(|| bad_request(format!("Plugin `{plugin_id}` does not declare OAuth")))?;
+            let mut spec = base_spec
+                .resolve_profile(req.profile_id.as_deref())
+                .map_err(bad_request)?;
+            if let Some(pid) = req.profile_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                spec.extra_headers
+                    .insert("x-animus-profile-id".to_string(), pid.trim().to_string());
+            }
             let client_id = req
                 .client_id
                 .filter(|s| !s.trim().is_empty())
@@ -155,7 +177,7 @@ async fn oauth_callback(
 
     match state.oauth.complete_callback(st, code).await {
         Ok(owner) => {
-            if let OAuthOwner::Plugin(_) = owner {
+            if owner.plugin_id().is_some() {
                 let _ = state.plugin_manager.reload_all().await;
             }
             (
@@ -188,7 +210,7 @@ async fn complete_oauth_manual(
         .complete_manual(&req.flow_id, &req.callback_input)
         .await
         .map_err(bad_request)?;
-    if let OAuthOwner::Plugin(_) = &owner {
+    if owner.plugin_id().is_some() {
         let _ = state.plugin_manager.reload_all().await;
     }
     Ok(Json(json!({ "ok": true, "owner": owner })))
@@ -209,6 +231,8 @@ async fn get_oauth_flow_status(
 struct SubmitCredentialsRequest {
     owner: OAuthOwner,
     #[serde(default)]
+    profile_id: Option<String>,
+    #[serde(default)]
     fields: BTreeMap<String, String>,
 }
 
@@ -216,22 +240,35 @@ async fn submit_credentials(
     State(state): State<ApiState>,
     Json(req): Json<SubmitCredentialsRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let OAuthOwner::Plugin(plugin_id_raw) = &req.owner else {
-        return Err(bad_request(
-            "Credentials login is only supported for plugins".into(),
-        ));
+    let plugin_id_raw = match &req.owner {
+        OAuthOwner::Plugin(pid) => pid.as_str(),
+        OAuthOwner::PluginAccount {
+            plugin_id,
+            account_id,
+        } => {
+            validate_account_id(account_id).map_err(bad_request)?;
+            plugin_id.as_str()
+        }
+        OAuthOwner::Provider(_) => {
+            return Err(bad_request(
+                "Credentials login is only supported for plugins".into(),
+            ));
+        }
     };
     let plugin_id = validate_plugin_id(plugin_id_raw).map_err(bad_request)?;
     let manifest = state
         .plugin_manager
         .read_manifest(&plugin_id)
         .ok_or_else(|| bad_request(format!("Plugin `{plugin_id}` manifest not found")))?;
-    let spec = manifest
+    let base_spec = manifest
         .auth
         .ok_or_else(|| bad_request(format!("Plugin `{plugin_id}` does not declare auth")))?;
+    let spec = base_spec
+        .resolve_profile(req.profile_id.as_deref())
+        .map_err(bad_request)?;
     if !spec.is_credentials() {
         return Err(bad_request(format!(
-            "Plugin `{plugin_id}` does not use credentials auth"
+            "Plugin `{plugin_id}` profile does not use credentials auth"
         )));
     }
 
@@ -248,8 +285,13 @@ async fn submit_credentials(
             fields.insert(decl.key.clone(), raw);
         }
     }
+    if let Some(pid) = req.profile_id.as_deref().filter(|s| !s.trim().is_empty()) {
+        fields
+            .entry("_profile_id".to_string())
+            .or_insert_with(|| pid.trim().to_string());
+    }
 
-    let record = if !spec.verify_command.is_empty() {
+    let mut record = if !spec.verify_command.is_empty() {
         let plugin_dir = state.plugin_manager.plugins_dir().join(&plugin_id);
         verify_credentials_command(&plugin_dir, &spec.verify_command, &fields)
             .await
@@ -275,14 +317,24 @@ async fn submit_credentials(
             granted_scopes: Vec::new(),
             metadata,
             secrets: fields.clone(),
+            profile_id: None,
+            is_default: false,
         }
     };
+    if record.profile_id.is_none() {
+        record.profile_id = req
+            .profile_id
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| base_spec.profiles.first().map(|p| p.id.clone()));
+    }
 
     state.oauth.store_token(&req.owner, record).map_err(bad_request)?;
     let _ = state.plugin_manager.reload_all().await;
     Ok(Json(json!({
         "ok": true,
-        "status": state.oauth.status(&req.owner, &spec),
+        "status": state.oauth.status(&OAuthOwner::Plugin(plugin_id.clone()), &base_spec),
+        "accounts": state.oauth.list_plugin_accounts(&plugin_id),
     })))
 }
 
@@ -296,10 +348,52 @@ async fn disconnect_oauth(
     Json(req): Json<DisconnectOAuthRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     state.oauth.disconnect(&req.owner).map_err(bad_request)?;
-    if let OAuthOwner::Plugin(_) = &req.owner {
+    if req.owner.plugin_id().is_some() {
         let _ = state.plugin_manager.reload_all().await;
     }
     Ok(Json(json!({ "ok": true })))
+}
+
+async fn list_plugin_accounts(
+    State(state): State<ApiState>,
+    Path(plugin_id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let pid = validate_plugin_id(&plugin_id).map_err(bad_request)?;
+    let manifest = state.plugin_manager.read_manifest(&pid);
+    let profiles = manifest
+        .as_ref()
+        .and_then(|m| m.auth.as_ref())
+        .map(OAuthSpec::profile_views)
+        .unwrap_or_default();
+    let multi_account = manifest
+        .as_ref()
+        .and_then(|m| m.auth.as_ref())
+        .map(|a| a.multi_account)
+        .unwrap_or(false);
+    let accounts = state.oauth.list_plugin_accounts(&pid);
+    Ok(Json(json!({
+        "plugin_id": pid,
+        "multi_account": multi_account,
+        "profiles": profiles,
+        "accounts": accounts,
+    })))
+}
+
+async fn set_default_plugin_account(
+    State(state): State<ApiState>,
+    Path((plugin_id, account_id)): Path<(String, String)>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let pid = validate_plugin_id(&plugin_id).map_err(bad_request)?;
+    let aid = validate_account_id(&account_id).map_err(bad_request)?;
+    state
+        .oauth
+        .set_default_plugin_account(&pid, &aid)
+        .map_err(bad_request)?;
+    let _ = state.plugin_manager.reload_all().await;
+    Ok(Json(json!({
+        "ok": true,
+        "accounts": state.oauth.list_plugin_accounts(&pid),
+    })))
 }
 
 fn bad_request(msg: String) -> (StatusCode, Json<Value>) {

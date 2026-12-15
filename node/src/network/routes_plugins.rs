@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use iroh::{EndpointAddr, EndpointId};
@@ -23,59 +23,7 @@ pub fn router() -> Router<ApiState> {
             "/api/v1/plugins/{plugin_id}",
             patch(patch_plugin).delete(delete_or_unregister_plugin),
         )
-}
-
-/// Public inbound plugin webhook route mounted outside `guard_local_api`.
-/// Only active when the target plugin is loaded and has its `webhook` permission enabled.
-pub fn public_router() -> Router<ApiState> {
-    Router::new().route("/api/v1/plugins/{plugin_id}/webhook", post(plugin_webhook))
-}
-
-async fn plugin_webhook(
-    State(state): State<ApiState>,
-    Path(plugin_id): Path<String>,
-    headers: HeaderMap,
-    Json(payload): Json<Value>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    if !state.plugin_manager.is_permission_enabled(&plugin_id, "webhook") {
-        return Err((
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": "Plugin webhook is not enabled" })),
-        ));
-    }
-    if let Some(expected_secret) = state
-        .plugin_manager
-        .plugin_setting_str(&plugin_id, "webhook_secret")
-    {
-        let provided = headers
-            .get("x-animus-webhook-secret")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        if !constant_time_eq(expected_secret.as_bytes(), provided.as_bytes()) {
-            return Err((
-                StatusCode::UNAUTHORIZED,
-                Json(json!({ "error": "Invalid webhook secret" })),
-            ));
-        }
-    }
-    let tool_name = format!("{plugin_id}.handle_webhook");
-    let result = state
-        .plugins
-        .invoke(&tool_name, payload, None)
-        .await
-        .map_err(bad_request)?;
-    Ok(Json(json!({ "ok": true, "result": result })))
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+        .merge(super::plugin_webhooks::guarded_router())
 }
 
 async fn list_plugins(State(state): State<ApiState>) -> Json<Value> {

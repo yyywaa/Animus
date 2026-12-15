@@ -471,6 +471,7 @@ export interface PluginConfigField {
 
 export type OAuthOwner =
   | { kind: "plugin"; id: string }
+  | { kind: "plugin_account"; plugin_id: string; account_id: string }
   | { kind: "provider"; id: string };
 
 export type OAuthFlowKind = "authorization_code" | "device_code" | "credentials";
@@ -484,6 +485,24 @@ export interface AuthFieldDecl {
   description?: string;
 }
 
+export interface AuthProfileView {
+  id: string;
+  label: string;
+  auth_kind: "oauth2" | "credentials";
+  flow: OAuthFlowKind;
+  fields?: AuthFieldDecl[];
+}
+
+export interface PluginAccountSummary {
+  account_id: string;
+  profile_id?: string;
+  connected: boolean;
+  is_default: boolean;
+  account_hint?: string;
+  expires_at?: number;
+  metadata?: Record<string, string>;
+}
+
 export interface OAuthStatus {
   provider_label: string;
   flow: OAuthFlowKind;
@@ -493,6 +512,55 @@ export interface OAuthStatus {
   expires_at?: number;
   granted_scopes?: string[];
   fields?: AuthFieldDecl[];
+  multi_account?: boolean;
+  profiles?: AuthProfileView[];
+  accounts?: PluginAccountSummary[];
+}
+
+export interface PluginWebhookRuleItem {
+  character_id: string;
+  character_name: string;
+  rule: {
+    rule_id: string;
+    name: string;
+    prompt: string;
+    kind: {
+      type: "plugin_event";
+      plugin_id: string;
+      event_type?: string;
+      source?: string;
+      channel?: string;
+      filters?: Record<string, string>;
+    };
+    target_device?: string | null;
+    cooldown_secs: number;
+    enabled: boolean;
+  };
+}
+
+export interface WebhookDeliveryMatch {
+  character_id: string;
+  rule_id: string;
+  rule_name: string;
+  event_type: string;
+  outcome: string;
+}
+
+export interface WebhookDeliveryRecord {
+  delivery_id: string;
+  received_at_ms: number;
+  plugin_id: string;
+  channel?: string;
+  method: string;
+  is_test: boolean;
+  dry_run: boolean;
+  status: string;
+  events_count: number;
+  matched_rules: number;
+  summaries?: string[];
+  matches?: WebhookDeliveryMatch[];
+  headers?: Record<string, string>;
+  error?: string;
 }
 
 export interface OAuthStartResult {

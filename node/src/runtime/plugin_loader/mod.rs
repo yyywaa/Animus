@@ -165,6 +165,9 @@ pub struct PluginManifest {
     /// Maps tool names (short name or `<plugin_id>.<tool>`) to a permission key in `permissions`.
     #[serde(default)]
     pub tool_permissions: BTreeMap<String, String>,
+    /// Optional webhook auth mode (`"node"` default, or `"plugin"` when the plugin verifies signatures itself).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook_auth_mode: Option<String>,
     /// Optional OAuth 2.0 browser / device-code login specification.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth: Option<OAuthSpec>,
@@ -752,37 +755,63 @@ impl PluginManager {
             .mcp
             .as_ref()
             .ok_or_else(|| "MCP plugin manifest missing `mcp` config block".to_string())?;
+        let mut accounts_file: Option<PathBuf> = None;
+        let mut pre_invoke: Option<mcp_driver::PreInvokeHook> = None;
         let auth_token = if let Some(spec) = manifest.auth.as_ref() {
-            let owner = OAuthOwner::Plugin(manifest.id.clone());
-            if spec.is_credentials() {
-                self.oauth.get_token(&owner)
-            } else {
-                let client_id = spec
-                .client_id_field
-                .as_deref()
-                .and_then(|k| cfg.settings.get(k).and_then(Value::as_str))
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-                .or_else(|| spec.client_id.clone())
-                .unwrap_or_default();
-            let client_secret = spec
-                .client_secret_field
-                .as_deref()
-                .and_then(|k| cfg.settings.get(k).and_then(Value::as_str))
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string);
-            let creds = OAuthResolvedCredentials {
-                client_id,
-                client_secret,
-            };
-                self.oauth
-                    .ensure_fresh_token(&owner, spec, &creds)
+            if spec.multi_account {
+                if let Ok(path) = self
+                    .oauth
+                    .sync_plugin_accounts_snapshot(&manifest.id, spec, &cfg.settings)
                     .await
-                    .ok()
-                    .flatten()
-                    .or_else(|| self.oauth.get_token(&owner))
+                {
+                    accounts_file = Some(path);
+                }
+                let oauth_clone = self.oauth.clone();
+                let pid_clone = manifest.id.clone();
+                let spec_clone = spec.clone();
+                let settings_clone = cfg.settings.clone();
+                pre_invoke = Some(Arc::new(move || {
+                    let oauth = oauth_clone.clone();
+                    let pid = pid_clone.clone();
+                    let sp = spec_clone.clone();
+                    let st = settings_clone.clone();
+                    Box::pin(async move {
+                        let _ = oauth.sync_plugin_accounts_snapshot(&pid, &sp, &st).await;
+                    })
+                }));
+                None
+            } else {
+                let owner = OAuthOwner::Plugin(manifest.id.clone());
+                if spec.is_credentials() {
+                    self.oauth.get_token(&owner)
+                } else {
+                    let client_id = spec
+                        .client_id_field
+                        .as_deref()
+                        .and_then(|k| cfg.settings.get(k).and_then(Value::as_str))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .or_else(|| spec.client_id.clone())
+                        .unwrap_or_default();
+                    let client_secret = spec
+                        .client_secret_field
+                        .as_deref()
+                        .and_then(|k| cfg.settings.get(k).and_then(Value::as_str))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string);
+                    let creds = OAuthResolvedCredentials {
+                        client_id,
+                        client_secret,
+                    };
+                    self.oauth
+                        .ensure_fresh_token(&owner, spec, &creds)
+                        .await
+                        .ok()
+                        .flatten()
+                        .or_else(|| self.oauth.get_token(&owner))
+                }
             }
         } else {
             None
@@ -793,6 +822,8 @@ impl PluginManager {
             mcp_cfg,
             &cfg.settings,
             auth_token.as_ref(),
+            accounts_file.as_deref(),
+            pre_invoke,
             &self.guardrails,
             manifest.timeout_ms,
         )
@@ -1033,6 +1064,29 @@ impl PluginManager {
         let id = validate_plugin_id(plugin_id).ok()?;
         let raw = fs::read_to_string(self.plugins_dir.join(id).join("manifest.json")).ok()?;
         serde_json::from_str::<PluginManifest>(&raw).ok()
+    }
+
+    /// Returns the plugin's `character_scope` if it is restricted to a single character.
+    pub fn character_scope_for(&self, plugin_id: &str) -> Option<String> {
+        self.records
+            .read()
+            .ok()
+            .and_then(|g| g.get(plugin_id).and_then(|r| r.character_scope.clone()))
+            .or_else(|| {
+                self.persisted
+                    .read()
+                    .ok()
+                    .and_then(|g| g.plugins.get(plugin_id).and_then(|p| p.character_scope.clone()))
+            })
+    }
+
+    /// Returns the plugin's declared `webhook_auth_mode` (`"node"` by default, or `"plugin"`).
+    pub fn webhook_auth_mode_for(&self, plugin_id: &str) -> String {
+        self.read_manifest(plugin_id)
+            .and_then(|m| m.webhook_auth_mode)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "node".to_string())
     }
 
     /// Returns the effective permission map for a managed plugin (defaults overlaid with persisted choices).
@@ -1581,6 +1635,33 @@ mod permission_gating_tests {
         assert_eq!(
             manifest.tool_permissions.get("get_profile").map(String::as_str),
             Some("read")
+        );
+    }
+
+    #[test]
+    fn mail_manifest_parses_multi_account_profiles_and_permission_gates() {
+        let manifest_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("plugins")
+            .join("mail")
+            .join("manifest.json");
+        let raw = fs::read_to_string(&manifest_path).expect("read plugins/mail/manifest.json");
+        let manifest: PluginManifest =
+            serde_json::from_str(&raw).expect("parse plugins/mail/manifest.json");
+        assert_eq!(manifest.id, "mail");
+        assert_eq!(manifest.webhook_auth_mode.as_deref(), Some("plugin"));
+        let auth = manifest.auth.as_ref().expect("mail declares auth");
+        assert!(auth.multi_account);
+        assert_eq!(auth.profiles.len(), 4);
+        assert_eq!(manifest.permissions.len(), 6);
+        assert_eq!(manifest.tool_permissions.len(), 18);
+        assert_eq!(
+            manifest.tool_permissions.get("send_email").map(String::as_str),
+            Some("send")
+        );
+        assert_eq!(
+            manifest.tool_permissions.get("handle_webhook").map(String::as_str),
+            Some("webhook")
         );
     }
 }

@@ -26,7 +26,7 @@ use crate::runtime::{
     RuntimeStreamEvent, SecurityGuardrails, StreamUploadOutcome, TaskCompletionNotice, TurnControl,
     execute_readonly_poll_command,
     register_memory_tools_for_uuid, register_plugin_reload_tool, register_skill_tools_for_uuid,
-    register_wake_tools_for_uuid,
+    register_wake_tools_for_uuid_with_scope_checker,
 };
 use crate::storage::{DataPaths, StoreHandle};
 
@@ -73,6 +73,7 @@ pub struct ApiState {
     pub store: StoreHandle,
     pub plugins: PluginRegistry,
     pub plugin_manager: PluginManager,
+    pub plugin_webhooks: Arc<super::plugin_webhooks::PluginWebhookStore>,
     pub oauth: OAuthManager,
     pub config: Arc<RwLock<NodeConfig>>,
     pub budget_gate: Arc<AsyncMutex<()>>,
@@ -168,6 +169,7 @@ impl ApiState {
             config.bash.sandbox_enabled,
         );
         let oauth = OAuthManager::new(paths.root());
+        let plugin_webhooks = Arc::new(super::plugin_webhooks::PluginWebhookStore::new(paths.root()));
         let plugin_manager =
             PluginManager::with_oauth(paths.root(), plugins.clone(), guardrails, oauth.clone());
         if personal_node {
@@ -185,6 +187,7 @@ impl ApiState {
             store,
             plugins,
             plugin_manager,
+            plugin_webhooks,
             oauth,
             budget_gate: Arc::default(),
             character_creation: Arc::default(),
@@ -938,7 +941,9 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
                 }
 
                 match &rule.kind {
-                    WakeTriggerKind::Webhook { .. } => continue,
+                    WakeTriggerKind::Webhook { .. } | WakeTriggerKind::PluginEvent { .. } => {
+                        continue;
+                    }
                     WakeTriggerKind::Once { fire_at_ms } => {
                         if now_ms < *fire_at_ms {
                             continue;
@@ -1374,13 +1379,15 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
                 &self.paths,
             )?;
             let wake_coord = self.coordinator.clone();
-            register_wake_tools_for_uuid(
+            let pm_scope = self.plugin_manager.clone();
+            register_wake_tools_for_uuid_with_scope_checker(
                 &plugins,
                 char_cfg.resolved_uuid(),
                 char_cfg.scope_key(),
                 &node_cfg.device_id,
                 self.store.clone(),
                 Some(Arc::new(move || wake_coord.notify_priority_change())),
+                Some(Arc::new(move |pid: &str| pm_scope.character_scope_for(pid))),
             )?;
         }
 

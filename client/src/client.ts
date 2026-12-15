@@ -27,9 +27,13 @@ import type {
   OAuthOwner,
   OAuthStartResult,
   OAuthStatus,
+  AuthProfileView,
+  PluginAccountSummary,
   PluginPatch,
   PluginReloadResponse,
+  PluginWebhookRuleItem,
   PluginsOverviewResponse,
+  WebhookDeliveryRecord,
   PrioritySyncResponse,
   PublicNodeConfig,
   RevokeEventsResponse,
@@ -63,6 +67,10 @@ export class AnimusClient {
     this.baseUrl = (options.baseUrl ?? "http://127.0.0.1:8787").replace(/\/+$/, "");
     this.apiToken = options.apiToken;
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
+  }
+
+  getBaseUrl(): string {
+    return this.baseUrl;
   }
 
   private buildHeaders(extra?: Record<string, string>): Record<string, string> | undefined {
@@ -218,7 +226,12 @@ export class AnimusClient {
 
   async startOAuth(
     owner: OAuthOwner,
-    extra?: { client_id?: string; client_secret?: string; spec?: Record<string, unknown> },
+    extra?: {
+      profile_id?: string;
+      client_id?: string;
+      client_secret?: string;
+      spec?: Record<string, unknown>;
+    },
   ): Promise<OAuthStartResult> {
     return this.jsonRequest("POST", "/api/v1/oauth/start", { owner, ...(extra ?? {}) });
   }
@@ -244,8 +257,117 @@ export class AnimusClient {
   async submitAuthCredentials(
     owner: OAuthOwner,
     fields: Record<string, string>,
-  ): Promise<{ ok: boolean; status: OAuthStatus }> {
-    return this.jsonRequest("POST", "/api/v1/oauth/credentials", { owner, fields });
+    profileId?: string,
+  ): Promise<{ ok: boolean; status: OAuthStatus; accounts?: PluginAccountSummary[] }> {
+    return this.jsonRequest("POST", "/api/v1/oauth/credentials", {
+      owner,
+      fields,
+      ...(profileId ? { profile_id: profileId } : {}),
+    });
+  }
+
+  async listPluginAccounts(pluginId: string): Promise<{
+    plugin_id: string;
+    multi_account: boolean;
+    profiles: AuthProfileView[];
+    accounts: PluginAccountSummary[];
+  }> {
+    return this.jsonRequest("GET", `/api/v1/oauth/accounts/${encodeURIComponent(pluginId)}`);
+  }
+
+  async setDefaultPluginAccount(
+    pluginId: string,
+    accountId: string,
+  ): Promise<{ ok: boolean; accounts: PluginAccountSummary[] }> {
+    return this.jsonRequest(
+      "PATCH",
+      `/api/v1/oauth/accounts/${encodeURIComponent(pluginId)}/${encodeURIComponent(accountId)}/default`,
+    );
+  }
+
+  async listPluginWebhookRules(pluginId: string): Promise<{
+    plugin_id: string;
+    character_scope?: string | null;
+    rules: PluginWebhookRuleItem[];
+  }> {
+    return this.jsonRequest("GET", `/api/v1/plugins/${encodeURIComponent(pluginId)}/webhooks/rules`);
+  }
+
+  async createPluginWebhookRule(
+    pluginId: string,
+    params: {
+      character_id: string;
+      name: string;
+      prompt: string;
+      event_type?: string;
+      source?: string;
+      channel?: string;
+      filters?: Record<string, string>;
+      cooldown_secs?: number;
+      enabled?: boolean;
+    },
+  ): Promise<PluginWebhookRuleItem> {
+    return this.jsonRequest(
+      "POST",
+      `/api/v1/plugins/${encodeURIComponent(pluginId)}/webhooks/rules`,
+      params,
+    );
+  }
+
+  async patchPluginWebhookRule(
+    pluginId: string,
+    characterId: string,
+    ruleId: string,
+    patch: { enabled?: boolean; name?: string; prompt?: string; cooldown_secs?: number },
+  ): Promise<{ character_id: string; rule: PluginWebhookRuleItem["rule"] }> {
+    return this.jsonRequest(
+      "PATCH",
+      `/api/v1/plugins/${encodeURIComponent(pluginId)}/webhooks/rules/${encodeURIComponent(characterId)}/${encodeURIComponent(ruleId)}`,
+      patch,
+    );
+  }
+
+  async deletePluginWebhookRule(
+    pluginId: string,
+    characterId: string,
+    ruleId: string,
+  ): Promise<{ deleted: boolean; rule_id: string }> {
+    return this.jsonRequest(
+      "DELETE",
+      `/api/v1/plugins/${encodeURIComponent(pluginId)}/webhooks/rules/${encodeURIComponent(characterId)}/${encodeURIComponent(ruleId)}`,
+    );
+  }
+
+  async listPluginWebhookDeliveries(
+    pluginId: string,
+    limit = 30,
+  ): Promise<{ plugin_id: string; deliveries: WebhookDeliveryRecord[] }> {
+    return this.jsonRequest(
+      "GET",
+      `/api/v1/plugins/${encodeURIComponent(pluginId)}/webhooks/deliveries?limit=${limit}`,
+    );
+  }
+
+  async testPluginWebhook(
+    pluginId: string,
+    params: {
+      channel?: string;
+      headers?: Record<string, string>;
+      payload?: unknown;
+      raw_body?: string;
+      dry_run?: boolean;
+    },
+  ): Promise<{
+    ok: boolean;
+    dry_run: boolean;
+    parsed: Record<string, unknown>;
+    delivery: WebhookDeliveryRecord;
+  }> {
+    return this.jsonRequest(
+      "POST",
+      `/api/v1/plugins/${encodeURIComponent(pluginId)}/webhooks/test`,
+      params,
+    );
   }
 
   // --- PQC Identity, Trusted Users & Bilateral Territory Rules ---

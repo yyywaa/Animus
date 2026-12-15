@@ -34,8 +34,9 @@ pub use tasks::{
 };
 pub use truncate::{DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, HeadSlice, TailSlice};
 pub use wake::{
-    CORE_WAKE_PLUGIN_ID, MAX_WAKE_STDOUT_BYTES, execute_readonly_poll_command, register_wake_tools, register_wake_tools_for_uuid,
-    validate_wake_poll_command,
+    CORE_WAKE_PLUGIN_ID, MAX_WAKE_STDOUT_BYTES, PluginScopeChecker, execute_readonly_poll_command,
+    register_wake_tools, register_wake_tools_for_uuid,
+    register_wake_tools_for_uuid_with_scope_checker, validate_wake_poll_command,
 };
 
 pub const CORE_CODING_PLUGIN_ID: &str = "core.coding";
