@@ -938,7 +938,9 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
                 }
 
                 match &rule.kind {
-                    WakeTriggerKind::Webhook { .. } => continue,
+                    WakeTriggerKind::Webhook { .. } | WakeTriggerKind::PluginEvent { .. } => {
+                        continue;
+                    }
                     WakeTriggerKind::Once { fire_at_ms } => {
                         if now_ms < *fire_at_ms {
                             continue;

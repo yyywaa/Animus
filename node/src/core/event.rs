@@ -401,6 +401,17 @@ pub enum WakeTriggerKind {
         #[serde(default = "default_true")]
         edge_triggered: bool,
     },
+    PluginEvent {
+        plugin_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        event_type: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        channel: Option<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        filters: BTreeMap<String, String>,
+    },
 }
 
 fn default_true() -> bool {
@@ -884,6 +895,32 @@ impl EventPayload {
                         validate_readonly_bash_command(command)
                             .map_err(CoreError::InvalidWakeRule)?;
                     }
+                    WakeTriggerKind::PluginEvent {
+                        plugin_id, filters, ..
+                    } => {
+                        let pid = plugin_id.trim();
+                        if pid.is_empty()
+                            || !pid.chars().all(|c| {
+                                c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')
+                            })
+                        {
+                            return Err(CoreError::InvalidWakeRule(
+                                "plugin_event.plugin_id must be non-empty alphanumeric/._-".into(),
+                            ));
+                        }
+                        if filters.len() > 16 {
+                            return Err(CoreError::InvalidWakeRule(
+                                "plugin_event.filters must have at most 16 entries".into(),
+                            ));
+                        }
+                        for (k, v) in filters {
+                            if k.trim().is_empty() || v.trim().is_empty() {
+                                return Err(CoreError::InvalidWakeRule(
+                                    "plugin_event.filters keys and values must be non-empty".into(),
+                                ));
+                            }
+                        }
+                    }
                 }
                 Ok(())
             }
@@ -1153,3 +1190,67 @@ impl fmt::Display for CoreError {
 }
 
 impl std::error::Error for CoreError {}
+
+#[cfg(test)]
+mod plugin_event_tests {
+    use super::*;
+
+    #[test]
+    fn plugin_event_wake_rule_roundtrip_and_validation() {
+        let mut filters = BTreeMap::new();
+        filters.insert("subject".into(), "*DFT*".into());
+        let rule = WakeRule {
+            rule_id: Uuid::now_v7(),
+            name: "DFT mail".into(),
+            prompt: "Summarize new DFT email".into(),
+            kind: WakeTriggerKind::PluginEvent {
+                plugin_id: "mail".into(),
+                event_type: Some("mail.received".into()),
+                source: Some("work".into()),
+                channel: None,
+                filters,
+            },
+            target_device: None,
+            cooldown_secs: 60,
+            enabled: true,
+        };
+        let json_val = serde_json::to_value(&rule).unwrap();
+        assert_eq!(json_val["kind"]["type"], "plugin_event");
+        assert!(json_val["kind"].get("channel").is_none());
+        let parsed: WakeRule = serde_json::from_value(json_val).unwrap();
+        assert_eq!(parsed, rule);
+
+        let env = EventEnvelope::new(
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            1_700_000_000_000,
+            "dev-1",
+            EventPayload::WakeRuleUpserted { rule },
+        );
+        assert!(env.is_ok());
+
+        let bad_rule = WakeRule {
+            rule_id: Uuid::now_v7(),
+            name: "Bad".into(),
+            prompt: "x".into(),
+            kind: WakeTriggerKind::PluginEvent {
+                plugin_id: "bad/plugin".into(),
+                event_type: None,
+                source: None,
+                channel: None,
+                filters: BTreeMap::new(),
+            },
+            target_device: None,
+            cooldown_secs: 60,
+            enabled: true,
+        };
+        let bad_env = EventEnvelope::new(
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            1_700_000_000_000,
+            "dev-1",
+            EventPayload::WakeRuleUpserted { rule: bad_rule },
+        );
+        assert!(bad_env.is_err());
+    }
+}
