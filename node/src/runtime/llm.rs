@@ -9,6 +9,12 @@ use super::plugin::BoxFuture;
 
 pub const RUN_JS_TOOL_NAME: &str = "run_js";
 
+/// Retries for a request that failed in transport before any response started.
+/// Timeouts after the connection was established are excluded because they are
+/// ambiguous: the request may already have been processed by the provider.
+const MAX_SEND_RETRIES: u32 = 2;
+const SEND_RETRY_BASE_DELAY_MS: u64 = 300;
+
 /// Identifies which semantic field a streamed text delta belongs to so
 /// frontends can route reasoning, assistant text, and JS code cleanly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -211,8 +217,8 @@ impl ResponsesClient {
         }
     }
 
-    // Only switch models before a successful response starts. Never retry an
-    // interrupted stream, a rejected credential or an ambiguous read timeout.
+    // Only retry before a response starts. Never retry an interrupted stream,
+    // a rejected credential or an ambiguous timeout after connecting.
     async fn post(&self, mut body: Value) -> Result<(reqwest::Response, String, String), String> {
         let requested = body["model"].as_str().unwrap_or_default().to_owned();
         let policy = self.meter.as_ref().map(|m| &m.policy);
@@ -224,6 +230,7 @@ impl ResponsesClient {
         let mut fallback = policy
             .map(|p| p.fallback.trim())
             .filter(|s| !s.is_empty() && *s != model);
+        let mut send_retries = 0u32;
         loop {
             if let Some(policy) = policy
                 && policy.monthly_budget_nanos > 0
@@ -232,6 +239,7 @@ impl ResponsesClient {
                 return Err(format!("Missing rates for model {model}"));
             }
             body["model"] = json!(model);
+            let started = std::time::Instant::now();
             let result = self
                 .http
                 .post(format!("{}/responses", self.base_url))
@@ -239,15 +247,33 @@ impl ResponsesClient {
                 .json(&body)
                 .send()
                 .await;
+            let elapsed = started.elapsed();
+            if let Err(err) = result.as_ref()
+                && is_retryable_send_error(err)
+                && send_retries < MAX_SEND_RETRIES
+            {
+                send_retries += 1;
+                let delay_ms = SEND_RETRY_BASE_DELAY_MS.saturating_mul(1 << (send_retries - 1));
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                continue;
+            }
             let retryable = match &result {
                 Ok(resp) => resp.status().is_server_error() || resp.status().as_u16() == 429,
-                Err(err) => err.is_connect(),
+                Err(err) => is_retryable_send_error(err),
             };
             if retryable && let Some(next) = fallback.take() {
                 model = next.to_owned();
+                send_retries = 0;
                 continue;
             }
-            let response = result.map_err(|e| format!("responses API transport error: {e}"))?;
+            let response = result.map_err(|e| {
+                format!(
+                    "responses API transport error after {:.1}s (attempt {}): {}",
+                    elapsed.as_secs_f64(),
+                    send_retries + 1,
+                    format_transport_error(&e),
+                )
+            })?;
             let status = response.status();
             if !status.is_success() {
                 let raw = response.text().await.unwrap_or_default();
@@ -325,6 +351,43 @@ impl ResponsesClient {
             Ok(ModelCompletion { items, usage })
         })
     }
+}
+
+/// A failure while establishing the connection or sending the request, before
+/// any response headers were received. Connect timeouts are safe to retry;
+/// timeouts after connecting are excluded because the provider may already
+/// have processed the request.
+fn is_retryable_send_error(err: &reqwest::Error) -> bool {
+    err.is_connect() || (err.is_request() && !err.is_timeout())
+}
+
+/// reqwest's Display only says "error sending request for url (...)"; include the
+/// underlying cause chain and classification for diagnosis.
+fn format_transport_error(err: &reqwest::Error) -> String {
+    let mut parts = vec![err.to_string()];
+    let mut source = std::error::Error::source(err);
+    while let Some(cause) = source {
+        let text = cause.to_string();
+        if parts.last().map_or(true, |last| last != &text) {
+            parts.push(text);
+        }
+        source = cause.source();
+    }
+    let mut detail = parts.join(": ");
+    let mut flags = Vec::new();
+    if err.is_timeout() {
+        flags.push("timeout");
+    }
+    if err.is_connect() {
+        flags.push("connect");
+    }
+    if flags.is_empty() && err.is_request() {
+        flags.push("request");
+    }
+    if !flags.is_empty() {
+        detail.push_str(&format!(" [{}]", flags.join(",")));
+    }
+    detail
 }
 
 impl LlmProvider for ResponsesClient {
