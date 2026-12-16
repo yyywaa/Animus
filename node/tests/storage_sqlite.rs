@@ -297,6 +297,7 @@ fn sync_batch_is_atomic_separates_channel_cursors_and_orders_synced_before_pendi
             event_id: e_local_acked.event_id,
             cloud_seq: 10,
         }],
+        conflicts: Default::default(),
         rejected_event_ids: vec![e_local_rejected.event_id],
         remote_events: vec![(11, seal_remote(&store, &bad_remote))],
         new_cursor: Some((char_uuid("cloudra"), 11)),
@@ -325,6 +326,7 @@ fn sync_batch_is_atomic_separates_channel_cursors_and_orders_synced_before_pendi
             event_id: e_local_acked.event_id,
             cloud_seq: 10,
         }],
+        conflicts: Default::default(),
         rejected_event_ids: vec![e_local_rejected.event_id],
         remote_events: vec![(11, seal_remote(&store, &e_remote_recent))],
         new_cursor: Some((char_uuid("cloudra"), 11)),
@@ -390,6 +392,7 @@ fn online_backup_restores_synced_pending_and_cursors_identically() {
         .apply_sync_batch(&SyncBatch {
             channel: SyncChannel::Priority,
             acked: vec![],
+            conflicts: Default::default(),
             rejected_event_ids: vec![],
             remote_events: vec![(42, seal_remote(&store, &e_synced))],
             new_cursor: Some((char_uuid("cloudra"), 42)),

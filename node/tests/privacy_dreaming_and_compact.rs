@@ -370,6 +370,8 @@ async fn group_turn_rejects_private_write_and_direct_open_but_allows_relationshi
             1_733_600_010_000,
             "vps",
             EventPayload::ExperienceUpdated {
+                stream_tip: None,
+                source_endpoint: None,
                 experience_id: exp_direct_alice,
                 title: Some("SECRET_DIRECT_TITLE_SHOULD_NOT_LEAK".to_string()),
                 status: None,
@@ -1052,7 +1054,20 @@ async fn dreaming_splits_direct_vs_group_and_emits_checkpoint_when_no_slot_updat
                     tags: BTreeSet::new(),
                 },
             ),
-            noop_msg,
+            make_event(
+                character_uuid,
+                1_733_600_021_000,
+                "mac",
+                EventPayload::ExperienceUpdated {
+                    experience_id: exp_noop,
+                    stream_tip: Some(noop_msg_id),
+                    source_endpoint: None,
+                    title: None,
+                    status: None,
+                    participants: None,
+                    tags: None,
+                },
+            ),
         ])
         .await
         .expect("seed noop exp");
@@ -1067,6 +1082,34 @@ async fn dreaming_splits_direct_vs_group_and_emits_checkpoint_when_no_slot_updat
     });
     let llm_noop: Arc<dyn LlmProvider> = Arc::new(llm_noop);
 
+    // Directory and a partial stream arrive first. No checkpoint until the tip arrives.
+    store
+        .append_local(make_event(
+            character_uuid,
+            1_733_600_019_500,
+            "mac",
+            EventPayload::InputRecorded {
+                experience_id: exp_noop,
+                origin: InputOrigin::UserClient,
+                content: "earlier".into(),
+                speaker_user_id: Some(alice_uid.into()),
+            },
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        DreamingEngine::run_dreaming_for_character(
+            character_uuid,
+            "mac",
+            "mock-model",
+            &store,
+            &llm_noop,
+        )
+        .await
+        .unwrap(),
+        DreamOutcome::SkippedNoNewEvents
+    );
+    store.append_local(noop_msg).await.unwrap();
     let outcome_noop = DreamingEngine::run_dreaming_for_character(
         character_uuid,
         "mac",
@@ -1083,7 +1126,7 @@ async fn dreaming_splits_direct_vs_group_and_emits_checkpoint_when_no_slot_updat
             ..
         } => {
             assert!(updated_layers.is_empty());
-            assert_eq!(digested_count, 1);
+            assert_eq!(digested_count, 2);
         }
         other => panic!("expected Updated (with empty updated_layers), got {other:?}"),
     }

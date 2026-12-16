@@ -490,6 +490,13 @@ export const App: React.FC = () => {
             if (!backendBusy) return prev;
             return { ...prev, [cid]: { ...emptyLiveTurn(), active: true } };
           }
+          // A reconnect snapshot supersedes missed completion/cancellation events.
+          // A direct request can still be in flight before the backend starts its turn.
+          if (!backendBusy && !localPrimaryStreamRef.current[cid]) {
+            const next = { ...prev };
+            delete next[cid];
+            return next;
+          }
           const remainingSteps = cur.steps.filter(
             (s) => !(s.eventId && committedIds.has(s.eventId)),
           );
@@ -502,17 +509,11 @@ export const App: React.FC = () => {
           const remainingUsers = cur.pendingUsers.filter(
             (u) => u.queued || !recentCommittedUserTexts.has(u.text),
           );
-          const stillActive = cur.active || backendBusy;
-          if (!stillActive && remainingSteps.length === 0 && remainingUsers.length === 0 && !cur.error) {
-            const next = { ...prev };
-            delete next[cid];
-            return next;
-          }
           return {
             ...prev,
             [cid]: {
               ...cur,
-              active: stillActive,
+              active: true,
               steps: remainingSteps,
               pendingUsers: remainingUsers,
             },
@@ -550,6 +551,9 @@ export const App: React.FC = () => {
 
   const handleRuntimeEvent = useCallback(
     (cid: string, ev: RuntimeStreamEvent) => {
+      if (ev.type === "turn_started" && cid === selectedCharRef.current) {
+        ++viewReqSeqRef.current;
+      }
       if (ev.type === "error" && cid === selectedCharRef.current) {
         setErrorBanner(ev.message);
       }
@@ -1079,8 +1083,11 @@ export const App: React.FC = () => {
           }}
           onFullBackup={async (localOnly) => {
             await runWithErrorSurface(async () => {
-              await client.triggerFullBackup({ localOnly });
+              const result = await client.triggerFullBackup({ localOnly });
               await refreshGlobal();
+              if (result.stream_upload.status === "failed") {
+                setErrorBanner(result.stream_upload.error);
+              }
             });
           }}
           onRespondMetered={async (decision: MeteredDecision, remember: boolean) => {

@@ -533,6 +533,8 @@ mod tests {
             1_700_000_000_020,
             "mac",
             EventPayload::ExperienceUpdated {
+                stream_tip: None,
+                source_endpoint: None,
                 experience_id: exp_a,
                 title: None,
                 status: None,

@@ -645,6 +645,11 @@ pub enum EventPayload {
     },
     ExperienceUpdated {
         experience_id: Uuid,
+        /// Last known stream event, not a cursor. Details remain on the Stream channel.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stream_tip: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_endpoint: Option<String>,
         title: Option<String>,
         status: Option<ExperienceStatus>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

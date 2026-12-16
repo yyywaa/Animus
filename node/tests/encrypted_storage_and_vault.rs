@@ -657,6 +657,7 @@ fn apply_sync_batch_rejects_header_payload_mismatch() {
     let batch = SyncBatch {
         channel: SyncChannel::Stream,
         acked: vec![],
+        conflicts: Default::default(),
         rejected_event_ids: vec![],
         remote_events: vec![(
             1,

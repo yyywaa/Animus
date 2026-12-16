@@ -57,6 +57,8 @@ enum DbCommand {
     },
     ListPending {
         channel: SyncChannel,
+        character: Option<Uuid>,
+        experiences: Option<Vec<Uuid>>,
         limit: usize,
         reply: oneshot::Sender<Result<Vec<StoredEvent>, StorageError>>,
     },
@@ -67,10 +69,10 @@ enum DbCommand {
         entry: Option<crate::runtime::usage::Usage>,
         reply: oneshot::Sender<Result<Vec<crate::runtime::usage::Totals>, StorageError>>,
     },
-    ListPendingStreamForExperiences {
-        experience_ids: Vec<Uuid>,
-        limit: usize,
-        reply: oneshot::Sender<Result<Vec<StoredEvent>, StorageError>>,
+    PendingCharacters {
+        channel: SyncChannel,
+        experiences: Option<Vec<Uuid>>,
+        reply: oneshot::Sender<Result<Vec<Uuid>, StorageError>>,
     },
     GetCursor {
         cid: Uuid,
@@ -233,9 +235,16 @@ impl StoreHandle {
                         DbCommand::ListPending {
                             channel,
                             limit,
+                            character,
+                            experiences,
                             reply,
                         } => {
-                            let _ = reply.send(store.list_pending(channel, limit));
+                            let _ = reply.send(store.pending_page(
+                                channel,
+                                limit,
+                                character,
+                                experiences.as_deref(),
+                            ));
                         }
                         DbCommand::ListPendingExperiences { reply } => {
                             let _ = reply.send(store.list_pending_experiences());
@@ -243,14 +252,13 @@ impl StoreHandle {
                         DbCommand::Usage { entry, reply } => {
                             let _ = reply.send(store.usage(entry));
                         }
-                        DbCommand::ListPendingStreamForExperiences {
-                            experience_ids,
-                            limit,
+                        DbCommand::PendingCharacters {
+                            channel,
+                            experiences,
                             reply,
                         } => {
-                            let _ = reply.send(
-                                store.list_pending_stream_for_experiences(&experience_ids, limit),
-                            );
+                            let _ = reply
+                                .send(store.pending_characters(channel, experiences.as_deref()));
                         }
                         DbCommand::GetCursor { cid, channel, reply } => {
                             let _ = reply.send(store.get_cursor(cid, channel));
@@ -433,11 +441,23 @@ impl StoreHandle {
         channel: SyncChannel,
         limit: usize,
     ) -> Result<Vec<StoredEvent>, StorageError> {
+        self.pending_page(channel, limit, None, None).await
+    }
+
+    pub(super) async fn pending_page(
+        &self,
+        channel: SyncChannel,
+        limit: usize,
+        character: Option<Uuid>,
+        experiences: Option<Vec<Uuid>>,
+    ) -> Result<Vec<StoredEvent>, StorageError> {
         let (reply, rx) = oneshot::channel();
         self.send(
             DbCommand::ListPending {
                 channel,
                 limit,
+                character,
+                experiences,
                 reply,
             },
             rx,
@@ -453,16 +473,16 @@ impl StoreHandle {
             .await
     }
 
-    pub async fn list_pending_stream_for_experiences(
+    pub(super) async fn pending_characters(
         &self,
-        experience_ids: Vec<Uuid>,
-        limit: usize,
-    ) -> Result<Vec<StoredEvent>, StorageError> {
+        channel: SyncChannel,
+        experiences: Option<Vec<Uuid>>,
+    ) -> Result<Vec<Uuid>, StorageError> {
         let (reply, rx) = oneshot::channel();
         self.send(
-            DbCommand::ListPendingStreamForExperiences {
-                experience_ids,
-                limit,
+            DbCommand::PendingCharacters {
+                channel,
+                experiences,
                 reply,
             },
             rx,

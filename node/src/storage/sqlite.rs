@@ -722,6 +722,11 @@ impl SqliteStore {
             }
         }
 
+        let mut conflicts = std::collections::BTreeMap::new();
+        for (id, event) in &batch.conflicts {
+            conflicts.insert(*id, self.encrypt_envelope(event)?);
+        }
+
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -739,7 +744,7 @@ impl SqliteStore {
         }
 
         for rejected_id in &batch.rejected_event_ids {
-            tx.execute(
+            let changed = tx.execute(
                 "UPDATE events SET sync_state = ?1 WHERE event_id = ?2 AND sync_state = ?3",
                 params![
                     SyncState::Rejected.as_str(),
@@ -747,6 +752,13 @@ impl SqliteStore {
                     SyncState::Pending.as_str(),
                 ],
             )?;
+            // Concurrent retries may have observed the same pending event.
+            // Only the transaction that rejected it can append its conflict.
+            if changed == 1
+                && let Some((header, ciphertext)) = conflicts.get(rejected_id)
+            {
+                insert_encrypted_row(&tx, header, ciphertext)?;
+            }
         }
 
         for (cloud_seq, record) in &batch.remote_events {
@@ -863,27 +875,64 @@ impl SqliteStore {
         channel: SyncChannel,
         limit: usize,
     ) -> Result<Vec<StoredEvent>, StorageError> {
-        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.pending_page(channel, limit, None, None)
+    }
+
+    pub(super) fn pending_characters(
+        &self,
+        channel: SyncChannel,
+        experiences: Option<&[Uuid]>,
+    ) -> Result<Vec<Uuid>, StorageError> {
         let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT character_uuid FROM events
+             WHERE sync_state = 'pending' AND channel = ?1
+               AND (?2 IS NULL OR experience_id IN (SELECT value FROM json_each(?2)))",
+        )?;
+        let ids = experiences.map(serde_json::to_string).transpose()?;
+        let rows = stmt.query_map(params![channel_as_str(channel), ids], |r| {
+            r.get::<_, String>(0)
+        })?;
+        rows.map(|row| Uuid::parse_str(&row?).map_err(|e| StorageError::CorruptData(e.to_string())))
+            .collect()
+    }
+
+    pub(super) fn pending_page(
+        &self,
+        channel: SyncChannel,
+        limit: usize,
+        character: Option<Uuid>,
+        experiences: Option<&[Uuid]>,
+    ) -> Result<Vec<StoredEvent>, StorageError> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let ids = experiences.map(serde_json::to_string).transpose()?;
+        // Keep the scoped predicate indexable by idx_events_character_sync_state.
+        let scope = if character.is_some() {
+            "AND character_uuid = ?3"
+        } else {
+            ""
+        };
+        let mut stmt = self.conn.prepare(&format!(
             "SELECT local_seq, event_id, character_uuid, channel, event_type,
                     experience_id, slot_key, base_revision, resolves_conflict_id,
                     occurred_at, source_device_id, dek_version, payload_enc,
                     cloud_seq, sync_state
              FROM events
              WHERE sync_state = 'pending' AND channel = ?1
+               {scope}
+               AND (?4 IS NULL OR experience_id IN (SELECT value FROM json_each(?4)))
              ORDER BY local_seq ASC
              LIMIT ?2",
-        )?;
-
+        ))?;
         let rows = stmt.query_map(
-            params![channel_as_str(channel), limit_i64],
+            params![
+                channel_as_str(channel),
+                limit,
+                character.map(|id| id.to_string()),
+                ids
+            ],
             read_raw_event_row,
         )?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(self.decrypt_raw_row(row?)?);
-        }
-        Ok(out)
+        rows.map(|row| self.decrypt_raw_row(row?)).collect()
     }
 
     /// Re-encrypts normal local pending events for `character_uuid` under `new_dek_version`.
@@ -995,31 +1044,6 @@ impl SqliteStore {
                 approx_bytes: usize::try_from(bytes).unwrap_or(0),
             });
         }
-        Ok(out)
-    }
-
-    /// Lists local pending `stream` events belonging exclusively to the requested
-    /// `experience_ids` set, preserving local chronological order.
-    pub fn list_pending_stream_for_experiences(
-        &self,
-        experience_ids: &[Uuid],
-        limit: usize,
-    ) -> Result<Vec<StoredEvent>, StorageError> {
-        if experience_ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let wanted: std::collections::HashSet<Uuid> = experience_ids.iter().copied().collect();
-        let all_pending = self.list_pending(SyncChannel::Stream, usize::MAX)?;
-        let out = all_pending
-            .into_iter()
-            .filter(|ev| {
-                ev.envelope
-                    .payload
-                    .experience_id()
-                    .is_some_and(|id| wanted.contains(&id))
-            })
-            .take(limit)
-            .collect();
         Ok(out)
     }
 

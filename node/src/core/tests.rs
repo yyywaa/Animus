@@ -273,6 +273,8 @@ fn experience_visibility_and_reject_direct_to_group_transition() {
         1030,
         "mac",
         EventPayload::ExperienceUpdated {
+            stream_tip: None,
+            source_endpoint: None,
             experience_id: direct_alice_id,
             title: None,
             status: Some(ExperienceStatus::Active),

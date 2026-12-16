@@ -2731,6 +2731,7 @@ async fn create_character_bootstraps_dek_and_policy_and_resolves_custom_slug_wit
     pc.store.apply_sync_batch(SyncBatch {
         channel: SyncChannel::Priority,
         acked: vec![],
+        conflicts: Default::default(),
         rejected_event_ids: vec![],
         remote_events,
         new_cursor: None,

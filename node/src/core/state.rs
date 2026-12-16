@@ -54,6 +54,8 @@ pub struct ExperienceSummary {
     pub created_at: i64,
     pub last_active_at: i64,
     pub latest_checkpoint_id: Option<Uuid>,
+    pub stream_tip: Option<Uuid>,
+    pub source_endpoint: Option<String>,
     pub(crate) kind_established: bool,
 }
 
@@ -350,11 +352,15 @@ impl CoreState {
                         created_at: event.occurred_at,
                         last_active_at: event.occurred_at,
                         latest_checkpoint_id: None,
+                        stream_tip: None,
+                        source_endpoint: None,
                         kind_established: true,
                     });
             }
 
             EventPayload::ExperienceUpdated {
+                stream_tip,
+                source_endpoint,
                 experience_id,
                 title,
                 status,
@@ -362,6 +368,10 @@ impl CoreState {
                 tags,
             } => {
                 let exp = self.ensure_experience_entry(*experience_id, event);
+                if let Some(tip) = stream_tip {
+                    exp.stream_tip = Some(*tip);
+                    exp.source_endpoint = source_endpoint.clone();
+                }
                 if let Some(new_participants) = participants {
                     // Security invariant: Direct experiences cannot gain/change participants.
                     if matches!(exp.kind, ExperienceKind::Group) {
@@ -556,6 +566,8 @@ impl CoreState {
                 created_at: event.occurred_at,
                 last_active_at: event.occurred_at,
                 latest_checkpoint_id: None,
+                stream_tip: None,
+                source_endpoint: None,
                 kind_established: false,
             })
     }
@@ -581,7 +593,82 @@ impl CoreState {
     pub fn latest_checkpoint(&self, experience_id: Uuid) -> Option<&CheckpointRecord> {
         let exp = self.experiences.get(&experience_id)?;
         let cp_id = exp.latest_checkpoint_id?;
-        self.checkpoints.get(&cp_id)
+        let cp = self.checkpoints.get(&cp_id)?;
+        // A summary can contain a withdrawn message even when the raw turn is filtered.
+        if !self.revoked_event_ids.is_empty() && !self.checkpoint_visible(cp_id) {
+            return None;
+        }
+        Some(cp)
+    }
+
+    /// Filter after merging all sources, before pagination. A newly pulled
+    /// revocation can invalidate both cached messages and earlier summaries.
+    pub fn retain_visible_stream(&self, events: &mut Vec<EventEnvelope>) {
+        let mut revoked = self.revoked_event_ids.clone();
+        for event in events.iter() {
+            if let EventPayload::EventRevoked {
+                target_event_ids, ..
+            } = &event.payload
+            {
+                revoked.extend(target_event_ids);
+            }
+        }
+        if revoked.is_empty() {
+            return;
+        }
+        // Include provisional checkpoints, which may not be in this fold yet.
+        let invalid = events
+            .iter()
+            .filter_map(|ev| {
+                if let EventPayload::CompactCheckpoint {
+                    covered_event_ids,
+                    previous_checkpoint_id,
+                    ..
+                } = &ev.payload
+                {
+                    Some((ev.event_id, (previous_checkpoint_id, covered_event_ids)))
+                } else {
+                    None
+                }
+            })
+            .collect::<BTreeMap<_, _>>();
+        loop {
+            let before = revoked.len();
+            for (id, (parent, covered)) in &invalid {
+                if parent.is_some_and(|id| revoked.contains(&id))
+                    || covered.iter().any(|id| revoked.contains(id))
+                {
+                    revoked.insert(*id);
+                }
+            }
+            if revoked.len() == before {
+                break;
+            }
+        }
+        drop(invalid);
+        events.retain(|ev| !revoked.contains(&ev.event_id));
+    }
+
+    fn checkpoint_visible(&self, id: Uuid) -> bool {
+        let mut cursor = Some(id);
+        let mut seen = BTreeSet::new();
+        while let Some(cp) = cursor {
+            if !seen.insert(cp) || self.revoked_event_ids.contains(&cp) {
+                return false;
+            }
+            let Some(record) = self.checkpoints.get(&cp) else {
+                return false;
+            };
+            if record
+                .direct_covered_event_ids
+                .iter()
+                .any(|id| self.revoked_event_ids.contains(id))
+            {
+                return false;
+            }
+            cursor = record.previous_checkpoint_id;
+        }
+        true
     }
 
     /// Computes all event IDs covered by `checkpoint_id` and its entire
@@ -625,15 +712,28 @@ impl CoreState {
             .map(|exp| exp.experience_id)
     }
 
+    pub fn is_job_experience(&self, id: Uuid) -> bool {
+        self.jobs.values().any(|job| job.experience_id == id)
+    }
+
     /// Cognitive scoping order: Character first (`self.character_uuid`), Device
     /// second (`device_id`). Returns the most recently active `Active` experience
     /// on `device_id` so switching to another device loads only the directory
     /// instead of pre-stuffing another device's raw stream.
     pub fn resolve_active_experience_for_device(&self, device_id: &str) -> Option<Uuid> {
+        let owner = if self.policy.owner_user_id.is_empty() {
+            "owner"
+        } else {
+            &self.policy.owner_user_id
+        };
         self.experiences
             .values()
             .filter(|exp| {
-                exp.status == ExperienceStatus::Active && exp.last_active_device_id == device_id
+                exp.status == ExperienceStatus::Active
+                    && exp.last_active_device_id == device_id
+                    && !self.is_job_experience(exp.experience_id)
+                    && matches!(&exp.kind, ExperienceKind::Direct { peer_user_id }
+                        if peer_user_id == owner)
             })
             .max_by_key(|exp| (exp.last_active_at, exp.experience_id))
             .map(|exp| exp.experience_id)

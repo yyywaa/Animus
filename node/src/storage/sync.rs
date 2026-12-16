@@ -14,7 +14,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
-use crate::core::{EventPayload, SyncChannel};
+use crate::core::{EventEnvelope, EventPayload, SyncChannel};
 
 use super::handle::StoreHandle;
 use super::types::{EncryptedEventRecord, StoredEvent, SyncBatch, SyncedAck};
@@ -120,11 +120,88 @@ struct CloudEventRecordWire {
 }
 
 #[derive(Debug, Deserialize)]
+struct SyncConflictWire {
+    rejected_event_id: Uuid,
+    cloud_revision: u64,
+}
+
+#[derive(Debug, Deserialize)]
 struct SyncResponseWire {
+    #[serde(default)]
+    conflicts: Vec<SyncConflictWire>,
     acked: Vec<SyncedAckWire>,
     rejected_event_ids: Vec<Uuid>,
     remote_events: Vec<CloudEventRecordWire>,
     next_cursor: u64,
+}
+
+impl SyncResponseWire {
+    fn into_batch(
+        self,
+        channel: SyncChannel,
+        cid: Uuid,
+        since: u64,
+        device_id: &str,
+        pending: &[StoredEvent],
+    ) -> Result<SyncBatch, String> {
+        // Only this node has the plaintext of the rejected update. Never
+        // reconstruct memory from unencrypted slot/content supplied by a peer.
+        let mut conflicts = std::collections::BTreeMap::new();
+        for conflict in self.conflicts {
+            let id = conflict.rejected_event_id;
+            let local = pending
+                .iter()
+                .find(|ev| ev.header.event_id == id)
+                .ok_or_else(|| format!("missing pending update for conflict {id}"))?;
+            let EventPayload::MemoryUpdated {
+                slot,
+                content,
+                base_revision,
+                ..
+            } = &local.envelope.payload
+            else {
+                return Err(format!("conflict {id} does not refer to a memory update"));
+            };
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default();
+            let event = EventEnvelope::new(
+                Uuid::now_v7(),
+                local.envelope.character_uuid,
+                now.as_millis() as i64,
+                device_id,
+                EventPayload::ConflictRecorded {
+                    slot: slot.clone(),
+                    rejected_event_id: id,
+                    base_revision: *base_revision,
+                    cloud_revision: conflict.cloud_revision,
+                    local_content: content.clone(),
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            conflicts.insert(id, event);
+        }
+
+        let mut remote_events = Vec::with_capacity(self.remote_events.len());
+        for record in self.remote_events {
+            remote_events.push((record.cloud_seq, record.event.into_record()?));
+        }
+        Ok(SyncBatch {
+            channel,
+            acked: self
+                .acked
+                .into_iter()
+                .map(|a| SyncedAck {
+                    event_id: a.event_id,
+                    cloud_seq: a.cloud_seq,
+                })
+                .collect(),
+            rejected_event_ids: self.rejected_event_ids,
+            conflicts,
+            remote_events,
+            new_cursor: (self.next_cursor > since).then_some((cid, self.next_cursor)),
+        })
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -261,8 +338,7 @@ impl CloudSyncClient {
     /// 2. POST encrypted records to `/api/v1/sync`.
     /// 3. Verify & apply acked/rejected/remote encrypted events and new cursor in one atomic SQLite tx.
     ///
-    /// On any network or server failure, local SQLite is left untouched so pending
-    /// events are never dropped.
+    /// A failed character keeps its pending events. Other characters commit independently.
     pub async fn sync_channel(
         &self,
         store: &StoreHandle,
@@ -283,11 +359,7 @@ impl CloudSyncClient {
         pull_character_uuids: &[Uuid],
     ) -> Result<SyncRoundReport, String> {
         let limit = batch_limit.clamp(1, 500);
-        let pending = store
-            .list_pending(channel, limit)
-            .await
-            .map_err(|e| format!("failed to list pending events: {e}"))?;
-        self.sync_pending(store, device_id, channel, limit, pull_character_uuids, pending)
+        self.sync_pending(store, device_id, channel, limit, pull_character_uuids, None)
             .await
     }
 
@@ -298,51 +370,63 @@ impl CloudSyncClient {
         channel: SyncChannel,
         limit: usize,
         pull_character_uuids: &[Uuid],
-        pending: Vec<StoredEvent>,
+        experiences: Option<&[Uuid]>,
     ) -> Result<SyncRoundReport, String> {
-        let vault_opt = store.vault().await.ok();
-        let all_wire_events: Vec<EncryptedEventWire> = pending
-            .iter()
-            .map(|ev| EncryptedEventWire::from_stored_with_vault(ev, vault_opt.as_ref()))
-            .collect();
+        // Pick the character before applying LIMIT, including upload-only
+        // rounds where the caller has supplied no pull targets.
+        let batches: Vec<Option<Uuid>> = if self.pqc_auth.is_some() {
+            let mut ids = store
+                .pending_characters(channel, experiences.map(|ids| ids.to_vec()))
+                .await
+                .map_err(|e| format!("failed to list pending characters: {e}"))?;
+            ids.extend_from_slice(pull_character_uuids);
+            ids.sort_unstable();
+            ids.dedup();
+            ids.into_iter().map(Some).collect()
+        } else {
+            vec![None]
+        };
+        let mut report = SyncRoundReport {
+            channel,
+            pushed_count: 0,
+            acked_count: 0,
+            rejected_count: 0,
+            pulled_count: 0,
+            next_cursor: 0,
+            failures: Vec::new(),
+        };
+        let batch_count = batches.len();
+        for character in batches {
+            if let Err(err) = self
+                .sync_page(store, device_id, character, limit, experiences, &mut report)
+                .await
+            {
+                report.failures.push(format!(
+                    "character {}: {err}",
+                    character.unwrap_or_default()
+                ));
+            }
+        }
+        if !report.failures.is_empty()
+            && (report.failures.len() == batch_count || channel == SyncChannel::Stream)
+        {
+            return Err(report.failures.join("; "));
+        }
+        Ok(report)
+    }
 
-        // When PQC auth is active, each `/api/v1/sync` request is scoped to one
-        // `character_uuid` and requires any `character_policy_updated` events to
-        // lead the priority batch so brand-new cloud ledgers bootstrap cleanly.
-        let batches: Vec<(Option<Uuid>, Vec<EncryptedEventWire>)> =
-            if self.pqc_auth.is_some() {
-                let mut grouped: std::collections::BTreeMap<Uuid, Vec<EncryptedEventWire>> =
-                    std::collections::BTreeMap::new();
-                for &cid in pull_character_uuids {
-                    grouped.entry(cid).or_default();
-                }
-                for ev in all_wire_events {
-                    grouped
-                        .entry(ev.header.character_uuid)
-                        .or_default()
-                        .push(ev);
-                }
-                if grouped.is_empty() {
-                    Vec::new()
-                } else {
-                    let mut out = Vec::with_capacity(grouped.len());
-                    for (cid, mut evs) in grouped {
-                        if channel == SyncChannel::Priority {
-                            let (mut policies, others): (Vec<_>, Vec<_>) = evs
-                                .into_iter()
-                                .partition(|e| e.header.event_type == "character_policy_updated");
-                            policies.sort_by_key(|e| e.header.base_revision.unwrap_or(0));
-                            policies.extend(others);
-                            evs = policies;
-                        }
-                        out.push((Some(cid), evs));
-                    }
-                    out
-                }
-            } else {
-                vec![(None, all_wire_events)]
-            };
-
+    // A page is the unit of failure. Update totals only after the SQLite commit.
+    async fn sync_page(
+        &self,
+        store: &StoreHandle,
+        device_id: &str,
+        char_uuid: Option<Uuid>,
+        limit: usize,
+        experiences: Option<&[Uuid]>,
+        report: &mut SyncRoundReport,
+    ) -> Result<(), String> {
+        let channel = report.channel;
+        let vault = store.vault().await.ok();
         let effective_device_id = self
             .pqc_auth
             .as_ref()
@@ -351,106 +435,93 @@ impl CloudSyncClient {
         let path = "/api/v1/sync";
         let url = format!("{}{}", self.base_url, path);
 
-        let mut total_pushed = 0usize;
-        let mut total_acked = 0usize;
-        let mut total_rejected = 0usize;
-        let mut total_pulled = 0usize;
-        let mut max_cursor = 0;
-        let mut failures = Vec::new();
-        let batch_count = batches.len();
-
-        for (char_uuid, wire_events) in batches {
-            // Only the unscoped transport uses the nil namespace.
-            let cid = char_uuid.unwrap_or_default();
-            let since_cloud_seq = store
-                .get_cursor(cid, channel)
-                .await
-                .map_err(|e| format!("failed to read sync cursor: {e}"))?;
-            let pushed_count = wire_events.len();
-            let payload = SyncRequestWire {
-                device_id: effective_device_id,
-                channel: channel_wire_name(channel),
-                since_cloud_seq,
-                limit,
-                pending_events: &wire_events,
-            };
-            let body_bytes =
-                serde_json::to_vec(&payload).map_err(|e| format!("serialize sync payload: {e}"))?;
-
-            let req = self
-                .http
-                .post(&url)
-                .header("content-type", "application/json")
-                .body(body_bytes.clone());
-            let req = self.apply_auth_headers(req, "POST", path, char_uuid, &body_bytes)?;
-
-            let resp = req.send().await.map_err(|e| format!("cloud sync request failed: {e}"))?;
-            let status = resp.status();
-            if !status.is_success() {
-                // Only log the Worker's error code, never an arbitrary response body.
-                let body = resp.json::<serde_json::Value>().await.unwrap_or_default();
-                let code = body["error"].as_str()
-                    .filter(|s| s.len() <= 96 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
-                    .unwrap_or("unknown");
-                failures.push(format!("character {cid}: cloud sync rejected with HTTP {status}: {code}"));
-                continue;
-            }
-
-            let wire: SyncResponseWire = resp
-                .json()
-                .await
-                .map_err(|e| format!("invalid cloud sync response JSON: {e}"))?;
-
-            let acked_count = wire.acked.len();
-            let rejected_count = wire.rejected_event_ids.len();
-            let pulled_count = wire.remote_events.len();
-            let next_cursor = wire.next_cursor;
-
-            let mut remote_events = Vec::with_capacity(wire.remote_events.len());
-            for record in wire.remote_events {
-                remote_events.push((record.cloud_seq, record.event.into_record()?));
-            }
-
-            let batch = SyncBatch {
+        let pending = store
+            .pending_page(
                 channel,
-                acked: wire
-                    .acked
-                    .into_iter()
-                    .map(|a| SyncedAck {
-                        event_id: a.event_id,
-                        cloud_seq: a.cloud_seq,
-                    })
-                    .collect(),
-                rejected_event_ids: wire.rejected_event_ids,
-                remote_events,
-                new_cursor: (next_cursor > since_cloud_seq).then_some((cid, next_cursor)),
-            };
+                limit,
+                char_uuid,
+                experiences.map(|ids| ids.to_vec()),
+            )
+            .await
+            .map_err(|e| format!("failed to list pending events: {e}"))?;
+        if experiences.is_some() && pending.is_empty() {
+            return Ok(());
+        }
+        let mut wire_events: Vec<_> = pending
+            .iter()
+            .map(|ev| EncryptedEventWire::from_stored_with_vault(ev, vault.as_ref()))
+            .collect();
+        if char_uuid.is_some() && channel == SyncChannel::Priority {
+            // The Worker bootstraps a new ledger from the leading policy.
+            wire_events.sort_by_key(|ev| match ev.header.event_type.as_str() {
+                "character_policy_updated" => (false, ev.header.base_revision.unwrap_or(0)),
+                _ => (true, 0),
+            });
+        }
+        // Only the unscoped transport uses the nil namespace.
+        let cid = char_uuid.unwrap_or_default();
+        let since_cloud_seq = store
+            .get_cursor(cid, channel)
+            .await
+            .map_err(|e| format!("failed to read sync cursor: {e}"))?;
+        let pushed_count = wire_events.len();
+        let payload = SyncRequestWire {
+            device_id: effective_device_id,
+            channel: channel_wire_name(channel),
+            since_cloud_seq,
+            limit,
+            pending_events: &wire_events,
+        };
+        let body_bytes =
+            serde_json::to_vec(&payload).map_err(|e| format!("serialize sync payload: {e}"))?;
 
-            store
-                .apply_sync_batch(batch)
-                .await
-                .map_err(|e| format!("failed to apply sync batch locally: {e}"))?;
+        let req = self
+            .http
+            .post(&url)
+            .header("content-type", "application/json")
+            .body(body_bytes.clone());
+        let req = self.apply_auth_headers(req, "POST", path, char_uuid, &body_bytes)?;
 
-            total_pushed += pushed_count;
-            total_acked += acked_count;
-            total_rejected += rejected_count;
-            total_pulled += pulled_count;
-            max_cursor = max_cursor.max(next_cursor);
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("cloud sync request failed: {e}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            // Only log the Worker's error code, never an arbitrary response body.
+            let body = resp.json::<serde_json::Value>().await.unwrap_or_default();
+            let code = body["error"]
+                .as_str()
+                .filter(|s| {
+                    s.len() <= 96 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                })
+                .unwrap_or("unknown");
+            return Err(format!("cloud sync rejected with HTTP {status}: {code}"));
         }
 
-        if !failures.is_empty() && (failures.len() == batch_count || channel == SyncChannel::Stream) {
-            return Err(failures.join("; "));
-        }
+        let wire: SyncResponseWire = resp
+            .json()
+            .await
+            .map_err(|e| format!("invalid cloud sync response JSON: {e}"))?;
 
-        Ok(SyncRoundReport {
-            channel,
-            pushed_count: total_pushed,
-            acked_count: total_acked,
-            rejected_count: total_rejected,
-            pulled_count: total_pulled,
-            next_cursor: max_cursor,
-            failures,
-        })
+        let acked_count = wire.acked.len();
+        let rejected_count = wire.rejected_event_ids.len();
+        let pulled_count = wire.remote_events.len();
+        let next_cursor = wire.next_cursor;
+
+        let batch =
+            wire.into_batch(channel, cid, since_cloud_seq, effective_device_id, &pending)?;
+        store
+            .apply_sync_batch(batch)
+            .await
+            .map_err(|e| format!("failed to apply sync batch locally: {e}"))?;
+
+        report.pushed_count += pushed_count;
+        report.acked_count += acked_count;
+        report.rejected_count += rejected_count;
+        report.pulled_count += pulled_count;
+        report.next_cursor = report.next_cursor.max(next_cursor);
+        Ok(())
     }
 
     /// Syncs `Priority` first (Memory + Experience Index + Policy + Conflicts), then `Stream`.
@@ -479,25 +550,15 @@ impl CloudSyncClient {
         batch_limit: usize,
     ) -> Result<SyncRoundReport, String> {
         let limit = batch_limit.clamp(1, 500);
-        let pending = store
-            .list_pending_stream_for_experiences(experience_ids.to_vec(), limit)
-            .await
-            .map_err(|e| format!("failed to list selected experience pending events: {e}"))?;
-        // An exact multiple of the page size ends with an empty local query.
-        // There is no character to authenticate a further upload against.
-        if pending.is_empty() {
-            return Ok(SyncRoundReport {
-                channel: SyncChannel::Stream,
-                pushed_count: 0,
-                acked_count: 0,
-                rejected_count: 0,
-                pulled_count: 0,
-                next_cursor: 0,
-                failures: Vec::new(),
-            });
-        }
-        self.sync_pending(store, device_id, SyncChannel::Stream, limit, &[], pending)
-            .await
+        self.sync_pending(
+            store,
+            device_id,
+            SyncChannel::Stream,
+            limit,
+            &[],
+            Some(experience_ids),
+        )
+        .await
     }
 
     /// Pulls a single experience's authoritative encrypted `stream` events on demand from
@@ -515,7 +576,7 @@ impl CloudSyncClient {
         let mut after_seq: u64 = 0;
         let mut total_pulled = 0usize;
 
-        for _ in 0..20 {
+        loop {
             let path_and_query = format!(
                 "/api/v1/characters/{}/experiences/{}/stream?limit={}&after_seq={}",
                 encoded_cid, experience_id, page_limit, after_seq
@@ -559,6 +620,7 @@ impl CloudSyncClient {
                 channel: SyncChannel::Stream,
                 acked: Vec::new(),
                 rejected_event_ids: Vec::new(),
+                conflicts: Default::default(),
                 remote_events,
                 // Never advance global stream cursor on a targeted single-experience pull.
                 new_cursor: None,
@@ -569,8 +631,11 @@ impl CloudSyncClient {
                 .map_err(|e| format!("failed to cache pulled experience stream: {e}"))?;
 
             total_pulled += page_count;
-            if page_count < page_limit || last_seq <= after_seq {
+            if page_count < page_limit {
                 break;
+            }
+            if last_seq <= after_seq {
+                return Err("cloud stream cursor did not advance".into());
             }
             after_seq = last_seq;
         }
@@ -578,13 +643,13 @@ impl CloudSyncClient {
         Ok(total_pulled)
     }
 
-    /// Attempts to acquire or renew a global exclusive task lease (e.g. Dreaming, Heartbeat).
-    pub async fn acquire_lease(
+    fn lease_request(
         &self,
+        character_uuid: Uuid,
         lease_key: &str,
         device_id: &str,
         ttl_ms: u64,
-    ) -> Result<LeaseStatus, String> {
+    ) -> Result<reqwest::RequestBuilder, String> {
         let path = "/api/v1/leases/acquire";
         let url = format!("{}{}", self.base_url, path);
         let effective_device_id = self
@@ -598,16 +663,23 @@ impl CloudSyncClient {
             ttl_ms,
         })
         .map_err(|e| format!("serialize lease payload: {e}"))?;
-        let char_uuid = lease_key
-            .split_once(':')
-            .and_then(|(_, cid)| Uuid::parse_str(cid).ok());
         let req = self
             .http
             .post(&url)
             .header("content-type", "application/json")
             .body(body_bytes.clone());
-        let req = self.apply_auth_headers(req, "POST", path, char_uuid, &body_bytes)?;
+        self.apply_auth_headers(req, "POST", path, Some(character_uuid), &body_bytes)
+    }
 
+    /// Attempts to acquire or renew a global exclusive task lease (e.g. Dreaming, Heartbeat).
+    pub async fn acquire_lease(
+        &self,
+        character_uuid: Uuid,
+        lease_key: &str,
+        device_id: &str,
+        ttl_ms: u64,
+    ) -> Result<LeaseStatus, String> {
+        let req = self.lease_request(character_uuid, lease_key, device_id, ttl_ms)?;
         let resp = req
             .send()
             .await
@@ -629,6 +701,7 @@ impl CloudSyncClient {
     /// reaches expiry without a successful renewal, the guard triggers cancellation.
     pub async fn acquire_lease_with_watchdog(
         &self,
+        character_uuid: Uuid,
         lease_key: impl Into<String>,
         device_id: impl Into<String>,
         ttl: Duration,
@@ -644,7 +717,7 @@ impl CloudSyncClient {
         let acquired_at = Instant::now();
         let status = tokio::time::timeout(
             effective_ttl,
-            self.acquire_lease(&lease_key, &device_id, ttl_ms),
+            self.acquire_lease(character_uuid, &lease_key, &device_id, ttl_ms),
         )
         .await
         .map_err(|_| "Lease acquisition timed out".to_string())??;
@@ -677,7 +750,7 @@ impl CloudSyncClient {
                 let started = Instant::now();
                 let renewed = tokio::time::timeout_at(
                     deadline.into(),
-                    client.acquire_lease(&lease_key, &device_id, ttl_ms),
+                    client.acquire_lease(character_uuid, &lease_key, &device_id, ttl_ms),
                 )
                 .await;
                 let Ok(result) = renewed else {
@@ -749,4 +822,277 @@ fn percent_encode_path_segment(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::{CoreState, MemorySlot, MemoryUpdateSource};
+    use crate::storage::{SqliteStore, VaultUnlockMode};
+
+    struct TempDir(std::path::PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn store() -> (TempDir, SqliteStore) {
+        let dir = std::env::temp_dir().join(format!("sync-{}", Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vault =
+            LocalVault::unlock_or_init(&dir.join("vault.enc"), VaultUnlockMode::HexKey([7; 32]))
+                .unwrap();
+        let store = SqliteStore::open_encrypted(
+            &dir.join("ledger.db"),
+            vault.db_key(),
+            Arc::new(RwLock::new(vault)),
+        )
+        .unwrap();
+        (TempDir(dir), store)
+    }
+
+    #[test]
+    fn composite_lease_signs_the_character_and_uses_the_delegated_holder() {
+        let (dir, store) = store();
+        let vault = store.vault();
+        let (_, identity) = crate::network::load_or_create_node_identity(
+            &dir.0.join("device.key"),
+            &dir.0.join("delegation.json"),
+            &vault.read().unwrap(),
+        )
+        .unwrap();
+        let holder = identity.delegation.device_id.clone();
+        let client = CloudSyncClient::new("https://example.invalid", None)
+            .with_pqc_auth(vault, identity.delegation);
+        let cid = Uuid::now_v7();
+        for key in [
+            format!("job:{cid}:abc:step:1"),
+            format!("wake:{cid}:abc:123"),
+        ] {
+            let req = client
+                .lease_request(cid, &key, "display-name", 60_000)
+                .unwrap()
+                .build()
+                .unwrap();
+            assert_eq!(req.headers()["x-animus-character-uuid"], cid.to_string());
+            let body: serde_json::Value =
+                serde_json::from_slice(req.body().unwrap().as_bytes().unwrap()).unwrap();
+            assert_eq!(body["device_id"], holder);
+            assert_eq!(body["lease_key"], key);
+            assert_eq!(body["ttl_ms"], 60_000);
+        }
+    }
+
+    fn edit(cid: Uuid, content: &str) -> EventEnvelope {
+        EventEnvelope::new(
+            Uuid::now_v7(),
+            cid,
+            100,
+            "mac",
+            EventPayload::MemoryUpdated {
+                slot: MemorySlot::Soul,
+                source: MemoryUpdateSource::AgentTool,
+                content: content.into(),
+                base_revision: 0,
+                digested_event_ids: vec![],
+                locked: None,
+                resolves_conflict_id: None,
+            },
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn worker_conflict_replaces_pending_edit_once_even_on_replayed_response() {
+        let (_dir, mut db) = store();
+        let cid = Uuid::now_v7();
+        db.vault()
+            .write()
+            .unwrap()
+            .ensure_character_dek(cid)
+            .unwrap();
+        let local = edit(cid, "offline edit");
+        db.append_local(&local).unwrap();
+        let channel = SyncChannel::Priority;
+        let pending = db.list_pending(channel, 1).unwrap();
+        let response = serde_json::json!({
+            "channel": "priority", "acked": [], "rejected_event_ids": [local.event_id],
+            "remote_events": [], "next_cursor": 0,
+            "conflicts": [{
+                "character_uuid": cid, "slot_key": "soul", "rejected_event_id": local.event_id,
+                "base_revision": 0, "cloud_revision": 1,
+            }]
+        });
+        for _ in 0..2 {
+            let wire: SyncResponseWire = serde_json::from_value(response.clone()).unwrap();
+            let batch = wire.into_batch(channel, cid, 0, "mac", &pending).unwrap();
+            db.apply_sync_batch(&batch).unwrap();
+        }
+        let events = db.load_events(cid).unwrap();
+        assert_eq!(events.len(), 1);
+        let state = CoreState::fold(cid, &events);
+        let conflict = &state.open_conflicts[&events[0].event_id];
+        assert_eq!(conflict.local_content, "offline edit");
+        assert_eq!(conflict.rejected_event_id, local.event_id);
+        assert_eq!(conflict.cloud_revision, 1);
+        assert_eq!(db.list_pending(channel, 1).unwrap()[0].envelope, events[0]);
+
+        use crate::core::{ContextItem, ModelOutputItem};
+        use crate::runtime::{BoxFuture, ConflictFixEngine, LlmProvider, ModelRequest};
+        struct Merger;
+        impl LlmProvider for Merger {
+            fn complete<'a>(
+                &'a self,
+                req: ModelRequest<'a>,
+            ) -> BoxFuture<'a, Result<Vec<ModelOutputItem>, String>> {
+                let Some(ContextItem::Message { content, .. }) = req.input.last() else {
+                    panic!()
+                };
+                assert!(content.contains("offline edit") && content.contains("winning edit"));
+                Box::pin(async {
+                    Ok(vec![ModelOutputItem::Message {
+                        text: "merged".into(),
+                    }])
+                })
+            }
+        }
+        let store = StoreHandle::spawn(db);
+        let llm: Arc<dyn LlmProvider> = Arc::new(Merger);
+        let fix =
+            || ConflictFixEngine::resolve_open_conflicts_for_uuid(cid, "mac", "test", &store, &llm);
+        assert!(fix().await.unwrap().emitted_event_ids.is_empty());
+
+        // The winning memory arrives on the next page.
+        let winner = edit(cid, "winning edit");
+        let header = crate::storage::event_header_for_envelope(&winner, 1);
+        let key = store
+            .vault()
+            .await
+            .unwrap()
+            .read()
+            .unwrap()
+            .get_dek(cid, 1)
+            .unwrap();
+        let payload_enc = animus_crypto::encrypt_payload(
+            &key,
+            &header,
+            &serde_json::to_vec(&winner.payload).unwrap(),
+        )
+        .unwrap();
+        store
+            .apply_sync_batch(SyncBatch {
+                channel,
+                acked: vec![],
+                rejected_event_ids: vec![],
+                conflicts: Default::default(),
+                remote_events: vec![(
+                    1,
+                    EncryptedEventRecord {
+                        header,
+                        payload_enc,
+                    },
+                )],
+                new_cursor: Some((cid, 1)),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            fix().await.unwrap().resolved_conflict_ids,
+            [events[0].event_id]
+        );
+        let folded = CoreState::fold(cid, &store.load_events(cid).await.unwrap());
+        assert_eq!(folded.memory_content(&MemorySlot::Soul), "merged");
+        assert!(folded.open_conflicts.is_empty());
+    }
+
+    #[test]
+    fn selected_stream_filters_before_paging() {
+        let (_dir, mut db) = store();
+        let cid = Uuid::now_v7();
+        db.vault()
+            .write()
+            .unwrap()
+            .ensure_character_dek(cid)
+            .unwrap();
+        let wanted = Uuid::now_v7();
+        for experience_id in [Uuid::now_v7(), wanted] {
+            db.append_local(
+                &EventEnvelope::new(
+                    Uuid::now_v7(),
+                    cid,
+                    100,
+                    "mac",
+                    EventPayload::InputRecorded {
+                        experience_id,
+                        origin: crate::core::InputOrigin::UserClient,
+                        speaker_user_id: Some("owner".into()),
+                        content: "hello".into(),
+                    },
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        }
+        let channel = SyncChannel::Stream;
+        assert!(
+            db.pending_characters(channel, Some(&[]))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            db.pending_characters(channel, Some(&[wanted])).unwrap(),
+            [cid]
+        );
+        let page = db
+            .pending_page(channel, 1, Some(cid), Some(&[wanted]))
+            .unwrap();
+        assert_eq!(page[0].header.experience_id, Some(wanted));
+    }
+
+    #[tokio::test]
+    async fn scoped_pages_keep_progress_when_first_character_stays_pending() {
+        let (_dir, mut db) = store();
+        let a = Uuid::from_u128(1);
+        let b = Uuid::from_u128(2);
+        for cid in [a, b] {
+            db.vault()
+                .write()
+                .unwrap()
+                .ensure_character_dek(cid)
+                .unwrap();
+        }
+        for cid in [a, a, b, b] {
+            db.append_local(&edit(cid, "pending")).unwrap();
+        }
+        let store = StoreHandle::spawn(db);
+        let channel = SyncChannel::Priority;
+        for seq in 1..=2 {
+            let mut ids = store.pending_characters(channel, None).await.unwrap();
+            ids.sort();
+            assert_eq!(ids, [a, b]);
+            let page = store.pending_page(channel, 1, Some(b), None).await.unwrap();
+            assert_eq!(page.len(), 1);
+            assert_eq!(page[0].header.character_uuid, b);
+            let wire: SyncResponseWire = serde_json::from_value(serde_json::json!({
+                "acked": [{"event_id": page[0].header.event_id, "cloud_seq": seq}],
+                "rejected_event_ids": [], "remote_events": [], "next_cursor": 0
+            }))
+            .unwrap();
+            store
+                .apply_sync_batch(wire.into_batch(channel, b, 0, "mac", &page).unwrap())
+                .await
+                .unwrap();
+        }
+        assert_eq!(store.pending_characters(channel, None).await.unwrap(), [a]);
+        assert_eq!(
+            store
+                .pending_page(channel, 10, Some(a), None)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+    }
 }

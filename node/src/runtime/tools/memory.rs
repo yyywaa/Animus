@@ -391,8 +391,22 @@ impl HostCapability for ExperienceOpenTool {
             // Tier 3: optional Iroh direct pull for unsynced provisional tail from source peer.
             let mut provisional_ids = Vec::new();
             let mut peer_warning: Option<String> = None;
-            if let Some(source) = args.get("source_peer") {
-                let source = source.as_str().ok_or("source_peer must be a string")?;
+            let requested = args
+                .get("source_peer")
+                .map(|v| v.as_str().ok_or("source_peer must be a string"))
+                .transpose()?;
+            let missing = state.experiences.get(&exp_id).filter(|exp| {
+                exp.stream_tip
+                    .is_some_and(|tip| !stream.iter().any(|e| e.event_id == tip))
+            });
+            let inferred = missing
+                .and_then(|exp| exp.source_endpoint.as_deref())
+                .filter(|source| state.policy.sync_device_ids.contains(*source))
+                .filter(|source| {
+                    peer.as_ref()
+                        .is_none_or(|node| node.endpoint_id() != *source)
+                });
+            if let Some(source) = requested.or(inferred) {
                 match peer.as_ref() {
                     None => {
                         peer_warning = Some("P2P unavailable on this device".to_string());
@@ -430,6 +444,14 @@ impl HostCapability for ExperienceOpenTool {
                 }
             }
 
+            if let Some(tip) = missing.and_then(|exp| exp.stream_tip)
+                && !stream.iter().any(|ev| ev.event_id == tip)
+                && peer_warning.is_none()
+            {
+                peer_warning =
+                    Some("Latest stream events are not yet available on this device".into());
+            }
+            state.retain_visible_stream(&mut stream);
             let total = stream.len();
             let page: Vec<_> = stream.into_iter().skip(offset).take(limit).collect();
 
@@ -445,7 +467,7 @@ impl HostCapability for ExperienceOpenTool {
             if let Some(warn) = cloud_warning {
                 result["cloud_warning"] = json!(warn);
             }
-            if args.get("source_peer").is_some() {
+            if requested.or(inferred).is_some() {
                 result["provisional_event_ids"] = json!(provisional_ids);
             }
             if let Some(warn) = peer_warning {
@@ -506,12 +528,13 @@ impl HostCapability for ExperienceExpandCompactTool {
                 record.direct_covered_event_ids.iter().copied().collect()
             };
 
-            let stream = ctx
+            let mut stream = ctx
                 .store
                 .load_experience_stream(&ctx.character_id, record.experience_id)
                 .await
                 .map_err(|e| format!("failed to load stream: {e}"))?;
 
+            state.retain_visible_stream(&mut stream);
             let matched: Vec<EventEnvelope> = stream
                 .into_iter()
                 .filter(|ev| target_ids.contains(&ev.event_id))
@@ -684,6 +707,8 @@ impl HostCapability for ExperienceUpdateTool {
 
             let resulting_tags = next_tags.clone().unwrap_or(existing_tags);
             let envelope = ctx.make_envelope(EventPayload::ExperienceUpdated {
+                stream_tip: None,
+                source_endpoint: None,
                 experience_id: exp_id,
                 title,
                 status,

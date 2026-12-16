@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use crate::core::{
     CompactReference, CompactTrigger, CoreState, EventEnvelope, EventPayload, ExperienceKind,
-    ExperienceStatus, GroupAccessRole, InputOrigin, LocalContext, ModelOutputItem, ToolCallResult,
+    GroupAccessRole, InputOrigin, LocalContext, ModelOutputItem, ToolCallResult,
 };
 use crate::storage::StoreHandle;
 
@@ -29,6 +29,7 @@ pub struct TurnOutcome {
     pub experience_id: Uuid,
     pub steps_executed: usize,
     pub final_message: Option<String>,
+    pub final_event_id: Option<Uuid>,
 }
 
 /// Structured, field-tagged stream events emitted to frontends over SSE.
@@ -225,6 +226,7 @@ async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
 /// folded into memory (`CoreState` and per-`(character_uuid, experience_id)`
 /// append-only `LocalContext`s).
 pub struct CharacterRuntime {
+    activity_notifier: Option<Arc<dyn Fn(&CoreState, Uuid, Uuid, i64) + Send + Sync>>,
     config: CharacterConfig,
     device_id: String,
     store: StoreHandle,
@@ -317,8 +319,36 @@ impl CharacterRuntime {
             contexts,
             active_experience_id: resume_exp,
             priority_notifier: None,
+            activity_notifier: None,
             turn_control: TurnControl::default(),
         })
+    }
+
+    pub(crate) fn with_activity_notifier(
+        mut self,
+        notifier: impl Fn(&CoreState, Uuid, Uuid, i64) + Send + Sync + 'static,
+    ) -> Self {
+        self.activity_notifier = Some(Arc::new(notifier));
+        self
+    }
+
+    pub(crate) fn peer_activity(&mut self, source: &str, exp_id: Uuid, tip: Uuid) {
+        let Some(exp) = self.state.experiences.get(&exp_id) else {
+            return;
+        };
+        if !self.state.policy.sync_device_ids.contains(source)
+            || self.state.seen_event_ids.contains(&tip)
+            || exp.stream_tip == Some(tip)
+        {
+            return;
+        }
+        for (&(_, active), ctx) in &mut self.contexts {
+            if self.state.experiences.get(&active).is_some_and(|current| {
+                is_experience_visible_in_context(exp, current, &self.state.policy)
+            }) {
+                ctx.append_peer_hint(exp_id, source);
+            }
+        }
     }
 
     pub fn with_priority_notifier(
@@ -357,8 +387,9 @@ impl CharacterRuntime {
             .map_err(|e| format!("failed to reload ledger: {e}"))?;
         let new_state = CoreState::fold(character_uuid, &events);
 
-        let memory_or_policy_changed =
-            self.state.memories != new_state.memories || self.state.policy != new_state.policy;
+        let memory_or_policy_changed = self.state.memories != new_state.memories
+            || self.state.policy != new_state.policy
+            || self.state.revoked_event_ids != new_state.revoked_event_ids;
 
         if memory_or_policy_changed {
             let cached_exp_ids: Vec<Uuid> =
@@ -406,7 +437,8 @@ impl CharacterRuntime {
             let changed = match self.state.experiences.get(exp_id) {
                 None => true,
                 Some(old_exp) => {
-                    new_exp.last_active_at > old_exp.last_active_at
+                    new_exp.stream_tip != old_exp.stream_tip
+                        || new_exp.last_active_at > old_exp.last_active_at
                         || new_exp.title != old_exp.title
                         || new_exp.status != old_exp.status
                 }
@@ -564,9 +596,10 @@ impl CharacterRuntime {
         proactive: bool,
         event_tx: mpsc::Sender<RuntimeStreamEvent>,
     ) -> Result<TurnOutcome, String> {
-        if !self.state.experiences.contains_key(&experience_id) {
-            self.refresh_from_ledger().await?;
-        }
+        // A different device may have completed the preceding step.
+        self.refresh_from_ledger().await?;
+        self.contexts
+            .remove(&(self.character_uuid(), experience_id));
         let mut batch = Vec::new();
         if !self.state.experiences.contains_key(&experience_id) {
             let owner_uid = self.resolved_owner_user_id();
@@ -805,6 +838,7 @@ impl CharacterRuntime {
                     experience_id: existing_exp_id,
                     steps_executed: 0,
                     final_message: None,
+                    final_event_id: None,
                 });
             }
             self.apply_committed(&batch);
@@ -842,7 +876,10 @@ impl CharacterRuntime {
     ) -> Result<TurnOutcome, String> {
         let owner_uid = self.resolved_owner_user_id();
         let mut initial_batch = Vec::new();
-        let exp_id = match self.resolve_active_owner_direct_experience(&owner_uid) {
+        let exp_id = match self
+            .state
+            .resolve_active_experience_for_device(&self.device_id)
+        {
             Some(existing) => existing,
             None => {
                 let new_id = Uuid::now_v7();
@@ -885,6 +922,7 @@ impl CharacterRuntime {
                     experience_id,
                     steps_executed: 0,
                     final_message: None,
+                    final_event_id: None,
                 });
             }
             self.apply_committed(&initial_batch);
@@ -1016,9 +1054,16 @@ impl CharacterRuntime {
     ) -> Result<TurnOutcome, String> {
         let character_uuid = self.character_uuid();
         let cache_key = format!("{}:{}:{}", self.device_id, character_uuid, exp_id);
-        let (mut turn_guard, mut cancel_rx) = self.turn_control.begin_turn(exp_id);
+        // Background jobs must never consume queued foreground chat messages.
+        let control = if self.state.is_job_experience(exp_id) {
+            TurnControl::default()
+        } else {
+            self.turn_control.clone()
+        };
+        let (mut turn_guard, mut cancel_rx) = control.begin_turn(exp_id);
         let mut steps_executed = 0;
         let mut final_message = None;
+        let mut final_event_id = None;
         let mut compacted_prev_step = false;
         let mut remaining_steps = self.config.max_steps.max(1);
         let mut step_idx = 0usize;
@@ -1221,6 +1266,7 @@ impl CharacterRuntime {
 
             let step_event = self.make_envelope(step_payload)?;
             let step_event_id = step_event.event_id;
+            let committed_at = step_event.occurred_at;
             let has_tool_calls = outputs
                 .iter()
                 .any(|item| matches!(item, ModelOutputItem::ToolCall { .. }));
@@ -1265,7 +1311,7 @@ impl CharacterRuntime {
             step_idx += 1;
 
             if has_tool_calls {
-                let queued = self.turn_control.drain_for_experience(exp_id);
+                let queued = control.drain_for_experience(exp_id);
                 if !queued.is_empty() {
                     let injected = self
                         .commit_pending_inputs(exp_id, queued, event_tx.as_ref())
@@ -1275,7 +1321,7 @@ impl CharacterRuntime {
                     }
                 }
             } else {
-                let queued = self.turn_control.try_finish_turn(exp_id, &mut turn_guard);
+                let queued = control.try_finish_turn(exp_id, &mut turn_guard);
                 if !queued.is_empty() {
                     let injected = self
                         .commit_pending_inputs(exp_id, queued, event_tx.as_ref())
@@ -1285,6 +1331,10 @@ impl CharacterRuntime {
                         continue;
                     }
                 }
+                if let Some(notify) = &self.activity_notifier {
+                    notify(&self.state, exp_id, step_event_id, committed_at);
+                }
+                final_event_id = Some(step_event_id);
                 final_message = outputs.into_iter().rev().find_map(|item| match item {
                     ModelOutputItem::Message { text } => Some(text),
                     _ => None,
@@ -1297,6 +1347,7 @@ impl CharacterRuntime {
             experience_id: exp_id,
             steps_executed,
             final_message,
+            final_event_id,
         })
     }
 
@@ -1439,25 +1490,12 @@ impl CharacterRuntime {
         }
     }
 
-    fn resolve_active_owner_direct_experience(&self, owner_uid: &str) -> Option<Uuid> {
-        self.state
-            .experiences
-            .values()
-            .filter(|exp| {
-                exp.status == ExperienceStatus::Active
-                    && exp.last_active_device_id == self.device_id
-                    && matches!(
-                        &exp.kind,
-                        ExperienceKind::Direct { peer_user_id } if peer_user_id == owner_uid
-                    )
-            })
-            .max_by_key(|exp| (exp.last_active_at, exp.experience_id))
-            .map(|exp| exp.experience_id)
-    }
-
     async fn ensure_active_experience_id(&mut self) -> Result<Uuid, String> {
         let owner_uid = self.resolved_owner_user_id();
-        if let Some(exp_id) = self.resolve_active_owner_direct_experience(&owner_uid) {
+        if let Some(exp_id) = self
+            .state
+            .resolve_active_experience_for_device(&self.device_id)
+        {
             self.active_experience_id = Some(exp_id);
             return Ok(exp_id);
         }

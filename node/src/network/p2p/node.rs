@@ -665,7 +665,43 @@ impl P2pNode {
         Ok(rx)
     }
 
-    /// Reads an unconfirmed provisional experience tail directly from a known device.
+    /// Send only the updated stream pointer, never the conversation.
+    pub(crate) fn announce_activity(&self, state: &CoreState, experience_id: Uuid, tip: Uuid) {
+        let character_uuid = state.character_uuid;
+        for device in self.territory.list_devices() {
+            if !state.policy.sync_device_ids.contains(&device.device_id)
+                || device.device_id == self.endpoint_id()
+            {
+                continue;
+            }
+            let Ok(id) = device.device_id.parse::<iroh::EndpointId>() else {
+                continue;
+            };
+            let addr = device
+                .endpoint_addr
+                .unwrap_or_else(|| EndpointAddr::from(id));
+            if addr.id != id {
+                continue;
+            }
+            let node = self.clone();
+            let owner = state.policy.owner_user_id.clone();
+            tokio::spawn(async move {
+                let _ = node
+                    .call_verified(addr, |peer| {
+                        if peer.user_id != owner || peer.tier != DeviceTrustTier::FullTerritory {
+                            return Err("activity is only shared with owned sync nodes".into());
+                        }
+                        Ok(RpcRequest::Notify {
+                            character_uuid,
+                            experience_id: Some(experience_id),
+                            message: format!("activity:{tip}"),
+                        })
+                    })
+                    .await;
+            });
+        }
+    }
+
     pub async fn pull_paired_tail(
         &self,
         source: &str,
@@ -1157,10 +1193,8 @@ async fn dispatch_request(
                 .await
             {
                 Ok(all) => {
-                    let visible_events: Vec<EventEnvelope> = all
-                        .into_iter()
-                        .filter(|e| !core.revoked_event_ids.contains(&e.event_id))
-                        .collect();
+                    let mut visible_events = all;
+                    core.retain_visible_stream(&mut visible_events);
                     let tail = match after_event_id {
                         None => visible_events,
                         Some(anchor) => {

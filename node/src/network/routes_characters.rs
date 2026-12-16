@@ -981,6 +981,8 @@ async fn update_experience_participants(
         now_ms,
         device_id,
         EventPayload::ExperienceUpdated {
+            stream_tip: None,
+            source_endpoint: None,
             experience_id: exp_id,
             title: None,
             status: None,
@@ -1038,6 +1040,8 @@ async fn update_experience_tags(
         now_ms,
         device_id,
         EventPayload::ExperienceUpdated {
+            stream_tip: None,
+            source_endpoint: None,
             experience_id: exp_id,
             title: None,
             status: None,
@@ -1168,6 +1172,13 @@ async fn revoke_events(
         .await
         .map_err(|e| internal_err(e.to_string()))?;
     state.evict_runtime(&id);
+    if let Ok(events) = state.store.load_for_fold(char_uuid.to_string()).await {
+        let core = CoreState::fold(char_uuid, &events);
+        state.activity_notifier()(&core, body.experience_id, event_id, now_ms);
+    }
+    state.publish_event(super::ServerPushEvent::StateChanged {
+        character_id: Some(id.clone()),
+    });
 
     Ok(Json(json!({
         "character_id": id,
@@ -1192,6 +1203,7 @@ async fn trigger_dream(
     let _lease = if let Some(cloud) = state.coordinator.cloud_client() {
         match cloud
             .acquire_lease_with_watchdog(
+                char_uuid,
                 format!("dream:{char_uuid}"),
                 &node_cfg.device_id,
                 std::time::Duration::from_secs(60),
@@ -1212,6 +1224,17 @@ async fn trigger_dream(
         None
     };
 
+    if _lease.is_some() {
+        let events = state
+            .store
+            .load_events(char_uuid)
+            .await
+            .map_err(|e| internal_err(e.to_string()))?;
+        state
+            .hydrate_for_dream(&CoreState::fold(char_uuid, &events))
+            .await
+            .map_err(internal_err)?;
+    }
     let outcome = DreamingEngine::run_dreaming_for_character(
         char_uuid,
         &node_cfg.device_id,

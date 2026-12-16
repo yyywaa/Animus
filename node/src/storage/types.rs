@@ -99,6 +99,8 @@ pub struct SyncBatch {
     pub channel: SyncChannel,
     pub acked: Vec<SyncedAck>,
     pub rejected_event_ids: Vec<Uuid>,
+    /// Local conflict events keyed by the pending update they replace.
+    pub conflicts: std::collections::BTreeMap<Uuid, EventEnvelope>,
     pub remote_events: Vec<(u64, EncryptedEventRecord)>,
     pub new_cursor: Option<(Uuid, u64)>,
 }
