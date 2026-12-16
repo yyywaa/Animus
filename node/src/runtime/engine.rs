@@ -1382,11 +1382,18 @@ impl CharacterRuntime {
         };
 
         let timeout_override = args.timeout_ms.map(Duration::from_millis);
+        let mut plugins = self.plugins.clone();
+        if self.state.experiences.get(&exp_id).is_some_and(|exp| {
+            matches!(&exp.kind, ExperienceKind::Direct { peer_user_id }
+                if peer_user_id == &self.resolved_owner_user_id())
+        }) {
+            plugins = plugins.with_desktop_actor(self.config.resolved_uuid());
+        }
         match self
             .sandbox
             .execute_in_experience(
                 &args.code,
-                self.plugins.clone(),
+                plugins,
                 timeout_override,
                 Some(self.config.scope_key()),
                 Some(exp_id),

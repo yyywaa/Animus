@@ -64,3 +64,17 @@ body,
 .no-drag {
   -webkit-app-region: no-drag;
 }
+
+.character-tools > button {
+  margin: 0;
+  padding: 10px 6px;
+  border-radius: 8px;
+  background: var(--surface-muted);
+  color: var(--fg);
+  cursor: pointer;
+}
+.character-tools > button:hover {
+  background: var(--accent-soft);
+  color: var(--accent);
+  text-decoration: none;
+}

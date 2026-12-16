@@ -53,7 +53,17 @@ export interface Messages {
   baseUrlLabel: string;
   apiKeyLabel: string;
   apiKeyKeepPlaceholder: string;
-  advancedSection: string;
+  settings: string;
+  closeSettings: string;
+  devices: string;
+  services: string;
+  appearance: string;
+  limits: string;
+  maintenance: string;
+  saveCharacter: string;
+  assignments: string;
+  openChat: string;
+  backup: string;
   maxStepsLabel: string;
   maxExpsLabel: string;
   sandboxMemLabel: string;
@@ -163,7 +173,7 @@ export const MESSAGES: Record<Locale, Messages> = {
     sendAction: "发送",
     dismiss: "关闭",
 
-    inspectorHeader: "配置与角色",
+    inspectorHeader: "角色详情",
     savedHint: "已保存",
     characterNameLabel: "角色名",
     modelLabel: "模型",
@@ -177,7 +187,17 @@ export const MESSAGES: Record<Locale, Messages> = {
     baseUrlLabel: "接口地址",
     apiKeyLabel: "API 密钥",
     apiKeyKeepPlaceholder: "留空保持原密钥",
-    advancedSection: "高级配置与外观",
+    settings: "设置",
+    closeSettings: "关闭设置",
+    devices: "设备与托管",
+    services: "服务与账号",
+    appearance: "语言与外观",
+    limits: "推理与上下文限制",
+    maintenance: "角色维护",
+    saveCharacter: "保存角色",
+    assignments: "角色委托",
+    openChat: "进入对话",
+    backup: "同步与备份",
     maxStepsLabel: "最大步数",
     maxExpsLabel: "最近经历数",
     sandboxMemLabel: "沙箱内存(MB)",
@@ -203,7 +223,7 @@ export const MESSAGES: Record<Locale, Messages> = {
     activitySpaceDefault: "活动空间",
     pairedDevicesCount: (n) => `本机 + ${n} 台已连设备`,
 
-    activitySpaceModalTitle: (name) => `${name} 的活动空间 · 设备节点图`,
+    activitySpaceModalTitle: (name) => `${name} 的设备与托管`,
     thisDeviceTag: "本机",
     noPeersHint: "暂无已连接设备，可在下方添加 VPS / PC / Mac",
     nodeDetailsHeading: "节点详情",
@@ -300,7 +320,7 @@ export const MESSAGES: Record<Locale, Messages> = {
     sendAction: "送信",
     dismiss: "閉じる",
 
-    inspectorHeader: "設定とキャラクター",
+    inspectorHeader: "キャラクター情報",
     savedHint: "保存済み",
     characterNameLabel: "名前",
     modelLabel: "モデル",
@@ -314,7 +334,17 @@ export const MESSAGES: Record<Locale, Messages> = {
     baseUrlLabel: "接続先 URL",
     apiKeyLabel: "API キー",
     apiKeyKeepPlaceholder: "空欄のまま現在のキーを維持",
-    advancedSection: "詳細設定と外観",
+    settings: "設定",
+    closeSettings: "設定を閉じる",
+    devices: "端末とホスト",
+    services: "サービスとアカウント",
+    appearance: "言語と外観",
+    limits: "推論と履歴の制限",
+    maintenance: "メンテナンス",
+    saveCharacter: "キャラクターを保存",
+    assignments: "依頼",
+    openChat: "チャットを開く",
+    backup: "同期とバックアップ",
     maxStepsLabel: "最大ステップ",
     maxExpsLabel: "履歴参照数",
     sandboxMemLabel: "サンドボックス(MB)",
@@ -340,7 +370,7 @@ export const MESSAGES: Record<Locale, Messages> = {
     activitySpaceDefault: "活動空間",
     pairedDevicesCount: (n) => `この端末 + ${n} 台接続済み`,
 
-    activitySpaceModalTitle: (name) => `${name} の活動空間 · デバイス構成図`,
+    activitySpaceModalTitle: (name) => `${name} の端末とホスト`,
     thisDeviceTag: "この端末",
     noPeersHint: "接続済みデバイスがありません。下から VPS / PC / Mac を追加できます",
     nodeDetailsHeading: "ノード詳細",
@@ -437,7 +467,7 @@ export const MESSAGES: Record<Locale, Messages> = {
     sendAction: "Send",
     dismiss: "Close",
 
-    inspectorHeader: "Settings & Character",
+    inspectorHeader: "Character details",
     savedHint: "Saved",
     characterNameLabel: "Name",
     modelLabel: "Model",
@@ -451,7 +481,17 @@ export const MESSAGES: Record<Locale, Messages> = {
     baseUrlLabel: "Endpoint URL",
     apiKeyLabel: "API Key",
     apiKeyKeepPlaceholder: "Leave empty to keep existing key",
-    advancedSection: "Advanced & Appearance",
+    settings: "Settings",
+    closeSettings: "Close settings",
+    devices: "Devices & hosting",
+    services: "Services & accounts",
+    appearance: "Language & appearance",
+    limits: "Reasoning & history limits",
+    maintenance: "Maintenance",
+    saveCharacter: "Save character",
+    assignments: "Assignments",
+    openChat: "Open chat",
+    backup: "Sync & backup",
     maxStepsLabel: "Max steps",
     maxExpsLabel: "Recent history",
     sandboxMemLabel: "Sandbox (MB)",
@@ -477,7 +517,7 @@ export const MESSAGES: Record<Locale, Messages> = {
     activitySpaceDefault: "Activity Space",
     pairedDevicesCount: (n) => `This device + ${n} linked`,
 
-    activitySpaceModalTitle: (name) => `${name}'s Activity Space · Device Graph`,
+    activitySpaceModalTitle: (name) => `${name}'s Devices & hosting`,
     thisDeviceTag: "This device",
     noPeersHint: "No linked devices yet. Add a VPS, PC, or Mac below.",
     nodeDetailsHeading: "Node details",

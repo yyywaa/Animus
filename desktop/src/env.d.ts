@@ -22,6 +22,14 @@ export interface IpcApiStreamEvent {
   message?: string;
 }
 
+export type DesktopTool = "device.activity" | "device.foreground" | "device.screenshot" | "device.clipboard";
+export interface SharingState {
+  connected: boolean;
+  paused: boolean;
+  grants: { actor:string; label:string; tool:DesktopTool; source?:{name:string} }[];
+  log: {actor:string; tool:DesktopTool; time:number; status:"denied"|"shared"|"unavailable"}[];
+}
+
 declare global {
   interface Window {
     animusDesktop?: {
@@ -35,9 +43,8 @@ declare global {
       }>;
       removeUserUiPlugin: (id: string) => Promise<DiskUiPluginPack[]>;
       pickFiles: () => Promise<string[]>;
-      capture: (type: string) => Promise<{ text: string; preview?: string; ticket?: string } | null>;
-      attachCapture: (ticket: string) => Promise<string>;
-      forgetCapture: () => Promise<void>;
+      sharing: (action: "state" | "grant" | "revoke" | "stop" | "pause" | "resume", actor?: string, tool?: DesktopTool) => Promise<SharingState>;
+      onSharingChanged: (handler: (value: SharingState) => void) => () => void;
       pickFolder?: () => Promise<string | null>;
       openExternal?: (url: string) => Promise<void>;
       getPathForFile: (file: File) => string;

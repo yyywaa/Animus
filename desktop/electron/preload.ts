@@ -7,9 +7,12 @@ contextBridge.exposeInMainWorld("animusDesktop", {
   importUiPlugin: () => ipcRenderer.invoke("animus:import-ui-plugin"),
   removeUserUiPlugin: (id: string) => ipcRenderer.invoke("animus:remove-ui-plugin", id),
   pickFiles: () => ipcRenderer.invoke("animus:pick-files"),
-  capture: (type: string) => ipcRenderer.invoke("animus:capture", type),
-  attachCapture: (ticket: string) => ipcRenderer.invoke("animus:capture-attach", ticket),
-  forgetCapture: () => ipcRenderer.invoke("animus:capture-forget"),
+  sharing: (action: string, actor?: string, tool?: string) => ipcRenderer.invoke("animus:sharing",action,actor,tool),
+  onSharingChanged: (handler: (value: unknown) => void) => {
+    const listener = (_: Electron.IpcRendererEvent, value: unknown) => handler(value);
+    ipcRenderer.on("animus:sharing-changed",listener);
+    return () => ipcRenderer.off("animus:sharing-changed",listener);
+  },
   pickFolder: () => ipcRenderer.invoke("animus:pick-folder"),
   openExternal: (url: string) => ipcRenderer.invoke("animus:open-external", url),
   getPathForFile: (file: File) => webUtils.getPathForFile(file),

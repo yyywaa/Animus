@@ -2,8 +2,6 @@ import React, { useEffect, useRef, useState } from "react";
 import {
   ChevronIcon,
   CloseIcon,
-  CopyIcon,
-  NodesIcon,
   PaperclipIcon,
   PlusIcon,
   RevokeIcon,
@@ -11,7 +9,6 @@ import {
   SidebarIcon,
   StopIcon,
 } from "../../components/Icons";
-import type { Locale } from "../../i18n";
 import { MarkdownContent } from "../../components/MarkdownContent";
 import { saveAndApplyAppearance } from "../../theme";
 import type { AnimusShellProps } from "../types";
@@ -60,19 +57,11 @@ const ACID = {
 export const CloudraAcidShell: React.FC<AnimusShellProps> = ({
   t,
   appearance,
-  onChangeAppearance,
   sections,
-  usagePanel,
   onChangeSections,
-  nodeOnline,
-  nodeConfig,
-  identity,
-  peers,
-  syncStatus,
   boards,
   characters,
   selectedChar,
-  memory,
   chatItems,
   isStreaming,
   errorBanner,
@@ -87,28 +76,12 @@ export const CloudraAcidShell: React.FC<AnimusShellProps> = ({
   attachedFiles,
   onPickFiles,
   onAddAttachedFiles,
-  capture,
   onRemoveAttachedFile,
-  onSaveCharacter,
-  onDeleteCharacter,
-  onSaveConfig,
-  memoryStudio,
-  skillStudio,
-  onTriggerCompact,
-  onTriggerDream,
-  onOpenActivitySpace,
-  taskCenter,
-  onOpenBackup,
-  onOpenPlugins,
-  healthPanel,
-  uiPlugins,
-  onImportUiPlugin,
-  onRemoveUiPlugin,
+  navigation, inspector,
 }) => {
-  const { rightOpen, instructionsOpen, providerOpen, advancedOpen } = sections;
+  const { rightOpen } = sections;
   const [creating, setCreating] = useState(false);
   const [newName, setNewName] = useState("");
-  const [copied, setCopied] = useState(false);
 
   // Composer state
   const [draft, setDraft] = useState("");
@@ -117,21 +90,6 @@ export const CloudraAcidShell: React.FC<AnimusShellProps> = ({
   const [openReasoning, setOpenReasoning] = useState<Record<string, boolean>>({});
   const bottomRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
-
-  // Right inspector form state
-  const [displayName, setDisplayName] = useState("");
-  const [model, setModel] = useState("");
-  const [instructions, setInstructions] = useState("");
-  const [baseUrl, setBaseUrl] = useState("");
-  const [apiKey, setApiKey] = useState("");
-  const [maxSteps, setMaxSteps] = useState("12");
-  const [maxExps, setMaxExps] = useState("20");
-  const [sandboxMem, setSandboxMem] = useState("32");
-  const [sandboxTimeout, setSandboxTimeout] = useState("60000");
-  const [bashWait, setBashWait] = useState("15000");
-  const [saving, setSaving] = useState(false);
-  const [savedHint, setSavedHint] = useState(false);
-
   const lastChatItem = chatItems[chatItems.length - 1];
   const scrollSignal = `${chatItems.length}:${lastChatItem?.text.length ?? 0}:${lastChatItem?.toolLog?.length ?? 0}:${isStreaming}`;
 
@@ -149,24 +107,6 @@ export const CloudraAcidShell: React.FC<AnimusShellProps> = ({
     el.style.height = "auto";
     el.style.height = `${Math.min(Math.max(el.scrollHeight, 56), 240)}px`;
   }, [draft, expandedInput]);
-
-  useEffect(() => {
-    if (!selectedChar) return;
-    setDisplayName(selectedChar.display_name);
-    setModel(selectedChar.model);
-    setInstructions(selectedChar.base_instructions);
-    setMaxSteps(String(selectedChar.max_steps ?? 12));
-    setMaxExps(String(selectedChar.max_recent_experiences ?? 20));
-  }, [selectedChar]);
-
-  useEffect(() => {
-    if (!nodeConfig) return;
-    setBaseUrl(nodeConfig.llm.base_url);
-    setApiKey("");
-    setSandboxMem(String(nodeConfig.sandbox.memory_limit_mb));
-    setSandboxTimeout(String(nodeConfig.sandbox.default_timeout_ms));
-    setBashWait(String(nodeConfig.bash.default_wait_ms));
-  }, [nodeConfig]);
 
   // Sync Cloudra Acid's palette onto :root so ActivitySpaceModal, BackupModal, and scrollbars match
   useEffect(() => {
@@ -195,12 +135,6 @@ export const CloudraAcidShell: React.FC<AnimusShellProps> = ({
       saveAndApplyAppearance(appearance);
     };
   }, [appearance]);
-
-  const shortHash = identity?.endpoint_id
-    ? `${identity.endpoint_id.slice(0, 8)}…${identity.endpoint_id.slice(-6)}`
-    : identity?.device_id || "local";
-
-  const pendingExpCount = syncStatus?.pending_experiences.length ?? 0;
 
   async function submitCreate(e: React.FormEvent) {
     e.preventDefault();
@@ -247,48 +181,6 @@ export const CloudraAcidShell: React.FC<AnimusShellProps> = ({
       .map((f) => window.animusDesktop?.getPathForFile?.(f) || f.name)
       .filter(Boolean);
     onAddAttachedFiles(paths);
-  }
-
-  async function saveAll(e: React.FormEvent) {
-    e.preventDefault();
-    setSaving(true);
-    try {
-      if (selectedChar) {
-        await onSaveCharacter({
-          display_name: displayName.trim() || selectedChar.display_name,
-          model: model.trim() || selectedChar.model,
-          base_instructions: instructions,
-          max_steps: Math.max(1, Number(maxSteps) || 12),
-          max_recent_experiences: Math.max(1, Number(maxExps) || 20),
-        });
-      }
-      await onSaveConfig({
-        llm: {
-          base_url: baseUrl.trim() || undefined,
-          ...(apiKey.trim() ? { api_key: apiKey.trim() } : {}),
-        },
-        sandbox: {
-          memory_limit_mb: Math.max(8, Number(sandboxMem) || 32),
-          default_timeout_ms: Math.max(1000, Number(sandboxTimeout) || 60000),
-        },
-        bash: {
-          default_wait_ms: Math.max(500, Number(bashWait) || 15000),
-        },
-      });
-      setApiKey("");
-      setSavedHint(true);
-      setTimeout(() => setSavedHint(false), 1400);
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  function copyHash() {
-    const raw = identity?.endpoint_id || identity?.device_id;
-    if (!raw) return;
-    void navigator.clipboard?.writeText(raw);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1200);
   }
 
   const inputStyle: React.CSSProperties = {
@@ -365,13 +257,14 @@ export const CloudraAcidShell: React.FC<AnimusShellProps> = ({
 
         {/* Character list */}
         <div className="flex-1 overflow-y-auto px-3 pb-4 space-y-1">
+          {inbox}
+          {boards}
           <div
             className="px-2.5 py-1 text-[11px] font-medium tracking-wide"
             style={{ color: ACID.fgMuted }}
           >
             {t.charactersHeading}
           </div>
-          {inbox}
           {characters.length === 0 ? (
             <div className="px-2.5 py-3 text-xs" style={{ color: ACID.fgMuted }}>
               {t.noCharactersHint}
@@ -408,89 +301,7 @@ export const CloudraAcidShell: React.FC<AnimusShellProps> = ({
           )}
         </div>
 
-        {boards}
-
-        {/* Bottom: Account + Network & Sync */}
-        <div
-          className="p-3.5 space-y-2"
-          style={{ borderTop: `1px solid ${ACID.borderSubtle}` }}
-        >
-          <div
-            className="px-2.5 py-2 rounded-[8px] flex items-center justify-between gap-2"
-            style={{ backgroundColor: ACID.inset, border: `1px solid ${ACID.border}` }}
-          >
-            <div className="min-w-0">
-              <div className="text-[10px]" style={{ color: ACID.fgMuted }}>
-                {identity?.device_id || t.localNode}
-              </div>
-              <div className="text-[11px] font-mono truncate" title={identity?.endpoint_id ?? ""}>
-                {shortHash}
-              </div>
-            </div>
-            <button
-              type="button"
-              onClick={copyHash}
-              title={t.copyHashTitle}
-              className="w-6 h-6 rounded-[6px] flex items-center justify-center cursor-pointer shrink-0"
-              style={{ color: copied ? ACID.green : ACID.fgMuted }}
-            >
-              <CopyIcon />
-            </button>
-          </div>
-
-          {taskCenter}
-
-          <button
-            type="button"
-            onClick={onOpenPlugins}
-            className="w-full px-2.5 py-1.5 rounded-[8px] flex items-center justify-between text-xs cursor-pointer transition-colors"
-            style={{
-              backgroundColor: "transparent",
-              border: `1px solid ${ACID.border}`,
-              color: ACID.fgSecondary,
-            }}
-          >
-            <span>Plugins</span>
-            <span className="text-[10px] font-mono opacity-70">global / nodes</span>
-          </button>
-
-          {healthPanel}
-          <button
-            type="button"
-            onClick={onOpenBackup}
-            className="w-full px-2.5 py-1.5 rounded-[8px] flex items-center justify-between text-xs cursor-pointer transition-colors"
-            style={{
-              backgroundColor: "transparent",
-              border: `1px solid ${ACID.border}`,
-              color: ACID.fgSecondary,
-            }}
-          >
-            <span className="flex items-center gap-1.5">
-              <span
-                className="w-2 h-2 rounded-full"
-                style={{
-                  backgroundColor: !nodeOnline
-                    ? ACID.red
-                    : syncStatus?.is_metered_network
-                      ? ACID.yellow
-                      : ACID.green,
-                }}
-              />
-              <span>
-                {!nodeOnline
-                  ? t.nodeOffline
-                  : syncStatus?.is_metered_network
-                    ? t.meteredNetwork
-                    : identity?.enabled
-                      ? t.p2pOnline
-                      : t.localOnline}
-              </span>
-            </span>
-            <span className="text-[11px]" style={{ color: ACID.fgMuted }}>
-              {pendingExpCount > 0 ? t.pendingCount(pendingExpCount) : t.syncLabel}
-            </span>
-          </button>
-        </div>
+        {navigation}
       </aside>
 
       {/* ==================== CENTER PANE: Paper-white Research Notebook ==================== */}
@@ -536,7 +347,7 @@ export const CloudraAcidShell: React.FC<AnimusShellProps> = ({
               </span>
             )}
           </div>
-          {search}
+          {!rightOpen && search}
           <button
             type="button"
             onClick={() => onChangeSections({ rightOpen: !rightOpen })}
@@ -737,7 +548,6 @@ export const CloudraAcidShell: React.FC<AnimusShellProps> = ({
               border: `1px solid ${ACID.borderStrong}`,
             }}
           >
-            {capture}
             {attachedFiles.length > 0 && (
               <div className="flex flex-wrap gap-1.5">
                 {attachedFiles.map((filePath) => (
@@ -838,426 +648,7 @@ export const CloudraAcidShell: React.FC<AnimusShellProps> = ({
           </div>
         </form>
       </main>
-
-      {/* ==================== RIGHT PANE: Quiet Botanical Inspector ==================== */}
-      {rightOpen && (
-        <aside
-          className="w-[276px] shrink-0 h-full flex flex-col"
-          style={{ backgroundColor: ACID.sidebar, borderLeft: `1px solid ${ACID.border}` }}
-        >
-          <div className="h-12 px-4 flex items-center justify-between drag-region shrink-0">
-            <span className="text-xs font-semibold" style={{ color: ACID.fgSecondary }}>
-              {t.inspectorHeader}
-            </span>
-            {savedHint && (
-              <span className="text-[11px] font-medium" style={{ color: ACID.green }}>
-                {t.savedHint}
-              </span>
-            )}
-          </div>
-
-          <form onSubmit={saveAll} className="flex-1 overflow-y-auto px-4 pb-4 space-y-3 text-xs">
-            {selectedChar ? (
-              <>
-                <div className="grid grid-cols-2 gap-2">
-                  <label className="space-y-1">
-                    <span className="text-[11px]" style={{ color: ACID.fgMuted }}>
-                      {t.characterNameLabel}
-                    </span>
-                    <input
-                      value={displayName}
-                      onChange={(e) => setDisplayName(e.target.value)}
-                      className="w-full px-2 py-1.5 text-xs focus:outline-none"
-                      style={inputStyle}
-                    />
-                  </label>
-                  <label className="space-y-1">
-                    <span className="text-[11px]" style={{ color: ACID.fgMuted }}>
-                      {t.modelLabel}
-                    </span>
-                    <input
-                      value={model}
-                      onChange={(e) => setModel(e.target.value)}
-                      className="w-full px-2 py-1.5 text-xs font-mono focus:outline-none"
-                      style={inputStyle}
-                    />
-                  </label>
-                </div>
-
-                {/* Collapsible Global Instructions */}
-                <div className="pt-2.5 space-y-1.5" style={{ borderTop: `1px solid ${ACID.borderSubtle}` }}>
-                  <button
-                    type="button"
-                    onClick={() => onChangeSections({ instructionsOpen: !instructionsOpen })}
-                    className="w-full flex items-center justify-between cursor-pointer"
-                    style={{ color: ACID.fgSecondary }}
-                  >
-                    <span className="flex items-center gap-1 font-medium">
-                      <ChevronIcon open={instructionsOpen} className="w-3 h-3" />
-                      <span>{t.globalInstructions}</span>
-                    </span>
-                    <span className="text-[10px]" style={{ color: ACID.fgMuted }}>
-                      {t.charCount(instructions.trim().length)}
-                    </span>
-                  </button>
-                  {instructionsOpen && (
-                    <textarea
-                      rows={4}
-                      value={instructions}
-                      onChange={(e) => setInstructions(e.target.value)}
-                      placeholder={t.globalInstructionsPlaceholder}
-                      className="w-full px-2.5 py-2 text-xs leading-relaxed resize-y focus:outline-none"
-                      style={inputStyle}
-                    />
-                  )}
-                </div>
-              </>
-            ) : (
-              <div className="text-xs" style={{ color: ACID.fgMuted }}>
-                {t.selectCharacterFirst}
-              </div>
-            )}
-
-            {/* Collapsible Provider & API Key */}
-            <div className="pt-2.5 space-y-2" style={{ borderTop: `1px solid ${ACID.borderSubtle}` }}>
-              <button
-                type="button"
-                onClick={() => onChangeSections({ providerOpen: !providerOpen })}
-                className="w-full flex items-center justify-between cursor-pointer"
-                style={{ color: ACID.fgSecondary }}
-              >
-                <span className="flex items-center gap-1 font-medium">
-                  <ChevronIcon open={providerOpen} className="w-3 h-3" />
-                  <span>{t.providerSection}</span>
-                </span>
-                <span
-                  className="text-[10px]"
-                  style={{ color: nodeConfig?.llm.api_key_set ? ACID.green : ACID.red }}
-                >
-                  {nodeConfig?.llm.api_key_set ? t.configured : t.notSet}
-                </span>
-              </button>
-              {usagePanel}
-              {providerOpen && (
-                <div className="space-y-2">
-                  <label className="block space-y-1">
-                    <span className="text-[11px]" style={{ color: ACID.fgMuted }}>
-                      {t.baseUrlLabel}
-                    </span>
-                    <input
-                      value={baseUrl}
-                      onChange={(e) => setBaseUrl(e.target.value)}
-                      className="w-full px-2 py-1.5 text-xs font-mono focus:outline-none"
-                      style={inputStyle}
-                    />
-                  </label>
-                  <label className="block space-y-1">
-                    <span className="text-[11px]" style={{ color: ACID.fgMuted }}>
-                      {t.apiKeyLabel}
-                    </span>
-                    <input
-                      type="password"
-                      value={apiKey}
-                      onChange={(e) => setApiKey(e.target.value)}
-                      placeholder={nodeConfig?.llm.api_key_set ? t.apiKeyKeepPlaceholder : "sk-..."}
-                      className="w-full px-2 py-1.5 text-xs font-mono focus:outline-none"
-                      style={inputStyle}
-                    />
-                  </label>
-                </div>
-              )}
-            </div>
-
-            {/* Collapsible Advanced & UI Skins */}
-            <div className="pt-2.5 space-y-2.5" style={{ borderTop: `1px solid ${ACID.borderSubtle}` }}>
-              <button
-                type="button"
-                onClick={() => onChangeSections({ advancedOpen: !advancedOpen })}
-                className="w-full flex items-center justify-between cursor-pointer"
-                style={{ color: ACID.fgSecondary }}
-              >
-                <span className="flex items-center gap-1 font-medium">
-                  <ChevronIcon open={advancedOpen} className="w-3 h-3" />
-                  <span>{t.advancedSection}</span>
-                </span>
-              </button>
-
-              {advancedOpen && (
-                <div className="space-y-3">
-                  <div className="grid grid-cols-2 gap-2">
-                    <label className="space-y-1">
-                      <span className="text-[11px]" style={{ color: ACID.fgMuted }}>
-                        {t.maxStepsLabel}
-                      </span>
-                      <input
-                        type="number"
-                        min={1}
-                        value={maxSteps}
-                        onChange={(e) => setMaxSteps(e.target.value)}
-                        className="w-full px-2 py-1 text-xs font-mono focus:outline-none"
-                        style={inputStyle}
-                      />
-                    </label>
-                    <label className="space-y-1">
-                      <span className="text-[11px]" style={{ color: ACID.fgMuted }}>
-                        {t.maxExpsLabel}
-                      </span>
-                      <input
-                        type="number"
-                        min={1}
-                        value={maxExps}
-                        onChange={(e) => setMaxExps(e.target.value)}
-                        className="w-full px-2 py-1 text-xs font-mono focus:outline-none"
-                        style={inputStyle}
-                      />
-                    </label>
-                    <label className="space-y-1">
-                      <span className="text-[11px]" style={{ color: ACID.fgMuted }}>
-                        {t.sandboxMemLabel}
-                      </span>
-                      <input
-                        type="number"
-                        min={8}
-                        value={sandboxMem}
-                        onChange={(e) => setSandboxMem(e.target.value)}
-                        className="w-full px-2 py-1 text-xs font-mono focus:outline-none"
-                        style={inputStyle}
-                      />
-                    </label>
-                    <label className="space-y-1">
-                      <span className="text-[11px]" style={{ color: ACID.fgMuted }}>
-                        {t.bashWaitLabel}
-                      </span>
-                      <input
-                        type="number"
-                        min={500}
-                        value={bashWait}
-                        onChange={(e) => setBashWait(e.target.value)}
-                        className="w-full px-2 py-1 text-xs font-mono focus:outline-none"
-                        style={inputStyle}
-                      />
-                    </label>
-                  </div>
-
-                  <label className="block space-y-1">
-                    <span className="text-[11px]" style={{ color: ACID.fgMuted }}>
-                      {t.sandboxTimeoutLabel}
-                    </span>
-                    <input
-                      type="number"
-                      min={1000}
-                      value={sandboxTimeout}
-                      onChange={(e) => setSandboxTimeout(e.target.value)}
-                      className="w-full px-2 py-1 text-xs font-mono focus:outline-none"
-                      style={inputStyle}
-                    />
-                  </label>
-
-                  {selectedChar && (
-                    <div
-                      className="p-2.5 rounded-[8px] space-y-2"
-                      style={{ backgroundColor: ACID.inset, border: `1px solid ${ACID.border}` }}
-                    >
-                      <div className="flex items-center justify-between text-[11px]">
-                        <div className="flex items-center gap-2">
-                          {memoryStudio ?? <span style={{ color: ACID.fgMuted }}>{t.memoryLayersLabel}</span>}
-                          {skillStudio}
-                        </div>
-                        <span className="font-mono" style={{ color: ACID.fgSecondary }}>
-                          r{memory?.soul.revision ?? 0}/r{memory?.user_long_term.revision ?? 0}/r
-                          {memory?.user_recent.revision ?? 0}
-                        </span>
-                      </div>
-                      <div className="flex gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => void onTriggerCompact()}
-                          className="flex-1 py-1.5 rounded-[7px] text-[11px] font-medium cursor-pointer"
-                          style={{ backgroundColor: ACID.bg, border: `1px solid ${ACID.border}`, color: ACID.fg }}
-                        >
-                          {t.compactAction}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void onTriggerDream()}
-                          className="flex-1 py-1.5 rounded-[7px] text-[11px] font-medium cursor-pointer"
-                          style={{ backgroundColor: ACID.bg, border: `1px solid ${ACID.border}`, color: ACID.fg }}
-                        >
-                          {t.dreamAction}
-                        </button>
-                      </div>
-                    </div>
-                  )}
-
-                  {/* Language */}
-                  <div className="space-y-1.5 pt-2" style={{ borderTop: `1px solid ${ACID.borderSubtle}` }}>
-                    <div className="text-[11px]" style={{ color: ACID.fgMuted }}>
-                      {t.languageLabel}
-                    </div>
-                    <div
-                      className="flex p-1 rounded-[10px] gap-1"
-                      style={{ backgroundColor: ACID.layer2 }}
-                    >
-                      {(
-                        [
-                          ["zh", "中文"],
-                          ["ja", "日本語"],
-                          ["en", "EN"],
-                        ] as Array<[Locale, string]>
-                      ).map(([code, label]) => {
-                        const active = appearance.locale === code;
-                        return (
-                          <button
-                            key={code}
-                            type="button"
-                            onClick={() => onChangeAppearance({ ...appearance, locale: code })}
-                            className="flex-1 py-1 rounded-[7px] text-[11px] font-medium cursor-pointer"
-                            style={{
-                              backgroundColor: active ? ACID.bg : "transparent",
-                              color: active ? ACID.fg : ACID.fgMuted,
-                              boxShadow: active ? "0 1px 3px rgba(48,59,39,0.1)" : "none",
-                            }}
-                          >
-                            {label}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-
-                  {/* UI Components / Skins */}
-                  <div className="space-y-1.5 pt-2" style={{ borderTop: `1px solid ${ACID.borderSubtle}` }}>
-                    <div className="text-[11px]" style={{ color: ACID.fgMuted }}>
-                      {t.uiPluginsLabel}
-                    </div>
-                    <div className="space-y-1">
-                      <button
-                        type="button"
-                        onClick={() => onChangeAppearance({ ...appearance, activePluginId: null })}
-                        className="w-full text-left px-2.5 py-1.5 rounded-[7px] text-xs cursor-pointer"
-                        style={{
-                          backgroundColor: appearance.activePluginId === null ? ACID.accentDim : "transparent",
-                          color: ACID.fg,
-                        }}
-                      >
-                        {t.defaultSvgSkin}
-                      </button>
-
-                      {uiPlugins.map((pl) => {
-                        const active = appearance.activePluginId === pl.id;
-                        return (
-                          <div
-                            key={pl.id}
-                            className="flex items-center justify-between gap-1 px-2.5 py-1.5 rounded-[7px] text-xs"
-                            style={{
-                              backgroundColor: active ? ACID.accentDim : "transparent",
-                              border: active ? `1px solid ${ACID.borderStrong}` : "1px solid transparent",
-                            }}
-                          >
-                            <button
-                              type="button"
-                              onClick={() =>
-                                onChangeAppearance({ ...appearance, activePluginId: pl.id })
-                              }
-                              className="flex-1 min-w-0 text-left truncate cursor-pointer font-medium"
-                              style={{ color: ACID.fg }}
-                            >
-                              {pl.name}
-                              {pl.builtin && (
-                                <span
-                                  className="ml-1.5 text-[10px] font-normal"
-                                  style={{ color: ACID.fgMuted }}
-                                >
-                                  {t.builtinTag}
-                                </span>
-                              )}
-                            </button>
-                            {!pl.builtin && (
-                              <button
-                                type="button"
-                                onClick={() => void onRemoveUiPlugin(pl.id)}
-                                className="text-[10px] px-1 cursor-pointer"
-                                style={{ color: ACID.fgMuted }}
-                              >
-                                ×
-                              </button>
-                            )}
-                          </div>
-                        );
-                      })}
-
-                      <button
-                        type="button"
-                        onClick={() => void onImportUiPlugin()}
-                        className="w-full py-1.5 rounded-[8px] text-[11px] cursor-pointer"
-                        style={{
-                          border: `1px dashed ${ACID.borderStrong}`,
-                          color: ACID.fgSecondary,
-                        }}
-                      >
-                        + {t.importUiPlugin}
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              )}
-            </div>
-
-            <button
-              type="submit"
-              disabled={saving}
-              className="w-full h-9 rounded-[9px] text-xs font-semibold cursor-pointer disabled:opacity-50"
-              style={{ backgroundColor: ACID.lime, color: ACID.limeInk }}
-            >
-              {saving ? t.saving : t.saveConfig}
-            </button>
-
-            {selectedChar && (
-              <button
-                type="button"
-                disabled={saving}
-                onClick={() => void onDeleteCharacter(selectedChar.character_id)}
-                className="w-full h-8 rounded-[9px] text-xs cursor-pointer disabled:opacity-50"
-                style={{
-                  border: `1px solid ${ACID.borderStrong}`,
-                  color: "#b91c1c",
-                  backgroundColor: "transparent",
-                }}
-              >
-                {appearance.locale === "zh" ? "移除当前角色" : "Delete character"}
-              </button>
-            )}
-          </form>
-
-          {/* Bottom: Activity Space */}
-          <div className="p-3.5 shrink-0" style={{ borderTop: `1px solid ${ACID.borderSubtle}` }}>
-            <button
-              type="button"
-              onClick={onOpenActivitySpace}
-              className="w-full px-3 py-2.5 rounded-[10px] flex items-center justify-between gap-2 cursor-pointer transition-colors"
-              style={{
-                backgroundColor: ACID.createBg,
-                color: ACID.fg,
-              }}
-            >
-              <div className="flex items-center gap-2 min-w-0">
-                <NodesIcon className="w-4 h-4 shrink-0" />
-                <div className="text-left min-w-0">
-                  <div className="text-xs font-semibold truncate">
-                    {selectedChar
-                      ? t.activitySpaceOf(selectedChar.display_name)
-                      : t.activitySpaceDefault}
-                  </div>
-                  <div className="text-[10px]" style={{ color: ACID.fgTertiary }}>
-                    {t.pairedDevicesCount(peers.length)}
-                  </div>
-                </div>
-              </div>
-              <ChevronIcon />
-            </button>
-          </div>
-        </aside>
-      )}
+      {inspector}
     </div>
   );
 };

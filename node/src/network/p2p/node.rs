@@ -1407,9 +1407,25 @@ async fn dispatch_invoke_tool(
                 };
             }
 
-            match ctx
-                .plugins
-                .invoke(tool_name, args, Some(character_uuid.to_string()))
+            let mut plugins = ctx.plugins.clone();
+            if crate::runtime::tools::desktop::is_desktop_tool(tool_name) {
+                // A different trusted user may also sign a claim for this UUID.
+                // Only the locally hosted character's owner can use its grant.
+                let owner_matches = match &ctx.store {
+                    Some(store) => store.load_events(character_uuid).await.is_ok_and(|events| {
+                        CoreState::fold(character_uuid, &events).policy.owner_user_id == caller.user_id
+                    }),
+                    None => false,
+                };
+                if !owner_matches {
+                    return RpcResponse::Error {
+                        code: "forbidden".into(),
+                        message: "desktop sharing requires the hosted character owner".into(),
+                    };
+                }
+                plugins = plugins.with_desktop_actor(character_uuid);
+            }
+            match plugins.invoke(tool_name, args, Some(character_uuid.to_string()))
                 .await
             {
                 Ok(val) => RpcResponse::ToolOutput {

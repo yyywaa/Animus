@@ -10,13 +10,13 @@ import type {
   PluginsOverviewResponse,
 } from "@animus/client";
 import type { AnimusClient } from "@animus/client";
-import type { UiPluginDefinition } from "../plugins/types";
+import { MESSAGES } from "../i18n";
 import type { AppearanceSettings } from "../theme";
 import { CloseIcon } from "./Icons";
 import { PluginAccountsPanel } from "./PluginAccountsPanel";
 import { PluginWebhookPanel } from "./PluginWebhookPanel";
 
-type ManagerTab = "global" | "nodes" | "ui";
+type ManagerTab = "global" | "nodes";
 
 interface PluginManagerModalProps {
   client: AnimusClient;
@@ -25,24 +25,14 @@ interface PluginManagerModalProps {
   loading: boolean;
   error: string | null;
   appearance: AppearanceSettings;
-  uiPlugins: UiPluginDefinition[];
   onClose: () => void;
   onRefresh: () => Promise<void>;
   onReload: () => Promise<void>;
   onImportCapabilityPlugin: () => Promise<void>;
   onPatchPlugin: (id: string, patch: PluginPatch) => Promise<void>;
   onDeletePlugin: (id: string) => Promise<void>;
-  onChangeAppearance: (next: AppearanceSettings) => void;
-  onImportUiPlugin: () => Promise<void>;
-  onRemoveUiPlugin: (id: string) => Promise<void>;
 }
 
-const KIND_BADGE: Record<string, string> = {
-  builtin: "builtin",
-  js: "js",
-  command: "cmd",
-  mcp: "mcp",
-};
 
 interface PluginSettingsFormProps {
   record: PluginRecord;
@@ -568,18 +558,21 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
   loading,
   error,
   appearance,
-  uiPlugins,
   onClose,
   onRefresh,
   onReload,
   onImportCapabilityPlugin,
   onPatchPlugin,
   onDeletePlugin,
-  onChangeAppearance,
-  onImportUiPlugin,
-  onRemoveUiPlugin,
 }) => {
-  const [tab, setTab] = useState<ManagerTab>("global");
+  const { locale } = appearance;
+  const t = MESSAGES[locale];
+  const labels = {
+    zh: { enabled: "启用中", disabled: "已停用", remove: "移除服务", scope: "适用角色", offline: "离线", empty: "暂无设备", none: "暂无服务", services: "服务", automation: "自动触发", permissions: "权限与配置", close: "关闭", nodes: "设备服务", global: "全局服务", local: "本机", remote: "请在这台设备上修改账号和权限", all: "所有角色", linked: "已连接", login: "未连接", functions: "技术详情", filter: "查找设备", add: "导入服务", reload: "重新加载", refresh: "刷新", heading: "选择服务，管理账号和角色权限", shared: "这些服务可供各设备上的角色使用" },
+    ja: { enabled: "有効", disabled: "無効", remove: "削除", scope: "対象キャラクター", offline: "オフライン", empty: "端末がありません", none: "サービスがありません", services: "サービス", automation: "自動実行", permissions: "権限と設定", close: "閉じる", nodes: "端末のサービス", global: "共通サービス", local: "この端末", remote: "アカウントと権限は対象端末で変更できます", all: "すべてのキャラクター", linked: "接続済み", login: "未接続", functions: "技術情報", filter: "端末を検索", add: "インポート", reload: "再読み込み", refresh: "更新", heading: "サービスを選択してアカウントと権限を管理", shared: "各端末から利用できます" },
+    en: { enabled: "Enabled", disabled: "Disabled", remove: "Remove service", scope: "Character scope", offline: "Offline", empty: "No devices", none: "No services", services: "services", automation: "Automation", permissions: "Permissions & settings", close: "Close", nodes: "Device services", global: "Global services", local: "This device", remote: "Manage accounts and permissions on that device", all: "All characters", linked: "Connected", login: "Disconnected", functions: "Technical details", filter: "Find a device", add: "Import service", reload: "Reload", refresh: "Refresh", heading: "Select a service to manage accounts and permissions", shared: "Available to characters across devices" },
+  }[locale];
+  const [tab, setTab] = useState<ManagerTab>("nodes");
   const [nodeSearch, setNodeSearch] = useState("");
   const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
@@ -589,7 +582,7 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
   const globalPlugins = overview?.global ?? [];
 
   useEffect(() => {
-    const first = nodes[0];
+    const first = nodes.find(n => n.is_self) ?? nodes[0];
     if (!selectedDeviceId && first) {
       setSelectedDeviceId(first.device_id);
     }
@@ -640,8 +633,10 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
   }
 
   function renderPluginCard(rec: PluginRecord, allowMutate: boolean) {
-    const isExpanded = expandedId === `${tab}:${rec.id}`;
+    const cardId = `${tab}:${tab === "nodes" ? activeNode?.device_id : ""}:${rec.id}:${rec.character_scope ?? ""}`;
+    const isExpanded = expandedId === cardId;
     const isBusy = busyId === rec.id;
+    const connected = rec.auth_status?.accounts?.filter(account => account.connected).length;
     const statusColor =
       rec.status === "loaded"
         ? "bg-emerald-500"
@@ -651,35 +646,26 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
 
     return (
       <div
-        key={`${rec.id}:${rec.character_scope ?? "all"}`}
+        key={cardId}
         className="rounded-md border border-[var(--border)] bg-[var(--surface-muted)] overflow-hidden"
       >
         <div className="px-3 py-2.5 flex items-center justify-between gap-2">
           <button
             type="button"
-            onClick={() => setExpandedId(isExpanded ? null : `${tab}:${rec.id}`)}
+            aria-expanded={isExpanded}
+            onClick={() => setExpandedId(isExpanded ? null : cardId)}
             className="flex-1 min-w-0 text-left cursor-pointer"
           >
             <div className="flex items-center gap-2 flex-wrap">
               <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${statusColor}`} />
-              <span className="font-medium text-[var(--fg)] truncate">{rec.name || rec.id}</span>
-              <span className="text-[10px] px-1.5 py-0.5 rounded border border-[var(--border)] text-[var(--fg-muted)] font-mono">
-                {KIND_BADGE[rec.kind] ?? rec.kind}
-              </span>
-              <span className="text-[10px] px-1.5 py-0.5 rounded border border-[var(--border)] text-[var(--fg-muted)]">
-                {rec.scope === "global" ? "global" : "node"}
-              </span>
-              {rec.character_scope && (
-                <span className="text-[10px] px-1.5 py-0.5 rounded border border-[var(--accent-border)] text-[var(--accent)] font-mono">
-                  @{rec.character_scope}
+              <span aria-hidden="true">{isExpanded ? "▾" : "▸"}</span>
+              {rec.auth_status && (
+                <span className="text-[11px] text-[var(--fg-muted)]">
+                  {connected ? `${labels.linked} · ${connected}` : rec.auth_status.connected ? labels.linked : labels.login}
                 </span>
               )}
-              {rec.version && (
-                <span className="text-[10px] text-[var(--fg-muted)] font-mono">v{rec.version}</span>
-              )}
-              <span className="text-[10px] text-[var(--fg-muted)]">
-                {rec.capabilities.length} fn{rec.capabilities.length === 1 ? "" : "s"}
-              </span>
+              <span className="font-medium text-[var(--fg)] truncate">{rec.name || rec.id}</span>
+              {rec.character_scope && <span className="text-[var(--accent)]">@{rec.character_scope}</span>}
             </div>
             {rec.description && (
               <div className="text-[11px] text-[var(--fg-muted)] mt-0.5 truncate">
@@ -697,10 +683,10 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
                 disabled={isBusy}
                 value={rec.character_scope ?? ""}
                 onChange={(e) => void handleCharacterScopeChange(rec, e.target.value)}
-                title="Character scope"
-                className="px-1.5 py-1 rounded text-[11px] border border-[var(--border)] bg-[var(--surface)] text-[var(--fg)] cursor-pointer"
+                aria-label={labels.scope}
+                className="max-w-32 px-1.5 py-1 rounded text-[11px] border border-[var(--border)] bg-[var(--surface)] text-[var(--fg)] cursor-pointer"
               >
-                <option value="">All characters</option>
+                <option value="">{labels.all}</option>
                 {characters.map((ch) => (
                   <option key={ch.character_id} value={ch.character_id}>
                     {ch.display_name} ({ch.character_id})
@@ -717,15 +703,7 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
                     : "border-[var(--border)] text-[var(--fg-muted)]"
                 }`}
               >
-                {rec.enabled ? "Enabled" : "Disabled"}
-              </button>
-              <button
-                type="button"
-                disabled={isBusy}
-                onClick={() => handleDelete(rec)}
-                className="px-2 py-1 rounded text-[11px] border border-[var(--border)] text-[var(--fg-muted)] hover:text-red-500 cursor-pointer"
-              >
-                Remove
+                {rec.enabled ? labels.enabled : labels.disabled}
               </button>
             </div>
           )}
@@ -733,10 +711,6 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
 
         {isExpanded && (
           <div className="px-3 pb-3 pt-1 border-t border-[var(--border)] space-y-2 bg-[var(--surface)]">
-            <div className="text-[10px] font-mono text-[var(--fg-muted)]">
-              id: {rec.id}
-              {rec.character_scope ? ` · character: ${rec.character_scope}` : ""}
-            </div>
             {allowMutate && !rec.builtin && rec.auth_status && (
               rec.auth_status.multi_account ? (
                 <PluginAccountsPanel client={client} record={rec} onRefresh={onRefresh} />
@@ -747,44 +721,60 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
             {allowMutate &&
               !rec.builtin &&
               rec.permission_schema?.some((p) => p.key === "webhook") && (
-                <PluginWebhookPanel client={client} record={rec} characters={characters} />
+                <details>
+                  <summary className="cursor-pointer py-1">{labels.automation}</summary>
+                  <PluginWebhookPanel client={client} record={rec} characters={characters} />
+                </details>
               )}
-            {allowMutate && !rec.builtin && rec.permission_schema && rec.permission_schema.length > 0 && (
-              <PluginPermissionsPanel
-                record={rec}
-                schema={rec.permission_schema}
-                onSave={(permissions) => onPatchPlugin(rec.id, { permissions })}
-              />
-            )}
-            {allowMutate && !rec.builtin && rec.config_schema && rec.config_schema.length > 0 && (
-              <PluginSettingsForm
-                record={rec}
-                schema={rec.config_schema}
-                onSave={(settings) => onPatchPlugin(rec.id, { settings })}
-              />
-            )}
-            {rec.capabilities.length === 0 ? (
-              <div className="text-[11px] text-[var(--fg-muted)]">No exported functions.</div>
-            ) : (
-              <div className="space-y-1">
-                {rec.capabilities.map((cap) => (
-                  <div
-                    key={cap.name}
-                    className="p-2 rounded border border-[var(--border)] bg-[var(--surface-muted)]"
-                  >
-                    <div className="font-mono text-[11px] text-[var(--fg)]">{cap.name}</div>
-                    <div className="font-mono text-[10px] text-[var(--fg-muted)] break-all mt-0.5">
-                      {cap.signature}
-                    </div>
-                    {cap.description && (
-                      <div className="text-[11px] text-[var(--fg-muted)] mt-0.5">
-                        {cap.description}
+            {allowMutate && !rec.builtin && (rec.permission_schema?.length || rec.config_schema?.length) ? (
+              <details>
+                <summary className="cursor-pointer py-1">{labels.permissions}</summary>
+                {!!rec.permission_schema?.length && <PluginPermissionsPanel
+                  record={rec} schema={rec.permission_schema}
+                  onSave={(permissions) => onPatchPlugin(rec.id, { permissions })}
+                />}
+                {!!rec.config_schema?.length && <PluginSettingsForm
+                  record={rec} schema={rec.config_schema}
+                  onSave={(settings) => onPatchPlugin(rec.id, { settings })}
+                />}
+              </details>
+            ) : null}
+            <details>
+              <summary className="cursor-pointer text-[var(--fg-muted)]">{labels.functions}</summary>
+              <code className="block py-2">{rec.id} · {rec.kind} {rec.version}</code>
+              {rec.capabilities.length === 0 ? (
+                <div className="text-[11px] text-[var(--fg-muted)]">No exported functions.</div>
+              ) : (
+                <div className="space-y-1">
+                  {rec.capabilities.map((cap) => (
+                    <div
+                      key={cap.name}
+                      className="p-2 rounded border border-[var(--border)] bg-[var(--surface-muted)]"
+                    >
+                      <div className="font-mono text-[11px] text-[var(--fg)]">{cap.name}</div>
+                      <div className="font-mono text-[10px] text-[var(--fg-muted)] break-all mt-0.5">
+                        {cap.signature}
                       </div>
-                    )}
-                  </div>
-                ))}
-              </div>
-            )}
+                      {cap.description && (
+                        <div className="text-[11px] text-[var(--fg-muted)] mt-0.5">
+                          {cap.description}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+              {allowMutate && !rec.builtin && (
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={() => handleDelete(rec)}
+                className="px-2 py-1 rounded text-[11px] border border-[var(--border)] text-[var(--fg-muted)] hover:text-red-500 cursor-pointer"
+              >
+                {labels.remove}
+              </button>
+              )}
+            </details>
           </div>
         )}
       </div>
@@ -797,13 +787,12 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
         {/* Header */}
         <div className="h-11 px-4 border-b border-[var(--border)] flex items-center justify-between shrink-0">
           <div className="flex items-center gap-3">
-            <span className="font-semibold text-[var(--fg)]">Plugin Manager</span>
+            <span className="font-semibold text-[var(--fg)]">{t.services}</span>
             <div className="flex items-center gap-1">
               {(
                 [
-                  ["global", `Global (${globalPlugins.length})`],
-                  ["nodes", `Nodes (${nodes.length})`],
-                  ["ui", `UI (${uiPlugins.length})`],
+                  ["nodes", `${labels.nodes} (${nodes.length})`],
+                  ["global", `${labels.global} (${globalPlugins.length})`],
                 ] as Array<[ManagerTab, string]>
               ).map(([key, label]) => (
                 <button
@@ -823,6 +812,7 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
           </div>
           <button
             type="button"
+            aria-label={labels.close}
             onClick={onClose}
             className="w-6 h-6 rounded flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg)] cursor-pointer"
           >
@@ -831,12 +821,9 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
         </div>
 
         {/* Action bar for capability tabs */}
-        {tab !== "ui" && (
           <div className="px-4 py-2 border-b border-[var(--border)] bg-[var(--surface-muted)] flex items-center justify-between gap-2 shrink-0">
             <div className="text-[11px] text-[var(--fg-muted)] truncate">
-              {tab === "global"
-                ? "Global plugins appear in the O(1) prompt directory across all nodes."
-                : "Node-scoped plugins stay out of the prompt prefix and are discovered on demand via plugins.discover."}
+              {tab === "global" ? labels.shared : labels.heading}
             </div>
             <div className="flex items-center gap-1.5 shrink-0">
               <button
@@ -845,7 +832,7 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
                 onClick={() => void onImportCapabilityPlugin()}
                 className="px-2.5 py-1 rounded border border-[var(--border)] bg-[var(--surface)] text-[var(--fg)] hover:border-[var(--accent)] cursor-pointer"
               >
-                Import Folder
+                {labels.add}
               </button>
               <button
                 type="button"
@@ -853,7 +840,7 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
                 onClick={() => void onReload()}
                 className="px-2.5 py-1 rounded border border-[var(--border)] bg-[var(--surface)] text-[var(--fg)] hover:border-[var(--accent)] cursor-pointer"
               >
-                Reload
+                {labels.reload}
               </button>
               <button
                 type="button"
@@ -861,11 +848,10 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
                 onClick={() => void onRefresh()}
                 className="px-2.5 py-1 rounded border border-[var(--border)] bg-[var(--surface)] text-[var(--fg-muted)] hover:text-[var(--fg)] cursor-pointer"
               >
-                {loading ? "Syncing..." : "Refresh"}
+                {loading ? "…" : labels.refresh}
               </button>
             </div>
           </div>
-        )}
 
         {error && (
           <div className="px-4 py-2 bg-red-500/10 border-b border-red-500/30 text-red-500 text-[11px] shrink-0">
@@ -884,7 +870,7 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
               )}
               {globalPlugins.length === 0 ? (
                 <div className="text-center py-8 text-[var(--fg-muted)]">
-                  No global plugins registered.
+                  {labels.none}
                 </div>
               ) : (
                 globalPlugins.map((rec) => renderPluginCard(rec, true))
@@ -901,7 +887,7 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
                     type="text"
                     value={nodeSearch}
                     onChange={(e) => setNodeSearch(e.target.value)}
-                    placeholder="Filter nodes..."
+                    placeholder={labels.filter}
                     className="w-full px-2 py-1 rounded border border-[var(--border)] bg-[var(--surface-muted)] text-[var(--fg)] text-[11px] outline-none"
                   />
                 </div>
@@ -922,7 +908,7 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
                         <div className="flex items-center justify-between gap-1">
                           <span className="font-medium text-[var(--fg)] truncate">
                             {n.label}
-                            {n.is_self ? " (this)" : ""}
+                            {n.is_self ? ` (${labels.local})` : ""}
                           </span>
                           <span
                             className={`w-1.5 h-1.5 rounded-full shrink-0 ${
@@ -931,7 +917,7 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
                           />
                         </div>
                         <div className="text-[10px] text-[var(--fg-muted)] mt-0.5">
-                          {n.online ? `${n.plugins.length} plugins` : "offline"}
+                          {n.online ? `${n.plugins.length} ${labels.services}` : labels.offline}
                         </div>
                       </button>
                     );
@@ -942,25 +928,20 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
               {/* Right plugin list for selected node */}
               <div className="flex-1 overflow-y-auto p-4 space-y-2">
                 {!activeNode ? (
-                  <div className="text-center py-8 text-[var(--fg-muted)]">No nodes available.</div>
+                  <div className="text-center py-8 text-[var(--fg-muted)]">{labels.empty}</div>
                 ) : !activeNode.online ? (
                   <div className="text-center py-8 text-[var(--fg-muted)]">
-                    Node `{activeNode.label}` is currently offline.
+                    {activeNode.label} · {labels.offline}
                   </div>
                 ) : activeNode.plugins.length === 0 ? (
                   <div className="text-center py-8 text-[var(--fg-muted)]">
-                    No plugins reported on `{activeNode.label}`.
+                    {activeNode.label} · {labels.none}
                   </div>
                 ) : (
                   <>
                     <div className="text-[11px] text-[var(--fg-muted)] mb-2">
-                      Node <span className="font-mono text-[var(--fg)]">{activeNode.label}</span>
-                      {!activeNode.is_self && (
-                        <span>
-                          {" "}
-                          · invoke via <span className="font-mono">{`{ device: "${activeNode.label}" }`}</span>
-                        </span>
-                      )}
+                      <span className="font-mono text-[var(--fg)]">{activeNode.label}</span>
+                      {!activeNode.is_self && <span> · {labels.remote}</span>}
                     </div>
                     {activeNode.plugins.map((rec) => renderPluginCard(rec, activeNode.is_self))}
                   </>
@@ -969,93 +950,6 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
             </>
           )}
 
-          {tab === "ui" && (
-            <div className="flex-1 overflow-y-auto p-4 space-y-3">
-              <div className="flex items-center justify-between">
-                <span className="text-[11px] text-[var(--fg-muted)]">
-                  Desktop UI Shells & Slot Widgets
-                </span>
-                <button
-                  type="button"
-                  onClick={() => void onImportUiPlugin()}
-                  className="px-2.5 py-1 rounded border border-[var(--border)] bg-[var(--surface-muted)] text-[var(--fg)] hover:border-[var(--accent)] cursor-pointer"
-                >
-                  Import UI Plugin
-                </button>
-              </div>
-              <div className="space-y-2">
-                <div className="px-3 py-2.5 rounded-md border border-[var(--border)] bg-[var(--surface-muted)] flex items-center justify-between">
-                  <div>
-                    <div className="font-medium text-[var(--fg)]">Default Minimal Shell</div>
-                    <div className="text-[11px] text-[var(--fg-muted)]">
-                      Built-in three-pane Animus desktop interface.
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => onChangeAppearance({ ...appearance, activePluginId: null })}
-                    className={`px-2.5 py-1 rounded text-[11px] border cursor-pointer ${
-                      !appearance.activePluginId
-                        ? "border-[var(--accent)] text-[var(--accent)] font-medium"
-                        : "border-[var(--border)] text-[var(--fg-muted)]"
-                    }`}
-                  >
-                    {!appearance.activePluginId ? "Active" : "Use"}
-                  </button>
-                </div>
-
-                {uiPlugins.map((p) => {
-                  const isActive = appearance.activePluginId === p.id;
-                  return (
-                    <div
-                      key={p.id}
-                      className="px-3 py-2.5 rounded-md border border-[var(--border)] bg-[var(--surface-muted)] flex items-center justify-between gap-2"
-                    >
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-2">
-                          <span className="font-medium text-[var(--fg)] truncate">{p.name}</span>
-                          {p.builtin && (
-                            <span className="text-[10px] px-1.5 py-0.5 rounded border border-[var(--border)] text-[var(--fg-muted)]">
-                              builtin
-                            </span>
-                          )}
-                        </div>
-                        {p.description && (
-                          <div className="text-[11px] text-[var(--fg-muted)] truncate mt-0.5">
-                            {p.description}
-                          </div>
-                        )}
-                      </div>
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            onChangeAppearance({ ...appearance, activePluginId: p.id })
-                          }
-                          className={`px-2.5 py-1 rounded text-[11px] border cursor-pointer ${
-                            isActive
-                              ? "border-[var(--accent)] text-[var(--accent)] font-medium"
-                              : "border-[var(--border)] text-[var(--fg-muted)]"
-                          }`}
-                        >
-                          {isActive ? "Active" : "Use"}
-                        </button>
-                        {!p.builtin && (
-                          <button
-                            type="button"
-                            onClick={() => void onRemoveUiPlugin(p.id)}
-                            className="px-2 py-1 rounded text-[11px] border border-[var(--border)] text-[var(--fg-muted)] hover:text-red-500 cursor-pointer"
-                          >
-                            Remove
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          )}
         </div>
       </div>
     </div>

@@ -87,7 +87,7 @@ export function Boards({ client, characters, locale }: {
   }
 
   return <>
-    <button type="button" className="shrink-0 text-left px-3 py-2 text-xs cursor-pointer hover:bg-current/5" onClick={() => void launch()}>
+    <button type="button" className="block w-full rounded text-left px-2 py-1.5 text-xs cursor-pointer hover:bg-current/5" onClick={() => void launch()}>
       {t.title}
     </button>
     <dialog ref={dialog} aria-label={t.title} onClose={() => setOpen(false)}

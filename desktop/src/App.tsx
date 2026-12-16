@@ -28,8 +28,9 @@ import { PluginManagerModal } from "./components/PluginManagerModal";
 import { ExperienceSearch } from "./components/ExperienceSearch";
 import { ChatPane, type ChatTurnItem } from "./components/ChatPane";
 import { Boards } from "./components/Boards";
-import { Capture } from "./components/Capture";
-import { LeftSidebar } from "./components/LeftSidebar";
+import { Settings } from "./components/Settings";
+import { Assignments } from "./components/TaskCenter";
+import { LeftSidebar, Navigation } from "./components/LeftSidebar";
 import { MemoryStudio } from "./components/MemoryStudio";
 import { ModelUsage } from "./components/ModelUsage";
 import { NodeHealth } from "./components/NodeHealth";
@@ -356,12 +357,11 @@ export const App: React.FC = () => {
   const [sections, setSections] = useState<InspectorSectionsState>({
     rightOpen: true,
     instructionsOpen: false,
-    providerOpen: false,
-    advancedOpen: false,
   });
   const handleChangeSections = useCallback((patch: Partial<InspectorSectionsState>) => {
     setSections((prev) => ({ ...prev, ...patch }));
   }, []);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [activityModalOpen, setActivityModalOpen] = useState(false);
   const [backupModalOpen, setBackupModalOpen] = useState(false);
   const [pluginModalOpen, setPluginModalOpen] = useState(false);
@@ -817,7 +817,7 @@ export const App: React.FC = () => {
     isStreaming,
     errorBanner,
     onDismissError: () => setErrorBanner(null),
-    inbox: <Inbox client={client} locale={appearance.locale} online={nodeOnline} />,
+    inbox: <Inbox characters={characters} onSelect={setSelectedCharId} client={client} locale={appearance.locale} online={nodeOnline} />,
     onSelectCharacter: setSelectedCharId,
     onCreateCharacter: handleCreateCharacter,
     onDeleteCharacter: handleDeleteCharacter,
@@ -835,15 +835,6 @@ export const App: React.FC = () => {
     attachedFiles,
     onPickFiles: handlePickFiles,
     onAddAttachedFiles: handleAddAttachedFiles,
-    capture: selectedCharId ? (
-      <Capture
-        key={selectedCharId}
-        name={selectedChar?.display_name ?? selectedCharId}
-        locale={appearance.locale}
-        send={handleSend}
-        disabled={isStreaming || attachedFiles.length > 0}
-      />
-    ) : null,
     onRemoveAttachedFile: handleRemoveAttachedFile,
     onSaveCharacter: async (patch: CharacterPatch) => {
       if (!selectedCharId) return;
@@ -890,7 +881,7 @@ export const App: React.FC = () => {
       });
     },
     onOpenActivitySpace: () => setActivityModalOpen(true),
-    taskCenter: <TaskCenter client={client} locale={appearance.locale} selected={selectedCharId} />,
+    taskCenter: <TaskCenter client={client} locale={appearance.locale} />,
     onOpenBackup: () => setBackupModalOpen(true),
     onOpenPlugins: handleOpenPlugins,
     healthPanel: <NodeHealth client={client} locale={appearance.locale} online={nodeOnline} />,
@@ -919,10 +910,20 @@ export const App: React.FC = () => {
     },
   };
 
+  const navigation = <Navigation {...shellProps} onSettings={() => setSettingsOpen(true)} />;
+  const inspector = sections.rightOpen && (
+    <RightInspector key={selectedChar?.character_uuid || selectedCharId} {...shellProps} activePlugin={activePlugin} pluginCtx={pluginCtx}
+      assignments={selectedChar && (
+        <Assignments client={client} locale={appearance.locale} title={t.assignments}
+          character={selectedChar.character_id} name={selectedChar.display_name} />
+      )}
+    />
+  );
+
   return (
     <div className="h-full w-full flex overflow-hidden bg-[var(--bg)] text-[var(--fg)]">
       {ActiveShell ? (
-        <ActiveShell {...shellProps} />
+        <ActiveShell {...shellProps} navigation={navigation} inspector={inspector} />
       ) : (
         <>
           <LeftSidebar
@@ -933,13 +934,7 @@ export const App: React.FC = () => {
             inbox={shellProps.inbox}
             onSelect={setSelectedCharId}
             onCreateCharacter={handleCreateCharacter}
-            identity={identity}
-            syncStatus={syncStatus}
-            nodeOnline={nodeOnline}
-            taskCenter={shellProps.taskCenter}
-            onOpenBackup={() => setBackupModalOpen(true)}
-            onOpenPlugins={handleOpenPlugins}
-            healthPanel={shellProps.healthPanel}
+            navigation={navigation}
             activePlugin={activePlugin}
             pluginCtx={pluginCtx}
           />
@@ -956,47 +951,21 @@ export const App: React.FC = () => {
             onToggleRight={() => handleChangeSections({ rightOpen: !sections.rightOpen })}
             onSend={(text) => void handleSend(text)}
             onStop={handleStop}
-            search={shellProps.search}
+            search={!sections.rightOpen && shellProps.search}
             onRevoke={(ids) => void handleRevoke(ids)}
             attachedFiles={attachedFiles}
             onPickFiles={handlePickFiles}
             onAddAttachedFiles={handleAddAttachedFiles}
             onRemoveAttachedFile={handleRemoveAttachedFile}
-            capture={shellProps.capture}
             activePlugin={activePlugin}
             pluginCtx={pluginCtx}
           />
 
-          {sections.rightOpen && (
-            <RightInspector
-              t={t}
-              character={selectedChar}
-              nodeConfig={nodeConfig}
-              memory={memory}
-              peerCount={peers.length}
-              appearance={appearance}
-              onChangeAppearance={setAppearance}
-              sections={sections}
-              usagePanel={shellProps.usagePanel}
-              onChangeSections={handleChangeSections}
-              uiPlugins={uiPlugins}
-              activePlugin={activePlugin}
-              pluginCtx={pluginCtx}
-              onImportUiPlugin={shellProps.onImportUiPlugin}
-              onRemoveUiPlugin={shellProps.onRemoveUiPlugin}
-              onSaveCharacter={shellProps.onSaveCharacter}
-              onDeleteCharacter={handleDeleteCharacter}
-              onSaveConfig={shellProps.onSaveConfig}
-              memoryStudio={shellProps.memoryStudio}
-              skillStudio={shellProps.skillStudio}
-              onTriggerCompact={shellProps.onTriggerCompact}
-              onTriggerDream={shellProps.onTriggerDream}
-              onOpenActivitySpace={() => setActivityModalOpen(true)}
-            />
-          )}
+          {inspector}
         </>
       )}
 
+      {settingsOpen && <Settings {...shellProps} onClose={() => setSettingsOpen(false)} />}
       {activityModalOpen && (
         <ActivitySpaceModal
           client={client}
@@ -1107,7 +1076,6 @@ export const App: React.FC = () => {
           loading={pluginsLoading}
           error={pluginsError}
           appearance={appearance}
-          uiPlugins={uiPlugins}
           onClose={() => setPluginModalOpen(false)}
           onRefresh={refreshPlugins}
           onReload={async () => {
@@ -1154,9 +1122,6 @@ export const App: React.FC = () => {
               setPluginsError(err instanceof Error ? err.message : String(err));
             }
           }}
-          onChangeAppearance={setAppearance}
-          onImportUiPlugin={shellProps.onImportUiPlugin}
-          onRemoveUiPlugin={shellProps.onRemoveUiPlugin}
         />
       )}
     </div>

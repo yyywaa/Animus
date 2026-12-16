@@ -78,6 +78,11 @@ async fn main() {
     let bound_addr = listener.local_addr().expect("resolve local listener addr");
 
     let plugins = PluginRegistry::new();
+    if std::env::args().nth(1).as_deref() == Some("--desktop-stdio") {
+        animus_node::runtime::tools::desktop::register(&plugins)
+            .expect("register desktop sharing tools");
+        println!("animus.desktop ready");
+    }
     plugins
         .register_tool_docs_capability()
         .expect("register get-tool-docs");

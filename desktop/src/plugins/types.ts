@@ -28,8 +28,6 @@ export interface UiPluginContext {
 export interface InspectorSectionsState {
   rightOpen: boolean;
   instructionsOpen: boolean;
-  providerOpen: boolean;
-  advancedOpen: boolean;
 }
 
 /**
@@ -37,6 +35,8 @@ export interface InspectorSectionsState {
  * (built-in Minimal SVG, built-in Caffeine Coffeeroom, or user-imported full shells).
  */
 export interface AnimusShellProps {
+  navigation: React.ReactNode;
+  inspector: React.ReactNode;
   t: Messages;
   appearance: AppearanceSettings;
   onChangeAppearance: (next: AppearanceSettings) => void;
@@ -67,7 +67,6 @@ export interface AnimusShellProps {
   attachedFiles: string[];
   onPickFiles: () => Promise<void>;
   onAddAttachedFiles: (paths: string[]) => void;
-  capture: React.ReactNode;
   onRemoveAttachedFile: (filePath: string) => void;
   onSaveCharacter: (patch: CharacterPatch) => Promise<void>;
   onSaveConfig: (patch: NodeConfigPatch) => Promise<void>;

@@ -2,6 +2,7 @@
 //! event-injected background task controls (`task.status`, `task.kill`).
 
 pub mod bash_guard;
+pub mod desktop;
 pub mod fs;
 pub mod guardrails;
 pub mod memory;

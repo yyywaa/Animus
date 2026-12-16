@@ -93,6 +93,8 @@ pub trait RemoteToolRouter: Send + Sync {
 /// and cleans up all capabilities owned by that plugin.
 #[derive(Clone, Default)]
 pub struct PluginRegistry {
+    // Set only on the per-turn clone or after bilateral RPC authorization.
+    desktop_actor: Option<Uuid>,
     inner: Arc<RwLock<BTreeMap<(String, Option<String>), RegisteredCapability>>>,
     skills: Arc<RwLock<BTreeMap<(String, String, Option<String>), PluginSkillEntry>>>,
     remote_router: Arc<RwLock<Option<Arc<dyn RemoteToolRouter>>>>,
@@ -101,6 +103,11 @@ pub struct PluginRegistry {
 impl PluginRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn with_desktop_actor(mut self, actor: Uuid) -> Self {
+        self.desktop_actor = Some(actor);
+        self
     }
 
     pub fn set_remote_router(&self, router: Arc<dyn RemoteToolRouter>) {
@@ -399,6 +406,12 @@ impl PluginRegistry {
         cid_from_runtime: Option<String>,
         experience_id: Option<Uuid>,
     ) -> Result<Value, String> {
+        let cid_from_runtime = if super::tools::desktop::is_desktop_tool(tool_name) {
+            let actor = self.desktop_actor.ok_or("desktop tools require an owner-private turn")?;
+            Some(actor.to_string())
+        } else {
+            cid_from_runtime
+        };
         let target_device = args
             .as_object_mut()
             .and_then(|obj| obj.remove("device"))

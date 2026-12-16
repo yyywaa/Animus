@@ -361,6 +361,7 @@ function registerApiProxyIpc(): void {
   });
 }
 
+
 async function ensureLocalNode(): Promise<void> {
   if (await checkHealth(DEFAULT_API_URL)) {
     resolveLocalApiToken(true);
@@ -373,9 +374,10 @@ async function ensureLocalNode(): Promise<void> {
   if (!apiToken) {
     apiToken = crypto.randomBytes(32).toString("hex");
   }
-  nodeProcess = spawn(binary, [], {
+  const local = ["127.0.0.1", "localhost", "[::1]"].includes(new URL(DEFAULT_API_URL).hostname);
+  nodeProcess = spawn(binary, local ? ["--desktop-stdio"] : [], {
     env: { ...process.env, ANIMUS_API_TOKEN: apiToken },
-    stdio: "ignore",
+    stdio: local ? ["pipe", "pipe", "ignore"] : "ignore",
   });
   for (let i = 0; i < 100; i++) {
     await new Promise((r) => setTimeout(r, 150));
@@ -390,7 +392,7 @@ function resolveAppIconPath(): string | null {
   return fs.existsSync(candidate) ? candidate : null;
 }
 
-function createWindow(): void {
+function createWindow(stopSharing: () => void): void {
   const iconPath = resolveAppIconPath();
   const win = new BrowserWindow({
     width: 1180,
@@ -407,6 +409,8 @@ function createWindow(): void {
     },
   });
 
+  win.on("closed", stopSharing);
+  win.webContents.on("render-process-gone", stopSharing);
   const devUrl = process.env.VITE_DEV_SERVER_URL;
   if (devUrl) {
     void win.loadURL(devUrl);
@@ -425,15 +429,21 @@ app.whenReady().then(async () => {
       app.dock.setIcon(img);
     }
   }
-  registerCapture();
   registerUiPluginIpc();
   registerApiProxyIpc();
   await ensureLocalNode();
-  createWindow();
+  const stopSharing = registerCapture(nodeProcess, async () => {
+    const res = await fetch(DEFAULT_API_URL + "/api/v1/characters", {
+      headers: buildProxyHeaders(), signal: AbortSignal.timeout(5000), redirect: "error",
+    });
+    if (!res.ok) throw new Error("Cannot verify local characters");
+    return (await res.json()).characters;
+  });
+  createWindow(stopSharing);
 
   app.on("activate", () => {
     if (BrowserWindow.getAllWindows().length === 0) {
-      createWindow();
+      createWindow(stopSharing);
     }
   });
 });
