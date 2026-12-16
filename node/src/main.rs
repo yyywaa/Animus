@@ -184,6 +184,7 @@ async fn main() {
             state
                 .coordinator
                 .set_pqc_auth(Arc::clone(&vault_arc), node_identity.delegation.clone());
+            let (notify_tx, mut notify_rx) = tokio::sync::mpsc::channel(64);
             match P2pNode::start_with_settings(
                 &config.device_id,
                 &paths.device_key,
@@ -193,7 +194,7 @@ async fn main() {
                 Some(store),
                 Some(vault_arc),
                 plugins.clone(),
-                None,
+                Some(notify_tx),
                 &config.p2p,
             )
             .await
@@ -202,6 +203,12 @@ async fn main() {
                     println!("iroh p2p ready: endpoint_id={}", p2p.endpoint_id());
                     attach_p2p_routing(&plugins, p2p.clone()).expect("attach P2P tool routing");
                     state = state.with_p2p(p2p);
+                    let receiver = state.clone();
+                    tokio::spawn(async move {
+                        while let Some(notice) = notify_rx.recv().await {
+                            receiver.receive_activity(notice).await;
+                        }
+                    });
                 }
                 Err(err) => {
                     eprintln!("warning: iroh p2p failed to start (continuing offline): {err}");

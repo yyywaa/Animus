@@ -244,6 +244,8 @@ fn duplicate_delivery_is_idempotent_and_replay_matches_incremental_fold() {
         200,
         "mac",
         EventPayload::ExperienceUpdated {
+            stream_tip: None,
+            source_endpoint: None,
             experience_id: exp_id,
             title: Some("Design core events".into()),
             status: None,
@@ -281,6 +283,8 @@ fn duplicate_delivery_is_idempotent_and_replay_matches_incremental_fold() {
         400,
         "pc",
         EventPayload::ExperienceUpdated {
+            stream_tip: None,
+            source_endpoint: None,
             experience_id: exp_id,
             title: None,
             status: Some(ExperienceStatus::Completed),
@@ -628,6 +632,8 @@ fn cross_channel_out_of_order_fold_preserves_stream_and_checkpoint() {
         40,
         "pc",
         EventPayload::ExperienceUpdated {
+            stream_tip: None,
+            source_endpoint: None,
             experience_id: exp_id,
             title: Some("Renamed Title".into()),
             status: None,

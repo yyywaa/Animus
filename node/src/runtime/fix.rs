@@ -75,6 +75,10 @@ impl ConflictFixEngine {
             }
             let current_content = working_state.memory_content(&conflict.slot).to_string();
             let current_rev = working_state.memory_revision(&conflict.slot);
+            // The winning revision may still be on a later pull page.
+            if current_rev < conflict.cloud_revision {
+                continue;
+            }
             let prompt = build_fix_prompt(conflict, &current_content);
 
             let outputs = llm

@@ -331,6 +331,15 @@ impl LocalContext {
         append_payload_items(&mut self.items, event, &self.owner_user_id);
     }
 
+    pub(crate) fn append_peer_hint(&mut self, experience_id: Uuid, endpoint: &str) {
+        self.items.push(ContextItem::Message {
+            role: ContextRole::User,
+            content: format!(
+                "[sync_directory_hint] Experience {experience_id} has provisional updates. Use experience.open with source_peer={endpoint} for the latest events."
+            ),
+        });
+    }
+
     /// Appends a lightweight cross-device directory update hint at the tail,
     /// preserving the existing prefix for Prefix Cache hits.
     pub fn append_directory_hint(&mut self, summary: &ExperienceSummary) {

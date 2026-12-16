@@ -46,7 +46,7 @@ export const PluginAccountsPanel: React.FC<PluginAccountsPanelProps> = ({
   const selectedProfile = profiles.find((p) => p.id === selectedProfileId) ?? profiles[0];
 
   useEffect(() => {
-    if (!selectedProfileId && profiles.length > 0) {
+    if (!selectedProfileId && profiles[0]) {
       setSelectedProfileId(profiles[0].id);
     }
   }, [profiles, selectedProfileId]);
@@ -83,8 +83,8 @@ export const PluginAccountsPanel: React.FC<PluginAccountsPanelProps> = ({
   function handleFieldChange(key: string, val: string) {
     setFields((prev) => {
       const next = { ...prev, [key]: val };
-      if (key === "preset" && IMAP_PRESETS[val.trim().toLowerCase()]) {
-        const p = IMAP_PRESETS[val.trim().toLowerCase()];
+      const p = key === "preset" ? IMAP_PRESETS[val.trim().toLowerCase()] : undefined;
+      if (p) {
         next.imap_host = p.imap_host;
         next.imap_port = p.imap_port;
         next.smtp_host = p.smtp_host;

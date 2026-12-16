@@ -349,8 +349,11 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
                 val serverHasMore = data.optBoolean("has_more", false)
 
                 val currentState = _ui.value
+                val removed = data.optJSONArray("revoked_event_ids")?.let { ids ->
+                    (0 until ids.length()).mapTo(mutableSetOf()) { ids.getString(it) }
+                }.orEmpty()
                 val baseMessages = (memoryStreams[key]?.messages ?: currentState.messages)
-                    .filterNot { it.id.startsWith("local-") || it.id.startsWith("reply-") }
+                    .filterNot { it.id in removed || it.id.startsWith("local-") || it.id.startsWith("reply-") }
                 val merged: List<ChatMessage>
                 val nextHasMore: Boolean
                 if (incremental) {

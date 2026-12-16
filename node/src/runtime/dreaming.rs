@@ -140,6 +140,15 @@ impl DreamingEngine {
                 continue;
             }
             if let Some(exp_id) = ev.payload.experience_id() {
+                // The directory can arrive before the corresponding stream page.
+                if state
+                    .experiences
+                    .get(&exp_id)
+                    .and_then(|e| e.stream_tip)
+                    .is_some_and(|id| !state.seen_event_ids.contains(&id))
+                {
+                    continue;
+                }
                 by_experience.entry(exp_id).or_default().push(ev.clone());
             } else {
                 orphan_events.push(ev.clone());

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, watch};
 use uuid::Uuid;
 
-use crate::core::SyncChannel;
+use crate::core::{EventEnvelope, EventPayload, SyncChannel};
 use crate::storage::{
     CloudSyncClient, DataPaths, LocalVault, PendingExperienceSummary, StoreHandle, SyncRoundReport,
 };
@@ -44,6 +44,8 @@ pub struct PendingMeteredPrompt {
 struct PersistedBackupMeta {
     pub last_full_backup_at_ms: Option<i64>,
     pub last_backup_path: Option<String>,
+    #[serde(default)]
+    retry_stream_upload: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -62,6 +64,9 @@ pub struct BackupSyncStatus {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum StreamUploadOutcome {
+    Failed {
+        error: String,
+    },
     Uploaded {
         pushed_count: usize,
         acked_count: usize,
@@ -92,6 +97,7 @@ pub struct BackgroundCoordinator {
     http_override: Option<reqwest::Client>,
     pqc_auth: Arc<RwLock<Option<(Arc<RwLock<LocalVault>>, DeviceDelegation)>>>,
     priority_notify: Arc<Notify>,
+    activity: Arc<Mutex<std::collections::BTreeMap<(Uuid, Uuid), EventEnvelope>>>,
     pending_prompt: Arc<Mutex<Option<PendingMeteredPrompt>>>,
 }
 
@@ -104,6 +110,7 @@ impl BackgroundCoordinator {
             http_override: None,
             pqc_auth: Arc::new(RwLock::new(None)),
             priority_notify: Arc::new(Notify::new()),
+            activity: Arc::default(),
             pending_prompt: Arc::new(Mutex::new(None)),
         }
     }
@@ -120,6 +127,45 @@ impl BackgroundCoordinator {
     pub fn with_http_client(mut self, client: reqwest::Client) -> Self {
         self.http_override = Some(client);
         self
+    }
+
+    /// Coalesce completed turns until the next scheduled Priority round.
+    /// Recording activity never initiates a cloud request.
+    pub(crate) fn record_activity(&self, event: EventEnvelope) {
+        if self
+            .config
+            .read()
+            .unwrap()
+            .cloud
+            .sync_url
+            .as_deref()
+            .is_none_or(|url| url.trim().is_empty())
+        {
+            return;
+        }
+        if let EventPayload::ExperienceUpdated { experience_id, .. } = event.payload {
+            self.activity
+                .lock()
+                .unwrap()
+                .insert((event.character_uuid, experience_id), event);
+        }
+    }
+
+    async fn flush_activity(&self) -> Result<(), String> {
+        let pending = std::mem::take(&mut *self.activity.lock().unwrap());
+        if !pending.is_empty()
+            && let Err(err) = self
+                .store
+                .append_local_batch(pending.values().cloned().collect())
+                .await
+        {
+            let mut activity = self.activity.lock().unwrap();
+            for (key, event) in pending {
+                activity.entry(key).or_insert(event);
+            }
+            return Err(err.to_string());
+        }
+        Ok(())
     }
 
     pub fn notify_priority_change(&self) {
@@ -190,6 +236,7 @@ impl BackgroundCoordinator {
         let Some(client) = self.build_cloud_client(&cfg) else {
             return Ok(None);
         };
+        self.flush_activity().await?;
         let char_uuids = self.local_character_uuids();
         let report = client
             .sync_channel_for_characters(
@@ -311,6 +358,14 @@ impl BackgroundCoordinator {
 
         let pruned = prune_old_backups(&self.paths.backups_dir, cfg.cloud.backup_retention_count);
 
+        let meta = PersistedBackupMeta {
+            last_full_backup_at_ms: Some(now),
+            last_backup_path: Some(dest_path.display().to_string()),
+            retry_stream_upload: !local_only
+                || load_backup_meta(&self.backup_meta_path()).retry_stream_upload,
+        };
+        save_backup_meta(&self.backup_meta_path(), &meta)?;
+
         let stream_upload = if local_only {
             StreamUploadOutcome::Uploaded {
                 pushed_count: 0,
@@ -318,15 +373,10 @@ impl BackgroundCoordinator {
                 pulled_count: 0,
             }
         } else {
-            self.upload_all_pending_streams(&cfg, force_on_metered)
-                .await?
+            self.finish_stream_upload(&cfg, force_on_metered, meta)
+                .await
+                .unwrap_or_else(|error| StreamUploadOutcome::Failed { error })
         };
-
-        let meta = PersistedBackupMeta {
-            last_full_backup_at_ms: Some(now),
-            last_backup_path: Some(dest_path.display().to_string()),
-        };
-        save_backup_meta(&self.backup_meta_path(), &meta)?;
 
         Ok(FullBackupOutcome {
             backup_path: dest_path.display().to_string(),
@@ -443,9 +493,35 @@ impl BackgroundCoordinator {
                 };
                 if due {
                     let _ = bk_coord.run_full_backup(false, false).await;
+                } else {
+                    let _ = bk_coord.retry_stream_upload().await;
                 }
             }
         });
+    }
+
+    pub(crate) async fn retry_stream_upload(&self) -> Result<Option<StreamUploadOutcome>, String> {
+        let meta = load_backup_meta(&self.backup_meta_path());
+        if !meta.retry_stream_upload {
+            return Ok(None);
+        }
+        let cfg = self.config.read().unwrap().clone();
+        self.finish_stream_upload(&cfg, false, meta).await.map(Some)
+    }
+
+    async fn finish_stream_upload(
+        &self,
+        cfg: &NodeConfig,
+        force: bool,
+        mut meta: PersistedBackupMeta,
+    ) -> Result<StreamUploadOutcome, String> {
+        let outcome = self.upload_all_pending_streams(cfg, force).await?;
+        let path = self.backup_meta_path();
+        if load_backup_meta(&path).last_backup_path == meta.last_backup_path {
+            meta.retry_stream_upload = false;
+            save_backup_meta(&path, &meta)?;
+        }
+        Ok(outcome)
     }
 
     async fn upload_all_pending_streams(
@@ -671,4 +747,96 @@ fn prune_old_backups(backups_dir: &Path, keep: usize) -> usize {
         }
     }
     removed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::SqliteStore;
+
+    #[tokio::test]
+    async fn turns_coalesce_into_one_directory_update_before_sync() {
+        let dir = std::env::temp_dir().join(format!("activity-{}", Uuid::now_v7()));
+        let paths = DataPaths::from_root(&dir);
+        paths.ensure_dirs().unwrap();
+        let mut cfg = NodeConfig::load_or_create(&dir.join("config.json"), dir.clone()).unwrap();
+        cfg.cloud.sync_url = Some("invalid-url".into());
+        let store = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths).unwrap());
+        let cid = Uuid::now_v7();
+        store
+            .vault()
+            .await
+            .unwrap()
+            .write()
+            .unwrap()
+            .ensure_character_dek(cid)
+            .unwrap();
+        let coordinator =
+            BackgroundCoordinator::new(paths, store.clone(), Arc::new(RwLock::new(cfg)));
+        let exp = Uuid::now_v7();
+        let latest = Uuid::now_v7();
+        for tip in [Uuid::now_v7(), latest] {
+            coordinator.record_activity(
+                EventEnvelope::new(
+                    Uuid::now_v7(),
+                    cid,
+                    100,
+                    "mac",
+                    EventPayload::ExperienceUpdated {
+                        experience_id: exp,
+                        stream_tip: Some(tip),
+                        source_endpoint: None,
+                        title: None,
+                        status: None,
+                        participants: None,
+                        tags: None,
+                    },
+                )
+                .unwrap(),
+            );
+        }
+        assert!(store.load_events(cid).await.unwrap().is_empty());
+        coordinator.flush_activity().await.unwrap();
+        coordinator.flush_activity().await.unwrap();
+        let events = store.load_events(cid).await.unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            crate::core::CoreState::fold(cid, &events).experiences[&exp].stream_tip,
+            Some(latest)
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn failed_stream_upload_retries_after_restart_without_repeating_backup() {
+        let dir = std::env::temp_dir().join(format!("backup-retry-{}", Uuid::now_v7()));
+        let paths = DataPaths::from_root(&dir);
+        paths.ensure_dirs().unwrap();
+        let mut cfg = NodeConfig::load_or_create(&dir.join("config.json"), dir.clone()).unwrap();
+        cfg.cloud.sync_url = Some("invalid-url".into());
+        cfg.cloud.metered_network_override = Some(false);
+        let cfg = Arc::new(RwLock::new(cfg));
+        let store = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths).unwrap());
+        let first = BackgroundCoordinator::new(paths.clone(), store.clone(), cfg.clone());
+        let result = first.run_full_backup(false, false).await.unwrap();
+        assert!(matches!(
+            result.stream_upload,
+            StreamUploadOutcome::Failed { .. }
+        ));
+        assert!(Path::new(&result.backup_path).is_file());
+        let restarted = BackgroundCoordinator::new(paths, store, cfg.clone());
+        assert!(!restarted.is_full_backup_due());
+        assert!(restarted.retry_stream_upload().await.is_err());
+        assert_eq!(
+            restarted.status().await.unwrap().last_full_backup_at_ms,
+            Some(result.completed_at_ms)
+        );
+        cfg.write().unwrap().cloud.sync_url = None;
+        assert!(matches!(
+            restarted.retry_stream_upload().await.unwrap(),
+            Some(StreamUploadOutcome::SkippedCloudNotConfigured)
+        ));
+        assert!(restarted.retry_stream_upload().await.unwrap().is_none());
+        let _ = fs::remove_dir_all(dir);
+    }
 }

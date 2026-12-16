@@ -284,9 +284,16 @@ async fn compact_engine_auto_extracts_skill_refs_rebuilds_context_and_stays_loss
     let llm: Arc<dyn LlmProvider> = Arc::new(StaticSummaryLlm);
     let sandbox = JsSandbox::new(SandboxConfig::default());
 
-    let mut rt = CharacterRuntime::load(cfg, "mac", store, llm, plugins.clone(), sandbox.clone())
-        .await
-        .unwrap();
+    let mut rt = CharacterRuntime::load(
+        cfg,
+        "mac",
+        store.clone(),
+        llm,
+        plugins.clone(),
+        sandbox.clone(),
+    )
+    .await
+    .unwrap();
 
     let outcome = rt
         .compact_now(CompactTrigger::Manual, vec![])
@@ -326,10 +333,56 @@ async fn compact_engine_auto_extracts_skill_refs_rebuilds_context_and_stays_loss
         "#
     );
     let expanded = sandbox
-        .execute_in_experience(&expand_script, plugins, None, Some("cloudra".into()), Some(exp_id))
+        .execute_in_experience(
+            &expand_script,
+            plugins.clone(),
+            None,
+            Some("cloudra".into()),
+            Some(exp_id),
+        )
         .await
         .unwrap();
     assert_eq!(expanded.value_json, "true");
+
+    let target = store
+        .load_experience_stream(char_uuid.to_string(), exp_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|ev| matches!(ev.payload, EventPayload::InputRecorded { .. }))
+        .unwrap();
+    store
+        .append_local(
+            EventEnvelope::new(
+                Uuid::now_v7(),
+                char_uuid,
+                target.occurred_at + 100,
+                "mac",
+                EventPayload::EventRevoked {
+                    experience_id: exp_id,
+                    target_event_ids: vec![target.event_id],
+                    reason: None,
+                },
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    rt.refresh_from_ledger().await.unwrap();
+    assert!(rt.state().latest_checkpoint(exp_id).is_none());
+    let script = format!(
+        r#"
+        const opened = await callTool("experience.open", {{ experience_id: "{exp_id}" }});
+        const expanded = await callTool("experience.expand_compact", {{ checkpoint_id: "{checkpoint_id}" }});
+        return [...opened.events, ...expanded.events].some(e =>
+            e.payload.content === "ORIGINAL_PRE_COMPACT_USER_MESSAGE" || e.event_id === "{checkpoint_id}");
+    "#
+    );
+    let result = sandbox
+        .execute_in_experience(&script, plugins, None, Some("cloudra".into()), Some(exp_id))
+        .await
+        .unwrap();
+    assert_eq!(result.value_json, "false");
 }
 
 #[tokio::test]

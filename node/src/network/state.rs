@@ -87,6 +87,7 @@ pub struct ApiState {
     pub task_manager: Option<crate::runtime::BackgroundTaskManager>,
     pub(crate) active_jobs: Arc<Mutex<HashSet<String>>>,
     pub coordinator: BackgroundCoordinator,
+    fix_lock: Arc<AsyncMutex<()>>,
     /// Per-character cached live runtimes so append-only `LocalContext` (Prefix Cache)
     /// stays warm across turns and same-character messages/wakeups serialize cleanly.
     runtimes: Arc<Mutex<HashMap<String, Arc<AsyncMutex<CharacterRuntime>>>>>,
@@ -201,6 +202,7 @@ impl ApiState {
             task_manager: None,
             active_jobs: Arc::default(),
             coordinator,
+            fix_lock: Arc::default(),
             runtimes: Arc::new(Mutex::new(HashMap::new())),
             turn_controls: Arc::new(Mutex::new(HashMap::new())),
             stale_runtimes: Arc::new(Mutex::new(HashSet::new())),
@@ -535,10 +537,12 @@ impl ApiState {
     }
 
     pub async fn run_post_sync_fix_and_refresh(&self, pulled: usize) -> Result<usize, String> {
+        let _fix = self.fix_lock.lock().await;
         let characters = self.list_characters()?;
         let device_id = self.config_snapshot().device_id;
         let llm = self.current_llm();
         let mut total_resolved = 0usize;
+        let mut failed = false;
 
         for ch in characters {
             match ConflictFixEngine::resolve_open_conflicts_for_uuid(
@@ -557,6 +561,7 @@ impl ApiState {
                     }
                 }
                 Err(err) => {
+                    failed = true;
                     eprintln!(
                         "warning: conflict fix failed for character `{}`: {err}",
                         ch.character_id
@@ -565,6 +570,7 @@ impl ApiState {
             }
         }
 
+        self.health.service("fix", !failed);
         // Even if publishing the fix fails, the first pull is already committed.
         let follow_up = if total_resolved > 0 {
             self.coordinator.sync_priority_once().await
@@ -605,6 +611,26 @@ impl ApiState {
 
 pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
 
+    /// Called under the Dreaming lease. Only fetch streams with a known gap.
+    /// Provisional peer events cannot advance a persistent dream checkpoint.
+    pub(super) async fn hydrate_for_dream(&self, state: &CoreState) -> Result<(), String> {
+        let Some(cloud) = self.coordinator.cloud_client() else {
+            return Ok(());
+        };
+        let key = state.character_uuid.to_string();
+        for exp in state.experiences.values() {
+            if exp
+                .stream_tip
+                .is_some_and(|id| !state.seen_event_ids.contains(&id))
+            {
+                cloud
+                    .pull_experience_stream(&self.store, &key, exp.experience_id, 500)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Runs incremental Dreaming for all characters that have undigested Stream
     /// events and have not run Dreaming within the last 24 hours.
     /// When cloud sync is configured, acquires a global exclusive
@@ -640,21 +666,30 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
                     && !digested.contains(&ev.event_id)
                     && !folded.revoked_event_ids.contains(&ev.event_id)
             });
-            if !has_undigested {
+            let remote_gap = folded.experiences.values().any(|exp| {
+                exp.stream_tip
+                    .is_some_and(|id| !folded.seen_event_ids.contains(&id))
+            });
+            if !has_undigested && !remote_gap {
                 continue;
             }
 
-            let dream = DreamingEngine::run_dreaming_for_character(
-                char_uuid,
-                &device_id,
-                &ch.model,
-                &self.store,
-                &llm,
-            );
+            let dream = async {
+                self.hydrate_for_dream(&folded).await?;
+                DreamingEngine::run_dreaming_for_character(
+                    char_uuid,
+                    &device_id,
+                    &ch.model,
+                    &self.store,
+                    &llm,
+                )
+                .await
+            };
             let outcome = if let Some(client) = &cloud_client {
                 let lease_key = format!("dream:{char_uuid}");
                 let Some(mut guard) = client
                     .acquire_lease_with_watchdog(
+                        char_uuid,
                         lease_key,
                         &device_id,
                         Duration::from_secs(60),
@@ -729,6 +764,24 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
             }
         });
 
+        // An open conflict survives restart or a failed model call even when
+        // all subsequent sync pages are empty. Only a new fix needs network I/O.
+        let retry = self.clone();
+        let mut fix_shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = fix_shutdown.changed() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(15 * 60)) => {}
+                }
+                if retry.coordinator.cloud_client().is_some()
+                    && let Err(err) = retry.run_post_sync_fix_and_refresh(0).await
+                {
+                    eprintln!("Conflict retry: {err}");
+                }
+            }
+        });
+
         // Loop 2: 24h auto-backup watchdog (pushes metered prompt over SSE if confirmation needed).
         let bk_state = self.clone();
         let mut bk_shutdown = shutdown.clone();
@@ -743,9 +796,26 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
                 if *bk_shutdown.borrow() {
                     break;
                 }
-                if bk_state.coordinator.is_full_backup_due() {
+                if !bk_state.coordinator.is_full_backup_due() {
+                    match bk_state.coordinator.retry_stream_upload().await {
+                        Ok(Some(StreamUploadOutcome::AwaitingMeteredConfirmation { prompt })) => {
+                            bk_state.publish_event(ServerPushEvent::MeteredPromptPending { prompt })
+                        }
+                        Err(err) => {
+                            eprintln!("stream upload retry failed: {err}");
+                            bk_state.health.service("sync", false);
+                        }
+                        _ => {}
+                    }
+                } else {
                     let result = bk_state.coordinator.run_full_backup(false, false).await;
                     bk_state.health.service("backup", result.is_ok());
+                    if let Ok(out) = &result {
+                        if let StreamUploadOutcome::Failed { error } = &out.stream_upload {
+                            eprintln!("backup saved, stream upload failed: {error}");
+                            bk_state.health.service("sync", false);
+                        }
+                    }
                     if let Ok(out) = result
                         && let StreamUploadOutcome::AwaitingMeteredConfirmation { prompt } =
                             out.stream_upload
@@ -797,6 +867,61 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
         });
     }
 
+    pub(super) fn activity_notifier(
+        &self,
+    ) -> impl Fn(&CoreState, Uuid, Uuid, i64) + Send + Sync + 'static + use<> {
+        let peer = self.p2p.clone();
+        let activity = self.coordinator.clone();
+        let source = self.config_snapshot().device_id;
+        move |core, experience_id, tip, at| {
+            if let Some(node) = &peer {
+                node.announce_activity(core, experience_id, tip);
+            }
+            if let Ok(event) = EventEnvelope::new(
+                Uuid::now_v7(),
+                core.character_uuid,
+                at,
+                &source,
+                EventPayload::ExperienceUpdated {
+                    experience_id,
+                    stream_tip: Some(tip),
+                    source_endpoint: peer.as_ref().map(P2pNode::endpoint_id),
+                    title: None,
+                    status: None,
+                    participants: None,
+                    tags: None,
+                },
+            ) {
+                activity.record_activity(event);
+            }
+        }
+    }
+
+    pub async fn receive_activity(&self, notice: super::IncomingNotification) {
+        let Some(id) = notice.experience_id else {
+            return;
+        };
+        let Some(tip) = notice
+            .message
+            .strip_prefix("activity:")
+            .and_then(|s| Uuid::parse_str(s).ok())
+        else {
+            return;
+        };
+        let Ok(ch) = self.resolve_character_by_uuid(notice.character_uuid) else {
+            return;
+        };
+        let cached = self.runtimes.lock().unwrap().get(&ch.scope_key()).cloned();
+        if let Some(rt) = cached {
+            let mut rt = rt.lock().await;
+            if rt.character_uuid() == notice.character_uuid
+                && rt.state().policy.owner_user_id == notice.from_user_id
+            {
+                rt.peer_activity(&notice.from_device_id, id, tip);
+            }
+        }
+    }
+
     pub fn try_acquire_wake_cooldown(
         &self,
         rule_id: Uuid,
@@ -834,17 +959,12 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
     ) -> Result<crate::runtime::TurnOutcome, String> {
         let rt_arc = self.get_or_load_runtime(character_id).await?;
         let (stream_tx, mut stream_rx) = mpsc::channel::<RuntimeStreamEvent>(64);
-        let forward_state = self.clone();
-        let forward_cid = character_id.to_string();
+        // Job output belongs to its Experience and inbox, not the foreground SSE turn.
         let forward_task = tokio::spawn(async move {
             while let Some(ev) = stream_rx.recv().await {
                 if matches!(ev, RuntimeStreamEvent::ToolStarted { .. }) {
                     effects.store(true, std::sync::atomic::Ordering::Release);
                 }
-                forward_state.publish_event(ServerPushEvent::CharacterStream {
-                    character_id: forward_cid.clone(),
-                    event: ev,
-                });
             }
         });
 
@@ -953,7 +1073,7 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
                         let missed = *fire_at_ms < self.started_at_ms.saturating_sub(STALE_GRACE_MS);
                         if !self
                             .acquire_global_wake_lease(
-                                &ch.character_id,
+                                char_uuid,
                                 rule.rule_id,
                                 *fire_at_ms,
                                 rule.target_device.is_none(),
@@ -1002,7 +1122,7 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
                         }
                         if !self
                             .acquire_global_wake_lease(
-                                &ch.character_id,
+                                char_uuid,
                                 rule.rule_id,
                                 slot,
                                 rule.target_device.is_none(),
@@ -1074,7 +1194,7 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
                         let slot = now_ms / (rule.cooldown_secs.max(1) as i64 * 1000);
                         if !self
                             .acquire_global_wake_lease(
-                                &ch.character_id,
+                                char_uuid,
                                 rule.rule_id,
                                 slot,
                                 rule.target_device.is_none(),
@@ -1101,7 +1221,7 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
 
     async fn acquire_global_wake_lease(
         &self,
-        character_id: &str,
+        character_uuid: Uuid,
         rule_id: Uuid,
         slot: i64,
         is_global: bool,
@@ -1114,9 +1234,9 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
         let Some(cloud) = self.coordinator.cloud_client() else {
             return true;
         };
-        let key = format!("wake:{character_id}:{rule_id}:{slot}");
+        let key = format!("wake:{character_uuid}:{rule_id}:{slot}");
         matches!(
-            cloud.acquire_lease(&key, device_id, ttl_secs).await,
+            cloud.acquire_lease(character_uuid, &key, device_id, ttl_secs.saturating_mul(1000)).await,
             Ok(resp) if resp.acquired
         )
     }
@@ -1402,6 +1522,7 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
         )
         .await?;
         Ok(rt
+            .with_activity_notifier(self.activity_notifier())
             .with_priority_notifier(Arc::new(move || {
                 coordinator.notify_priority_change();
             }))
@@ -2071,6 +2192,8 @@ impl ClientRpcHandler for ApiState {
                         now_ms,
                         device_id,
                         EventPayload::ExperienceUpdated {
+                            stream_tip: None,
+                            source_endpoint: None,
                             experience_id,
                             title: None,
                             status: None,
@@ -2130,17 +2253,6 @@ impl ClientRpcHandler for ApiState {
                                             exp.is_visible_to(&caller.user_id, &core.policy)
                                         })
                                     })
-                                    .or_else(|| {
-                                        core.experiences
-                                            .values()
-                                            .filter(|exp| {
-                                                exp.is_visible_to(&caller.user_id, &core.policy)
-                                            })
-                                            .max_by_key(|exp| {
-                                                (exp.last_active_at, exp.experience_id)
-                                            })
-                                            .map(|exp| exp.experience_id)
-                                    })
                             } else {
                                 core.experiences
                                     .values()
@@ -2151,6 +2263,7 @@ impl ClientRpcHandler for ApiState {
                         }
                     };
                     let mut messages = Vec::new();
+                    let mut revoked_event_ids = Vec::new();
                     if let Some(eid) = exp_id {
                         let stream = self
                             .store
@@ -2159,6 +2272,7 @@ impl ClientRpcHandler for ApiState {
                             .map_err(|e| e.to_string())?;
                         for ev in stream {
                             if core.revoked_event_ids.contains(&ev.event_id) {
+                                revoked_event_ids.push(ev.event_id);
                                 continue;
                             }
                             match ev.payload {
@@ -2270,6 +2384,7 @@ impl ClientRpcHandler for ApiState {
                         "messages": page,
                         "has_more": has_more,
                         "incremental": incremental,
+                        "revoked_event_ids": revoked_event_ids,
                         "total_count": total_count,
                     })
                 }
@@ -2304,6 +2419,7 @@ impl ClientRpcHandler for ApiState {
                     let _lease = if let Some(cloud) = self.coordinator.cloud_client() {
                         match cloud
                             .acquire_lease_with_watchdog(
+                                uuid,
                                 format!("dream:{uuid}"),
                                 &device_id,
                                 Duration::from_secs(60),
@@ -2321,6 +2437,7 @@ impl ClientRpcHandler for ApiState {
                     } else {
                         None
                     };
+                    self.hydrate_for_dream(&core).await?;
                     let outcome = DreamingEngine::run_dreaming_for_character(
                         uuid,
                         &device_id,

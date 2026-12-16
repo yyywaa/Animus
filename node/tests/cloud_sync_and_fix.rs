@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use animus_crypto::{EventHeader, decrypt_payload, encrypt_payload};
+use animus_crypto::EventHeader;
 use animus_node::core::{
     CharacterPolicy, CoreState, EventEnvelope, EventPayload, ExperienceKind, InputOrigin,
     MemorySlot, MemoryUpdateSource, ModelOutputItem, SyncChannel,
@@ -13,7 +13,6 @@ use animus_node::runtime::{
 };
 use animus_node::storage::{
     CloudSyncClient, DataPaths, EncryptedEventWire, SqliteStore, StoreHandle,
-    event_header_for_envelope,
 };
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -91,6 +90,7 @@ struct SyncResp {
     channel: String,
     acked: Vec<SyncAck>,
     rejected_event_ids: Vec<Uuid>,
+    conflicts: Vec<serde_json::Value>,
     remote_events: Vec<CloudEvRec>,
     next_cursor: u64,
 }
@@ -138,6 +138,7 @@ async fn cloud_sync_handler(
 
     let mut acked = Vec::new();
     let mut rejected_event_ids = Vec::new();
+    let mut conflicts = Vec::new();
 
     for ev in &req.pending_events {
         let h = &ev.header;
@@ -209,49 +210,14 @@ async fn cloud_sync_handler(
                     )
                     .unwrap();
 
-                // In this integration test, decrypt using TEST_SHARED_DEK to emit an encrypted ConflictRecorded.
-                let pt = decrypt_payload(&TEST_SHARED_DEK, h, &payload_enc).unwrap();
-                let payload: EventPayload = serde_json::from_slice(&pt).unwrap();
-                let (slot, content) = match payload {
-                    EventPayload::MemoryUpdated { slot, content, .. } => (slot, content),
-                    _ => unreachable!(),
-                };
-                let conflict_ev = EventEnvelope::new(
-                    Uuid::now_v7(),
-                    h.character_uuid,
-                    now_ms,
-                    h.source_device_id.clone(),
-                    EventPayload::ConflictRecorded {
-                        slot,
-                        rejected_event_id: h.event_id,
-                        base_revision,
-                        cloud_revision: current_rev as u64,
-                        local_content: content,
-                    },
-                )
-                .unwrap();
-                let ch = event_header_for_envelope(&conflict_ev, h.dek_version);
-                let cpt = serde_json::to_vec(&conflict_ev.payload).unwrap();
-                let cenc = encrypt_payload(&TEST_SHARED_DEK, &ch, &cpt).unwrap();
-                conn.execute(
-                    "INSERT INTO cloud_events (
-                        event_id, character_uuid, channel, event_type, experience_id,
-                        slot_key, base_revision, resolves_conflict_id, occurred_at,
-                        source_device_id, dek_version, payload_enc
-                     ) VALUES (?1, ?2, 'priority', ?3, NULL, ?4, ?5, NULL, ?6, ?7, ?8, ?9)",
-                    params![
-                        ch.event_id.to_string(),
-                        ch.character_uuid.to_string(),
-                        ch.event_type,
-                        ch.slot_key,
-                        ch.base_revision.map(|r| r as i64),
-                        ch.occurred_at,
-                        ch.source_device_id,
-                        ch.dek_version as i64,
-                        cenc,
-                    ],
-                )
-                .unwrap();
+                // The Worker sees only headers and ciphertext.
+                conflicts.push(serde_json::json!({
+                    "rejected_event_id": h.event_id,
+                    "character_uuid": h.character_uuid,
+                    "slot_key": slot_key,
+                    "base_revision": base_revision,
+                    "cloud_revision": current_rev,
+                }));
                 rejected_event_ids.push(h.event_id);
                 continue;
             }
@@ -361,6 +327,7 @@ async fn cloud_sync_handler(
         channel: req.channel,
         acked,
         rejected_event_ids,
+        conflicts,
         remote_events,
         next_cursor,
     }))
@@ -569,8 +536,12 @@ async fn scoped_pull_keeps_each_characters_cursor_across_rounds() {
                 if id == Uuid::from_u128(3) {
                     return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error":"device_not_whitelisted"})));
                 }
+                let acked: Vec<_> = req.pending_events.iter().enumerate().map(|(i, event)| SyncAck {
+                    event_id: event.header.event_id,
+                    cloud_seq: 105 + i as u64,
+                }).collect();
                 (StatusCode::OK, Json(serde_json::json!({
-                    "acked": [], "rejected_event_ids": [], "remote_events": [],
+                    "acked": acked, "rejected_event_ids": [], "remote_events": [],
                     "next_cursor": if id == a { 104 } else { 102 }
                 })))
             }
@@ -592,6 +563,45 @@ async fn scoped_pull_keeps_each_characters_cursor_across_rounds() {
     assert_eq!(report.failures.len(), 1);
     assert!(report.failures[0].contains(&denied.to_string()));
     assert!(report.failures[0].contains("device_not_whitelisted"));
+    // The denied character fills an entire page before the healthy character.
+    for id in [denied, denied, a] {
+        store
+            .vault()
+            .await
+            .unwrap()
+            .write()
+            .unwrap()
+            .put_dek(id, 1, TEST_SHARED_DEK)
+            .unwrap();
+        store
+            .append_local(
+                EventEnvelope::new(
+                    Uuid::now_v7(),
+                    id,
+                    1_700_000_000_000,
+                    "pc",
+                    EventPayload::ExperienceCreated {
+                        experience_id: Uuid::now_v7(),
+                        title: None,
+                        kind: ExperienceKind::Group,
+                        participants: BTreeSet::new(),
+                        tags: BTreeSet::new(),
+                    },
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+    }
+    let report = client
+        .sync_channel_for_characters(&store, "pc", SyncChannel::Priority, 2, &[a, denied])
+        .await
+        .unwrap();
+    assert_eq!(report.acked_count, 1);
+    assert_eq!(report.failures.len(), 1);
+    let pending = store.list_pending(SyncChannel::Priority, 10).await.unwrap();
+    assert_eq!(pending.len(), 2);
+    assert!(pending.iter().all(|e| e.header.character_uuid == denied));
     server.abort();
 }
 
@@ -732,14 +742,14 @@ async fn optimistic_lock_conflict_fix_and_single_resolution_guard() {
     assert_eq!(vps_r1.acked_count, 1);
     assert_eq!(vps_r1.rejected_count, 0);
 
-    // 2. Mac syncs -> rejected by optimistic lock, receives VPS's event + ConflictRecorded(C1).
+    // 2. Mac syncs -> rejected by optimistic lock, receives VPS's event and creates C1 locally.
     let mac_r1 = client
         .sync_channel(&mac_store, "mac", SyncChannel::Priority, 100)
         .await
         .unwrap();
     assert_eq!(mac_r1.acked_count, 0);
     assert_eq!(mac_r1.rejected_count, 1);
-    assert_eq!(mac_r1.pulled_count, 2);
+    assert_eq!(mac_r1.pulled_count, 1);
 
     let mac_state_after_conflict = CoreState::fold(
         cid,
@@ -754,6 +764,11 @@ async fn optimistic_lock_conflict_fix_and_single_resolution_guard() {
     );
     assert_eq!(mac_state_after_conflict.open_conflicts.len(), 1);
     let conflict_id = *mac_state_after_conflict.open_conflicts.keys().next().unwrap();
+
+    assert_eq!(
+        mac_state_after_conflict.open_conflicts[&conflict_id].local_content,
+        "Mac fact: debugging Iroh relay"
+    );
 
     // 3. Mac runs independent ConflictFixEngine -> emits single atomic fix event.
     let merger: Arc<dyn LlmProvider> = Arc::new(MockMergerLlm {
@@ -775,7 +790,7 @@ async fn optimistic_lock_conflict_fix_and_single_resolution_guard() {
         .sync_channel(&mac_store, "mac", SyncChannel::Priority, 100)
         .await
         .unwrap();
-    assert_eq!(mac_r2.acked_count, 1);
+    assert_eq!(mac_r2.acked_count, 2); // C1 and its resolution
     assert_eq!(mac_r2.rejected_count, 0);
 
     // 5. Duplicate attempt to resolve the SAME conflict_id (even with matching base_revision=2) must be rejected.
@@ -894,7 +909,12 @@ async fn exclusive_lease_acquisition_rejection_and_expiry_takeover() {
 
     // VPS acquires the dreaming lease for 30s.
     let vps_lease = client
-        .acquire_lease("dream:cloudra", "vps", 30_000)
+        .acquire_lease(
+            char_uuid("cloudra"),
+            &format!("dream:{}", char_uuid("cloudra")),
+            "vps",
+            30_000,
+        )
         .await
         .unwrap();
     assert!(vps_lease.acquired);
@@ -902,7 +922,12 @@ async fn exclusive_lease_acquisition_rejection_and_expiry_takeover() {
 
     // Mac tries immediately -> rejected while VPS lease is still active.
     let mac_denied = client
-        .acquire_lease("dream:cloudra", "mac", 30_000)
+        .acquire_lease(
+            char_uuid("cloudra"),
+            &format!("dream:{}", char_uuid("cloudra")),
+            "mac",
+            30_000,
+        )
         .await
         .unwrap();
     assert!(!mac_denied.acquired);
@@ -911,7 +936,12 @@ async fn exclusive_lease_acquisition_rejection_and_expiry_takeover() {
     // Advance cloud clock by 31 seconds -> VPS lease expires, Mac takes over.
     *cloud.clock_offset_ms.lock().unwrap() = 31_000;
     let mac_takeover = client
-        .acquire_lease("dream:cloudra", "mac", 30_000)
+        .acquire_lease(
+            char_uuid("cloudra"),
+            &format!("dream:{}", char_uuid("cloudra")),
+            "mac",
+            30_000,
+        )
         .await
         .unwrap();
     assert!(mac_takeover.acquired);
@@ -928,7 +958,8 @@ async fn lease_watchdog_renews_while_healthy_and_cancels_when_lost() {
     // VPS grabs a 1s lease with 100ms watchdog renewal.
     let mut guard = client
         .acquire_lease_with_watchdog(
-            "dream:cloudra",
+            char_uuid("cloudra"),
+            format!("dream:{}", char_uuid("cloudra")),
             "vps",
             Duration::from_secs(1),
             Duration::from_millis(100),
@@ -944,7 +975,12 @@ async fn lease_watchdog_renews_while_healthy_and_cancels_when_lost() {
     // Simulate VPS pause: cloud clock jumps past expiry and Mac legitimately takes over.
     *cloud.clock_offset_ms.lock().unwrap() = 5_000;
     let mac = client
-        .acquire_lease("dream:cloudra", "mac", 30_000)
+        .acquire_lease(
+            char_uuid("cloudra"),
+            &format!("dream:{}", char_uuid("cloudra")),
+            "mac",
+            30_000,
+        )
         .await
         .unwrap();
     assert!(mac.acquired);
@@ -1209,7 +1245,7 @@ async fn api_state_auto_fixes_conflicts_and_runs_lease_guarded_dreaming() {
     // Hold lease explicitly for VPS to prove Mac skips when another device holds it.
     let cloud_client = loopback_sync_client(&base_url);
     let lease = cloud_client
-        .acquire_lease(&format!("dream:{cid}"), "vps", 30_000)
+        .acquire_lease(cid, &format!("dream:{cid}"), "vps", 30_000)
         .await
         .unwrap();
     assert!(lease.acquired);

@@ -94,6 +94,7 @@ impl ApiState {
             steps: data.steps,
             depends_on: data.depends_on,
             completed_steps: 0,
+            result_event_id: None,
             allow_tools: data.allow_tools,
             target: (data.allow_tools || !global).then(|| owner.clone()),
             global,
@@ -229,7 +230,7 @@ impl ApiState {
             let dependency = match job.depends_on {
                 Some(dep_id) => match heads.iter().find(|h| h.job.id == dep_id) {
                     Some(h) if h.job.phase == Phase::Done && (!job.global || h.synced) => {
-                        Some((h.job.title.clone(), h.job.experience_id))
+                        Some(h.job.clone())
                     }
                     _ => continue,
                 },
@@ -240,13 +241,14 @@ impl ApiState {
                     continue;
                 };
                 if !head.synced {
-                    self.coordinator.sync_priority_once().await?;
+                    self.coordinator.priority_report().await?;
                     continue;
                 }
                 let key = format!("job:{char_uuid}:{}:step:{}", job.id, job.completed_steps);
                 let holder = format!("{here}:{}", Uuid::new_v4());
                 let Some(lease) = cloud
                     .acquire_lease_with_watchdog(
+                        char_uuid,
                         key,
                         holder,
                         Duration::from_secs(30),
@@ -273,7 +275,7 @@ impl ApiState {
         char_uuid: Uuid,
         head: JobHead,
         mut lease: Option<LeaseGuard>,
-        dependency: Option<(String, Uuid)>,
+        dependency: Option<Job>,
     ) -> Result<bool, String> {
         let mut job = head.job;
         let id = job.id;
@@ -292,12 +294,13 @@ impl ApiState {
             .append_job(character, char_uuid, head.revision, job.clone())
             .await?;
         if job.global {
-            self.coordinator.sync_priority_once().await?;
+            self.coordinator.priority_report().await?;
             let Some(current) = self.job_head(char_uuid, id).await? else {
                 return Ok(false);
             };
             if !current.synced
                 || current.revision != revision
+                || current.job.run != Some(run)
                 || lease.as_ref().is_none_or(LeaseGuard::is_cancelled)
             {
                 return Ok(false);
@@ -321,6 +324,9 @@ impl ApiState {
         if let Some(mut current) = self.job_head(char_uuid, id).await?
             && current.job.run == Some(run)
         {
+            let result = result.map(|event_id| {
+                current.job.result_event_id = Some(event_id);
+            });
             current
                 .job
                 .finish(result, now(), effects.load(Ordering::Acquire));
@@ -330,13 +336,68 @@ impl ApiState {
         Ok(true)
     }
 
+    // Only a committed result for the expected step can satisfy a handoff.
+    // Older job records have no result pointer, so use their last final answer.
+    async fn job_result(&self, cid: Uuid, job: &Job) -> Result<String, String> {
+        let key = cid.to_string();
+        let mut stream = self
+            .store
+            .load_experience_stream(&key, job.experience_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        if job.global
+            && !stream
+                .iter()
+                .any(|e| Some(e.event_id) == job.result_event_id)
+            && let Some(cloud) = self.coordinator.cloud_client()
+        {
+            cloud
+                .pull_experience_stream(&self.store, &key, job.experience_id, 500)
+                .await?;
+            stream = self
+                .store
+                .load_experience_stream(&key, job.experience_id)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        let core = crate::core::CoreState::fold(cid, &stream);
+        core.retain_visible_stream(&mut stream);
+        stream
+            .iter()
+            .rev()
+            .find_map(|event| {
+                if job.result_event_id.is_some_and(|id| id != event.event_id) {
+                    return None;
+                }
+                let EventPayload::AgentStepCompleted { outputs, .. } = &event.payload else {
+                    return None;
+                };
+                outputs.iter().rev().find_map(|item| match item {
+                    crate::core::ModelOutputItem::Message { text } if !text.trim().is_empty() => {
+                        Some(text.clone())
+                    }
+                    _ => None,
+                })
+            })
+            .ok_or_else(|| {
+                format!(
+                    "Job '{}' result unavailable on this device. Sync its experience and retry.",
+                    job.title
+                )
+            })
+    }
+
     async fn execute_step(
         &self,
         character: &str,
         job: &Job,
-        dependency: Option<&(String, Uuid)>,
+        dependency: Option<&Job>,
         effects: Arc<AtomicBool>,
-    ) -> Result<(), String> {
+    ) -> Result<Uuid, String> {
+        let cid = self.resolve_job_character_uuid(character)?;
+        if job.completed_steps > 0 {
+            self.job_result(cid, job).await?;
+        }
         let step_idx = usize::from(job.completed_steps);
         let step = job
             .steps
@@ -352,9 +413,11 @@ impl ApiState {
                 job.title,
                 job.id
             );
-            if let Some((dep_title, dep_exp_id)) = dependency {
+            if let Some(parent) = dependency {
+                let result = self.job_result(cid, parent).await?;
                 text.push_str(&format!(
-                    "Prerequisite job \"{dep_title}\" completed in experience {dep_exp_id} (use experience.open if you need its details).\n"
+                    "Prerequisite job {:?} (experience {}) returned:\n{}\n",
+                    parent.title, parent.experience_id, result
                 ));
             }
             if !job.allow_tools {
@@ -382,7 +445,24 @@ impl ApiState {
             .as_deref()
             .is_some_and(|m| !m.trim().is_empty())
         {
-            Ok(())
+            // Upload at the step boundary. Transport failure must not replay
+            // a completed step or its side effects; pending events remain local.
+            if job.global {
+                match self
+                    .coordinator
+                    .upload_experiences(vec![job.experience_id], false)
+                    .await
+                {
+                    Ok(crate::runtime::StreamUploadOutcome::AwaitingMeteredConfirmation {
+                        prompt,
+                    }) => self.publish_event(ServerPushEvent::MeteredPromptPending { prompt }),
+                    Err(e) => eprintln!("Job result pending upload: {e}"),
+                    _ => {}
+                }
+            }
+            outcome
+                .final_event_id
+                .ok_or_else(|| "Missing job result event".into())
         } else {
             Err("No final answer".into())
         }
@@ -517,6 +597,20 @@ mod tests {
         assert_eq!(h2.job.phase, Phase::Done);
         assert_eq!(h2.job.experience_id, exp_id);
 
+        let mut unavailable = h2.job.clone();
+        unavailable.result_event_id = Some(Uuid::now_v7());
+        assert!(state.job_result(char_uuid, &unavailable).await.is_err());
+        let ledger = state
+            .store
+            .load_for_fold(char_uuid.to_string())
+            .await
+            .unwrap();
+        let core = crate::core::CoreState::fold(char_uuid, &ledger);
+        assert_eq!(
+            core.resolve_active_experience_for_device(&state.config_snapshot().device_id),
+            None
+        );
+
         // Verify both steps passed zero tools AND included the character's Soul memory.
         let reqs = recorded.lock().unwrap();
         assert_eq!(reqs.len(), 2);
@@ -647,7 +741,11 @@ mod tests {
         let reqs = recorded.lock().unwrap();
         let parent_exp_str = parent.job.experience_id.to_string();
         let child_saw_parent_exp = reqs.last().unwrap().0.iter().any(|item| match item {
-            ContextItem::Message { content, .. } => content.contains(&parent_exp_str),
+            ContextItem::Message { content, .. } => {
+                content.contains(&parent_exp_str)
+                    && content.contains("Done.")
+                    && !content.contains("use experience.open")
+            }
             _ => false,
         });
         assert!(child_saw_parent_exp);

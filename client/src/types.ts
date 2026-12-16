@@ -160,6 +160,7 @@ export interface BackupSyncStatus {
 }
 
 export type StreamUploadOutcome =
+  | { status: "failed"; error: string }
   | {
       status: "uploaded";
       pushed_count: number;

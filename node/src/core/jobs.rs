@@ -30,6 +30,9 @@ pub struct Job {
     /// Number of completed steps (`0..=steps.len()`). Actual outputs live in
     /// `experience_id`'s Experience Stream rather than being duplicated here.
     pub completed_steps: u16,
+    /// The stream event a successor must have before continuing this job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_event_id: Option<Uuid>,
     pub phase: Phase,
     pub attempts: u8,
     pub not_before: i64,
