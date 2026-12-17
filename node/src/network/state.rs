@@ -1686,6 +1686,10 @@ impl ClientRpcHandler for ApiState {
                         "default_model": cfg.llm.default_model,
                         "peer_count": devices.len(),
                         "recoverable_chat": true,
+                        "can_create_character": caller.tier == DeviceTrustTier::FullTerritory
+                            && self.territory.check_user_device_scope(
+                                &caller.user_id, &caller.device_id, PeerScope::ClientAdmin,
+                            ) == AuthResult::Allowed,
                     })
                 }
                 "list_inbox" => {
@@ -1762,6 +1766,19 @@ impl ClientRpcHandler for ApiState {
                             "model": ch.model,
                             "base_instructions": ch.base_instructions,
                             "soul_preview": soul_preview,
+                            "access_role": if core.policy.is_owner(&caller.user_id) {
+                                "owner"
+                            } else if core.policy.can_direct_chat(&caller.user_id) {
+                                "chat"
+                            } else {
+                                "observe"
+                            },
+                            "can_manage": caller.tier == DeviceTrustTier::FullTerritory
+                                && core.policy.is_owner(&caller.user_id)
+                                && self.territory.check_character_scope(
+                                    &caller.user_id, &caller.device_id, uuid, owner_uid,
+                                    PeerScope::ClientAdmin,
+                                ) == AuthResult::Allowed,
                         }));
                     }
                     serde_json::json!({ "characters": items })

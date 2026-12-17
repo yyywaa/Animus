@@ -28,6 +28,8 @@ data class AnimusUiState(
     val activeHostId: String? = null,
     val remoteDeviceId: String = "",
     val hostOnline: Boolean = false,
+    val canCreateCharacter: Boolean = false,
+    val characterListFailed: Boolean = false,
     val loading: Boolean = false,
     val characters: List<CharacterItem> = emptyList(),
     val messages: List<ChatMessage> = emptyList(),
@@ -172,6 +174,7 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
                 _ui.update {
                     it.copy(
                         hostOnline = true,
+                        canCreateCharacter = info.optBoolean("can_create_character"),
                         remoteDeviceId = info.optString("device_id", host.label),
                     )
                 }
@@ -179,6 +182,7 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
                 _ui.update {
                     it.copy(
                         hostOnline = false,
+                        canCreateCharacter = false,
                         loading = false,
                         errorBanner = err.message,
                     )
@@ -207,18 +211,19 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
                                     reasoningEffort = obj.optString("reasoning_effort", ""),
                                     characterUuid = cuuid,
                                     ownerUserId = obj.optString("owner_user_id", ""),
+                                    canManage = obj.optBoolean("can_manage"),
                                     accessRole = CharacterAccessRole.parse(
-                                        obj.optString("access_role", "owner")
+                                        obj.optString("access_role", "chat")
                                     ),
                                 )
                             )
                         }
                     }
                     cache.saveCharacters(host.endpointId, list)
-                    _ui.update { it.copy(characters = list, loading = false) }
+                    _ui.update { it.copy(characters = list, loading = false, characterListFailed = false) }
                 }
                 .onFailure { err ->
-                    _ui.update { it.copy(loading = false, errorBanner = err.message) }
+                    _ui.update { it.copy(loading = false, characterListFailed = true, errorBanner = err.message) }
                 }
         }
     }
@@ -446,6 +451,7 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
     fun sendMessage(characterId: String, rawText: String): Boolean {
         val text = rawText.trim()
         val host = _ui.value.activeHost ?: return false
+        if (_ui.value.characterById(characterId)?.canSendMessage() != true) return false
         if (text.isEmpty() || (host.endpointId to characterId) in activeSends) return false
         if (prefs.pendingChat(host.endpointId, characterId) != null) {
             _ui.update { it.copy(pendingRetry = true) }

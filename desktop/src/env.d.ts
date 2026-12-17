@@ -33,6 +33,7 @@ export interface SharingState {
 declare global {
   interface Window {
     animusDesktop?: {
+      startupIssue?: () => Promise<"missing" | "launch" | "exited" | "timeout" | null>;
       apiUrl: string;
       platform: string;
       listUserUiPlugins: () => Promise<DiskUiPluginPack[]>;

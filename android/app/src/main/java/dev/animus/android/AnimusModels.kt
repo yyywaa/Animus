@@ -13,7 +13,8 @@ enum class CharacterAccessRole {
         fun parse(raw: String?): CharacterAccessRole = when (raw?.lowercase()) {
             "observe" -> OBSERVE
             "chat" -> CHAT
-            else -> OWNER
+            "owner" -> OWNER
+            else -> CHAT
         }
     }
 }
@@ -49,7 +50,8 @@ data class CharacterItem(
     val reasoningEffort: String = "",
     val characterUuid: String = characterId,
     val ownerUserId: String = "",
-    val accessRole: CharacterAccessRole = CharacterAccessRole.OWNER,
+    val accessRole: CharacterAccessRole = CharacterAccessRole.CHAT,
+    val canManage: Boolean = false,
 ) {
     fun canSendMessage(): Boolean = accessRole != CharacterAccessRole.OBSERVE
 }

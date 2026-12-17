@@ -1480,6 +1480,8 @@ async fn observe_group_member_pulls_stream_but_cannot_chat_and_stranger_hidden_f
     };
     let obs_parsed: Value = serde_json::from_str(&obs_list_json).unwrap();
     assert_eq!(obs_parsed["characters"].as_array().unwrap().len(), 1);
+    assert_eq!(obs_parsed["characters"][0]["access_role"], "observe");
+    assert_eq!(obs_parsed["characters"][0]["can_manage"], false);
     assert_eq!(
         obs_parsed["characters"][0]["character_uuid"],
         char_uuid.to_string()
@@ -2364,6 +2366,8 @@ async fn territory_character_target_filters_list_characters_and_any_of_owner_enf
     let bob_chars = bob_parsed["characters"].as_array().unwrap();
     assert_eq!(bob_chars.len(), 1, "bob should only see char_a: {bob_parsed}");
     assert_eq!(bob_chars[0]["character_uuid"], char_a.to_string());
+    assert_eq!(bob_chars[0]["access_role"], "chat");
+    assert_eq!(bob_chars[0]["can_manage"], false);
 
     // Bob cannot query or chat with char_b even though char_b's CharacterPolicy includes Bob.
     let bob_char_b = node_bob

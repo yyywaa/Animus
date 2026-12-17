@@ -30,7 +30,9 @@ export function NodeHealth({ client, locale, online }: { client: AnimusClient; l
   const [failed, setFailed] = useState(false);
   const [tick, refresh] = useState(0);
   const [open, setOpen] = useState(false);
-  const offline = !online || failed;
+  const unavailable = !online ? t.offline : failed
+    ? { zh: "诊断不可用", en: "Diagnostics unavailable", ja: "診断を取得できません" }[locale]
+    : null;
   const usage = report?.storage.usage;
   const count = report?.alerts.length ?? 0;
 
@@ -55,8 +57,8 @@ export function NodeHealth({ client, locale, online }: { client: AnimusClient; l
     <button type="button" className="flex items-center justify-between w-full text-[11px] py-1 px-2 cursor-pointer"
       onClick={() => { setOpen(true); dialog.current?.showModal(); }}>
       {t.name}
-      <span className={offline || count ? "text-[var(--danger)] font-semibold" : "text-[var(--accent)]"}>
-        {offline ? t.offline : report ? count || t.ok : "…"}
+      <span className={unavailable || count ? "text-[var(--danger)] font-semibold" : "text-[var(--accent)]"}>
+        {unavailable ?? (report ? count || t.ok : "…")}
       </span>
     </button>
     <dialog ref={dialog} aria-label={t.name} onClose={() => setOpen(false)}
@@ -87,7 +89,7 @@ export function NodeHealth({ client, locale, online }: { client: AnimusClient; l
           <time>{new Date(line.time).toLocaleString(locale)}</time>
           <span>{reason(line.kind)}</span>
         </div>)}
-      </div> : <p className="p-6 text-center">{offline ? t.offline : "…"}</p>}
+      </div> : <p className="p-6 text-center">{unavailable ?? "…"}</p>}
     </dialog>
   </>;
 }

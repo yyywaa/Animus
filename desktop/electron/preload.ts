@@ -1,6 +1,7 @@
 import { contextBridge, ipcRenderer, webUtils } from "electron";
 
 contextBridge.exposeInMainWorld("animusDesktop", {
+  startupIssue: () => ipcRenderer.invoke("animus:startup-issue"),
   apiUrl: process.env.ANIMUS_URL || "http://127.0.0.1:8787",
   platform: process.platform,
   listUserUiPlugins: () => ipcRenderer.invoke("animus:list-ui-plugins"),

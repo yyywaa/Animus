@@ -66,13 +66,15 @@ export const CloudraAcidShell: React.FC<AnimusShellProps> = ({
   isStreaming,
   errorBanner,
   onDismissError,
-  inbox,
+  unreadBadge,
   onSelectCharacter,
   onCreateCharacter,
   onSend,
   onStop,
   search,
   onRevoke,
+  draft,
+  setDraft,
   attachedFiles,
   onPickFiles,
   onAddAttachedFiles,
@@ -84,7 +86,6 @@ export const CloudraAcidShell: React.FC<AnimusShellProps> = ({
   const [newName, setNewName] = useState("");
 
   // Composer state
-  const [draft, setDraft] = useState("");
   const [expandedInput, setExpandedInput] = useState(false);
   const [dragActive, setDragActive] = useState(false);
   const [openReasoning, setOpenReasoning] = useState<Record<string, boolean>>({});
@@ -257,7 +258,6 @@ export const CloudraAcidShell: React.FC<AnimusShellProps> = ({
 
         {/* Character list */}
         <div className="flex-1 overflow-y-auto px-3 pb-4 space-y-1">
-          {inbox}
           {boards}
           <div
             className="px-2.5 py-1 text-[11px] font-medium tracking-wide"
@@ -291,6 +291,7 @@ export const CloudraAcidShell: React.FC<AnimusShellProps> = ({
                       }}
                     />
                     <span className="text-[13px] font-medium truncate">{ch.display_name}</span>
+                    {unreadBadge(ch)}
                   </div>
                   <div className="pl-3.5 mt-0.5 text-[11px] truncate" style={{ color: ACID.fgMuted }}>
                     {ch.model}
@@ -461,7 +462,7 @@ export const CloudraAcidShell: React.FC<AnimusShellProps> = ({
 
               // Assistant: borderless editorial prose on crisp #ffffff
               return (
-                <div key={item.id} className="group flex flex-col items-start">
+                <div key={item.id} data-unread={item.unreadId} className="group flex flex-col items-start">
                   <div className="w-full space-y-2.5">
                     <div className="text-[12px] font-medium" style={{ color: ACID.fgTertiary }}>
                       {selectedChar?.display_name || "Animus"}

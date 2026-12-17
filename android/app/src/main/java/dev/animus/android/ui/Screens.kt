@@ -37,6 +37,7 @@ import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Badge
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
@@ -82,11 +83,13 @@ import dev.animus.android.ScreenRoute
 fun AnimusApp(viewModel: AnimusViewModel) {
     val state by viewModel.ui.collectAsState()
 
+    val proactive = rememberProactiveMessages(state)
     AnimusTheme {
         Surface(modifier = Modifier.fillMaxSize(), color = AnimusPalette.Bg) {
             when (val route = state.route) {
-                ScreenRoute.CharacterList -> CharacterListScreen(state = state, vm = viewModel)
+                ScreenRoute.CharacterList -> CharacterListScreen(state, viewModel, proactive)
                 is ScreenRoute.Chat -> ChatScreen(
+                    proactive = proactive,
                     characterId = route.characterId,
                     state = state,
                     vm = viewModel,
@@ -113,7 +116,7 @@ fun AnimusApp(viewModel: AnimusViewModel) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun CharacterListScreen(state: AnimusUiState, vm: AnimusViewModel) {
+private fun CharacterListScreen(state: AnimusUiState, vm: AnimusViewModel, proactive: List<ProactiveMessage>) {
     val clipboard = LocalClipboardManager.current
 
     Scaffold(
@@ -140,6 +143,7 @@ private fun CharacterListScreen(state: AnimusUiState, vm: AnimusViewModel) {
                             Spacer(Modifier.width(6.dp))
                             Text(
                                 text = when {
+                                    state.loading && !state.hostOnline -> "Connecting…"
                                     state.hostOnline -> "P2P · ${state.remoteDeviceId.ifBlank { state.activeHost?.label.orEmpty() }}"
                                     state.activeHost != null -> "Offline · ${state.activeHost?.label}"
                                     state.irohReady -> "Iroh ready · Tap node icon to pair"
@@ -155,11 +159,10 @@ private fun CharacterListScreen(state: AnimusUiState, vm: AnimusViewModel) {
                     IconButton(onClick = { vm.refreshHostAndCharacters() }) {
                         Icon(Icons.Default.Refresh, contentDescription = "Refresh", tint = AnimusPalette.TextSecondary)
                     }
-                    state.activeHost?.let { InboxButton(it) }
                     IconButton(onClick = { vm.setPairingSheet(true) }) {
                         Icon(Icons.Default.Hub, contentDescription = "Nodes & Pairing", tint = AnimusPalette.Accent)
                     }
-                    if (state.activeHost != null) {
+                    if (state.hostOnline && state.canCreateCharacter) {
                         IconButton(onClick = { vm.setCreateCharDialog(true) }) {
                             Icon(Icons.Default.Add, contentDescription = "New Character", tint = AnimusPalette.TextPrimary)
                         }
@@ -238,9 +241,19 @@ private fun CharacterListScreen(state: AnimusUiState, vm: AnimusViewModel) {
             } else if (state.characters.isEmpty()) {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text("No characters yet", color = AnimusPalette.TextSecondary, fontSize = 14.sp)
-                        OutlinedButton(onClick = { vm.setCreateCharDialog(true) }) {
-                            Text("Create Character", color = AnimusPalette.Accent)
+                        val message = when {
+                            !state.irohReady -> "Waiting for the phone connection…"
+                            !state.hostOnline -> "Couldn’t reach this host. Check the connection or choose another node."
+                            state.characterListFailed -> "Connected, but the character list couldn’t be loaded."
+                            else -> "No characters visible on this host. On desktop, check hosting, sync and this phone’s chat permissions."
+                        }
+                        Text(message, color = AnimusPalette.TextSecondary, fontSize = 14.sp)
+                        OutlinedButton(onClick = { vm.refreshHostAndCharacters() }) {
+                            Text("Refresh", color = AnimusPalette.Accent)
+                        }
+                        TextButton(onClick = { vm.setPairingSheet(true) }) { Text("Choose host") }
+                        if (state.hostOnline && state.canCreateCharacter && !state.characterListFailed) {
+                            TextButton(onClick = { vm.setCreateCharDialog(true) }) { Text("Create character") }
                         }
                     }
                 }
@@ -251,7 +264,8 @@ private fun CharacterListScreen(state: AnimusUiState, vm: AnimusViewModel) {
                     modifier = Modifier.fillMaxSize(),
                 ) {
                     items(state.characters, key = { it.characterId }) { ch ->
-                        CharacterCard(character = ch, onClick = { vm.openCharacter(ch.characterId) })
+                        val unread = proactive.count { it.unread && it.uuid == ch.characterUuid }
+                        CharacterCard(ch, unread) { vm.openCharacter(ch.characterId) }
                     }
                 }
             }
@@ -260,7 +274,7 @@ private fun CharacterListScreen(state: AnimusUiState, vm: AnimusViewModel) {
 }
 
 @Composable
-private fun CharacterCard(character: CharacterItem, onClick: () -> Unit) {
+private fun CharacterCard(character: CharacterItem, unread: Int, onClick: () -> Unit) {
     Surface(
         shape = RoundedCornerShape(14.dp),
         color = AnimusPalette.Surface,
@@ -287,6 +301,7 @@ private fun CharacterCard(character: CharacterItem, onClick: () -> Unit) {
                     fontSize = 18.sp,
                 )
             }
+            if (unread > 0) Badge { Text(unread.toString()) }
             Spacer(Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -322,15 +337,28 @@ private fun CharacterCard(character: CharacterItem, onClick: () -> Unit) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ChatScreen(characterId: String, state: AnimusUiState, vm: AnimusViewModel) {
+private fun ChatScreen(characterId: String, state: AnimusUiState, vm: AnimusViewModel, proactive: List<ProactiveMessage>) {
     val character = state.characterById(characterId)
     var input by remember { mutableStateOf("") }
     val listState = rememberLazyListState()
 
-    val lastMsg = state.messages.lastOrNull()
+    val incoming = proactive.filter { it.uuid == character?.characterUuid }
+    state.activeHost?.let { MarkVisibleRead(it, listState, incoming) }
+    // Keep fetched messages separate from the history cursor and offline cache.
+    val displayed = remember(state.messages, incoming) {
+        val items = state.messages.toMutableList()
+        val seen = items.mapTo(mutableSetOf()) { it.id }
+        for ((_, msg) in incoming.asReversed()) {
+            if (!seen.add(msg.id)) continue
+            val index = items.indexOfFirst { it.occurredAt > msg.occurredAt }
+            items.add(if (index == -1) items.size else index, msg)
+        }
+        items
+    }
+    val lastMsg = displayed.lastOrNull()
     LaunchedEffect(characterId, lastMsg?.id, lastMsg?.content?.length) {
-        if (state.messages.isNotEmpty()) {
-            listState.animateScrollToItem(state.messages.lastIndex)
+        if (displayed.isNotEmpty()) {
+            listState.animateScrollToItem(displayed.lastIndex + if (state.hasMoreMessages || state.loadingOlder) 1 else 0)
         }
     }
 
@@ -371,7 +399,7 @@ private fun ChatScreen(characterId: String, state: AnimusUiState, vm: AnimusView
                     }
                 },
                 actions = {
-                    IconButton(onClick = { vm.openCharacterSettings(characterId) }) {
+                    if (state.hostOnline && character?.canManage == true) IconButton(onClick = { vm.openCharacterSettings(characterId) }) {
                         Icon(Icons.Default.Settings, contentDescription = "Settings", tint = AnimusPalette.TextPrimary)
                     }
                 },
@@ -421,11 +449,16 @@ private fun ChatScreen(characterId: String, state: AnimusUiState, vm: AnimusView
                         }
                     }
                 }
-                items(state.messages, key = { it.id }) { msg ->
+                items(displayed, key = { it.id }) { msg ->
                     ChatBubble(msg)
                 }
             }
 
+            if (character?.canSendMessage() != true) {
+                Text("Read only · Direct chat is unavailable", color = AnimusPalette.TextSecondary,
+                    modifier = Modifier.padding(16.dp))
+                return@Column
+            }
             androidx.compose.runtime.key(state.activeHostId, characterId) {
                 VoiceChat(state, characterId, { input = it }, { vm.sendMessage(characterId, it) })
             }
@@ -752,6 +785,7 @@ private fun PairingSheet(state: AnimusUiState, vm: AnimusViewModel) {
         ) {
             Text("Iroh P2P Node Pairing", fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = AnimusPalette.TextPrimary)
 
+            state.activeHost?.let { NotificationSettings(it, state.characters) }
             ScanInvitation(state.localEndpointId) { id, addresses ->
                 vm.addOrSelectHost(label, id, addresses)
             }

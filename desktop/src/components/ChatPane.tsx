@@ -13,6 +13,8 @@ function basename(filePath: string): string {
 export interface ChatTurnItem {
   id: string;
   eventIds: string[];
+  time?: number;
+  unreadId?: string;
   role: "user" | "assistant" | "system";
   text: string;
   reasoning?: string;
@@ -35,6 +37,8 @@ interface ChatPaneProps {
   onStop: () => void;
   search: React.ReactNode;
   onRevoke: (eventIds: string[]) => void;
+  draft: string;
+  setDraft: (value: string) => void;
   attachedFiles: string[];
   onPickFiles: () => Promise<void>;
   onAddAttachedFiles: (paths: string[]) => void;
@@ -57,6 +61,8 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   onStop,
   search,
   onRevoke,
+  draft,
+  setDraft,
   attachedFiles,
   onPickFiles,
   onAddAttachedFiles,
@@ -64,7 +70,6 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   activePlugin,
   pluginCtx,
 }) => {
-  const [draft, setDraft] = useState("");
   const [expandedInput, setExpandedInput] = useState(false);
   const [dragActive, setDragActive] = useState(false);
   const [openReasoning, setOpenReasoning] = useState<Record<string, boolean>>({});
@@ -236,6 +241,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
             return (
               <div
                 key={item.id}
+                data-unread={item.unreadId}
                 className={`group flex flex-col ${isUser ? "items-end" : "items-start"}`}
               >
                 <div

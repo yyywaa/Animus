@@ -5,9 +5,10 @@ import type { Locale } from "../i18n";
 import { ACCENT_PRESETS, type ThemeMode } from "../theme";
 import { CloseIcon, TrashIcon } from "./Icons";
 
+import { NotificationSettings, notificationLabels } from "./Notifications";
 import { Sharing, sharingLabels } from "./Sharing";
 
-type SettingsTab = "provider" | "node" | "appearance" | "sharing";
+type SettingsTab = "provider" | "node" | "appearance" | "sharing" | "notifications";
 
 type Props = Pick<
   AnimusShellProps,
@@ -73,6 +74,7 @@ export function Settings({
             [
               ["provider", t.providerSection],
               ["node", t.localNode],
+              ["notifications", notificationLabels[appearance.locale].title],
               ["sharing", sharingLabels[appearance.locale].title],
               ["appearance", t.appearance],
             ] as const
@@ -118,6 +120,7 @@ export function Settings({
           ) : (
             (tab === "node" || tab === "provider") && <p>{t.nodeOffline}</p>
           )}
+          {tab === "notifications" && <NotificationSettings characters={characters} locale={appearance.locale} />}
           {tab === "sharing" && (
             <Sharing
               characters={characters}
@@ -281,7 +284,7 @@ function NodeForm({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [saved, setSaved] = useState("");
-  if (tab === "appearance" || tab === "sharing") return null;
+  if (tab !== "provider" && tab !== "node") return null;
 
   async function save(e: React.FormEvent) {
     e.preventDefault();

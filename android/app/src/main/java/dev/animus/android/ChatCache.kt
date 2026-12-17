@@ -152,7 +152,7 @@ class ChatCache(
                                 baseInstructions = obj.optString("base_instructions", ""),
                                 characterUuid = uuid,
                                 ownerUserId = obj.optString("owner_user_id", ""),
-                                accessRole = CharacterAccessRole.parse(obj.optString("access_role", "owner")),
+                                accessRole = CharacterAccessRole.parse(obj.optString("access_role", "chat")),
                             )
                         )
                     }

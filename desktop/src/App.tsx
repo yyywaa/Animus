@@ -1,4 +1,4 @@
-import { Inbox } from "./components/Inbox";
+import { useProactiveMessages, useVisibleReceipts, withProactiveMessages } from "./components/Notifications";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AnimusClient,
@@ -207,6 +207,7 @@ function convertStreamToChatItems(res: ActiveStreamResponse): ChatTurnItem[] {
       items.push({
         id: ev.event_id,
         eventIds: [ev.event_id],
+        time: ev.occurred_at,
         role: origin === "user_client" ? "user" : "system",
         text: content,
         revoked: isRevoked,
@@ -231,6 +232,7 @@ function convertStreamToChatItems(res: ActiveStreamResponse): ChatTurnItem[] {
         items.push({
           id: ev.event_id,
           eventIds: [ev.event_id],
+          time: ev.occurred_at,
           role: "assistant",
           text: messageParts.join("\n"),
           reasoning: reasoningParts.join("\n") || undefined,
@@ -242,6 +244,30 @@ function convertStreamToChatItems(res: ActiveStreamResponse): ChatTurnItem[] {
   }
   return items;
 }
+
+const nodeMessages = {
+  zh: {
+    fields: ["配置", "角色列表", "网络身份", "设备列表", "同步状态", "主人身份", "信任列表"],
+    failed: "无法刷新 ", retry: "重试", offline: "无法连接节点，正在重试。",
+    missing: "找不到 animus-node，请检查安装或手动启动节点。",
+    launch: "节点启动失败，请检查程序的执行权限。",
+    exited: "节点进程已退出，请检查节点启动日志。", timeout: "节点启动超时，正在重试连接。",
+  },
+  en: {
+    fields: ["config", "characters", "network identity", "devices", "sync", "owner", "trusted users"],
+    failed: "Couldn’t refresh ", retry: "Retry", offline: "Node unreachable. Reconnecting…",
+    missing: "Can’t find animus-node. Check the installation or start the node manually.",
+    launch: "Node launch failed. Check executable permissions.",
+    exited: "Node exited. Check the startup logs.", timeout: "Node startup timed out. Reconnecting…",
+  },
+  ja: {
+    fields: ["設定", "キャラクター", "ネットワーク ID", "デバイス", "同期", "所有者", "信頼済みユーザー"],
+    failed: "更新できませんでした　", retry: "再試行", offline: "ノードに再接続しています。",
+    missing: "animus-node が見つかりません。インストールを確認するか手動で起動してください。",
+    launch: "起動に失敗しました。実行権限を確認してください。",
+    exited: "ノードが終了しました。起動ログを確認してください。", timeout: "起動がタイムアウトしました。再接続しています。",
+  },
+};
 
 export const App: React.FC = () => {
   const apiUrl = window.animusDesktop?.apiUrl || "http://127.0.0.1:8787";
@@ -267,22 +293,52 @@ export const App: React.FC = () => {
   selectedCharRef.current = selectedCharId;
   const globalRefresh = useRef({ requested: 0, applied: 0 });
   const viewReqSeqRef = useRef(0);
-  const [memory, setMemory] = useState<CharacterMemorySnapshot | null>(null);
+  const selectedChar = useMemo(
+    () => characters.find((c) => c.character_id === selectedCharId) ?? null,
+    [characters, selectedCharId],
+  );
 
-  const [activeExpId, setActiveExpId] = useState<string | null>(null);
-  const [committedItems, setCommittedItems] = useState<ChatTurnItem[]>([]);
+  const characterKey = selectedChar?.character_uuid || selectedCharId;
+  const characterKeyRef = useRef(characterKey);
+  characterKeyRef.current = characterKey;
+  const [snapshot, setSnapshot] = useState<{
+    key: string;
+    memory: CharacterMemorySnapshot | null;
+    experienceId: string | null;
+    items: ChatTurnItem[];
+  } | null>(null);
+  const current = snapshot?.key === characterKey ? snapshot : null;
+  const memory = current?.memory ?? null;
+  const activeExpId = current?.experienceId ?? null;
+  const committedItems = current?.items ?? [];
+  const [viewFailure, setViewFailure] = useState<{ key: string; message: string } | null>(null);
   const [liveTurns, setLiveTurns] = useState<Record<string, LiveTurnState>>({});
   const liveTurnsRef = useRef<Record<string, LiveTurnState>>({});
   liveTurnsRef.current = liveTurns;
   const localPrimaryStreamRef = useRef<Record<string, number>>({});
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
-  const [attachedFiles, setAttachedFiles] = useState<string[]>([]);
+  const [drafts, setDrafts] = useState<Record<string, { text: string; files: string[] }>>({});
+  const composer = characterKey ? drafts[characterKey] : undefined;
+  const draft = composer?.text ?? "";
+  const attachedFiles = composer?.files ?? [];
+  const setDraft = (text: string) => {
+    if (!characterKey) return;
+    setDrafts(prev => ({ ...prev, [characterKey]: { text, files: prev[characterKey]?.files ?? [] } }));
+  };
+  // Capture the original recipient even if a native file picker finishes after a switch.
+  const setAttachedFiles = useCallback((update: (files: string[]) => string[]) => {
+    if (!characterKey) return;
+    setDrafts(prev => {
+      const old = prev[characterKey];
+      return { ...prev, [characterKey]: { text: old?.text ?? "", files: update(old?.files ?? []) } };
+    });
+  }, [characterKey]);
   const abortRef = useRef<AbortController | null>(null);
 
   const selectedLiveTurn = selectedCharId ? liveTurns[selectedCharId] : undefined;
   const isStreaming = Boolean(selectedLiveTurn?.active);
 
-  const chatItems = useMemo<ChatTurnItem[]>(() => {
+  const streamItems = useMemo<ChatTurnItem[]>(() => {
     if (!selectedLiveTurn) return committedItems;
 
     const committedEventIds = new Set<string>();
@@ -354,6 +410,18 @@ export const App: React.FC = () => {
     return merged;
   }, [committedItems, selectedLiveTurn]);
 
+  const { rows, unreadBadge, read } = useProactiveMessages(client, nodeOnline, appearance.locale);
+  const chatItems = useMemo(() => withProactiveMessages(streamItems, rows, selectedChar), [streamItems, rows, selectedChar]);
+  useVisibleReceipts(chatItems, read);
+
+  function selectCharacter(id: string) {
+    if (id === selectedCharId) {
+      document.querySelector("main [data-unread]")?.scrollIntoView({ block: "center" });
+    } else {
+      setSelectedCharId(id);
+    }
+  }
+
   const [sections, setSections] = useState<InspectorSectionsState>({
     rightOpen: true,
     instructionsOpen: false,
@@ -386,11 +454,6 @@ export const App: React.FC = () => {
     setPluginModalOpen(true);
     void refreshPlugins();
   }, [refreshPlugins]);
-
-  const selectedChar = useMemo(
-    () => characters.find((c) => c.character_id === selectedCharId) ?? null,
-    [characters, selectedCharId],
-  );
 
   const activePlugin = useMemo(
     () => uiPlugins.find((p) => p.id === appearance.activePluginId) ?? null,
@@ -431,58 +494,62 @@ export const App: React.FC = () => {
     applyActivePluginStyle(activePlugin);
   }, [activePlugin]);
 
+  const [nodeWarning, setNodeWarning] = useState<string | null>(null);
+  const statusText = nodeMessages[appearance.locale];
   const refreshGlobal = useCallback(async () => {
     const seq = ++globalRefresh.current.requested;
-    try {
-      const [cfg, chars, id, peerList, sync, rootId, usersList] = await Promise.all([
-        client.getConfig(),
-        client.listCharacters(),
-        client.getNetworkIdentity(),
-        client.listPeers(),
-        client.getSyncStatus(),
-        client.getRootIdentity().catch(() => null),
-        client.listUsers().catch(() => []),
-      ]);
-      if (seq < globalRefresh.current.applied) return;
-      globalRefresh.current.applied = seq;
-      setNodeOnline(true);
-      setNodeConfig(cfg);
-      setCharacters(chars);
-      setIdentity(id);
-      setRootIdentity(rootId);
-      setTrustedUsers(usersList);
-      setPeers(peerList);
-      setSyncStatus(sync);
-      setSelectedCharId((prev) => {
-        if (prev && chars.some((c) => c.character_id === prev)) return prev;
-        return chars[0]?.character_id ?? null;
-      });
-    } catch {
-      if (seq < globalRefresh.current.applied) return;
-      globalRefresh.current.applied = seq;
-      setNodeOnline(false);
+    const results = await Promise.allSettled([
+      client.getConfig(), client.listCharacters(), client.getNetworkIdentity(),
+      client.listPeers(), client.getSyncStatus(), client.getRootIdentity(), client.listUsers(),
+    ]);
+    const [cfg, chars, id, peerList, sync, rootId, usersList] = results;
+    // One successful response proves reachability. Probe health only if all reads failed.
+    const online = results.some(r => r.status === "fulfilled") ||
+      await client.health().then(() => true, () => false);
+    const issue = online ? null : await window.animusDesktop?.startupIssue?.().catch(() => null);
+    if (seq < globalRefresh.current.applied) return;
+    globalRefresh.current.applied = seq;
+    setNodeOnline(online);
+    const failed = results.flatMap((r, i) => r.status === "rejected" ? [statusText.fields[i]] : []);
+    setNodeWarning(!online ? statusText[issue ?? "offline"] :
+      failed.length ? statusText.failed + failed.join(" · ") : null);
+    if (cfg.status === "fulfilled") setNodeConfig(cfg.value);
+    if (chars.status === "fulfilled") {
+      setCharacters(chars.value);
+      setSelectedCharId(prev => prev && chars.value.some(c => c.character_id === prev)
+        ? prev : chars.value[0]?.character_id ?? null);
     }
-  }, [client]);
+    setIdentity(id.status === "fulfilled" ? id.value : null);
+    setRootIdentity(rootId.status === "fulfilled" ? rootId.value : null);
+    setTrustedUsers(usersList.status === "fulfilled" ? usersList.value : []);
+    setPeers(peerList.status === "fulfilled" ? peerList.value : []);
+    setSyncStatus(sync.status === "fulfilled" ? sync.value : null);
+  }, [client, statusText]);
 
   const refreshCharacterView = useCallback(
     async (cid: string) => {
+      const key = characterKeyRef.current;
+      if (!key || selectedCharRef.current !== cid) return;
       const seq = ++viewReqSeqRef.current;
       try {
-        const [mem, stream] = await Promise.all([
+        const [memResult, streamResult] = await Promise.allSettled([
           client.getMemory(cid),
           client.getActiveStream(cid),
         ]);
-        if (viewReqSeqRef.current !== seq || selectedCharRef.current !== cid) {
+        if (viewReqSeqRef.current !== seq || characterKeyRef.current !== key) {
           return;
         }
+        const failures = [memResult, streamResult].flatMap(r => r.status === "rejected" ? [String(r.reason)] : []);
+        setViewFailure(failures.length ? { key, message: failures.join(" · ") } : null);
+        if (streamResult.status === "rejected") return;
+        const stream = streamResult.value;
+        const mem = memResult.status === "fulfilled" ? memResult.value : null;
         const nextCommitted = convertStreamToChatItems(stream);
         const committedIds = new Set<string>();
         for (const item of nextCommitted) {
           for (const eid of item.eventIds) committedIds.add(eid);
         }
-        setMemory(mem);
-        setActiveExpId(stream.experience_id);
-        setCommittedItems(nextCommitted);
+        setSnapshot({ key, memory: mem, experienceId: stream.experience_id, items: nextCommitted });
         setLiveTurns((prev) => {
           const cur = prev[cid];
           const backendBusy = Boolean(stream.active_turn);
@@ -519,8 +586,10 @@ export const App: React.FC = () => {
             },
           };
         });
-      } catch {
-        // ignore if character deleted
+      } catch (err) {
+        if (viewReqSeqRef.current === seq && selectedCharRef.current === cid) {
+          setViewFailure({ key, message: String(err) });
+        }
       }
     },
     [client],
@@ -543,11 +612,9 @@ export const App: React.FC = () => {
     if (selectedCharId) {
       void refreshCharacterView(selectedCharId);
     } else {
-      setMemory(null);
-      setCommittedItems([]);
-      setActiveExpId(null);
+      setSnapshot(null);
     }
-  }, [selectedCharId, refreshCharacterView]);
+  }, [selectedCharId, characterKey, refreshCharacterView]);
 
   const handleRuntimeEvent = useCallback(
     (cid: string, ev: RuntimeStreamEvent) => {
@@ -640,12 +707,14 @@ export const App: React.FC = () => {
     }
     await runWithErrorSurface(async () => {
       await client.deleteCharacter(id);
+      const key = characters.find(c => c.character_id === id)?.character_uuid || id;
+      setDrafts(prev => { const next = { ...prev }; delete next[key]; return next; });
+      setLiveTurns(prev => { const next = { ...prev }; delete next[id]; return next; });
       const remaining = characters.filter((c) => c.character_id !== id);
       setCharacters(remaining);
       if (selectedCharId === id) {
         setSelectedCharId(remaining[0]?.character_id ?? null);
-        setCommittedItems([]);
-        setMemory(null);
+        setSnapshot(null);
       }
       await refreshGlobal();
     });
@@ -661,11 +730,11 @@ export const App: React.FC = () => {
       }
       return next;
     });
-  }, []);
+  }, [setAttachedFiles]);
 
   const handleRemoveAttachedFile = useCallback((filePath: string) => {
     setAttachedFiles((prev) => prev.filter((p) => p !== filePath));
-  }, []);
+  }, [setAttachedFiles]);
 
   const handlePickFiles = useCallback(async () => {
     await runWithErrorSurface(async () => {
@@ -690,7 +759,7 @@ export const App: React.FC = () => {
         : "";
     const text = trimmed && attachmentBlock ? `${trimmed}\n\n${attachmentBlock}` : trimmed || attachmentBlock;
 
-    setAttachedFiles([]);
+    setAttachedFiles(() => []);
     setErrorBanner(null);
 
     const alreadyActive = Boolean(liveTurnsRef.current[targetCharId]?.active);
@@ -739,7 +808,7 @@ export const App: React.FC = () => {
       if ((err as Error).name !== "AbortError") {
         const msg = err instanceof Error ? err.message : String(err);
         streamError = msg;
-        setErrorBanner(msg);
+        if (selectedCharRef.current === targetCharId) setErrorBanner(msg);
         setLiveTurns((prev) => {
           const cur = prev[targetCharId] ?? emptyLiveTurn();
           return {
@@ -795,6 +864,8 @@ export const App: React.FC = () => {
     });
   }
 
+  const warning = [nodeWarning, viewFailure?.key === characterKey && viewFailure.message]
+    .filter(Boolean).join(" · ");
   const ActiveShell = activePlugin?.ShellComponent;
 
   const shellProps = {
@@ -817,8 +888,8 @@ export const App: React.FC = () => {
     isStreaming,
     errorBanner,
     onDismissError: () => setErrorBanner(null),
-    inbox: <Inbox characters={characters} onSelect={setSelectedCharId} client={client} locale={appearance.locale} online={nodeOnline} />,
-    onSelectCharacter: setSelectedCharId,
+    unreadBadge,
+    onSelectCharacter: selectCharacter,
     onCreateCharacter: handleCreateCharacter,
     onDeleteCharacter: handleDeleteCharacter,
     onSend: (text: string) => void handleSend(text),
@@ -832,6 +903,8 @@ export const App: React.FC = () => {
       />
     ),
     onRevoke: (ids: string[]) => void handleRevoke(ids),
+    draft,
+    setDraft,
     attachedFiles,
     onPickFiles: handlePickFiles,
     onAddAttachedFiles: handleAddAttachedFiles,
@@ -912,7 +985,7 @@ export const App: React.FC = () => {
 
   const navigation = <Navigation {...shellProps} onSettings={() => setSettingsOpen(true)} />;
   const inspector = sections.rightOpen && (
-    <RightInspector key={selectedChar?.character_uuid || selectedCharId} {...shellProps} activePlugin={activePlugin} pluginCtx={pluginCtx}
+    <RightInspector key={characterKey} {...shellProps} activePlugin={activePlugin} pluginCtx={pluginCtx}
       assignments={selectedChar && (
         <Assignments client={client} locale={appearance.locale} title={t.assignments}
           character={selectedChar.character_id} name={selectedChar.display_name} />
@@ -921,48 +994,61 @@ export const App: React.FC = () => {
   );
 
   return (
-    <div className="h-full w-full flex overflow-hidden bg-[var(--bg)] text-[var(--fg)]">
-      {ActiveShell ? (
-        <ActiveShell {...shellProps} navigation={navigation} inspector={inspector} />
-      ) : (
-        <>
-          <LeftSidebar
-            boards={shellProps.boards}
-            t={t}
-            characters={characters}
-            selectedId={selectedCharId}
-            inbox={shellProps.inbox}
-            onSelect={setSelectedCharId}
-            onCreateCharacter={handleCreateCharacter}
-            navigation={navigation}
-            activePlugin={activePlugin}
-            pluginCtx={pluginCtx}
-          />
+    <div className="h-full w-full flex flex-col overflow-hidden bg-[var(--bg)] text-[var(--fg)]">
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        {ActiveShell ? (
+          <ActiveShell {...shellProps} navigation={navigation} inspector={inspector} />
+        ) : (
+          <>
+            <LeftSidebar
+              boards={shellProps.boards}
+              t={t}
+              characters={characters}
+              selectedId={selectedCharId}
+              unreadBadge={unreadBadge}
+              onSelect={selectCharacter}
+              onCreateCharacter={handleCreateCharacter}
+              navigation={navigation}
+              activePlugin={activePlugin}
+              pluginCtx={pluginCtx}
+            />
 
-          <ChatPane
-            t={t}
-            characterName={selectedChar?.display_name ?? ""}
-            model={selectedChar?.model ?? ""}
-            items={chatItems}
-            isStreaming={isStreaming}
-            errorBanner={errorBanner}
-            onDismissError={() => setErrorBanner(null)}
-            rightOpen={sections.rightOpen}
-            onToggleRight={() => handleChangeSections({ rightOpen: !sections.rightOpen })}
-            onSend={(text) => void handleSend(text)}
-            onStop={handleStop}
-            search={!sections.rightOpen && shellProps.search}
-            onRevoke={(ids) => void handleRevoke(ids)}
-            attachedFiles={attachedFiles}
-            onPickFiles={handlePickFiles}
-            onAddAttachedFiles={handleAddAttachedFiles}
-            onRemoveAttachedFile={handleRemoveAttachedFile}
-            activePlugin={activePlugin}
-            pluginCtx={pluginCtx}
-          />
-
-          {inspector}
-        </>
+            <ChatPane
+              key={characterKey}
+              draft={draft}
+              setDraft={setDraft}
+              t={t}
+              characterName={selectedChar?.display_name ?? ""}
+              model={selectedChar?.model ?? ""}
+              items={chatItems}
+              isStreaming={isStreaming}
+              errorBanner={errorBanner}
+              onDismissError={() => setErrorBanner(null)}
+              rightOpen={sections.rightOpen}
+              onToggleRight={() => handleChangeSections({ rightOpen: !sections.rightOpen })}
+              onSend={(text) => void handleSend(text)}
+              onStop={handleStop}
+              search={!sections.rightOpen && shellProps.search}
+              onRevoke={(ids) => void handleRevoke(ids)}
+              attachedFiles={attachedFiles}
+              onPickFiles={handlePickFiles}
+              onAddAttachedFiles={handleAddAttachedFiles}
+              onRemoveAttachedFile={handleRemoveAttachedFile}
+              activePlugin={activePlugin}
+              pluginCtx={pluginCtx}
+            />
+            {inspector}
+          </>
+        )}
+      </div>
+      {warning && (
+        <div role="status" className="shrink-0 flex items-center justify-center gap-3 border-t border-[var(--border)] bg-[var(--bg)] px-4 py-2 text-xs">
+          <span className="break-all min-w-0 max-h-16 overflow-y-auto select-text">{warning}</span>
+          <button className="shrink-0 underline" onClick={() => {
+            void refreshGlobal();
+            if (selectedCharId) void refreshCharacterView(selectedCharId);
+          }}>{statusText.retry}</button>
+        </div>
       )}
 
       {settingsOpen && <Settings {...shellProps} onClose={() => setSettingsOpen(false)} />}

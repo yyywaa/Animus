@@ -361,6 +361,7 @@ function registerApiProxyIpc(): void {
   });
 }
 
+let startupIssue: "missing" | "launch" | "exited" | "timeout" | null = null;
 
 async function ensureLocalNode(): Promise<void> {
   if (await checkHealth(DEFAULT_API_URL)) {
@@ -369,6 +370,7 @@ async function ensureLocalNode(): Promise<void> {
   }
   const binary = findLocalNodeBinary();
   if (!binary) {
+    startupIssue = "missing";
     return;
   }
   if (!apiToken) {
@@ -377,14 +379,18 @@ async function ensureLocalNode(): Promise<void> {
   const local = ["127.0.0.1", "localhost", "[::1]"].includes(new URL(DEFAULT_API_URL).hostname);
   nodeProcess = spawn(binary, local ? ["--desktop-stdio"] : [], {
     env: { ...process.env, ANIMUS_API_TOKEN: apiToken },
-    stdio: local ? ["pipe", "pipe", "ignore"] : "ignore",
+    stdio: local ? ["pipe", "pipe", "inherit"] : ["ignore", "ignore", "inherit"],
   });
+  nodeProcess.once("error", () => { startupIssue = "launch"; });
+  nodeProcess.once("exit", () => { startupIssue = "exited"; });
   for (let i = 0; i < 100; i++) {
+    if (startupIssue) return;
     await new Promise((r) => setTimeout(r, 150));
     if (await checkHealth(DEFAULT_API_URL)) {
       return;
     }
   }
+  startupIssue ??= "timeout";
 }
 
 function resolveAppIconPath(): string | null {
@@ -431,6 +437,7 @@ app.whenReady().then(async () => {
   }
   registerUiPluginIpc();
   registerApiProxyIpc();
+  ipcMain.handle("animus:startup-issue", () => startupIssue);
   await ensureLocalNode();
   const stopSharing = registerCapture(nodeProcess, async () => {
     const res = await fetch(DEFAULT_API_URL + "/api/v1/characters", {

@@ -22,13 +22,15 @@ export const CaffeineRoomShell: React.FC<AnimusShellProps> = ({
   isStreaming,
   errorBanner,
   onDismissError,
-  inbox,
+  unreadBadge,
   onSelectCharacter,
   onCreateCharacter,
   onSend,
   onStop,
   search,
   onRevoke,
+  draft,
+  setDraft,
   attachedFiles,
   onPickFiles,
   onAddAttachedFiles,
@@ -43,7 +45,6 @@ export const CaffeineRoomShell: React.FC<AnimusShellProps> = ({
   const [newName, setNewName] = useState("");
 
   // Composer state
-  const [draft, setDraft] = useState("");
   const [expandedInput, setExpandedInput] = useState(false);
   const [dragActive, setDragActive] = useState(false);
   const [openReasoning, setOpenReasoning] = useState<Record<string, boolean>>({});
@@ -279,7 +280,6 @@ export const CaffeineRoomShell: React.FC<AnimusShellProps> = ({
           )}
 
           <div className="flex-1 overflow-y-auto p-1.5 space-y-1">
-            {inbox}
             {boards}
             <div className="px-1.5 py-0.5 text-[12px]" style={{ color: p.comment }}>
               * {t.charactersHeading}
@@ -305,6 +305,7 @@ export const CaffeineRoomShell: React.FC<AnimusShellProps> = ({
                     }}
                   >
                     <div className="truncate text-[13px]">
+                      {unreadBadge(ch)}
                       {active ? "> " : "  "}
                       {ch.display_name}
                     </div>
@@ -439,6 +440,7 @@ export const CaffeineRoomShell: React.FC<AnimusShellProps> = ({
             return (
               <div
                 key={item.id}
+                data-unread={item.unreadId}
                 className="group py-0.5 whitespace-pre-wrap break-words leading-[1.6]"
               >
                 {item.reasoning && (

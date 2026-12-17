@@ -21,6 +21,7 @@ import java.util.Calendar
  * control, and never carries message bodies in the background. */
 class InboxService : Service() {
     companion object {
+        val changes = MutableStateFlow(0L)
         val listening = MutableStateFlow<String?>(null)
         private const val CHANNEL = "animus-inbox"
         private const val CONNECTION = "animus-inbox-connection"
@@ -51,14 +52,14 @@ class InboxService : Service() {
             return START_NOT_STICKY
         }
         if (Build.VERSION.SDK_INT >= 26) {
-            manager.createNotificationChannel(NotificationChannel(CONNECTION, "Inbox connection", NotificationManager.IMPORTANCE_LOW))
+            manager.createNotificationChannel(NotificationChannel(CONNECTION, "Notification connection", NotificationManager.IMPORTANCE_LOW))
             manager.createNotificationChannel(NotificationChannel(CHANNEL, "Proactive messages", NotificationManager.IMPORTANCE_DEFAULT))
         }
         val stop = PendingIntent.getService(this, 0, Intent(this, InboxService::class.java).setAction(STOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         val status = NotificationCompat.Builder(this, CONNECTION)
             .setSmallIcon(android.R.drawable.stat_notify_chat)
-            .setContentTitle("Animus · Inbox")
+            .setContentTitle("Animus · Live alerts")
             .setContentText("Listening for messages")
             .setOngoing(true)
             .addAction(0, "Stop", stop)
@@ -119,6 +120,7 @@ class InboxService : Service() {
                 if (seen != null && !seen.contains(key) &&
                     (!quiet || row.getString("character") in priority)) alert = true
             }
+            if (seen != current) changes.value++
             previous = current
             if (!unread) manager.cancel(MESSAGE_ID)
             if (alert) {

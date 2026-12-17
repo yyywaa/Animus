@@ -56,7 +56,7 @@ export interface AnimusShellProps {
   isStreaming: boolean;
   errorBanner: string | null;
   onDismissError: () => void;
-  inbox: React.ReactNode;
+  unreadBadge: (character: CharacterConfig) => React.ReactNode;
   onSelectCharacter: (id: string) => void;
   onCreateCharacter: (id: string, displayName: string) => Promise<void>;
   onDeleteCharacter: (id: string) => Promise<void>;
@@ -64,6 +64,8 @@ export interface AnimusShellProps {
   onStop: () => void;
   search: React.ReactNode;
   onRevoke: (eventIds: string[]) => void;
+  draft: string;
+  setDraft: (value: string) => void;
   attachedFiles: string[];
   onPickFiles: () => Promise<void>;
   onAddAttachedFiles: (paths: string[]) => void;

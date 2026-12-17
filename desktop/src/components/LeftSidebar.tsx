@@ -10,7 +10,7 @@ interface LeftSidebarProps {
   boards: React.ReactNode;
   characters: CharacterConfig[];
   selectedId: string | null;
-  inbox: React.ReactNode;
+  unreadBadge: (character: CharacterConfig) => React.ReactNode;
   onSelect: (id: string) => void;
   onCreateCharacter: (id: string, displayName: string) => Promise<void>;
   navigation: React.ReactNode;
@@ -23,7 +23,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   boards,
   characters,
   selectedId,
-  inbox,
+  unreadBadge,
   onSelect,
   onCreateCharacter,
   navigation,
@@ -91,7 +91,6 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
 
       {/* Character list (No Sessions!) */}
       <div className="flex-1 overflow-y-auto p-2 space-y-1">
-        {inbox}
         {boards}
         <div className="px-2 py-1 text-[11px] font-mono uppercase tracking-wider text-[var(--fg-muted)]">
           {t.charactersHeading}
@@ -115,6 +114,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                   <div className="text-xs font-medium truncate text-[var(--fg)]">{ch.display_name}</div>
                   <div className="text-[11px] font-mono truncate text-[var(--fg-muted)]">{ch.model}</div>
                 </div>
+                {unreadBadge(ch)}
                 {active && <span className="w-1.5 h-1.5 rounded-full bg-[var(--accent)] shrink-0" />}
               </button>
             );

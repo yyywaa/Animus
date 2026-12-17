@@ -62,7 +62,6 @@ export interface Messages {
   maintenance: string;
   saveCharacter: string;
   assignments: string;
-  openChat: string;
   backup: string;
   maxStepsLabel: string;
   maxExpsLabel: string;
@@ -196,7 +195,6 @@ export const MESSAGES: Record<Locale, Messages> = {
     maintenance: "角色维护",
     saveCharacter: "保存角色",
     assignments: "角色委托",
-    openChat: "进入对话",
     backup: "同步与备份",
     maxStepsLabel: "最大步数",
     maxExpsLabel: "最近经历数",
@@ -343,7 +341,6 @@ export const MESSAGES: Record<Locale, Messages> = {
     maintenance: "メンテナンス",
     saveCharacter: "キャラクターを保存",
     assignments: "依頼",
-    openChat: "チャットを開く",
     backup: "同期とバックアップ",
     maxStepsLabel: "最大ステップ",
     maxExpsLabel: "履歴参照数",
@@ -490,7 +487,6 @@ export const MESSAGES: Record<Locale, Messages> = {
     maintenance: "Maintenance",
     saveCharacter: "Save character",
     assignments: "Assignments",
-    openChat: "Open chat",
     backup: "Sync & backup",
     maxStepsLabel: "Max steps",
     maxExpsLabel: "Recent history",

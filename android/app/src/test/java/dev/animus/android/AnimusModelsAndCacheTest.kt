@@ -15,6 +15,7 @@ class AnimusModelsAndCacheTest {
     fun switchingHostDropsPreviousSnapshotButKeepsLocalEndpoint() {
         val old = AnimusUiState(
             localEndpointId = "phone", irohReady = true, activeHostId = "pc",
+            canCreateCharacter = true, characterListFailed = true,
             hostOnline = true, remoteDeviceId = "pc", loading = true,
             route = ScreenRoute.Chat("dragon"), isStreaming = true,
             characters = listOf(CharacterItem("dragon", "Dragon", "model", "prompt")),
@@ -24,6 +25,7 @@ class AnimusModelsAndCacheTest {
         assertEquals("phone", next.localEndpointId)
         assertTrue(next.irohReady)
         assertTrue(next.characters.isEmpty())
+        assertFalse(next.canCreateCharacter || next.characterListFailed)
         assertFalse(next.hostOnline || next.loading || next.isStreaming)
         assertEquals(ScreenRoute.CharacterList, next.route)
     }
