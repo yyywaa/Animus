@@ -1,3 +1,6 @@
+use std::collections::HashSet;
+use std::sync::{LazyLock, Mutex};
+
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -14,6 +17,97 @@ pub const RUN_JS_TOOL_NAME: &str = "run_js";
 /// ambiguous: the request may already have been processed by the provider.
 const MAX_SEND_RETRIES: u32 = 2;
 const SEND_RETRY_BASE_DELAY_MS: u64 = 300;
+
+// Clients are recreated between turns. Keep capability decisions process-local.
+static TEXT_ONLY: LazyLock<Mutex<HashSet<(String, String)>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+fn rejects_image_input(status: u16, error: &str) -> bool {
+    if !matches!(status, 400 | 422) {
+        return false;
+    }
+    let error = error.to_ascii_lowercase();
+    let image = [
+        "image",
+        " vision",
+        "multimodal",
+        "multi-modal",
+        "图片",
+        "图像",
+        "多模态",
+    ]
+    .iter()
+    .any(|s| error.contains(s));
+    let unsupported = [
+        "not support",
+        "unsupported",
+        "doesn't support",
+        "not allowed",
+        "only supports text",
+        "不支持",
+    ]
+    .iter()
+    .any(|s| error.contains(s));
+    let string_output = (error.contains("function_call_output") || error.contains(".output"))
+        && [
+            "must be a string",
+            "expected a string",
+            "valid string",
+            "expected string",
+        ]
+        .iter()
+        .any(|s| error.contains(s));
+    string_output
+        || (image
+            && unsupported
+            && ![
+                "format",
+                "mime",
+                "image type",
+                "image size",
+                "resolution",
+                "格式",
+                "尺寸",
+                "大小",
+                "unsupported parameter",
+            ]
+            .iter()
+            .any(|s| error.contains(s)))
+}
+
+fn has_tool_images(body: &Value) -> bool {
+    body["input"].as_array().is_some_and(|items| {
+        items.iter().any(|item| {
+            item["type"] == "function_call_output"
+                && item["output"]
+                    .as_array()
+                    .is_some_and(|parts| parts.iter().any(|part| part["type"] == "input_image"))
+        })
+    })
+}
+
+// Only project the wire request. A fallback model may still accept the original images.
+fn text_only_body(body: &Value) -> Value {
+    let mut copy = body.clone();
+    for item in copy["input"].as_array_mut().unwrap() {
+        if item["type"] != "function_call_output" {
+            continue;
+        }
+        let Some(parts) = item["output"].as_array() else {
+            continue;
+        };
+        let mut lines = Vec::new();
+        for part in parts {
+            match part["type"].as_str() {
+                Some("input_text") => lines.push(part["text"].as_str().unwrap_or_default()),
+                Some("input_image") => lines.push("[image_unavailable: This model or endpoint does not support image input in tool results. Do not retry reading this image with the same model.]"),
+                _ => continue,
+            }
+        }
+        item["output"] = Value::String(lines.join("\n"));
+    }
+    copy
+}
 
 /// Identifies which semantic field a streamed text delta belongs to so
 /// frontends can route reasoning, assistant text, and JS code cleanly.
@@ -230,7 +324,10 @@ impl ResponsesClient {
         let mut fallback = policy
             .map(|p| p.fallback.trim())
             .filter(|s| !s.is_empty() && *s != model);
+        let images = has_tool_images(&body);
         let mut send_retries = 0u32;
+        let mut retry_as_text = false;
+        let mut text_body = None;
         loop {
             if let Some(policy) = policy
                 && policy.monthly_budget_nanos > 0
@@ -238,13 +335,20 @@ impl ResponsesClient {
             {
                 return Err(format!("Missing rates for model {model}"));
             }
-            body["model"] = json!(model);
+            let key = (self.base_url.clone(), model.clone());
+            let as_text = images && (retry_as_text || TEXT_ONLY.lock().unwrap().contains(&key));
+            let payload = if as_text {
+                text_body.get_or_insert_with(|| text_only_body(&body))
+            } else {
+                &mut body
+            };
+            payload["model"] = json!(model);
             let started = std::time::Instant::now();
             let result = self
                 .http
                 .post(format!("{}/responses", self.base_url))
                 .bearer_auth(&self.api_key)
-                .json(&body)
+                .json(&*payload)
                 .send()
                 .await;
             let elapsed = started.elapsed();
@@ -263,6 +367,7 @@ impl ResponsesClient {
             };
             if retryable && let Some(next) = fallback.take() {
                 model = next.to_owned();
+                retry_as_text = false;
                 send_retries = 0;
                 continue;
             }
@@ -277,7 +382,14 @@ impl ResponsesClient {
             let status = response.status();
             if !status.is_success() {
                 let raw = response.text().await.unwrap_or_default();
+                if images && !as_text && rejects_image_input(status.as_u16(), &raw) {
+                    retry_as_text = true;
+                    continue;
+                }
                 return Err(format!("responses API returned {status}: {raw}"));
+            }
+            if retry_as_text {
+                TEXT_ONLY.lock().unwrap().insert(key);
             }
             return Ok((response, requested, model));
         }
@@ -760,6 +872,47 @@ pub(crate) struct RunJsArgs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_explicit_image_incompatibility_allows_text_retry() {
+        assert!(rejects_image_input(
+            400,
+            "This model does not support image inputs"
+        ));
+        assert!(rejects_image_input(
+            422,
+            "function_call_output.output must be a string"
+        ));
+        assert!(!rejects_image_input(400, "Unsupported image format"));
+        assert!(!rejects_image_input(
+            400,
+            "Unsupported parameter: reasoning for image-model"
+        ));
+        assert!(rejects_image_input(400, "该模型不支持图片输入"));
+        assert!(!rejects_image_input(400, "不支持该图片格式"));
+        assert!(!rejects_image_input(403, "Image inputs not supported"));
+    }
+
+    #[test]
+    fn text_projection_preserves_history_and_tool_pairing() {
+        let body = json!({"input": [
+            {"type":"message","content":"input_image"},
+            {"type":"function_call_output","call_id":"a","output":[
+                {"type":"input_text","text":"diagram.png"},
+                {"type":"input_image","image_url":"data:image/png;base64,AQ=="}
+            ]},
+            {"type":"function_call_output","call_id":"b","output":"unchanged"}
+        ]});
+        let projected = text_only_body(&body);
+        assert!(has_tool_images(&body));
+        assert!(!has_tool_images(&projected));
+        assert_eq!(projected["input"][0], body["input"][0]);
+        assert_eq!(projected["input"][2], body["input"][2]);
+        assert_eq!(projected["input"][1]["call_id"], "a");
+        let output = projected["input"][1]["output"].as_str().unwrap();
+        assert!(output.starts_with("diagram.png\n[image_unavailable"));
+        assert!(!output.contains("base64"));
+    }
 
     #[test]
     fn request_body_includes_reasoning_effort_only_when_configured() {

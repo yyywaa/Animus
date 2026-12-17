@@ -103,3 +103,92 @@ async fn responses_client_bounds_retries_and_keeps_the_cause() {
     );
     server.abort();
 }
+
+#[tokio::test]
+async fn image_rejection_retries_as_text_and_remembers_only_that_endpoint_and_model() {
+    use animus_node::core::{ContextItem, FunctionCallOutputContent, InputContentPart};
+    use axum::{Json, Router, http::StatusCode, routing::post};
+    use serde_json::Value;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let app = Router::new().route(
+        "/v1/responses",
+        post(move |Json(body): Json<Value>| async move {
+            let image = body["input"][0]["output"].is_array();
+            let reply = match body["model"].as_str().unwrap() {
+                "bad" => (StatusCode::BAD_REQUEST, "Unsupported image format"),
+                "text" if image => (
+                    StatusCode::BAD_REQUEST,
+                    "This model does not support image inputs",
+                ),
+                "proxy" => (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "function_call_output.output must be a string",
+                ),
+                _ if body["stream"] == true => (
+                    StatusCode::OK,
+                    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n",
+                ),
+                _ => (StatusCode::OK, OK_BODY),
+            };
+            tx.send(body).unwrap();
+            reply
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let input = [ContextItem::FunctionCallOutput {
+        call_id: "call".into(),
+        output: FunctionCallOutputContent::Parts(vec![
+            InputContentPart::InputText {
+                text: "diagram.png".into(),
+            },
+            InputContentPart::InputImage {
+                image_url: "data:image/png;base64,AQ==".into(),
+            },
+        ]),
+    }];
+    let req = ModelRequest {
+        input: &input,
+        ..request("text")
+    };
+    let (deltas, _receiver) = tokio::sync::mpsc::channel(2);
+    client(addr)
+        .complete_stream(req.clone(), deltas)
+        .await
+        .unwrap();
+    let original = rx.try_recv().unwrap();
+    assert!(original["input"][0]["output"].is_array());
+    let retry = rx.try_recv().unwrap();
+    let text = retry["input"][0]["output"].as_str().unwrap();
+    assert!(text.contains("diagram.png") && text.contains("image_unavailable"));
+    assert!(!text.contains("base64"));
+    assert_eq!(retry["input"][0]["call_id"], "call");
+
+    client(addr).complete(req.clone()).await.unwrap();
+    assert_eq!(rx.try_recv().unwrap()["input"], retry["input"]);
+    client(addr)
+        .complete(ModelRequest {
+            model: "vision",
+            ..req.clone()
+        })
+        .await
+        .unwrap();
+    assert_eq!(rx.try_recv().unwrap()["input"], original["input"]);
+    for model in ["bad", "proxy"] {
+        client(addr)
+            .complete(ModelRequest {
+                model,
+                ..req.clone()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(rx.try_recv().unwrap()["input"], original["input"]);
+        if model == "proxy" {
+            assert_eq!(rx.try_recv().unwrap()["input"], retry["input"]);
+        }
+        assert!(rx.try_recv().is_err());
+    }
+    server.abort();
+}
