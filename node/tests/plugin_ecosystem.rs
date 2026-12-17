@@ -725,3 +725,73 @@ async fn plugin_webhook_respects_permission_and_secret() {
 
     server.abort();
 }
+
+#[tokio::test]
+async fn bundled_services_wait_for_opt_in_and_keep_imported_copies() {
+    let dir = TempDir::new("service-catalog");
+    let new_manager = || {
+        PluginManager::new(
+            &dir.path,
+            PluginRegistry::new(),
+            SecurityGuardrails::default_for_data_dir(Some(&dir.path), &[], None, false),
+        )
+    };
+    let manager = new_manager();
+    let summary = manager.reload_all().await;
+    assert_eq!(summary.disabled, ["mail", "search", "xuexitong", "channels"]);
+    assert!(summary.errors.is_empty(), "{:?}", summary.errors);
+    assert!(
+        manager
+            .read_manifest("mail")
+            .unwrap()
+            .auth
+            .unwrap()
+            .multi_account
+    );
+    let mail = manager
+        .patch_plugin(
+            "mail",
+            PluginPatch {
+                character_scope: Some(Some("endra".into())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!mail.enabled);
+    assert!(manager.delete_plugin("mail").await.is_err());
+
+    // Start the actual embedded Python servers without connecting any accounts.
+    for id in manager.catalog_ids() {
+        let record = manager
+            .patch_plugin(
+                id,
+                PluginPatch {
+                    enabled: Some(true),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(record.bundled);
+        assert_eq!(record.status, PluginStatus::Loaded, "{id}: {:?}", record.error);
+        assert!(!record.capabilities.is_empty(), "{id}");
+    }
+    let local = manager.plugins_dir().join("search");
+    fs::create_dir_all(&local).unwrap();
+    let manifest = r#"{"id":"search","name":"Custom search","scope":"node","kind":"command","command":["echo"],"capabilities":[{"name":"custom.search","description":"local"}]}"#;
+    fs::write(local.join("manifest.json"), manifest).unwrap();
+    let restarted = new_manager();
+    restarted.reload_all().await;
+    let records = restarted.list_plugins();
+    let mail = records.iter().find(|r| r.id == "mail").unwrap();
+    assert!(mail.enabled && mail.bundled);
+    assert_eq!(mail.character_scope.as_deref(), Some("endra"));
+    let search = records.iter().find(|r| r.id == "search").unwrap();
+    assert!(!search.bundled);
+    assert_eq!(search.name, "Custom search");
+    assert_eq!(
+        fs::read_to_string(local.join("manifest.json")).unwrap(),
+        manifest
+    );
+}

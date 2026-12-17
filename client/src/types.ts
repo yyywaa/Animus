@@ -598,6 +598,7 @@ export interface PluginRecord {
   scope: PluginScope;
   kind: PluginKind;
   builtin: boolean;
+  bundled?: boolean;
   enabled: boolean;
   status: PluginStatus;
   error?: string;
@@ -656,6 +657,7 @@ export interface PluginNodeGroup {
 }
 
 export interface PluginsOverviewResponse {
+  catalog?: string[];
   plugins_dir: string;
   global: PluginRecord[];
   nodes: PluginNodeGroup[];

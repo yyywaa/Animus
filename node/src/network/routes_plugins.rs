@@ -122,6 +122,7 @@ async fn list_plugins(State(state): State<ApiState>) -> Json<Value> {
 
     Json(json!({
         "plugins_dir": state.plugin_manager.plugins_dir().display().to_string(),
+        "catalog": state.plugin_manager.catalog_ids(),
         "global": global,
         "nodes": nodes,
     }))

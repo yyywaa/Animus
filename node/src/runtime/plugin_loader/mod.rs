@@ -1,3 +1,4 @@
+mod catalog;
 pub mod cmd_driver;
 pub mod js_driver;
 pub mod mcp_driver;
@@ -226,6 +227,8 @@ pub struct PluginRecord {
     pub scope: PluginScope,
     pub kind: PluginKind,
     pub builtin: bool,
+    #[serde(default)]
+    pub bundled: bool,
     pub enabled: bool,
     pub status: PluginStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -375,7 +378,19 @@ impl PluginManager {
         &self.plugins_dir
     }
 
-    /// Scans `<data_dir>/plugins/`, synchronizes every external plugin with
+    pub fn plugin_dir(&self, id: &str) -> PathBuf {
+        let imported = self.plugins_dir.join(id);
+        if imported.exists() || !catalog::SERVICES.iter().any(|s| s.id == id) {
+            return imported;
+        }
+        self.plugins_dir.with_file_name("bundled-plugins").join(id)
+    }
+
+    pub fn catalog_ids(&self) -> Vec<&'static str> {
+        catalog::SERVICES.iter().map(|s| s.id).collect()
+    }
+
+    /// Scans bundled services and `<data_dir>/plugins/`, synchronizes every external plugin with
     /// `PluginRegistry`, and returns a summary of loaded/disabled/errored plugins.
     pub async fn reload_all(&self) -> PluginReloadSummary {
         let _ = fs::create_dir_all(&self.plugins_dir);
@@ -404,7 +419,26 @@ impl PluginManager {
             .collect();
         dirs.sort();
 
+        for service in catalog::SERVICES {
+            let dir = self.plugin_dir(service.id);
+            if dir.starts_with(&self.plugins_dir) {
+                continue; // An existing local installation takes precedence.
+            }
+            if let Err(e) = service.unpack(&dir) {
+                let err = format!("failed to unpack {}: {e}", service.id);
+                summary.errors.insert(service.id.into(), err.clone());
+                let mut record = error_record(service.id, err);
+                record.bundled = true;
+                record.enabled = false;
+                next_records.insert(service.id.into(), record);
+                let _ = self.registry.unregister_plugin_all_scopes(service.id);
+                continue;
+            }
+            dirs.push(dir);
+        }
+
         for dir in dirs {
+            let bundled = !dir.starts_with(&self.plugins_dir);
             let folder_name = dir
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -458,7 +492,10 @@ impl PluginManager {
                 .read()
                 .ok()
                 .and_then(|g| g.plugins.get(&id).cloned())
-                .unwrap_or_default();
+                .unwrap_or_else(|| PersistedPluginConfig {
+                    enabled: !bundled,
+                    ..Default::default()
+                });
 
             // Always clean up prior registration before re-registering or disabling.
             let _ = self.registry.unregister_plugin_all_scopes(&id);
@@ -493,6 +530,7 @@ impl PluginManager {
                         scope: manifest.scope,
                         kind: manifest.kind,
                         builtin: false,
+                        bundled,
                         enabled: false,
                         status: PluginStatus::Disabled,
                         error: None,
@@ -539,6 +577,7 @@ impl PluginManager {
                             scope: manifest.scope,
                             kind: manifest.kind,
                             builtin: false,
+                            bundled,
                             enabled: true,
                             status: PluginStatus::Loaded,
                             error: None,
@@ -567,6 +606,7 @@ impl PluginManager {
                             scope: manifest.scope,
                             kind: manifest.kind,
                             builtin: false,
+                            bundled,
                             enabled: true,
                             status: PluginStatus::Error,
                             error: Some(err),
@@ -858,6 +898,7 @@ impl PluginManager {
                 },
                 kind: PluginKind::Builtin,
                 builtin: true,
+                bundled: false,
                 enabled: true,
                 status: PluginStatus::Loaded,
                 error: None,
@@ -890,7 +931,7 @@ impl PluginManager {
             ));
         }
 
-        let dir = self.plugins_dir.join(&id);
+        let dir = self.plugin_dir(&id);
         let manifest = fs::read_to_string(dir.join("manifest.json"))
             .ok()
             .and_then(|raw| serde_json::from_str::<PluginManifest>(&raw).ok());
@@ -932,7 +973,10 @@ impl PluginManager {
                 .persisted
                 .write()
                 .map_err(|_| "plugin state lock poisoned".to_string())?;
-            let entry = guard.plugins.entry(id.clone()).or_default();
+            let entry = guard.plugins.entry(id.clone()).or_insert_with(|| PersistedPluginConfig {
+                enabled: dir.starts_with(&self.plugins_dir),
+                ..Default::default()
+            });
             if let Some(enabled) = patch.enabled {
                 entry.enabled = enabled;
             }
@@ -1006,6 +1050,9 @@ impl PluginManager {
             ));
         }
 
+        if !self.plugin_dir(&id).starts_with(&self.plugins_dir) {
+            return Err(format!("disable bundled service `{id}` instead of deleting it"));
+        }
         let removed = self.registry.unregister_plugin_all_scopes(&id)?;
         let dir = self.plugins_dir.join(&id);
         if dir.exists() {
@@ -1018,6 +1065,9 @@ impl PluginManager {
         }
         if let Ok(mut guard) = self.records.write() {
             guard.remove(&id);
+        }
+        if catalog::SERVICES.iter().any(|s| s.id == id) {
+            self.reload_all().await;
         }
         Ok(removed)
     }
@@ -1037,7 +1087,7 @@ impl PluginManager {
 
     /// Reads a raw string setting (including secret values) for an external plugin on this node.
     pub fn plugin_setting_str(&self, plugin_id: &str, key: &str) -> Option<String> {
-        let dir = self.plugins_dir.join(plugin_id);
+        let dir = self.plugin_dir(plugin_id);
         let manifest = fs::read_to_string(dir.join("manifest.json"))
             .ok()
             .and_then(|raw| serde_json::from_str::<PluginManifest>(&raw).ok());
@@ -1062,7 +1112,7 @@ impl PluginManager {
     /// Reads the disk `manifest.json` for a managed plugin if present and valid.
     pub fn read_manifest(&self, plugin_id: &str) -> Option<PluginManifest> {
         let id = validate_plugin_id(plugin_id).ok()?;
-        let raw = fs::read_to_string(self.plugins_dir.join(id).join("manifest.json")).ok()?;
+        let raw = fs::read_to_string(self.plugin_dir(&id).join("manifest.json")).ok()?;
         serde_json::from_str::<PluginManifest>(&raw).ok()
     }
 
@@ -1177,6 +1227,7 @@ fn error_record(id: &str, err: String) -> PluginRecord {
         scope: PluginScope::Node,
         kind: PluginKind::Js,
         builtin: false,
+        bundled: false,
         enabled: true,
         status: PluginStatus::Error,
         error: Some(err),

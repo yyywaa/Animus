@@ -16,7 +16,33 @@ import { CloseIcon } from "./Icons";
 import { PluginAccountsPanel } from "./PluginAccountsPanel";
 import { PluginWebhookPanel } from "./PluginWebhookPanel";
 
-type ManagerTab = "global" | "nodes";
+type ManagerTab = "catalog" | "global" | "nodes";
+
+const serviceDirectory = {
+  zh: {
+    title: "内置服务", imported: "本机导入版", enable: "启用", disable: "停用", off: "未启用", on: "已启用",
+    hint: "展开服务即可配置账号和权限。启用后，所选角色才能调用。",
+    names: { mail: "邮箱管理", search: "网络搜索", xuexitong: "学习通", channels: "消息渠道" },
+    descriptions: {
+      mail: "收取、搜索和整理多账号邮件，起草或发送回复",
+      search: "使用 DeepSeek 搜索网页并提取正文，需要 API Key",
+      xuexitong: "查看课程、作业、考试和通知，下载课程资料",
+      channels: "连接消息、邮件和日历账号，设置自动触发",
+    },
+  },
+  ja: {
+    title: "標準サービス", imported: "インポート版", enable: "有効化", disable: "無効化", off: "無効", on: "有効",
+    hint: "サービスを開いてアカウントと権限を設定し、有効にするとキャラクターが利用できます。",
+    names: { mail: "メール管理", search: "ウェブ検索", xuexitong: "学習通", channels: "メッセージ連携" },
+    descriptions: {},
+  },
+  en: {
+    title: "Included services", imported: "Imported copy", enable: "Enable", disable: "Disable", off: "Disabled", on: "Enabled",
+    hint: "Expand a service to configure accounts and permissions. Enable it to grant access to the selected characters.",
+    names: { mail: "Mail", search: "Web search", xuexitong: "Xuexitong", channels: "Communication channels" },
+    descriptions: {},
+  },
+};
 
 interface PluginManagerModalProps {
   client: AnimusClient;
@@ -572,7 +598,13 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
     ja: { enabled: "有効", disabled: "無効", remove: "削除", scope: "対象キャラクター", offline: "オフライン", empty: "端末がありません", none: "サービスがありません", services: "サービス", automation: "自動実行", permissions: "権限と設定", close: "閉じる", nodes: "端末のサービス", global: "共通サービス", local: "この端末", remote: "アカウントと権限は対象端末で変更できます", all: "すべてのキャラクター", linked: "接続済み", login: "未接続", functions: "技術情報", filter: "端末を検索", add: "インポート", reload: "再読み込み", refresh: "更新", heading: "サービスを選択してアカウントと権限を管理", shared: "各端末から利用できます" },
     en: { enabled: "Enabled", disabled: "Disabled", remove: "Remove service", scope: "Character scope", offline: "Offline", empty: "No devices", none: "No services", services: "services", automation: "Automation", permissions: "Permissions & settings", close: "Close", nodes: "Device services", global: "Global services", local: "This device", remote: "Manage accounts and permissions on that device", all: "All characters", linked: "Connected", login: "Disconnected", functions: "Technical details", filter: "Find a device", add: "Import service", reload: "Reload", refresh: "Refresh", heading: "Select a service to manage accounts and permissions", shared: "Available to characters across devices" },
   }[locale];
-  const [tab, setTab] = useState<ManagerTab>("nodes");
+  const directory = serviceDirectory[locale];
+  const [selectedTab, setTab] = useState<ManagerTab | null>(null);
+  const local = overview?.nodes.find(node => node.is_self);
+  const catalog = (overview?.catalog ?? []).flatMap(id =>
+    local?.plugins.filter(rec => rec.id === id && !rec.builtin) ?? [],
+  );
+  const tab = selectedTab ?? (catalog.length ? "catalog" : "nodes");
   const [nodeSearch, setNodeSearch] = useState("");
   const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
@@ -635,6 +667,11 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
   function renderPluginCard(rec: PluginRecord, allowMutate: boolean) {
     const cardId = `${tab}:${tab === "nodes" ? activeNode?.device_id : ""}:${rec.id}:${rec.character_scope ?? ""}`;
     const isExpanded = expandedId === cardId;
+    const inCatalog = tab === "catalog";
+    const names: Record<string, string> = directory.names;
+    const descriptions: Record<string, string> = directory.descriptions;
+    const title = inCatalog && rec.bundled ? names[rec.id] : undefined;
+    const description = (inCatalog && rec.bundled && descriptions[rec.id]) || rec.description;
     const isBusy = busyId === rec.id;
     const connected = rec.auth_status?.accounts?.filter(account => account.connected).length;
     const statusColor =
@@ -659,17 +696,24 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
             <div className="flex items-center gap-2 flex-wrap">
               <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${statusColor}`} />
               <span aria-hidden="true">{isExpanded ? "▾" : "▸"}</span>
+              <span className="font-medium text-[var(--fg)] truncate">{title || rec.name || rec.id}</span>
+              {inCatalog && (
+                <span className="text-[11px] text-[var(--fg-muted)]">
+                  {!rec.bundled && directory.imported + " · "}
+                  {rec.scope === "global" ? labels.global : labels.local}
+                  {!rec.error && " · " + (rec.enabled ? directory.on : directory.off)}
+                </span>
+              )}
               {rec.auth_status && (
                 <span className="text-[11px] text-[var(--fg-muted)]">
                   {connected ? `${labels.linked} · ${connected}` : rec.auth_status.connected ? labels.linked : labels.login}
                 </span>
               )}
-              <span className="font-medium text-[var(--fg)] truncate">{rec.name || rec.id}</span>
               {rec.character_scope && <span className="text-[var(--accent)]">@{rec.character_scope}</span>}
             </div>
-            {rec.description && (
+            {description && (
               <div className="text-[11px] text-[var(--fg-muted)] mt-0.5 truncate">
-                {rec.description}
+                {description}
               </div>
             )}
             {rec.error && (
@@ -703,7 +747,7 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
                     : "border-[var(--border)] text-[var(--fg-muted)]"
                 }`}
               >
-                {rec.enabled ? labels.enabled : labels.disabled}
+                {rec.enabled ? directory.disable : directory.enable}
               </button>
             </div>
           )}
@@ -764,7 +808,7 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
                   ))}
                 </div>
               )}
-              {allowMutate && !rec.builtin && (
+              {allowMutate && !rec.builtin && !rec.bundled && (
               <button
                 type="button"
                 disabled={isBusy}
@@ -791,6 +835,7 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
             <div className="flex items-center gap-1">
               {(
                 [
+                  ...(catalog.length ? [["catalog", directory.title]] : []),
                   ["nodes", `${labels.nodes} (${nodes.length})`],
                   ["global", `${labels.global} (${globalPlugins.length})`],
                 ] as Array<[ManagerTab, string]>
@@ -822,8 +867,8 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
 
         {/* Action bar for capability tabs */}
           <div className="px-4 py-2 border-b border-[var(--border)] bg-[var(--surface-muted)] flex items-center justify-between gap-2 shrink-0">
-            <div className="text-[11px] text-[var(--fg-muted)] truncate">
-              {tab === "global" ? labels.shared : labels.heading}
+            <div className="text-[11px] text-[var(--fg-muted)] min-w-0">
+              {tab === "catalog" ? directory.hint : tab === "global" ? labels.shared : labels.heading}
             </div>
             <div className="flex items-center gap-1.5 shrink-0">
               <button
@@ -861,6 +906,11 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
 
         {/* Body */}
         <div className="flex-1 min-h-0 overflow-hidden flex">
+          {tab === "catalog" && (
+            <div className="flex-1 min-w-0 overflow-y-auto p-4 space-y-2">
+              {catalog.map(rec => renderPluginCard(rec, true))}
+            </div>
+          )}
           {tab === "global" && (
             <div className="flex-1 overflow-y-auto p-4 space-y-2">
               {overview?.plugins_dir && (

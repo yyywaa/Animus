@@ -292,7 +292,7 @@ async fn submit_credentials(
     }
 
     let mut record = if !spec.verify_command.is_empty() {
-        let plugin_dir = state.plugin_manager.plugins_dir().join(&plugin_id);
+        let plugin_dir = state.plugin_manager.plugin_dir(&plugin_id);
         verify_credentials_command(&plugin_dir, &spec.verify_command, &fields)
             .await
             .map_err(bad_request)?
@@ -546,6 +546,37 @@ for line in sys.stdin:
         let status = resp.status();
         let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
         (status, bytes.to_vec())
+    }
+
+    #[tokio::test]
+    async fn bundled_mail_can_connect_before_enabling_without_import() {
+        let root = temp_root("bundled-mail");
+        let state = test_state(&root);
+        state.plugin_manager.reload_all().await;
+        let app = build_api_router(state);
+        let (status, bytes) = post_json(
+            &app,
+            "/api/v1/oauth/credentials",
+            json!({
+                "owner": {"kind": "plugin_account", "plugin_id": "mail", "account_id": "inbox"},
+                "profile_id": "webhook_only",
+                "fields": {"email": "inbox@example.org", "signing_secret": "test-webhook-secret"}
+            }),
+        ).await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&bytes));
+
+        let req = Request::builder().uri("/api/v1/plugins").body(Body::empty()).unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("test-webhook-secret"));
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(body["catalog"].as_array().unwrap().contains(&json!("mail")));
+        let mail = body["nodes"][0]["plugins"].as_array().unwrap().iter()
+            .find(|p| p["id"] == "mail").unwrap();
+        assert_eq!(mail["bundled"], true);
+        assert_eq!(mail["enabled"], false);
+        assert_eq!(mail["auth_status"]["accounts"][0]["connected"], true);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]
