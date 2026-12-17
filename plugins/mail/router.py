@@ -186,6 +186,12 @@ class MailRouter:
         profile = (acc.get("profile_id") or "imap_smtp").strip().lower()
         if profile == "imap_smtp":
             return acc, ImapSmtpDriver(acc, download_dir=self.download_dir)
+        if profile == "qq_oauth":
+            from drivers.qq_mcp import QQMailDriver
+            return acc, QQMailDriver(acc, self.download_dir)
+        if profile == "fastmail_oauth":
+            from drivers.fastmail import FastmailDriver
+            return acc, FastmailDriver(acc)
         if profile == "gmail_oauth":
             return acc, GmailOAuthDriver(acc, download_dir=self.download_dir)
         if profile == "outlook_oauth":

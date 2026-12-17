@@ -269,6 +269,9 @@ def dispatch_tool(router, name, args):
     acc, driver = router.get_driver(account)
     account_id = acc.get("account_id", "")
 
+    if not hasattr(driver, name):
+        raise ValueError(f"{name} is unavailable for {acc.get('profile_id')}. Connect using IMAP/SMTP for this operation.")
+
     if name == "list_folders":
         return {"account": account_id, "folders": driver.list_folders()}
     if name == "list_messages":

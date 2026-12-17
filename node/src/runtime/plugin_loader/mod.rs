@@ -1703,7 +1703,10 @@ mod permission_gating_tests {
         assert_eq!(manifest.webhook_auth_mode.as_deref(), Some("plugin"));
         let auth = manifest.auth.as_ref().expect("mail declares auth");
         assert!(auth.multi_account);
-        assert_eq!(auth.profiles.len(), 4);
+        let qq = auth.resolve_profile(Some("qq_oauth")).unwrap();
+        assert!(qq.registration_url.is_some() && qq.pkce);
+        assert_eq!(qq.extra_auth_params["resource"], qq.extra_token_params["resource"]);
+        assert!(auth.resolve_profile(Some("fastmail_oauth")).unwrap().pkce);
         assert_eq!(manifest.permissions.len(), 6);
         assert_eq!(manifest.tool_permissions.len(), 18);
         assert_eq!(

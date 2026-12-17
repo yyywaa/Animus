@@ -3,7 +3,7 @@
   "id": "mail",
   "name": "Multi-Account Mail",
   "version": "0.1.0",
-  "description": "Zero-dependency multi-account email router supporting IMAP/SMTP, Gmail OAuth, Outlook OAuth, and inbound webhooks (Cloudflare Email Routing, Resend, Mailgun, Postmark, RFC822 MIME) with granular user-controlled permissions.",
+  "description": "Zero-dependency multi-account email router supporting IMAP/SMTP, Tencent MCP, Fastmail JMAP, Gmail OAuth, Outlook OAuth, and inbound webhooks (Cloudflare Email Routing, Resend, Mailgun, Postmark, RFC822 MIME) with granular user-controlled permissions.",
   "author": "Animus",
   "license": "GPL-3.0-or-later",
   "scope": "node",
@@ -79,6 +79,39 @@
           }
         ],
         "verify_command": ["python3", "auth_helper.py"]
+      },
+      {
+        "id": "qq_oauth",
+        "label": "QQ Mail (Tencent MCP)",
+        "kind": "oauth2",
+        "flow": "authorization_code",
+        "authorize_url": "https://wx.mail.qq.com/oauth/authorize",
+        "token_url": "https://wx.mail.qq.com/oauth/token",
+        "registration_url": "https://wx.mail.qq.com/oauth/register",
+        "client_id_field": "qq_oauth_client_id",
+        "scopes": ["alias:read"],
+        "scope_by_permission": {
+          "read": ["mail:read"],
+          "download": ["mail:read"],
+          "send": ["mail:send"]
+        },
+        "pkce": true,
+        "extra_auth_params": {"resource": "https://api.mail.qq.com/mcp"},
+        "extra_token_params": {"resource": "https://api.mail.qq.com/mcp"}
+      },
+      {
+        "id": "fastmail_oauth",
+        "label": "Fastmail (JMAP)",
+        "kind": "oauth2",
+        "flow": "authorization_code",
+        "authorize_url": "https://api.fastmail.com/oauth/authorize",
+        "token_url": "https://api.fastmail.com/oauth/refresh",
+        "registration_url": "https://api.fastmail.com/oauth/register",
+        "scopes": ["urn:ietf:params:oauth:scope:mail", "offline_access"],
+        "extra_auth_params": {"resource": "https://api.fastmail.com/jmap/session"},
+        "extra_token_params": {"resource": "https://api.fastmail.com/jmap/session"},
+        "client_id_field": "fastmail_oauth_client_id",
+        "pkce": true
       },
       {
         "id": "gmail_oauth",
@@ -225,6 +258,16 @@
       "default": "~/Downloads/animus-mail",
       "placeholder": "~/Downloads/animus-mail",
       "description": "Attachments downloaded by download_attachment are strictly restricted to this directory."
+    },
+    {
+      "key": "qq_oauth_client_id",
+      "label": "QQ Mail OAuth Client ID (optional, defaults to dynamic registration)",
+      "type": "string"
+    },
+    {
+      "key": "fastmail_oauth_client_id",
+      "label": "Fastmail OAuth Client ID (optional, defaults to dynamic registration)",
+      "type": "string"
     },
     {
       "key": "google_oauth_client_id",

@@ -757,7 +757,7 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
           <div className="px-3 pb-3 pt-1 border-t border-[var(--border)] space-y-2 bg-[var(--surface)]">
             {allowMutate && !rec.builtin && rec.auth_status && (
               rec.auth_status.multi_account ? (
-                <PluginAccountsPanel client={client} record={rec} onRefresh={onRefresh} />
+                <PluginAccountsPanel locale={locale} client={client} record={rec} onRefresh={onRefresh} />
               ) : (
                 <PluginOAuthPanel client={client} record={rec} onRefresh={onRefresh} />
               )

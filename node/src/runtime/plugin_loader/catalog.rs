@@ -26,6 +26,8 @@ pub(super) const SERVICES: &[Service] = &[
         "router.py",
         "webhook_parsers.py",
         "drivers/__init__.py",
+        "drivers/qq_mcp.py",
+        "drivers/fastmail.py",
         "drivers/gmail_oauth.py",
         "drivers/imap_smtp.py",
         "drivers/outlook_oauth.py",

@@ -188,6 +188,8 @@ fn default_auth_field_type() -> String {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OAuthSpec {
+    #[serde(skip)]
+    pub profile_id: Option<String>,
     #[serde(default = "default_oauth_kind")]
     pub kind: String,
     pub provider_label: String,
@@ -197,6 +199,8 @@ pub struct OAuthSpec {
     pub authorize_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registration_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_authorization_url: Option<String>,
     #[serde(default)]
@@ -251,6 +255,8 @@ pub struct AuthProfileSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registration_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_authorization_url: Option<String>,
     #[serde(default)]
     pub scopes: Vec<String>,
@@ -283,11 +289,13 @@ pub struct AuthProfileSpec {
 impl AuthProfileSpec {
     pub fn to_oauth_spec(&self) -> OAuthSpec {
         OAuthSpec {
+            profile_id: Some(self.id.clone()),
             kind: self.kind.clone(),
             provider_label: self.label.clone(),
             flow: self.flow,
             authorize_url: self.authorize_url.clone(),
             token_url: self.token_url.clone(),
+            registration_url: self.registration_url.clone(),
             device_authorization_url: self.device_authorization_url.clone(),
             scopes: self.scopes.clone(),
             scope_by_permission: self.scope_by_permission.clone(),
@@ -559,6 +567,7 @@ pub struct OAuthManager {
 impl OAuthManager {
     pub fn new(data_root: &Path) -> Self {
         let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30))
             .build()
@@ -778,10 +787,17 @@ impl OAuthManager {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(ToString::to_string);
-                let creds = OAuthResolvedCredentials {
+                let mut creds = OAuthResolvedCredentials {
                     client_id,
                     client_secret,
                 };
+                // A dynamically registered client ID belongs to this account's refresh token.
+                if resolved.registration_url.is_some()
+                    && let Some(token) = self.get_token(&owner)
+                    && let Some(id) = token.metadata.get("oauth_client_id")
+                {
+                    creds.client_id = id.clone();
+                }
                 let _ = self.ensure_fresh_token(&owner, &resolved, &creds).await;
             }
         }
@@ -863,7 +879,7 @@ impl OAuthManager {
         &self,
         owner: OAuthOwner,
         spec: OAuthSpec,
-        creds: OAuthResolvedCredentials,
+        mut creds: OAuthResolvedCredentials,
         scopes: Vec<String>,
         default_redirect_uri: String,
     ) -> Result<OAuthStartResult, String> {
@@ -880,8 +896,36 @@ impl OAuthManager {
             return Err("OAuth2 spec missing token_url".to_string());
         }
         if creds.client_id.trim().is_empty() {
-            return Err("OAuth client_id is not configured".to_string());
+            let endpoint = spec.registration_url.as_deref()
+                .ok_or("OAuth client_id is not configured")?;
+            let url = reqwest::Url::parse(endpoint).map_err(|_| "Invalid OAuth registration URL")?;
+            let token = reqwest::Url::parse(spec.token_url.as_deref().unwrap_or_default())
+                .map_err(|_| "Invalid OAuth token URL")?;
+            if url.scheme() != "https" || url.origin() != token.origin() || !spec.pkce {
+                return Err("Public OAuth registration requires HTTPS, same origin and PKCE".into());
+            }
+            let redirect = spec.redirect_uri_override.as_deref()
+                .filter(|s| !s.trim().is_empty()).unwrap_or(&default_redirect_uri);
+            let registration = serde_json::json!({
+                "client_name": "Animus",
+                "client_uri": "https://github.com/yyywaa/Animus",
+                "redirect_uris": [redirect],
+                "token_endpoint_auth_method": "none",
+                "grant_types": ["authorization_code", "refresh_token"],
+                "response_types": ["code"],
+                "scope": scopes.join(" ")
+            });
+            let response = self.http.post(url).json(&registration).send().await
+                .map_err(|e| format!("OAuth registration failed: {e}"))?;
+            if !response.status().is_success() {
+                return Err(format!("{} rejected Animus registration ({}). Configure a client ID or use IMAP.",
+                    spec.provider_label, response.status()));
+            }
+            let info: Value = response.json().await.map_err(|_| "Invalid OAuth registration response")?;
+            creds.client_id = info["client_id"].as_str().filter(|s| !s.is_empty())
+                .ok_or("Missing OAuth client ID in registration response")?.to_string();
         }
+
         self.prune_expired_flows();
 
         match spec.flow {
@@ -1108,7 +1152,8 @@ impl OAuthManager {
                         }
                     }
                     match parse_token_response(&val, None) {
-                        Ok(record) => {
+                        Ok(mut record) => {
+                            record.profile_id = spec.profile_id.clone();
                             if let Err(e) = self.store_token(&owner, record) {
                                 self.mark_flow_failed(&flow_id, e);
                             } else {
@@ -1133,6 +1178,12 @@ impl OAuthManager {
             && flow.status == OAuthFlowStatusKind::Pending
         {
             flow.status = OAuthFlowStatusKind::Expired;
+        }
+    }
+
+    pub fn reject_callback(&self, state: &str) {
+        if let Some(id) = self.state_to_flow.write().ok().and_then(|mut m| m.remove(state)) {
+            self.mark_flow_failed(&id, "OAuth authorization denied or cancelled".into());
         }
     }
 
@@ -1233,7 +1284,11 @@ impl OAuthManager {
 
         let res = self.request_token_raw(&flow.spec, &params).await;
         match res.and_then(|val| parse_token_response(&val, None)) {
-            Ok(record) => {
+            Ok(mut record) => {
+                record.profile_id = flow.spec.profile_id.clone();
+                if flow.spec.registration_url.is_some() {
+                    record.metadata.insert("oauth_client_id".into(), flow.creds.client_id.clone());
+                }
                 self.store_token(&flow.owner, record)?;
                 self.mark_flow_completed(flow_id);
                 Ok(flow.owner)
@@ -1992,6 +2047,8 @@ mod tests {
         scope_by_perm.insert("write".into(), vec!["gmail.send".into()]);
 
         let spec = OAuthSpec {
+            profile_id: Some("gmail_oauth".into()),
+            registration_url: None,
             kind: "oauth2".into(),
             provider_label: "Google".into(),
             flow: OAuthFlowKind::AuthorizationCode,
@@ -2048,6 +2105,7 @@ mod tests {
 
         // Check extracted metadata and redacted status.
         let tok = mgr.get_token(&owner).unwrap();
+        assert_eq!(tok.profile_id.as_deref(), Some("gmail_oauth"));
         assert_eq!(tok.access_token, "tok_initial");
         assert_eq!(tok.metadata.get("email").map(String::as_str), Some("alice@example.com"));
         assert_eq!(tok.metadata.get("plan_type").map(String::as_str), Some("plus"));
@@ -2069,6 +2127,8 @@ mod tests {
         let mgr = test_manager(&root);
 
         let spec = OAuthSpec {
+            profile_id: None,
+            registration_url: None,
             kind: "oauth2".into(),
             provider_label: "OpenAI".into(),
             flow: OAuthFlowKind::AuthorizationCode,
@@ -2150,6 +2210,8 @@ mod tests {
         let mgr = test_manager(&root);
 
         let spec = OAuthSpec {
+            profile_id: None,
+            registration_url: None,
             kind: "oauth2".into(),
             provider_label: "GitHub".into(),
             flow: OAuthFlowKind::DeviceCode,

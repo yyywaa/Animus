@@ -73,13 +73,9 @@ async fn start_oauth(
                 .spec
                 .or(manifest.auth)
                 .ok_or_else(|| bad_request(format!("Plugin `{plugin_id}` does not declare OAuth")))?;
-            let mut spec = base_spec
+            let spec = base_spec
                 .resolve_profile(req.profile_id.as_deref())
                 .map_err(bad_request)?;
-            if let Some(pid) = req.profile_id.as_deref().filter(|s| !s.trim().is_empty()) {
-                spec.extra_headers
-                    .insert("x-animus-profile-id".to_string(), pid.trim().to_string());
-            }
             let client_id = req
                 .client_id
                 .filter(|s| !s.trim().is_empty())
@@ -89,6 +85,7 @@ async fn start_oauth(
                         .and_then(|k| state.plugin_manager.plugin_setting_str(plugin_id, k))
                 })
                 .or_else(|| spec.client_id.clone().filter(|s| !s.trim().is_empty()))
+                .or_else(|| spec.registration_url.is_some().then(String::new))
                 .ok_or_else(|| {
                     bad_request("Missing OAuth Client ID. Configure it in plugin settings first.".into())
                 })?;
@@ -162,6 +159,9 @@ async fn oauth_callback(
     Query(q): Query<CallbackQuery>,
 ) -> impl IntoResponse {
     if let Some(err) = q.error {
+        if let Some(st) = q.state.as_deref() {
+            state.oauth.reject_callback(st);
+        }
         let desc = q.error_description.unwrap_or_else(|| err.clone());
         return (
             StatusCode::BAD_REQUEST,
@@ -546,6 +546,37 @@ for line in sys.stdin:
         let status = resp.status();
         let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
         (status, bytes.to_vec())
+    }
+
+    #[tokio::test]
+    async fn mail_oauth_denial_closes_the_selected_flow() {
+        let root = temp_root("mail-oauth-denial");
+        let state = test_state(&root);
+        state.plugin_manager.reload_all().await;
+        let app = build_api_router(state.clone());
+        for profile in ["qq_oauth", "gmail_oauth", "outlook_oauth", "fastmail_oauth"] {
+            let (status, data) = post_json(&app, "/api/v1/oauth/start", json!({
+                "owner": {"kind": "plugin_account", "plugin_id": "mail", "account_id": "work"},
+                "profile_id": profile, "client_id": "test-client"
+            })).await;
+            assert_eq!(status, StatusCode::OK);
+            let start: Value = serde_json::from_slice(&data).unwrap();
+            let url = reqwest::Url::parse(start["authorize_url"].as_str().unwrap()).unwrap();
+            let params: BTreeMap<_, _> = url.query_pairs().collect();
+            assert_eq!(params["code_challenge_method"], "S256");
+            if profile == "qq_oauth" {
+                assert_eq!(params["resource"], "https://api.mail.qq.com/mcp");
+                assert_eq!(params["scope"], "alias:read mail:read");
+            }
+            let req = Request::builder()
+                .uri(format!("/api/v1/oauth/callback?error=access_denied&state={}", params["state"]))
+                .body(Body::empty()).unwrap();
+            assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::BAD_REQUEST);
+            let result = state.oauth.flow_status(start["flow_id"].as_str().unwrap()).unwrap();
+            assert_eq!(json!(result)["status"], "failed");
+        }
+        assert!(state.oauth.list_plugin_accounts("mail").is_empty());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]
