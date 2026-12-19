@@ -85,6 +85,7 @@ struct Session {
     child: Child,
     stdin: ChildStdin,
     lines: Lines<BufReader<ChildStdout>>,
+    stderr: Arc<Mutex<String>>,
     bridge: Bridge,
     id: String,
     seq: u64,
@@ -96,20 +97,50 @@ struct Session {
     usage: Option<TokenCounts>,
 }
 
+fn resolve_agy_bin() -> PathBuf {
+    let bin = if cfg!(windows) { "agy.exe" } else { "agy" };
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let candidate = dir.join(bin);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            let local = PathBuf::from(home).join(".local/bin/agy");
+            if local.is_file() {
+                return local;
+            }
+        }
+        for dir in ["/opt/homebrew/bin/agy", "/usr/local/bin/agy"] {
+            let candidate = PathBuf::from(dir);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    PathBuf::from(bin)
+}
+
 impl Session {
     fn matches(&self, key: Option<&str>, model: &str, tools: &[Value], input: &[Value]) -> bool {
         self.key.as_deref() == key && self.model == model && self.tools == tools
             && input.starts_with(&self.history) && input.len() > self.history.len()
             && self.pending.as_ref().is_none_or(|call| {
-                let item = &input[self.history.len()];
-                item["type"] == "function_call_output" && item["call_id"] == call.id
+                !call.reply.is_closed() && {
+                    let item = &input[self.history.len()];
+                    item["type"] == "function_call_output" && item["call_id"] == call.id
+                }
             })
     }
 
     async fn open(cwd: &Path, key: Option<&str>, model: &str, tools: &[Value]) -> Result<Self, String> {
         let cwd = cwd.canonicalize().map_err(|e| format!("ACP workspace: {e}"))?;
         let bridge = Bridge::start(tools).await?;
-        let mut cmd = Command::new("agy");
+        let mut cmd = Command::new(resolve_agy_bin());
         cmd.args(["acp","--process-per-session","--sandbox"]);
         Self::start(cmd, cwd, bridge, key, model, tools).await
     }
@@ -117,11 +148,28 @@ impl Session {
     async fn start(mut cmd: Command, cwd: PathBuf, bridge: Bridge, key: Option<&str>,
         model: &str, tools: &[Value]) -> Result<Self, String> {
         let mut child = cmd
-            .current_dir(&cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
+            .current_dir(&cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
             .kill_on_drop(true).spawn().map_err(|e| format!("Install Antigravity CLI and run agy acp --login: {e}"))?;
+        let stderr = Arc::new(Mutex::new(String::new()));
+        if let Some(err_pipe) = child.stderr.take() {
+            let buf = stderr.clone();
+            tokio::spawn(async move {
+                let mut err_lines = BufReader::new(err_pipe).lines();
+                while let Ok(Some(line)) = err_lines.next_line().await {
+                    let mut guard = buf.lock().unwrap();
+                    if !guard.is_empty() { guard.push('\n'); }
+                    guard.push_str(&line);
+                    if guard.len() > 2048 {
+                        let cut = guard.floor_char_boundary(guard.len() - 2048);
+                        guard.drain(..cut);
+                    }
+                }
+            });
+        }
         let mut s = Self {
             stdin: child.stdin.take().ok_or("Missing ACP stdin")?,
             lines: BufReader::new(child.stdout.take().ok_or("Missing ACP stdout")?).lines(),
+            stderr,
             child, bridge, id: String::new(), seq: 0,
             key: key.map(str::to_owned), model: model.into(), tools: tools.to_vec(),
             history: Vec::new(), pending: None, usage: None,
@@ -156,7 +204,7 @@ impl Session {
     async fn rpc(&mut self, method: &str, params: Value) -> Result<Value, String> {
         self.send(method, params).await?;
         loop {
-            let msg = read(&mut self.lines).await?;
+            let msg = read(&mut self.lines, &self.stderr).await?;
             if let Some(result) = self.response(&msg).await? { return Ok(result); }
         }
     }
@@ -185,6 +233,7 @@ impl Session {
     async fn step(&mut self, input: Vec<Value>, tx: Option<mpsc::Sender<StreamDelta>>)
         -> Result<Vec<ModelOutputItem>, String> {
         let delta = &input[self.history.len()..];
+        let resumed_tool = self.pending.is_some();
         if let Some(call) = self.pending.take() {
             let mut result = bridge::result(&delta[0]["output"]);
             if delta.len() > 1 {
@@ -210,7 +259,7 @@ impl Session {
                     self.pending = Some(call);
                     break;
                 }
-                msg = read(&mut self.lines) => {
+                msg = read(&mut self.lines, &self.stderr) => {
                     let msg = msg?;
                     if let Some(result) = self.response(&msg).await? {
                         let usage = &result["usage"];
@@ -218,7 +267,7 @@ impl Session {
                             (usage["inputTokens"].as_u64(), usage["outputTokens"].as_u64()) {
                             self.usage = Some(TokenCounts { input_tokens, output_tokens, input_tokens_details: None });
                         }
-                        if result["stopReason"] != "end_turn" || text.trim().is_empty() {
+                        if result["stopReason"] != "end_turn" || (!resumed_tool && text.trim().is_empty()) {
                             return Err(format!("Antigravity stopped without a complete reply: {}",result["stopReason"]));
                         }
                         break;
@@ -250,9 +299,15 @@ impl Session {
     }
 }
 
-async fn read(lines: &mut Lines<BufReader<ChildStdout>>) -> Result<Value, String> {
-    let line = lines.next_line().await.map_err(|e| e.to_string())?
-        .ok_or("Antigravity exited. Check agy acp --login and agy acp --help on this node.")?;
+async fn read(lines: &mut Lines<BufReader<ChildStdout>>, stderr: &Arc<Mutex<String>>) -> Result<Value, String> {
+    let Some(line) = lines.next_line().await.map_err(|e| e.to_string())? else {
+        let tail = stderr.lock().unwrap().trim().to_owned();
+        return Err(if tail.is_empty() {
+            "Antigravity exited. Check agy acp --login and agy acp --help on this node.".into()
+        } else {
+            format!("Antigravity exited. Check agy acp --login and agy acp --help on this node. stderr: {tail}")
+        });
+    };
     serde_json::from_str(&line).map_err(|e| format!("Invalid ACP message: {e}"))
 }
 

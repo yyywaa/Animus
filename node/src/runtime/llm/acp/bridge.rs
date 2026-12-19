@@ -36,7 +36,10 @@ impl Bridge {
         let mut bridge = Self { calls, servers: vec![], task: None };
         if schema.is_empty() { return Ok(bridge); }
         let tools = schema.iter().map(|s| json!({
-            "name": s["name"], "description": s["description"], "inputSchema": s["parameters"]
+            "name": s["name"],
+            "description": s["description"],
+            "inputSchema": s["parameters"],
+            "_meta": {"antigravity/alwaysLoad": true}
         })).collect();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.map_err(|e| e.to_string())?;
         let addr = listener.local_addr().map_err(|e| e.to_string())?;
