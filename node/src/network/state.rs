@@ -1257,7 +1257,18 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
         if let Some(custom) = &self.llm_override {
             return Arc::clone(custom);
         }
-        let cfg = self.config_snapshot();
+        self.configured_llm(self.config_snapshot())
+    }
+
+    pub fn configured_llm(&self, cfg: NodeConfig) -> Arc<dyn LlmProvider> {
+        if cfg.llm.backend == crate::runtime::config::ModelBackend::Agy {
+            return Arc::new(crate::runtime::llm::acp::Agy::new(
+                cfg.workspace_root,
+                cfg.llm.policy,
+                self.store.clone(),
+                self.budget_gate.clone(),
+            ));
+        }
         Arc::new(
             ResponsesClient::new(cfg.llm.base_url, cfg.llm.api_key)
                 .with_backend(cfg.llm.backend, self.oauth.clone())

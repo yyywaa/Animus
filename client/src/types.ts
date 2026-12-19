@@ -6,7 +6,7 @@ export interface ModelPolicy {
   rates: Record<string, { input: number; cached: number; output: number }>;
 }
 
-export type ModelBackend = "responses" | "chat_completions" | "chatgpt";
+export type ModelBackend = "responses" | "chat_completions" | "chatgpt" | "agy";
 
 export interface PublicLlmSettings {
   backend?: ModelBackend;

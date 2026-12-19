@@ -12,7 +12,7 @@ use animus_node::network::{
 };
 use animus_node::runtime::{
     LlmBashGuard, LlmProvider, NodeConfig, PluginRegistry,
-    ResponsesClient, SecurityGuardrails, register_coding_tools_with_guardrails,
+    SecurityGuardrails, register_coding_tools_with_guardrails,
 };
 use animus_node::storage::{DataPaths, SqliteStore, StoreHandle};
 use tokio::net::TcpListener;
@@ -124,9 +124,9 @@ async fn main() {
         let store_for_guard = store.clone();
         let state_for_resolver = state_for_guard.clone();
         let resolver = Arc::new(move || -> Option<(Arc<dyn LlmProvider>, String)> {
-            let cfg = state_for_resolver.config_snapshot();
+            let mut cfg = state_for_resolver.config_snapshot();
             if cfg.llm.api_key.trim().is_empty()
-                && cfg.llm.backend != animus_node::runtime::config::ModelBackend::Chatgpt
+                && !matches!(cfg.llm.backend, animus_node::runtime::config::ModelBackend::Chatgpt | animus_node::runtime::config::ModelBackend::Agy)
             {
                 return None;
             }
@@ -137,18 +137,9 @@ async fn main() {
                 .filter(|m| !m.trim().is_empty())
                 .unwrap_or_else(|| cfg.llm.default_model.clone());
             // Guard decisions must not be rerouted to another model.
-            let mut policy = cfg.llm.policy;
-            policy.fallback.clear();
-            policy.background.clear();
-            let client: Arc<dyn LlmProvider> = Arc::new(
-                ResponsesClient::new(cfg.llm.base_url, cfg.llm.api_key)
-                    .with_backend(cfg.llm.backend, state_for_resolver.oauth.clone())
-                    .metered(
-                        policy,
-                        state_for_resolver.store.clone(),
-                        state_for_resolver.budget_gate.clone(),
-                    ),
-            );
+            cfg.llm.policy.fallback.clear();
+            cfg.llm.policy.background.clear();
+            let client = state_for_resolver.configured_llm(cfg);
             Some((client, model))
         });
         bash_manager.set_guard(Some(Arc::new(ConfigAwareBashGuard {

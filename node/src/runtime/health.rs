@@ -246,6 +246,10 @@ impl Observed {
 }
 
 impl LlmProvider for Observed {
+    fn end_turn(&self, key: &str) {
+        self.inner.end_turn(key);
+    }
+
     fn complete<'a>(&'a self, request: ModelRequest<'a>) -> Reply<'a> {
         self.watch(&request, self.inner.complete(request.clone()))
     }

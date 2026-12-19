@@ -11,6 +11,7 @@ use crate::core::{ContextItem, ModelOutputItem};
 use super::plugin::BoxFuture;
 use super::{config::ModelBackend, oauth::{OAuthManager, chatgpt}};
 
+pub(crate) mod acp;
 mod chat;
 
 pub const RUN_JS_TOOL_NAME: &str = "run_js";
@@ -154,6 +155,9 @@ pub struct ModelRequest<'a> {
 
 /// Provider abstraction for stateless Responses-style model turns.
 pub trait LlmProvider: Send + Sync {
+    /// Release a suspended local-agent tool request when a turn ends early.
+    fn end_turn(&self, _key: &str) {}
+
     fn complete<'a>(
         &'a self,
         request: ModelRequest<'a>,

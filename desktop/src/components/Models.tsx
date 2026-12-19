@@ -10,6 +10,7 @@ const providers: Provider[] = [
   { name: "DeepSeek", url: "https://api.deepseek.com", models: ["deepseek-v4-pro", "deepseek-flash"] },
   { name: "Google · Gemini", url: "https://generativelanguage.googleapis.com/v1beta/openai", backend: "chat_completions", models: ["gemini-3.8-flash", "gemini-helium"] },
   openai,
+  { name: "Antigravity · ACP", url: "acp://agy", backend: "agy", models: ["auto"] },
   { name: "Kimi · Moonshot", url: "https://api.moonshot.cn/v1", models: ["kimi-k3.1-pro", "kimi-k2.5"] },
   { name: "Kimi Code", url: "https://api.kimi.com/coding/v1", models: ["kimi-for-coding", "k3", "k3.1-pro"] },
   { name: "GLM · 智谱", url: "https://open.bigmodel.cn/api/paas/v4", models: ["glm-5.4", "glm-5.3-flash"] },
@@ -59,6 +60,7 @@ function ModelForm({ t, appearance, llm, client, selectedChar, refresh, onClose 
   const [connected, setConnected] = useState(false);
   const [catalog, setCatalog] = useState<Awaited<ReturnType<AnimusClient["chatGptModels"]>>>([]);
   const [revision, reload] = useState(0);
+  const acp = backend === "agy";
   const oauth = backend === "chatgpt";
   const endpoint = clean(url);
   const keep = (llm.api_key_set && endpoint === clean(llm.base_url))
@@ -135,7 +137,7 @@ function ModelForm({ t, appearance, llm, client, selectedChar, refresh, onClose 
     try {
       const name = model.trim();
       await client.patchConfig({ llm: { backend, base_url: clean(url), default_model: name,
-        ...(!oauth && key.trim() ? { api_key: key.trim() } : {}) } });
+        ...(!oauth && !acp && key.trim() ? { api_key: key.trim() } : {}) } });
       saved = true;
       setKey("");
       if (apply && selectedChar && selectedChar.model !== name) {
@@ -170,7 +172,14 @@ function ModelForm({ t, appearance, llm, client, selectedChar, refresh, onClose 
         </select>
       </label>}
       {unsupported && <p role="alert">{l.upgrade}</p>}
-      {oauth ? <div className="flex items-center gap-3">
+      {acp ? <div className="space-y-2 rounded-md bg-[var(--surface-muted)] p-3 leading-relaxed">
+        <code>agy acp --login</code>
+        <p>{{
+          zh: "在运行节点的设备上安装并登录 Antigravity CLI。auto 使用 CLI 默认模型，也可填写 agy models 中的模型 ID。CLI 有自己的工具与权限设置。",
+          en: "Install and sign in to Antigravity CLI on this node. Use auto for its default or enter an ID from agy models. The CLI has its own tools and permissions.",
+          ja: "このノードで Antigravity CLI にログインしてください。auto は既定モデルです。agy models の ID も指定できます。CLI 独自のツールと権限があります。",
+        }[appearance.locale]}</p>
+      </div> : oauth ? <div className="flex items-center gap-3">
         <button type="button" disabled={unsupported} className={action} onClick={() => connect()}>
           {pending ? l.cancel : connected ? l.logout : l.login}
         </button>
@@ -197,7 +206,7 @@ function ModelForm({ t, appearance, llm, client, selectedChar, refresh, onClose 
       <p className="text-[var(--fg-muted)] leading-relaxed">{l.scope}</p>
       {error && <p role="alert" className="break-all text-[var(--danger)]">{error}</p>}
       <button type="submit" className={action + " w-full"} disabled={unsupported || !model.trim() || !clean(url)
-        || (oauth ? pending || !connected || !catalog.some(m => m.id === model) : !keep && !key.trim() && provider !== custom)}>
+        || (oauth ? pending || !connected || !catalog.some(m => m.id === model) : !acp && !keep && !key.trim() && provider !== custom)}>
         {busy ? t.saving : t.saveConfig}
       </button>
     </fieldset>
