@@ -26,8 +26,12 @@ impl Chat {
                     if let Some(signature) = signatures.get(id) {
                         call["extra_content"] = json!({"google":{"thought_signature":signature}});
                     }
-                    if let Some(calls) = messages.last_mut().and_then(|m| m.get_mut("tool_calls")).and_then(Value::as_array_mut) {
-                        calls.push(call);
+                    if let Some(last) = messages.last_mut().filter(|m| m["role"] == "assistant") {
+                        if let Some(calls) = last.get_mut("tool_calls").and_then(Value::as_array_mut) {
+                            calls.push(call);
+                        } else {
+                            last["tool_calls"] = json!([call]);
+                        }
                     } else {
                         messages.push(json!({"role":"assistant","tool_calls":[call]}));
                     }
@@ -39,6 +43,9 @@ impl Chat {
                         if let Some(url) = part["image_url"].as_str() {
                             images.push(json!({"type":"image_url","image_url":{"url":url}}));
                         } else if let Some(t) = part["text"].as_str() {
+                            if !text.is_empty() && !t.is_empty() {
+                                text.push('\n');
+                            }
                             text.push_str(t);
                         }
                     }
@@ -51,6 +58,9 @@ impl Chat {
                 }
                 _ => {}
             }
+        }
+        if !images.is_empty() {
+            messages.push(json!({"role":"user","content":images}));
         }
         let mut body = json!({"model":source["model"],"messages":messages,"stream":true,
             "stream_options":{"include_usage":true}});
@@ -65,7 +75,7 @@ impl Chat {
         body
     }
 
-    pub(super) async fn read(&self, response: reqwest::Response, tx: &mpsc::Sender<StreamDelta>) -> Result<ModelCompletion, String> {
+    pub(super) async fn read(&self, response: reqwest::Response, tx: &mpsc::Sender<StreamDelta>) -> Result<(ModelCompletion, Option<u64>), String> {
         let mut stream = response.bytes_stream();
         let mut buffer = Vec::new();
         let mut turn = Turn::default();
@@ -94,6 +104,7 @@ struct Turn {
     text: String,
     calls: BTreeMap<u64, Call>,
     usage: Option<TokenUsage>,
+    cached_tokens: Option<u64>,
     finished: bool,
 }
 
@@ -105,6 +116,9 @@ impl Turn {
             if !event["error"].is_null() { return Err(event["error"].to_string()); }
             if let (Some(input_tokens), Some(output_tokens)) = (event["usage"]["prompt_tokens"].as_u64(), event["usage"]["completion_tokens"].as_u64()) {
                 self.usage = Some(TokenUsage { input_tokens, output_tokens });
+                self.cached_tokens = event["usage"]["prompt_tokens_details"]["cached_tokens"]
+                    .as_u64()
+                    .or_else(|| event["usage"]["prompt_cache_hit_tokens"].as_u64());
             }
             let choice = &event["choices"][0];
             if let Some(reason) = choice["finish_reason"].as_str() {
@@ -120,7 +134,22 @@ impl Turn {
                     call_id: None, delta: text.to_owned() }).await;
             }
             for part in delta["tool_calls"].as_array().into_iter().flatten() {
-                let call = self.calls.entry(part["index"].as_u64().unwrap_or(0)).or_default();
+                let idx = match part["index"].as_u64() {
+                    Some(i) => i,
+                    None => {
+                        let part_id = part["id"].as_str().filter(|s| !s.is_empty());
+                        match self.calls.iter().next_back() {
+                            Some((&last_idx, last_call))
+                                if part_id.is_none() || part_id == Some(last_call.id.as_str()) =>
+                            {
+                                last_idx
+                            }
+                            Some((&last_idx, _)) => last_idx + 1,
+                            None => 0,
+                        }
+                    }
+                };
+                let call = self.calls.entry(idx).or_default();
                 if let Some(id) = part["id"].as_str().filter(|s| !s.is_empty()) { call.id = id.into(); }
                 if let Some(signature) = part["extra_content"]["google"]["thought_signature"].as_str() {
                     call.signature = Some(signature.to_owned());
@@ -136,13 +165,16 @@ impl Turn {
         Ok(())
     }
 
-    fn finish(self, chat: &Chat) -> Result<ModelCompletion, String> {
+    fn finish(self, chat: &Chat) -> Result<(ModelCompletion, Option<u64>), String> {
         if !self.finished { return Err("Incomplete chat stream".into()); }
         let mut items = Vec::new();
         if !self.text.is_empty() { items.push(ModelOutputItem::Message { text: self.text }); }
         let mut signatures = chat.signatures.lock().unwrap();
         if self.calls.is_empty() { signatures.clear(); }
-        for call in self.calls.into_values() {
+        for mut call in self.calls.into_values() {
+            if call.arguments.trim().is_empty() {
+                call.arguments = "{}".into();
+            }
             if call.id.is_empty() || call.name.is_empty() || serde_json::from_str::<Value>(&call.arguments).is_err() {
                 return Err("Incomplete tool call".into());
             }
@@ -152,7 +184,7 @@ impl Turn {
             });
         }
         if items.is_empty() { return Err("Empty chat response".into()); }
-        Ok(ModelCompletion { items, usage: self.usage })
+        Ok((ModelCompletion { items, usage: self.usage }, self.cached_tokens))
     }
 }
 
@@ -164,14 +196,34 @@ async fn fragmented_arguments_and_usage_after_finish() {
     for event in [
         json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c","function":{"name":"run_js","arguments":"{"}}]}}]}),
         json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"}"}}]},"finish_reason":"tool_calls"}]}),
-        json!({"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":4}}),
+        json!({"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":4,"prompt_tokens_details":{"cached_tokens":8}}}),
     ] {
         turn.frame(&format!("data: {event}"), &tx).await.unwrap();
     }
-    let result = turn.finish(&chat).unwrap();
+    let (result, cached) = turn.finish(&chat).unwrap();
     assert_eq!(result.usage.unwrap().input_tokens, 12);
+    assert_eq!(cached, Some(8));
     assert!(matches!(&result.items[0], ModelOutputItem::ToolCall {arguments_json, ..} if arguments_json == "{}"));
     assert!(Turn::default().finish(&chat).is_err());
+}
+
+#[tokio::test]
+async fn missing_index_parallel_calls_and_empty_arguments() {
+    let (tx, _) = mpsc::channel(4);
+    let chat = Chat::default();
+    let mut turn = Turn::default();
+    for event in [
+        json!({"choices":[{"delta":{"tool_calls":[
+            {"id":"c1","function":{"name":"tool_a","arguments":""}},
+            {"id":"c2","function":{"name":"tool_b","arguments":"{\"x\":1}"}}
+        ]},"finish_reason":"tool_calls"}]}),
+    ] {
+        turn.frame(&format!("data: {event}"), &tx).await.unwrap();
+    }
+    let (result, _) = turn.finish(&chat).unwrap();
+    assert_eq!(result.items.len(), 2);
+    assert!(matches!(&result.items[0], ModelOutputItem::ToolCall { call_id, arguments_json, .. } if call_id == "c1" && arguments_json == "{}"));
+    assert!(matches!(&result.items[1], ModelOutputItem::ToolCall { call_id, arguments_json, .. } if call_id == "c2" && arguments_json == "{\"x\":1}"));
 }
 
 #[test]
@@ -180,6 +232,7 @@ fn convert_parallel_calls_before_their_outputs_and_keep_images() {
         "model":"model",
         "input":[
             {"type":"message","role":"system","content":"identity"},
+            {"type":"message","role":"assistant","content":"checking"},
             {"type":"function_call","call_id":"a","name":"run_js","arguments":"{}"},
             {"type":"function_call","call_id":"b","name":"run_js","arguments":"{}"},
             {"type":"function_call_output","call_id":"a","output":[{"type":"input_image","image_url":"data:image/png;base64,AA=="}]},
@@ -189,6 +242,8 @@ fn convert_parallel_calls_before_their_outputs_and_keep_images() {
     }));
     let messages = &request["messages"];
     assert_eq!(messages[0]["role"], "system");
+    assert_eq!(messages[1]["role"], "assistant");
+    assert_eq!(messages[1]["content"], "checking");
     assert_eq!(messages[1]["tool_calls"][1]["id"], "b");
     assert_eq!(messages[2]["tool_call_id"], "a");
     assert_eq!(messages[3]["tool_call_id"], "b");

@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -29,7 +30,13 @@ pub struct LlmSettings {
     pub backend: ModelBackend,
     pub base_url: String,
     pub api_key: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub api_keys: BTreeMap<String, String>,
     pub default_model: String,
+}
+
+fn normalize_endpoint(url: &str) -> &str {
+    url.trim().trim_end_matches('/')
 }
 
 impl Default for LlmSettings {
@@ -39,6 +46,7 @@ impl Default for LlmSettings {
             backend: ModelBackend::default(),
             base_url: "https://api.openai.com/v1".to_string(),
             api_key: String::new(),
+            api_keys: BTreeMap::new(),
             default_model: "gpt-5".to_string(),
         }
     }
@@ -256,8 +264,18 @@ impl NodeConfig {
                 self.llm.policy = policy;
             }
             if let Some(v) = llm.base_url {
-                if self.llm.base_url.trim_end_matches('/') != v.trim_end_matches('/') {
-                    self.llm.api_key.clear();
+                let old_ep = normalize_endpoint(&self.llm.base_url).to_string();
+                let new_ep = normalize_endpoint(&v).to_string();
+                if old_ep != new_ep {
+                    if !old_ep.is_empty() && !self.llm.api_key.trim().is_empty() {
+                        self.llm.api_keys.insert(old_ep, self.llm.api_key.clone());
+                    }
+                    self.llm.api_key = self
+                        .llm
+                        .api_keys
+                        .get(&new_ep)
+                        .cloned()
+                        .unwrap_or_default();
                 }
                 self.llm.base_url = v;
             }
@@ -265,6 +283,14 @@ impl NodeConfig {
                 self.llm.backend = backend;
             }
             if let Some(v) = llm.api_key {
+                let ep = normalize_endpoint(&self.llm.base_url).to_string();
+                if !ep.is_empty() {
+                    if v.trim().is_empty() {
+                        self.llm.api_keys.remove(&ep);
+                    } else {
+                        self.llm.api_keys.insert(ep, v.clone());
+                    }
+                }
                 self.llm.api_key = v;
             }
             if let Some(v) = llm.default_model {
@@ -330,6 +356,17 @@ impl NodeConfig {
     }
 
     pub fn to_public(&self) -> PublicNodeConfig {
+        let mut api_key_endpoints: BTreeSet<String> = self
+            .llm
+            .api_keys
+            .iter()
+            .filter(|(_, k)| !k.trim().is_empty())
+            .map(|(ep, _)| ep.clone())
+            .collect();
+        let active_ep = normalize_endpoint(&self.llm.base_url);
+        if !active_ep.is_empty() && !self.llm.api_key.trim().is_empty() {
+            api_key_endpoints.insert(active_ep.to_string());
+        }
         PublicNodeConfig {
             device_id: self.device_id.clone(),
             workspace_root: self.workspace_root.clone(),
@@ -338,6 +375,7 @@ impl NodeConfig {
                 backend: self.llm.backend.clone(),
                 base_url: self.llm.base_url.clone(),
                 api_key_set: !self.llm.api_key.trim().is_empty(),
+                api_key_endpoints: api_key_endpoints.into_iter().collect(),
                 default_model: self.llm.default_model.clone(),
             },
             sandbox: self.sandbox.clone(),
@@ -387,6 +425,8 @@ pub struct PublicLlmSettings {
     pub backend: ModelBackend,
     pub base_url: String,
     pub api_key_set: bool,
+    #[serde(default)]
+    pub api_key_endpoints: Vec<String>,
     pub default_model: String,
 }
 
@@ -443,18 +483,24 @@ pub struct BashSettingsPatch {
 }
 
 #[test]
-fn legacy_config_keeps_responses_and_never_reuses_a_key_across_endpoints() {
+fn legacy_config_keeps_responses_and_caches_keys_per_endpoint() {
     let mut config = NodeConfig::default_for_root(PathBuf::new());
     config.llm = serde_json::from_value(serde_json::json!({
         "base_url": "https://example.com/v1", "api_key": "private", "default_model": "legacy"
     })).unwrap();
     assert_eq!(config.llm.backend, ModelBackend::Responses);
-    for (url, expected) in [("https://example.com/v1/", "private"), ("https://other.example/v1", "")] {
+    for (url, expected) in [
+        ("https://example.com/v1/", "private"),
+        ("https://other.example/v1", ""),
+        ("https://example.com/v1", "private"),
+    ] {
         config.apply_patch(NodeConfigPatch {
             llm: Some(LlmSettingsPatch { base_url: Some(url.into()), ..Default::default() }),
             ..Default::default()
         });
         assert_eq!(config.llm.api_key, expected);
-        assert!(!serde_json::to_string(&config.to_public()).unwrap().contains("private"));
+        let public = config.to_public();
+        assert!(public.llm.api_key_endpoints.contains(&"https://example.com/v1".to_string()));
+        assert!(!serde_json::to_string(&public).unwrap().contains("private"));
     }
 }

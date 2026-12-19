@@ -17,9 +17,9 @@ const providers: Provider[] = [
 ];
 
 const copy = {
-  zh: { cancel: "取消", custom: "自定义", auth: "鉴权方式", model: "节点默认模型", apply: "同时应用到", scope: "此节点的所有角色共用服务商与凭据。切换地址会清除原密钥，其他角色的模型名保持不变。", login: "使用 ChatGPT 继续", wait: "请在此节点的浏览器中完成授权", logout: "断开连接", upgrade: "请先升级节点以支持此接口。", protocol: "接口协议", empty: "账号没有可用模型", updated: "节点已保存，角色更新失败", warning: "断开后，使用此授权的模型将停止工作。", retry: "重试" },
-  en: { cancel: "Cancel", custom: "Custom", auth: "Authentication", model: "Node default model", apply: "Also apply to", scope: "All characters on this node share the provider and credentials. Changing the endpoint clears the saved key. Other model IDs stay unchanged.", login: "Continue with ChatGPT", wait: "Finish sign-in in this node’s browser", logout: "Disconnect", upgrade: "Update the node to use this backend.", protocol: "Protocol", empty: "No available models for this account", updated: "Node saved, character update failed", warning: "Models using this connection will stop working.", retry: "Retry" },
-  ja: { cancel: "キャンセル", custom: "カスタム", auth: "認証方法", model: "ノードの既定モデル", apply: "こちらにも適用", scope: "このノードの全キャラクターで接続先と認証情報を共有します。接続先を変えると保存済みキーが消去されます。他のモデル名は変更されません。", login: "ChatGPT で続行", wait: "このノードのブラウザで認証してください", logout: "接続解除", upgrade: "ノードを更新してください。", protocol: "プロトコル", empty: "利用可能なモデルがありません", updated: "ノードの保存後にキャラクターの更新に失敗しました", warning: "この接続を使うモデルは動作しなくなります。", retry: "再試行" },
+  zh: { cancel: "取消", custom: "自定义", auth: "鉴权方式", model: "节点默认模型", apply: "同时应用到", scope: "此节点的所有角色共用当前服务商与凭据。各地址的 API Key 会按地址分别缓存，其他角色的模型名保持不变。", login: "使用 ChatGPT 继续", wait: "请在此节点的浏览器中完成授权", logout: "断开连接", upgrade: "请先升级节点以支持此接口。", protocol: "接口协议", empty: "账号没有可用模型", updated: "节点已保存，角色更新失败", warning: "断开后，使用此授权的模型将停止工作。", retry: "重试" },
+  en: { cancel: "Cancel", custom: "Custom", auth: "Authentication", model: "Node default model", apply: "Also apply to", scope: "All characters on this node share the active provider and credentials. API keys are cached per endpoint. Other model IDs stay unchanged.", login: "Continue with ChatGPT", wait: "Finish sign-in in this node’s browser", logout: "Disconnect", upgrade: "Update the node to use this backend.", protocol: "Protocol", empty: "No available models for this account", updated: "Node saved, character update failed", warning: "Models using this connection will stop working.", retry: "Retry" },
+  ja: { cancel: "キャンセル", custom: "カスタム", auth: "認証方法", model: "ノードの既定モデル", apply: "こちらにも適用", scope: "このノードの全キャラクターで現在の接続先と認証情報を共有します。API キーは接続先ごとに保持されます。他のモデル名は変更されません。", login: "ChatGPT で続行", wait: "このノードのブラウザで認証してください", logout: "接続解除", upgrade: "ノードを更新してください。", protocol: "プロトコル", empty: "利用可能なモデルがありません", updated: "ノードの保存後にキャラクターの更新に失敗しました", warning: "この接続を使うモデルは動作しなくなります。", retry: "再試行" },
 };
 
 type Props = Pick<AnimusShellProps, "appearance" | "t" | "nodeConfig" | "selectedChar" | "usagePanel"> & {
@@ -60,7 +60,9 @@ function ModelForm({ t, appearance, llm, client, selectedChar, refresh, onClose 
   const [catalog, setCatalog] = useState<Awaited<ReturnType<AnimusClient["chatGptModels"]>>>([]);
   const [revision, reload] = useState(0);
   const oauth = backend === "chatgpt";
-  const keep = llm.api_key_set && clean(url) === clean(llm.base_url);
+  const endpoint = clean(url);
+  const keep = (llm.api_key_set && endpoint === clean(llm.base_url))
+    || Boolean(endpoint && llm.api_key_endpoints?.includes(endpoint));
   const unsupported = !llm.backend && backend !== "responses";
 
   function choose(p: Provider, mode: ModelBackend = p.backend ?? "responses") {

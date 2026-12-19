@@ -588,12 +588,14 @@ impl ResponsesClient {
             let (resp, requested, model) = self.post(body).await?;
 
             if let Some(chat) = &self.chat {
-                let result = chat.read(resp, &delta_tx).await?;
+                let (result, cached_tokens) = chat.read(resp, &delta_tx).await?;
                 if let Some(meter) = &self.meter {
                     meter.record(&requested, &model, result.usage.map(|u| super::usage::TokenCounts {
                         input_tokens: u.input_tokens,
                         output_tokens: u.output_tokens,
-                        input_tokens_details: None,
+                        input_tokens_details: cached_tokens.map(|c| super::usage::Cached {
+                            cached_tokens: Some(c),
+                        }),
                     })).await?;
                 }
                 return Ok(result);

@@ -18,6 +18,7 @@ pub fn owner() -> OAuthOwner {
 pub(super) struct Login {
     id: Uuid,
     status: String,
+    cancel: Option<oneshot::Sender<()>>,
 }
 
 struct Attempt {
@@ -48,7 +49,11 @@ impl OAuthManager {
     pub async fn disconnect_chatgpt(&self) -> Result<(), String> {
         let lock = self.refresh_lock_for(&owner());
         let _guard = lock.lock().await;
-        *self.chatgpt_login.write().unwrap() = None;
+        if let Some(mut prev) = self.chatgpt_login.write().unwrap().take()
+            && let Some(cancel) = prev.cancel.take()
+        {
+            let _ = cancel.send(());
+        }
         self.disconnect(&owner())
     }
 
@@ -94,7 +99,15 @@ impl OAuthManager {
         }
 
         let id = Uuid::new_v4();
-        *self.chatgpt_login.write().unwrap() = Some(Login { id, status: "pending".into() });
+        let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+        if let Some(mut prev) = self.chatgpt_login.write().unwrap().replace(Login {
+            id,
+            status: "pending".into(),
+            cancel: Some(cancel_tx),
+        }) && let Some(cancel) = prev.cancel.take()
+        {
+            let _ = cancel.send(());
+        }
         let (tx, rx) = oneshot::channel();
         let tx = Arc::new(std::sync::Mutex::new(Some(tx)));
         let app = Router::new().route("/auth/callback", get(move |Query(params): Query<HashMap<String,String>>| {
@@ -115,8 +128,14 @@ impl OAuthManager {
                 let _ = axum::serve(listener, app)
                     .with_graceful_shutdown(async { let _ = shutdown.await; }).await;
             });
-            let result = tokio::time::timeout(DEFAULT_FLOW_TTL, rx).await;
+            let result = tokio::select! {
+                _ = cancel_rx => None,
+                res = tokio::time::timeout(DEFAULT_FLOW_TTL, rx) => Some(res),
+            };
             let _ = stop.send(());
+            let Some(result) = result else {
+                return;
+            };
             let gate = manager.refresh_lock_for(&owner());
             let _guard = gate.lock().await;
             if !manager.chatgpt_login.read().unwrap().as_ref().is_some_and(|l| l.id == id) {
@@ -127,6 +146,7 @@ impl OAuthManager {
                 _ => Err("Sign-in expired".into()),
             };
             if let Some(login) = manager.chatgpt_login.write().unwrap().as_mut() {
+                login.cancel = None;
                 login.status = outcome.err().unwrap_or_else(|| "connected".into());
             }
         });

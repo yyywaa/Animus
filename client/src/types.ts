@@ -13,6 +13,7 @@ export interface PublicLlmSettings {
   policy: ModelPolicy;
   base_url: string;
   api_key_set: boolean;
+  api_key_endpoints?: string[];
   default_model: string;
 }
 
