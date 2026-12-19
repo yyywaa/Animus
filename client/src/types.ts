@@ -6,10 +6,14 @@ export interface ModelPolicy {
   rates: Record<string, { input: number; cached: number; output: number }>;
 }
 
+export type ModelBackend = "responses" | "chat_completions" | "chatgpt";
+
 export interface PublicLlmSettings {
+  backend?: ModelBackend;
   policy: ModelPolicy;
   base_url: string;
   api_key_set: boolean;
+  api_key_endpoints?: string[];
   default_model: string;
 }
 
@@ -56,6 +60,7 @@ export interface NodeConfigPatch {
   workspace_root?: string;
   llm?: {
     policy?: ModelPolicy;
+    backend?: ModelBackend;
     base_url?: string;
     api_key?: string;
     default_model?: string;

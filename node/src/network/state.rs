@@ -1259,11 +1259,13 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
         }
         let cfg = self.config_snapshot();
         Arc::new(
-            ResponsesClient::new(cfg.llm.base_url, cfg.llm.api_key).metered(
-                cfg.llm.policy,
-                self.store.clone(),
-                self.budget_gate.clone(),
-            ),
+            ResponsesClient::new(cfg.llm.base_url, cfg.llm.api_key)
+                .with_backend(cfg.llm.backend, self.oauth.clone())
+                .metered(
+                    cfg.llm.policy,
+                    self.store.clone(),
+                    self.budget_gate.clone(),
+                ),
         )
     }
 

@@ -125,7 +125,9 @@ async fn main() {
         let state_for_resolver = state_for_guard.clone();
         let resolver = Arc::new(move || -> Option<(Arc<dyn LlmProvider>, String)> {
             let cfg = state_for_resolver.config_snapshot();
-            if cfg.llm.api_key.trim().is_empty() {
+            if cfg.llm.api_key.trim().is_empty()
+                && cfg.llm.backend != animus_node::runtime::config::ModelBackend::Chatgpt
+            {
                 return None;
             }
             let model = cfg
@@ -139,11 +141,13 @@ async fn main() {
             policy.fallback.clear();
             policy.background.clear();
             let client: Arc<dyn LlmProvider> = Arc::new(
-                ResponsesClient::new(cfg.llm.base_url, cfg.llm.api_key).metered(
-                    policy,
-                    state_for_resolver.store.clone(),
-                    state_for_resolver.budget_gate.clone(),
-                ),
+                ResponsesClient::new(cfg.llm.base_url, cfg.llm.api_key)
+                    .with_backend(cfg.llm.backend, state_for_resolver.oauth.clone())
+                    .metered(
+                        policy,
+                        state_for_resolver.store.clone(),
+                        state_for_resolver.budget_gate.clone(),
+                    ),
             );
             Some((client, model))
         });
