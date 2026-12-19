@@ -28,6 +28,7 @@ import { PluginManagerModal } from "./components/PluginManagerModal";
 import { ExperienceSearch } from "./components/ExperienceSearch";
 import { ChatPane, type ChatTurnItem } from "./components/ChatPane";
 import { Boards } from "./components/Boards";
+import { Models } from "./components/Models";
 import { Settings } from "./components/Settings";
 import { Assignments } from "./components/TaskCenter";
 import { LeftSidebar, Navigation } from "./components/LeftSidebar";
@@ -429,6 +430,7 @@ export const App: React.FC = () => {
   const handleChangeSections = useCallback((patch: Partial<InspectorSectionsState>) => {
     setSections((prev) => ({ ...prev, ...patch }));
   }, []);
+  const [modelsOpen, setModelsOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [activityModalOpen, setActivityModalOpen] = useState(false);
   const [backupModalOpen, setBackupModalOpen] = useState(false);
@@ -983,7 +985,7 @@ export const App: React.FC = () => {
     },
   };
 
-  const navigation = <Navigation {...shellProps} onSettings={() => setSettingsOpen(true)} />;
+  const navigation = <Navigation {...shellProps} onModels={() => setModelsOpen(true)} onSettings={() => setSettingsOpen(true)} />;
   const inspector = sections.rightOpen && (
     <RightInspector key={characterKey} {...shellProps} activePlugin={activePlugin} pluginCtx={pluginCtx}
       assignments={selectedChar && (
@@ -1051,6 +1053,7 @@ export const App: React.FC = () => {
         </div>
       )}
 
+      {modelsOpen && <Models {...shellProps} client={client} refresh={refreshGlobal} onClose={() => setModelsOpen(false)} />}
       {settingsOpen && <Settings {...shellProps} onClose={() => setSettingsOpen(false)} />}
       {activityModalOpen && (
         <ActivitySpaceModal

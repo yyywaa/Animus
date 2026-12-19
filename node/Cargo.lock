@@ -111,6 +111,7 @@ dependencies = [
  "iroh",
  "keyring",
  "reqwest",
+ "ring",
  "rquickjs",
  "rusqlite",
  "serde",

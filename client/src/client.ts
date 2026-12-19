@@ -120,6 +120,18 @@ export class AnimusClient {
     >("GET", "/api/v1/usage");
   }
 
+  chatGptSignIn() {
+    return this.jsonRequest<{ url: string }>("POST", "/api/v1/oauth/chatgpt");
+  }
+
+  chatGptStatus() {
+    return this.jsonRequest<{ connected: boolean; status: string | null }>("GET", "/api/v1/oauth/chatgpt");
+  }
+
+  chatGptModels() {
+    return this.jsonRequest<Array<{ id: string; label: string | null }>>("GET", "/api/v1/oauth/chatgpt/models");
+  }
+
   async getConfig(): Promise<PublicNodeConfig> {
     return this.jsonRequest("GET", "/api/v1/config");
   }

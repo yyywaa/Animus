@@ -8,7 +8,7 @@ import { CloseIcon, TrashIcon } from "./Icons";
 import { NotificationSettings, notificationLabels } from "./Notifications";
 import { Sharing, sharingLabels } from "./Sharing";
 
-type SettingsTab = "provider" | "node" | "appearance" | "sharing" | "notifications";
+type SettingsTab = "node" | "appearance" | "sharing" | "notifications";
 
 type Props = Pick<
   AnimusShellProps,
@@ -23,7 +23,6 @@ type Props = Pick<
   | "identity"
   | "characters"
   | "selectedChar"
-  | "usagePanel"
   | "taskCenter"
 >;
 
@@ -39,12 +38,11 @@ export function Settings({
   identity,
   characters,
   selectedChar,
-  usagePanel,
   taskCenter,
   onClose,
 }: Props & { onClose: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null);
-  const [tab, setTab] = useState<SettingsTab>("provider");
+  const [tab, setTab] = useState<SettingsTab>("node");
   const [copied, setCopied] = useState(false);
   const endpoint = identity?.endpoint_id || identity?.device_id;
   useEffect(() => {
@@ -72,7 +70,6 @@ export function Settings({
         <nav className="w-36 shrink-0 space-y-1 p-2 bg-[var(--surface-muted)]">
           {(
             [
-              ["provider", t.providerSection],
               ["node", t.localNode],
               ["notifications", notificationLabels[appearance.locale].title],
               ["sharing", sharingLabels[appearance.locale].title],
@@ -109,16 +106,10 @@ export function Settings({
               {taskCenter}
             </>
           )}
-          {tab === "provider" && (
-            <div className="flex justify-between gap-2">
-              <span>{nodeConfig?.llm.api_key_set ? t.configured : t.notSet}</span>
-              {usagePanel}
-            </div>
-          )}
           {nodeConfig ? (
             <NodeForm t={t} nodeConfig={nodeConfig} tab={tab} onSaveConfig={onSaveConfig} />
           ) : (
-            (tab === "node" || tab === "provider") && <p>{t.nodeOffline}</p>
+            tab === "node" && <p>{t.nodeOffline}</p>
           )}
           {tab === "notifications" && <NotificationSettings characters={characters} locale={appearance.locale} />}
           {tab === "sharing" && (
@@ -276,15 +267,13 @@ function NodeForm({
   nodeConfig: PublicNodeConfig;
   tab: SettingsTab;
 }) {
-  const [baseUrl, setBaseUrl] = useState(nodeConfig.llm.base_url);
-  const [apiKey, setApiKey] = useState("");
   const [sandboxMem, setSandboxMem] = useState(String(nodeConfig.sandbox.memory_limit_mb));
   const [sandboxTimeout, setSandboxTimeout] = useState(String(nodeConfig.sandbox.default_timeout_ms));
   const [bashWait, setBashWait] = useState(String(nodeConfig.bash.default_wait_ms));
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [saved, setSaved] = useState("");
-  if (tab !== "provider" && tab !== "node") return null;
+  if (tab !== "node") return null;
 
   async function save(e: React.FormEvent) {
     e.preventDefault();
@@ -292,25 +281,16 @@ function NodeForm({
     setError("");
     setSaved("");
     try {
-      const patch: NodeConfigPatch =
-        tab === "provider"
-          ? {
-              llm: {
-                base_url: baseUrl.trim() || undefined,
-                ...(apiKey.trim() ? { api_key: apiKey.trim() } : {}),
-              },
-            }
-          : {
-              sandbox: {
-                memory_limit_mb: Math.max(8, Number(sandboxMem) || 32),
-                default_timeout_ms: Math.max(1000, Number(sandboxTimeout) || 60000),
-              },
-              bash: {
-                default_wait_ms: Math.max(500, Number(bashWait) || 15000),
-              },
-            };
+      const patch: NodeConfigPatch = {
+        sandbox: {
+          memory_limit_mb: Math.max(8, Number(sandboxMem) || 32),
+          default_timeout_ms: Math.max(1000, Number(sandboxTimeout) || 60000),
+        },
+        bash: {
+          default_wait_ms: Math.max(500, Number(bashWait) || 15000),
+        },
+      };
       await onSaveConfig(patch);
-      if (tab === "provider") setApiKey("");
       setSaved(tab);
     } catch (err) {
       setError(String(err));
@@ -322,65 +302,39 @@ function NodeForm({
   return (
     <form onSubmit={save} className="space-y-4" onChange={() => setSaved("")}>
       <fieldset disabled={saving} className="space-y-3">
-        {tab === "provider" ? (
-          <div className="space-y-2 pt-0.5">
-            <label className="block space-y-1">
-              <span className="text-[11px] text-[var(--fg-muted)]">{t.baseUrlLabel}</span>
-              <input
-                value={baseUrl}
-                onChange={(e) => setBaseUrl(e.target.value)}
-                placeholder="https://api.openai.com/v1"
-                className="w-full px-2 py-1 text-xs font-mono rounded border border-[var(--border)] bg-[var(--bg)] text-[var(--fg)] focus:outline-none focus:border-[var(--accent)]"
-              />
-            </label>
-            <label className="block space-y-1">
-              <span className="text-[11px] text-[var(--fg-muted)]">{t.apiKeyLabel}</span>
-              <input
-                type="password"
-                value={apiKey}
-                onChange={(e) => setApiKey(e.target.value)}
-                placeholder={nodeConfig?.llm.api_key_set ? t.apiKeyKeepPlaceholder : "sk-..."}
-                className="w-full px-2 py-1 text-xs font-mono rounded border border-[var(--border)] bg-[var(--bg)] text-[var(--fg)] focus:outline-none focus:border-[var(--accent)]"
-              />
-            </label>
-          </div>
-        ) : (
-          <>
-            <div className="grid grid-cols-2 gap-3">
-              <label className="space-y-1">
-                <span className="text-[11px] text-[var(--fg-muted)]">{t.sandboxMemLabel}</span>
-                <input
-                  type="number"
-                  min={8}
-                  value={sandboxMem}
-                  onChange={(e) => setSandboxMem(e.target.value)}
-                  className="w-full px-2 py-1 text-xs font-mono rounded border border-[var(--border)] bg-[var(--bg)] text-[var(--fg)]"
-                />
-              </label>
-              <label className="space-y-1">
-                <span className="text-[11px] text-[var(--fg-muted)]">{t.bashWaitLabel}</span>
-                <input
-                  type="number"
-                  min={500}
-                  value={bashWait}
-                  onChange={(e) => setBashWait(e.target.value)}
-                  className="w-full px-2 py-1 text-xs font-mono rounded border border-[var(--border)] bg-[var(--bg)] text-[var(--fg)]"
-                />
-              </label>
-            </div>
+        <div className="grid grid-cols-2 gap-3">
+          <label className="space-y-1">
+            <span className="text-[11px] text-[var(--fg-muted)]">{t.sandboxMemLabel}</span>
+            <input
+              type="number"
+              min={8}
+              value={sandboxMem}
+              onChange={(e) => setSandboxMem(e.target.value)}
+              className="w-full px-2 py-1 text-xs font-mono rounded border border-[var(--border)] bg-[var(--bg)] text-[var(--fg)]"
+            />
+          </label>
+          <label className="space-y-1">
+            <span className="text-[11px] text-[var(--fg-muted)]">{t.bashWaitLabel}</span>
+            <input
+              type="number"
+              min={500}
+              value={bashWait}
+              onChange={(e) => setBashWait(e.target.value)}
+              className="w-full px-2 py-1 text-xs font-mono rounded border border-[var(--border)] bg-[var(--bg)] text-[var(--fg)]"
+            />
+          </label>
+        </div>
 
-            <label className="block space-y-1">
-              <span className="text-[11px] text-[var(--fg-muted)]">{t.sandboxTimeoutLabel}</span>
-              <input
-                type="number"
-                min={1000}
-                value={sandboxTimeout}
-                onChange={(e) => setSandboxTimeout(e.target.value)}
-                className="w-full px-2 py-1 text-xs font-mono rounded border border-[var(--border)] bg-[var(--bg)] text-[var(--fg)]"
-              />
-            </label>
-          </>
-        )}
+        <label className="block space-y-1">
+          <span className="text-[11px] text-[var(--fg-muted)]">{t.sandboxTimeoutLabel}</span>
+          <input
+            type="number"
+            min={1000}
+            value={sandboxTimeout}
+            onChange={(e) => setSandboxTimeout(e.target.value)}
+            className="w-full px-2 py-1 text-xs font-mono rounded border border-[var(--border)] bg-[var(--bg)] text-[var(--fg)]"
+          />
+        </label>
       </fieldset>
       {error && (
         <p role="alert" className="break-all text-[var(--danger)]">

@@ -139,6 +139,8 @@ export function Navigation({
   onOpenPlugins,
   onOpenBackup,
   onSettings,
+  onModels,
+  nodeConfig,
 }: Pick<
   AnimusShellProps,
   | "t"
@@ -150,7 +152,8 @@ export function Navigation({
   | "onOpenActivitySpace"
   | "onOpenPlugins"
   | "onOpenBackup"
-> & { onSettings: () => void }) {
+  | "nodeConfig"
+> & { onSettings: () => void; onModels: () => void }) {
   const pendingExpCount = syncStatus?.pending_experiences.length ?? 0;
   const hasMeteredPrompt = Boolean(syncStatus?.pending_metered_prompt);
   const row =
@@ -163,6 +166,10 @@ export function Navigation({
       </button>
       <button className={row} onClick={onOpenPlugins}>
         {t.services}
+      </button>
+      <button className={row} onClick={onModels}>
+        {t.modelLabel}
+        <span className="max-w-[65%] truncate text-[var(--fg-muted)]">{nodeConfig?.llm.default_model}</span>
       </button>
       <button className={row} onClick={onSettings}>
         {t.settings}

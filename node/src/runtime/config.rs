@@ -10,9 +10,23 @@ use super::sandbox::SandboxConfig;
 use super::tools::DEFAULT_BASH_WAIT_MS;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelBackend {
+    Responses,
+    ChatCompletions,
+    Chatgpt,
+}
+
+impl Default for ModelBackend {
+    fn default() -> Self { Self::Responses }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LlmSettings {
     #[serde(default)]
     pub policy: super::usage::ModelPolicy,
+    #[serde(default)]
+    pub backend: ModelBackend,
     pub base_url: String,
     pub api_key: String,
     pub default_model: String,
@@ -22,6 +36,7 @@ impl Default for LlmSettings {
     fn default() -> Self {
         Self {
             policy: Default::default(),
+            backend: ModelBackend::default(),
             base_url: "https://api.openai.com/v1".to_string(),
             api_key: String::new(),
             default_model: "gpt-5".to_string(),
@@ -241,7 +256,13 @@ impl NodeConfig {
                 self.llm.policy = policy;
             }
             if let Some(v) = llm.base_url {
+                if self.llm.base_url.trim_end_matches('/') != v.trim_end_matches('/') {
+                    self.llm.api_key.clear();
+                }
                 self.llm.base_url = v;
+            }
+            if let Some(backend) = llm.backend {
+                self.llm.backend = backend;
             }
             if let Some(v) = llm.api_key {
                 self.llm.api_key = v;
@@ -314,6 +335,7 @@ impl NodeConfig {
             workspace_root: self.workspace_root.clone(),
             llm: PublicLlmSettings {
                 policy: self.llm.policy.clone(),
+                backend: self.llm.backend.clone(),
                 base_url: self.llm.base_url.clone(),
                 api_key_set: !self.llm.api_key.trim().is_empty(),
                 default_model: self.llm.default_model.clone(),
@@ -361,6 +383,8 @@ pub struct PublicCloudSettings {
 pub struct PublicLlmSettings {
     #[serde(default)]
     pub policy: super::usage::ModelPolicy,
+    #[serde(default)]
+    pub backend: ModelBackend,
     pub base_url: String,
     pub api_key_set: bool,
     pub default_model: String,
@@ -396,6 +420,7 @@ pub struct P2pSettingsPatch {
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct LlmSettingsPatch {
     pub policy: Option<super::usage::ModelPolicy>,
+    pub backend: Option<ModelBackend>,
     pub base_url: Option<String>,
     pub api_key: Option<String>,
     pub default_model: Option<String>,
@@ -415,4 +440,21 @@ pub struct BashSettingsPatch {
     pub extra_denied_paths: Option<Vec<String>>,
     pub guard_enabled: Option<bool>,
     pub guard_model: Option<Option<String>>,
+}
+
+#[test]
+fn legacy_config_keeps_responses_and_never_reuses_a_key_across_endpoints() {
+    let mut config = NodeConfig::default_for_root(PathBuf::new());
+    config.llm = serde_json::from_value(serde_json::json!({
+        "base_url": "https://example.com/v1", "api_key": "private", "default_model": "legacy"
+    })).unwrap();
+    assert_eq!(config.llm.backend, ModelBackend::Responses);
+    for (url, expected) in [("https://example.com/v1/", "private"), ("https://other.example/v1", "")] {
+        config.apply_patch(NodeConfigPatch {
+            llm: Some(LlmSettingsPatch { base_url: Some(url.into()), ..Default::default() }),
+            ..Default::default()
+        });
+        assert_eq!(config.llm.api_key, expected);
+        assert!(!serde_json::to_string(&config.to_public()).unwrap().contains("private"));
+    }
 }

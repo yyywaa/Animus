@@ -5,7 +5,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::runtime::{NodeConfigPatch, PublicNodeConfig};
+use crate::runtime::{NodeConfigPatch, PublicNodeConfig, config::ModelBackend, oauth::chatgpt};
 
 use super::state::ApiState;
 
@@ -56,13 +56,20 @@ async fn patch_config(
 ) -> Result<Json<PublicNodeConfig>, (StatusCode, Json<Value>)> {
     let updated = {
         let mut guard = state.config.write().unwrap();
-        guard.apply_patch(patch);
-        guard.clone()
+        let mut next = guard.clone();
+        next.apply_patch(patch);
+        if next.llm.backend == ModelBackend::Chatgpt {
+            if next.llm.base_url.trim_end_matches('/') != chatgpt::RESOURCE {
+                return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "Invalid ChatGPT endpoint"}))));
+            }
+            if guard.llm.backend != ModelBackend::Chatgpt && state.oauth.get_token(&chatgpt::owner()).is_none() {
+                return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "Sign in with ChatGPT first"}))));
+            }
+        }
+        next.save_atomic(&state.config_file_path()).map_err(internal_err)?;
+        *guard = next.clone();
+        next
     };
-
-    updated
-        .save_atomic(&state.config_file_path())
-        .map_err(internal_err)?;
     state.evict_all_runtimes();
 
     Ok(Json(updated.to_public()))

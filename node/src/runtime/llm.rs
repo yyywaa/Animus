@@ -9,6 +9,9 @@ use tokio::sync::mpsc;
 use crate::core::{ContextItem, ModelOutputItem};
 
 use super::plugin::BoxFuture;
+use super::{config::ModelBackend, oauth::{OAuthManager, chatgpt}};
+
+mod chat;
 
 pub const RUN_JS_TOOL_NAME: &str = "run_js";
 
@@ -250,6 +253,8 @@ pub struct ResponsesClient {
     http: reqwest::Client,
     base_url: String,
     api_key: String,
+    chat: Option<chat::Chat>,
+    oauth: Option<OAuthManager>,
     meter: Option<super::usage::Meter>,
 }
 
@@ -286,8 +291,16 @@ impl ResponsesClient {
             http,
             base_url: base_url.into().trim_end_matches('/').to_string(),
             api_key: api_key.into(),
+            chat: None,
+            oauth: None,
             meter: None,
         }
+    }
+
+    pub fn with_backend(mut self, backend: ModelBackend, oauth: OAuthManager) -> Self {
+        self.chat = (backend == ModelBackend::ChatCompletions).then(chat::Chat::default);
+        self.oauth = (backend == ModelBackend::Chatgpt).then_some(oauth);
+        self
     }
 
     pub fn metered(
@@ -324,6 +337,10 @@ impl ResponsesClient {
         let mut fallback = policy
             .map(|p| p.fallback.trim())
             .filter(|s| !s.is_empty() && *s != model);
+        if self.base_url == "https://api.deepseek.com" {
+            body.as_object_mut().unwrap().remove("include");
+            body.as_object_mut().unwrap().remove("prompt_cache_key");
+        }
         let images = has_tool_images(&body);
         let mut send_retries = 0u32;
         let mut retry_as_text = false;
@@ -344,13 +361,18 @@ impl ResponsesClient {
             };
             payload["model"] = json!(model);
             let started = std::time::Instant::now();
-            let result = self
-                .http
-                .post(format!("{}/responses", self.base_url))
-                .bearer_auth(&self.api_key)
-                .json(&*payload)
-                .send()
-                .await;
+            let request = if let Some(manager) = &self.oauth {
+                // Never forward a subscription credential to a configured proxy.
+                self.http.post(format!("{}/responses", chatgpt::RESOURCE))
+                    .bearer_auth(manager.chatgpt_access().await?).json(&*payload)
+            } else if let Some(chat) = &self.chat {
+                self.http.post(format!("{}/chat/completions", self.base_url))
+                    .bearer_auth(&self.api_key).json(&chat.request(payload))
+            } else {
+                self.http.post(format!("{}/responses", self.base_url))
+                    .bearer_auth(&self.api_key).json(&*payload)
+            };
+            let result = request.send().await;
             let elapsed = started.elapsed();
             if let Err(err) = result.as_ref()
                 && is_retryable_send_error(err)
@@ -373,7 +395,7 @@ impl ResponsesClient {
             }
             let response = result.map_err(|e| {
                 format!(
-                    "responses API transport error after {:.1}s (attempt {}): {}",
+                    "model API transport error after {:.1}s (attempt {}): {}",
                     elapsed.as_secs_f64(),
                     send_retries + 1,
                     format_transport_error(&e),
@@ -386,7 +408,7 @@ impl ResponsesClient {
                     retry_as_text = true;
                     continue;
                 }
-                return Err(format!("responses API returned {status}: {raw}"));
+                return Err(format!("model API returned {status}: {raw}"));
             }
             if retry_as_text {
                 TEXT_ONLY.lock().unwrap().insert(key);
@@ -428,6 +450,12 @@ impl ResponsesClient {
     }
 
     fn send_non_streaming(&self, body: Value) -> BoxFuture<'_, Result<ModelCompletion, String>> {
+        if self.oauth.is_some() || self.chat.is_some() {
+            // ChatGPT plan inference requires SSE even for background and guard calls.
+            let (tx, rx) = mpsc::channel(1);
+            drop(rx);
+            return self.send_stream(body, tx);
+        }
         Box::pin(async move {
             let _guard = self.enter().await?;
             let (resp, requested, model) = self.post(body).await?;
@@ -548,12 +576,28 @@ impl LlmProvider for ResponsesClient {
         request: ModelRequest<'a>,
         delta_tx: mpsc::Sender<StreamDelta>,
     ) -> BoxFuture<'a, Result<ModelCompletion, String>> {
-        let body = Self::build_request_body(&request, true);
+        self.send_stream(Self::build_request_body(&request, true), delta_tx)
+    }
+}
 
+impl ResponsesClient {
+    fn send_stream(&self, mut body: Value, delta_tx: mpsc::Sender<StreamDelta>) -> BoxFuture<'_, Result<ModelCompletion, String>> {
+        body["stream"] = json!(true);
         Box::pin(async move {
             let _guard = self.enter().await?;
             let (resp, requested, model) = self.post(body).await?;
 
+            if let Some(chat) = &self.chat {
+                let result = chat.read(resp, &delta_tx).await?;
+                if let Some(meter) = &self.meter {
+                    meter.record(&requested, &model, result.usage.map(|u| super::usage::TokenCounts {
+                        input_tokens: u.input_tokens,
+                        output_tokens: u.output_tokens,
+                        input_tokens_details: None,
+                    })).await?;
+                }
+                return Ok(result);
+            }
             let mut byte_stream = resp.bytes_stream();
             let mut raw_buffer: Vec<u8> = Vec::new();
             let mut final_output: Option<Vec<ModelOutputItem>> = None;
@@ -605,7 +649,7 @@ impl LlmProvider for ResponsesClient {
                     items,
                     usage: final_usage,
                 })
-            } else if !fallback_text.is_empty() {
+            } else if self.oauth.is_none() && !fallback_text.is_empty() {
                 Ok(ModelCompletion {
                     items: vec![ModelOutputItem::Message {
                         text: fallback_text,

@@ -18,6 +18,8 @@ use super::state::ApiState;
 
 pub fn router() -> Router<ApiState> {
     Router::new()
+        .route("/api/v1/oauth/chatgpt", get(chatgpt_status).post(chatgpt_start))
+        .route("/api/v1/oauth/chatgpt/models", get(chatgpt_models))
         .route("/api/v1/oauth/start", post(start_oauth))
         .route("/api/v1/oauth/complete", post(complete_oauth_manual))
         .route("/api/v1/oauth/flows/{flow_id}", get(get_oauth_flow_status))
@@ -31,6 +33,19 @@ pub fn router() -> Router<ApiState> {
             "/api/v1/oauth/accounts/{plugin_id}/{account_id}/default",
             patch(set_default_plugin_account),
         )
+}
+
+async fn chatgpt_status(State(state): State<ApiState>) -> Json<Value> {
+    Json(state.oauth.chatgpt_status())
+}
+
+async fn chatgpt_start(State(state): State<ApiState>) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let url = state.oauth.start_chatgpt().await.map_err(bad_request)?;
+    Ok(Json(json!({ "url": url })))
+}
+
+async fn chatgpt_models(State(state): State<ApiState>) -> Result<Json<Vec<Value>>, (StatusCode, Json<Value>)> {
+    state.oauth.chatgpt_models().await.map(Json).map_err(bad_request)
 }
 
 /// Public browser callback route mounted outside `guard_local_api`.
@@ -107,6 +122,9 @@ async fn start_oauth(
                 },
                 scopes,
             )
+        }
+        OAuthOwner::Provider(id) if id == "chatgpt" => {
+            return Err(bad_request("Use the dedicated ChatGPT sign-in endpoint".into()));
         }
         OAuthOwner::Provider(_) => {
             let spec = req
@@ -347,7 +365,11 @@ async fn disconnect_oauth(
     State(state): State<ApiState>,
     Json(req): Json<DisconnectOAuthRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    state.oauth.disconnect(&req.owner).map_err(bad_request)?;
+    if req.owner == crate::runtime::oauth::chatgpt::owner() {
+        state.oauth.disconnect_chatgpt().await.map_err(bad_request)?;
+    } else {
+        state.oauth.disconnect(&req.owner).map_err(bad_request)?;
+    }
     if req.owner.plugin_id().is_some() {
         let _ = state.plugin_manager.reload_all().await;
     }

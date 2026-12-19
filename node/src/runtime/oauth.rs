@@ -8,6 +8,8 @@
 //! - Device Authorization Grant (RFC 8628) with background polling.
 //! - Single-flight per-owner token refresh lock to protect rotating refresh tokens.
 
+pub mod chatgpt;
+
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -556,6 +558,7 @@ struct PendingFlow {
 
 #[derive(Clone)]
 pub struct OAuthManager {
+    chatgpt_login: Arc<RwLock<Option<chatgpt::Login>>>,
     tokens_file: PathBuf,
     tokens: Arc<RwLock<OAuthTokensFile>>,
     flows: Arc<RwLock<HashMap<String, PendingFlow>>>,
@@ -579,6 +582,7 @@ impl OAuthManager {
         let tokens_file = data_root.join("oauth_tokens.json");
         let initial = load_tokens_file(&tokens_file);
         Self {
+            chatgpt_login: Default::default(),
             tokens_file,
             tokens: Arc::new(RwLock::new(initial)),
             flows: Arc::new(RwLock::new(HashMap::new())),
