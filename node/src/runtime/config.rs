@@ -16,6 +16,7 @@ pub enum ModelBackend {
     Responses,
     ChatCompletions,
     Chatgpt,
+    Agy,
 }
 
 impl Default for ModelBackend {

@@ -1054,6 +1054,11 @@ impl CharacterRuntime {
     ) -> Result<TurnOutcome, String> {
         let character_uuid = self.character_uuid();
         let cache_key = format!("{}:{}:{}", self.device_id, character_uuid, exp_id);
+        struct EndTurn(Arc<dyn LlmProvider>, String);
+        impl Drop for EndTurn {
+            fn drop(&mut self) { self.0.end_turn(&self.1); }
+        }
+        let _end_turn = EndTurn(self.llm.clone(), cache_key.clone());
         // Background jobs must never consume queued foreground chat messages.
         let control = if self.state.is_job_experience(exp_id) {
             TurnControl::default()
