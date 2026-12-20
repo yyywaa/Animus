@@ -30,6 +30,11 @@ const oauthProviders: Record<string, string> = {
   qq: "qq_oauth", gmail_app: "gmail_oauth", outlook_app: "outlook_oauth", fastmail: "fastmail_oauth",
 };
 
+async function openBrowser(url: string) {
+  if (window.animusDesktop?.openExternal) await window.animusDesktop.openExternal(url);
+  else window.open(url, "_blank", "noopener,noreferrer");
+}
+
 const mailLabels: Record<string, string> = {
   email: "邮箱地址", password: "应用专用密码或授权码",
   imap_host: "收件服务器（IMAP）", imap_port: "收件端口",
@@ -47,6 +52,7 @@ export const PluginAccountsPanel: React.FC<PluginAccountsPanelProps> = ({
 
   const mail = record.id === "mail" && profiles.some(p => p.id === "imap_smtp");
   const zh = locale === "zh";
+  const [qqRejected, setQqRejected] = useState(false);
   const [adding, setAdding] = useState(false);
   const [accountId, setAccountId] = useState("");
   const [selectedProfileId, setSelectedProfileId] = useState(profiles[0]?.id ?? "");
@@ -67,6 +73,9 @@ export const PluginAccountsPanel: React.FC<PluginAccountsPanelProps> = ({
     ? "授权成功，账号已连接。" + (record.enabled ? "" : "点击「启用」后，角色才能使用此服务。")
     : "Account authorized and connected.";
   const qq = preset === "qq";
+  const googleSetup = selectedProfile?.id === "gmail_oauth" && mail &&
+    !String(record.settings?.google_oauth_client_id ?? "").trim();
+  const qqSetup = qq && !imap && qqRejected && !String(record.settings?.qq_oauth_client_id ?? "").trim();
   const code = qq || preset === "163" || preset === "126";
   const fieldList = (selectedProfile?.fields ?? []).filter(f =>
     !imap || (f.key !== "preset" && (preset === "custom" || f.key === "email" || f.key === "password")),
@@ -116,9 +125,50 @@ export const PluginAccountsPanel: React.FC<PluginAccountsPanelProps> = ({
     setFeedback(null);
   }
 
+  async function importGoogleClient(file: File) {
+    setBusy(true);
+    setFeedback(null);
+    try {
+      // Never accept token endpoints or redirect URLs from a credentials file.
+      const { installed } = JSON.parse(await file.text());
+      if (typeof installed?.client_id !== "string" || !installed.client_id.endsWith(".apps.googleusercontent.com") ||
+          typeof installed.client_secret !== "string" || !installed.client_secret.trim()) {
+        throw new Error();
+      }
+      await saveClient({
+        google_oauth_client_id: installed.client_id.trim(),
+        google_oauth_client_secret: installed.client_secret.trim(),
+      });
+    } catch {
+      setFeedback({ ok: false, msg: zh ? "请选择 Google Cloud 下载的桌面应用 OAuth 客户端 JSON 文件。" : "Select a Google Desktop app OAuth client JSON file." });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function saveClient(settings: Record<string, string>) {
+    try {
+      await client.patchPlugin(record.id, { settings });
+      setFields({});
+      await onRefresh();
+      setFeedback({ ok: true, msg: zh ? "客户端已保存。现在可以在浏览器中授权。" : "Client saved. Continue with browser authorization." });
+    } catch {
+      setFeedback({ ok: false, msg: zh ? "客户端配置保存失败，请检查节点连接和服务设置。" : "Could not save client settings. Check the node connection." });
+    }
+  }
+
   async function handleAddSubmit(e: React.FormEvent) {
     e.preventDefault();
     if (busy || oauthFlow || (imap && !preset)) return;
+    if (googleSetup) return;
+    if (qqSetup) {
+      const id = fields.clientId?.trim();
+      if (!id) return;
+      setBusy(true);
+      await saveClient({ qq_oauth_client_id: id });
+      setBusy(false);
+      return;
+    }
     let alias = accountId.trim();
     if (preset) {
       const base = preset === "custom" ? "mail" : preset.replace(/_app$/, "");
@@ -138,12 +188,10 @@ export const PluginAccountsPanel: React.FC<PluginAccountsPanelProps> = ({
       const owner = { kind: "plugin_account" as const, plugin_id: record.id, account_id: alias };
       if (selectedProfile.auth_kind === "oauth2") {
         const started = await client.startOAuth(owner, { profile_id: selectedProfile.id });
-        setOauthFlow(started);
         const url = started.authorize_url || started.verification_uri_complete || started.verification_uri;
-        if (url) {
-          if (window.animusDesktop?.openExternal) await window.animusDesktop.openExternal(url);
-          else window.open(url, "_blank", "noopener,noreferrer");
-        }
+        if (!url) throw new Error(zh ? "节点没有返回授权地址。" : "Missing authorization URL.");
+        await openBrowser(url);
+        setOauthFlow(started);
         setFeedback({ ok: true, msg: zh ? "请在浏览器完成授权，完成后自动连接。" : "Opened browser for OAuth authorization." });
       } else {
         const credentials = imap ? { ...fields, email: (fields.email ?? "").trim() } : fields;
@@ -158,10 +206,12 @@ export const PluginAccountsPanel: React.FC<PluginAccountsPanelProps> = ({
       }
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
-      const hint = zh && oauthOption && !imap
-        ? (qq ? "腾讯授权未能启动，可以切换到 IMAP 使用授权码。" : "请检查「权限与配置」中的 OAuth 客户端设置，或切换到 IMAP。")
-        : "";
-      setFeedback({ ok: false, msg: hint + detail });
+      if (qq && !imap && /rejected Animus registration.*403/i.test(detail)) {
+        setQqRejected(true);
+        setFeedback(null);
+      } else {
+        setFeedback({ ok: false, msg: detail });
+      }
     } finally {
       setBusy(false);
     }
@@ -332,14 +382,43 @@ export const PluginAccountsPanel: React.FC<PluginAccountsPanelProps> = ({
                       }}>{label}</button>
                   ))}
                 </div>
-                {!imap && (
+                {googleSetup && (
+                  <div className="space-y-2 text-[11px] leading-relaxed">
+                    <p>{zh ? "此节点尚未配置 Google 客户端。请在 Google Cloud 启用 Gmail API，创建「桌面应用」OAuth 客户端并下载 JSON。若应用处于测试阶段，请将自己的邮箱添加为测试用户。" : "Enable Gmail API in Google Cloud, create a Desktop app OAuth client and download its JSON. Add your address as a test user if the app is in testing."}</p>
+                    <div className="flex gap-3 text-[var(--accent)]">
+                      <button type="button" onClick={() => void openBrowser("https://console.cloud.google.com/apis/library/gmail.googleapis.com")}>{zh ? "启用 Gmail API ↗" : "Enable Gmail API ↗"}</button>
+                      <button type="button" onClick={() => void openBrowser("https://console.cloud.google.com/auth/clients")}>{zh ? "创建客户端 ↗" : "Create client ↗"}</button>
+                    </div>
+                    <label className="block">
+                      {zh ? "导入后，客户端 ID 和密钥会保存到当前节点，供邮箱服务共用。" : "Import saves the client ID and secret on this node for the mail service."}
+                      <input type="file" accept=".json,application/json" className="block mt-1 w-full"
+                        onChange={event => {
+                          const file = event.currentTarget.files?.[0];
+                          event.currentTarget.value = "";
+                          if (file) void importGoogleClient(file);
+                        }} />
+                    </label>
+                  </div>
+                )}
+                {qqSetup && (
+                  <div className="space-y-2 text-[11px] leading-relaxed">
+                    <p role="alert">{zh ? "腾讯拒绝了 Animus 的客户端注册（403），尚未进入账号登录。请选择上方 IMAP，使用 QQ 邮箱客户端授权码。" : "Tencent rejected Animus registration (403) before sign-in. Choose IMAP above and use a QQ Mail app authorization code."}</p>
+                    <label className="block">
+                      {zh ? "如果你已有腾讯批准的 OAuth Client ID，可在此配置" : "Already have an approved Tencent OAuth Client ID?"}
+                      <input className="mt-1 block w-full p-1.5 border rounded border-[var(--border)] bg-[var(--surface-muted)]"
+                        placeholder="QQ Mail OAuth Client ID" value={fields.clientId ?? ""}
+                        onChange={e => setFields({ clientId: e.target.value })} />
+                    </label>
+                  </div>
+                )}
+                {!imap && !googleSetup && !qqSetup && (
                   <p className="text-[11px] leading-relaxed text-[var(--fg-muted)]">
                     {qq
                       ? zh ? "使用腾讯 MCP 授权，无需填写密码。腾讯可能限制第三方接入，若授权失败可切换到 IMAP。草稿与整理邮件请使用 IMAP。"
                         : "Tencent MCP may restrict third-party access. Use IMAP for drafts and mailbox management."
                       : preset === "fastmail"
                         ? (zh ? "Fastmail 支持查阅、搜索和标记，发信请用 IMAP/SMTP。" : "Fastmail supports reading, searching and flagging. Use IMAP/SMTP to send.")
-                      : zh ? "请先在「权限与配置」填写对应的 OAuth Client ID，按需配置密钥。修改权限后可能需要重新授权。"
+                      : zh ? "请确认「权限与配置」中的客户端信息。修改权限后可能需要重新授权。"
                         : "Configure the provider’s OAuth Client ID and any required secret under Permissions & settings first."}
                   </p>
                 )}
@@ -400,7 +479,7 @@ export const PluginAccountsPanel: React.FC<PluginAccountsPanelProps> = ({
             </div>
           )}
 
-          {(!imap || preset) && !oauthFlow && <div className="flex justify-end">
+          {(!imap || preset) && !oauthFlow && !googleSetup && (!qqSetup || fields.clientId?.trim()) && <div className="flex justify-end">
             <button
               type="submit"
               disabled={busy}
@@ -408,6 +487,7 @@ export const PluginAccountsPanel: React.FC<PluginAccountsPanelProps> = ({
             >
               {busy
                 ? (zh ? "正在连接…" : "Working...")
+                : qqSetup ? (zh ? "保存客户端 ID" : "Save Client ID")
                 : selectedProfile.auth_kind === "oauth2"
                   ? (zh ? "在浏览器中授权" : "Authorize in Browser")
                   : (zh ? "验证并连接" : "Verify & Save Account")}

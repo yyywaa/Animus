@@ -738,7 +738,10 @@ async fn bundled_services_wait_for_opt_in_and_keep_imported_copies() {
     };
     let manager = new_manager();
     let summary = manager.reload_all().await;
-    assert_eq!(summary.disabled, ["mail", "search", "xuexitong", "channels"]);
+    assert_eq!(
+        summary.disabled,
+        ["mail", "search", "xuexitong", "channels"]
+    );
     assert!(summary.errors.is_empty(), "{:?}", summary.errors);
     assert!(
         manager
@@ -774,7 +777,12 @@ async fn bundled_services_wait_for_opt_in_and_keep_imported_copies() {
             .await
             .unwrap();
         assert!(record.bundled);
-        assert_eq!(record.status, PluginStatus::Loaded, "{id}: {:?}", record.error);
+        assert_eq!(
+            record.status,
+            PluginStatus::Loaded,
+            "{id}: {:?}",
+            record.error
+        );
         assert!(!record.capabilities.is_empty(), "{id}");
     }
     let local = manager.plugins_dir().join("search");
