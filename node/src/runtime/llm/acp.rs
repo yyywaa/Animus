@@ -28,14 +28,15 @@ impl Agy {
         let model = if key.is_none() && !self.meter.policy.background.trim().is_empty() {
             self.meter.policy.background.trim()
         } else { req.model };
+        let effort = req.reasoning_effort.map(str::trim).filter(|s| !s.is_empty());
         let input: Vec<Value> = req.input.iter().map(serde_json::to_value)
             .collect::<Result<_, _>>().map_err(|e| e.to_string())?;
         // Isolated guard and maintenance calls never take or replace the chat session.
         let cached = key.and_then(|_| self.warm.lock().unwrap().take())
             .and_then(|mut s| matches!(s.child.try_wait(), Ok(None)).then_some(s));
-        let mut session = match cached.filter(|s| s.matches(key, model, tools, &input)) {
+        let mut session = match cached.filter(|s| s.matches(key, model, effort, tools, &input)) {
             Some(s) => s,
-            None => timeout(Duration::from_secs(90), Session::open(&self.cwd, key, model, tools))
+            None => timeout(Duration::from_secs(90), Session::open(&self.cwd, key, model, effort, tools))
                 .await.map_err(|_| "Timed out starting agy acp")??,
         };
         let output = timeout(Duration::from_secs(600), session.step(input, tx))
@@ -91,6 +92,7 @@ struct Session {
     seq: u64,
     key: Option<String>,
     model: String,
+    effort: Option<String>,
     tools: Vec<Value>,
     history: Vec<Value>,
     pending: Option<Call>,
@@ -125,9 +127,31 @@ fn resolve_agy_bin() -> PathBuf {
     PathBuf::from(bin)
 }
 
+fn resolve_acp_model(model: &str, effort: Option<&str>, created: &Value) -> String {
+    if model == "auto" {
+        return "auto".into();
+    }
+    if let Some(effort) = effort.map(str::trim).filter(|s| !s.is_empty()) {
+        let candidate = format!("{model}-{}", effort.to_ascii_lowercase());
+        if created["models"]["availableModels"]
+            .as_array()
+            .is_some_and(|list| {
+                list.iter().any(|m| {
+                    m["modelId"].as_str() == Some(candidate.as_str())
+                        || m["id"].as_str() == Some(candidate.as_str())
+                })
+            })
+        {
+            return candidate;
+        }
+    }
+    model.into()
+}
+
 impl Session {
-    fn matches(&self, key: Option<&str>, model: &str, tools: &[Value], input: &[Value]) -> bool {
-        self.key.as_deref() == key && self.model == model && self.tools == tools
+    fn matches(&self, key: Option<&str>, model: &str, effort: Option<&str>, tools: &[Value], input: &[Value]) -> bool {
+        self.key.as_deref() == key && self.model == model && self.effort.as_deref() == effort
+            && self.tools == tools
             && input.starts_with(&self.history) && input.len() > self.history.len()
             && self.pending.as_ref().is_none_or(|call| {
                 !call.reply.is_closed() && {
@@ -137,16 +161,21 @@ impl Session {
             })
     }
 
-    async fn open(cwd: &Path, key: Option<&str>, model: &str, tools: &[Value]) -> Result<Self, String> {
+    async fn open(cwd: &Path, key: Option<&str>, model: &str, effort: Option<&str>, tools: &[Value]) -> Result<Self, String> {
         let cwd = cwd.canonicalize().map_err(|e| format!("ACP workspace: {e}"))?;
         let bridge = Bridge::start(tools).await?;
         let mut cmd = Command::new(resolve_agy_bin());
-        cmd.args(["acp","--process-per-session","--sandbox"]);
-        Self::start(cmd, cwd, bridge, key, model, tools).await
+        cmd.args([
+            "acp",
+            "--process-per-session",
+            "--sandbox",
+            "--include-default-customizations=false",
+        ]);
+        Self::start(cmd, cwd, bridge, key, model, effort, tools).await
     }
 
     async fn start(mut cmd: Command, cwd: PathBuf, bridge: Bridge, key: Option<&str>,
-        model: &str, tools: &[Value]) -> Result<Self, String> {
+        model: &str, effort: Option<&str>, tools: &[Value]) -> Result<Self, String> {
         let mut child = cmd
             .current_dir(&cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
             .kill_on_drop(true).spawn().map_err(|e| format!("Install Antigravity CLI and run agy acp --login: {e}"))?;
@@ -171,8 +200,8 @@ impl Session {
             lines: BufReader::new(child.stdout.take().ok_or("Missing ACP stdout")?).lines(),
             stderr,
             child, bridge, id: String::new(), seq: 0,
-            key: key.map(str::to_owned), model: model.into(), tools: tools.to_vec(),
-            history: Vec::new(), pending: None, usage: None,
+            key: key.map(str::to_owned), model: model.into(), effort: effort.map(str::to_owned),
+            tools: tools.to_vec(), history: Vec::new(), pending: None, usage: None,
         };
         s.rpc("initialize", json!({"protocolVersion":1,"clientCapabilities":{},
             "clientInfo":{"name":"Animus","version":env!("CARGO_PKG_VERSION")}})).await?;
@@ -182,8 +211,9 @@ impl Session {
         }
         let created = s.rpc("session/new", params).await?;
         s.id = created["sessionId"].as_str().ok_or("No ACP sessionId")?.into();
-        if model != "auto" && created["models"]["currentModelId"] != model {
-            let params = json!({"sessionId":s.id,"modelId":model});
+        let target_model = resolve_acp_model(model, effort, &created);
+        if target_model != "auto" && created["models"]["currentModelId"] != target_model {
+            let params = json!({"sessionId":s.id,"modelId":target_model});
             s.rpc("session/set_model", params).await?;
         }
         Ok(s)
@@ -348,6 +378,21 @@ mod tests {
         assert_eq!(permission(&p,"s",&tools)["outcome"]["outcome"], "cancelled");
     }
 
+    #[test]
+    fn resolve_acp_model_appends_reasoning_effort_when_available() {
+        let created = json!({
+            "models": {
+                "availableModels": [
+                    {"modelId": "gemini-helium-high"},
+                    {"modelId": "gemini-helium-medium"}
+                ]
+            }
+        });
+        assert_eq!(resolve_acp_model("gemini-helium", Some("medium"), &created), "gemini-helium-medium");
+        assert_eq!(resolve_acp_model("gemini-helium-high", Some("medium"), &created), "gemini-helium-high");
+        assert_eq!(resolve_acp_model("auto", Some("medium"), &created), "auto");
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn cli_round_trip_uses_the_ledger_result_and_only_sends_new_events() {
@@ -355,14 +400,15 @@ mod tests {
         cmd.args(["-u", "-c", include_str!("acp/fake.py")]);
         let tools = [run_js_tool_definition()];
         let bridge = Bridge::start(&tools).await.unwrap();
-        let mut s = Session::start(cmd, std::env::current_dir().unwrap(), bridge, Some("A"), "test", &tools).await.unwrap();
+        let mut s = Session::start(cmd, std::env::current_dir().unwrap(), bridge, Some("A"), "test", None, &tools).await.unwrap();
         let input = vec![json!({"type":"message","role":"user","content":"first"})];
         let output = s.step(input, None).await.unwrap();
         let ModelOutputItem::ToolCall { call_id, .. } = &output[0] else { panic!("expected tool call") };
         let mut next = s.history.clone();
         next.push(json!({"type":"function_call_output","call_id":call_id,"output":"host-result"}));
-        assert!(!s.matches(Some("B"), "test", &tools, &next));
-        assert!(s.matches(Some("A"), "test", &tools, &next));
+        assert!(!s.matches(Some("B"), "test", None, &tools, &next));
+        assert!(!s.matches(Some("A"), "test", Some("medium"), &tools, &next));
+        assert!(s.matches(Some("A"), "test", None, &tools, &next));
         let result = s.step(next, None).await.unwrap();
         assert!(matches!(&result[0], ModelOutputItem::Message{text} if text == "ok"));
         let mut followup = s.history.clone();
