@@ -10,7 +10,8 @@ use crate::core::{EventEnvelope, MediaAttachment, SyncChannel};
 
 use super::sqlite::{ExperienceQuery, FileChunk, InboxItem, JobHead, PeerFile, SearchHit, SqliteStore};
 use super::types::{
-    AppendOutcome, PendingExperienceSummary, ReencryptReport, StorageError, StoredEvent, SyncBatch,
+    AppendOutcome, DreamCommitOutcome, DreamCommitRequest, PendingExperienceSummary,
+    ReencryptReport, StorageError, StoredEvent, SyncBatch,
 };
 use super::vault::LocalVault;
 
@@ -24,6 +25,10 @@ enum DbCommand {
     CommitMemory {
         events: Vec<EventEnvelope>,
         reply: oneshot::Sender<Result<bool, StorageError>>,
+    },
+    CommitDreamUnit {
+        request: DreamCommitRequest,
+        reply: oneshot::Sender<Result<DreamCommitOutcome, StorageError>>,
     },
     AppendLocalBatch {
         events: Vec<EventEnvelope>,
@@ -191,6 +196,9 @@ impl StoreHandle {
                         DbCommand::CommitMemory { events, reply } => {
                             let _ = reply.send(store.commit_memory(&events));
                         }
+                        DbCommand::CommitDreamUnit { request, reply } => {
+                            let _ = reply.send(store.commit_dream_unit(&request));
+                        }
                         DbCommand::AppendLocalBatch { events, reply } => {
                             let _ = reply.send(store.append_local_batch(&events));
                         }
@@ -349,6 +357,15 @@ impl StoreHandle {
     pub async fn commit_memory(&self, events: Vec<EventEnvelope>) -> Result<bool, StorageError> {
         let (reply, rx) = oneshot::channel();
         self.send(DbCommand::CommitMemory { events, reply }, rx)
+            .await
+    }
+
+    pub async fn commit_dream_unit(
+        &self,
+        request: DreamCommitRequest,
+    ) -> Result<DreamCommitOutcome, StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(DbCommand::CommitDreamUnit { request, reply }, rx)
             .await
     }
 

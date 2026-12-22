@@ -3,21 +3,26 @@ pub use search::{ExperienceQuery, SearchHit};
 
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use animus_crypto::{EventHeader, decrypt_payload, encrypt_payload};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::core::{EventEnvelope, EventPayload, SyncChannel};
+use crate::core::{
+    CoreState, EventEnvelope, EventPayload, ExperienceKind, ExperienceStatus, MemorySlot,
+    MemoryUpdateSource, SyncChannel, normalize_experience_summary,
+};
 
 use super::backup::backup_connection_to;
 use super::paths::DataPaths;
 use super::schema::{apply_sqlcipher_key, configure_connection, init_schema};
 use super::types::{
-    AppendOutcome, PendingExperienceSummary, ReencryptReport, StorageError, StoredEvent, SyncBatch,
-    SyncState, channel_as_str, parse_channel,
+    AppendOutcome, DreamCommitOutcome, DreamCommitRequest, PendingExperienceSummary,
+    ReencryptReport, StorageError, StoredEvent, SyncBatch, SyncState, channel_as_str, parse_channel,
 };
 use super::vault::{LocalVault, VaultUnlockMode};
 
@@ -589,11 +594,7 @@ impl SqliteStore {
                     base_revision,
                     ..
                 } => {
-                    let cur_rev = state.memory_revision(slot);
-                    let cur_locked = state.memory(slot).is_some_and(|d| d.locked);
-                    if cur_rev != *base_revision
-                        || (cur_locked && *source != crate::core::MemoryUpdateSource::Manual)
-                    {
+                    if !memory_update_allowed(&state, slot, *source, *base_revision) {
                         return Ok(false);
                     }
                     state.apply_in_place(event);
@@ -613,6 +614,264 @@ impl SqliteStore {
         }
         tx.commit()?;
         Ok(true)
+    }
+
+    /// Atomically validates and commits one Dreaming unit: memory updates (or a
+    /// `DreamCheckpointRecorded` progress marker) plus an optional waking-self
+    /// letter pair (`ExperienceCreated` + `ExperienceUpdated`). Any stale
+    /// revision, lock, revocation, duplicate batch, or failure rolls back the
+    /// entire unit.
+    pub(super) fn commit_dream_unit(
+        &mut self,
+        req: &DreamCommitRequest,
+    ) -> Result<DreamCommitOutcome, StorageError> {
+        if req.cancel.load(Ordering::SeqCst) {
+            return Ok(DreamCommitOutcome::Cancelled);
+        }
+        let vault = Arc::clone(&self.vault);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let character_key = req.character_uuid.to_string();
+
+        // Step B: load authoritative state (Priority + stream revocations).
+        let mut raw_rows = Vec::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT local_seq, event_id, character_uuid, channel, event_type,
+                        experience_id, slot_key, base_revision, resolves_conflict_id,
+                        occurred_at, source_device_id, dek_version, payload_enc,
+                        cloud_seq, sync_state
+                 FROM events
+                 WHERE character_uuid = ?1
+                   AND sync_state != 'rejected'
+                   AND (channel = 'priority' OR event_type = 'event_revoked')
+                 ORDER BY (sync_state != 'synced'), cloud_seq, local_seq",
+            )?;
+            for row in stmt.query_map(params![character_key], read_raw_event_row)? {
+                raw_rows.push(row?);
+            }
+        }
+        let mut state = CoreState::new(req.character_uuid);
+        for raw in raw_rows {
+            if let Ok(stored) = decrypt_raw_row_with_vault(&vault, raw) {
+                state.apply_in_place(&stored.envelope);
+            }
+        }
+
+        // Verify every digested source event is an existing non-rejected stream
+        // row tied to this exact source experience (or to no experience for
+        // orphan events). These rows are intentionally absent from the fold query.
+        let expected_experience_id = req.source_experience_id.map(|id| id.to_string());
+        for event_id in &req.digested_event_ids {
+            let row: Option<(String, Option<String>)> = tx
+                .query_row(
+                    "SELECT channel, experience_id FROM events
+                     WHERE event_id = ?1 AND character_uuid = ?2 AND sync_state != 'rejected'",
+                    params![event_id.to_string(), character_key],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            match row {
+                Some((channel, experience_id))
+                    if channel == "stream" && experience_id == expected_experience_id => {}
+                _ => {
+                    return Ok(DreamCommitOutcome::ConflictOrStale(
+                        "digested source event missing, rejected, or from another experience"
+                            .into(),
+                    ));
+                }
+            }
+        }
+
+        // Step C: re-validate invariants against authoritative state.
+        if req.digested_event_ids.is_empty() {
+            return Ok(DreamCommitOutcome::ConflictOrStale(
+                "empty digestion unit".into(),
+            ));
+        }
+        let already = state.all_digested_event_ids();
+        let overlap = req
+            .digested_event_ids
+            .iter()
+            .filter(|id| already.contains(id))
+            .count();
+        if overlap == req.digested_event_ids.len() {
+            return Ok(DreamCommitOutcome::AlreadyDigested);
+        }
+        if overlap > 0 {
+            return Ok(DreamCommitOutcome::ConflictOrStale(
+                "partial digestion overlap".into(),
+            ));
+        }
+        if req
+            .digested_event_ids
+            .iter()
+            .any(|id| state.revoked_event_ids.contains(id))
+        {
+            return Ok(DreamCommitOutcome::ConflictOrStale(
+                "source event revoked".into(),
+            ));
+        }
+        if let Some(exp_id) = req.source_experience_id
+            && !state.experiences.contains_key(&exp_id)
+        {
+            return Ok(DreamCommitOutcome::ConflictOrStale(
+                "unknown source experience".into(),
+            ));
+        }
+
+        let mut seen_slots = std::collections::BTreeSet::new();
+        for event in &req.memory_events {
+            event.validate()?;
+            if event.character_uuid != req.character_uuid {
+                return Ok(DreamCommitOutcome::ConflictOrStale(
+                    "memory event belongs to another character".into(),
+                ));
+            }
+            match &event.payload {
+                EventPayload::MemoryUpdated {
+                    slot,
+                    source,
+                    base_revision,
+                    digested_event_ids,
+                    ..
+                } => {
+                    if *source != MemoryUpdateSource::Dreaming
+                        || digested_event_ids.as_slice() != req.digested_event_ids.as_slice()
+                        || !memory_update_allowed(&state, slot, *source, *base_revision)
+                        || state.memory(slot).is_some_and(|doc| doc.locked)
+                        || !seen_slots.insert(slot.clone())
+                    {
+                        return Ok(DreamCommitOutcome::ConflictOrStale(
+                            "dream memory update is stale, locked, or invalid".into(),
+                        ));
+                    }
+                }
+                _ => {
+                    return Ok(DreamCommitOutcome::ConflictOrStale(
+                        "non-memory event in dream memory batch".into(),
+                    ));
+                }
+            }
+        }
+
+        let letter = if let Some(raw) = &req.letter_summary {
+            let Some(exp_id) = req.source_experience_id else {
+                return Ok(DreamCommitOutcome::ConflictOrStale(
+                    "letter requires a source experience".into(),
+                ));
+            };
+            let Some(exp) = state.experiences.get(&exp_id) else {
+                return Ok(DreamCommitOutcome::ConflictOrStale(
+                    "unknown source experience".into(),
+                ));
+            };
+            let ExperienceKind::Direct { peer_user_id } = &exp.kind else {
+                return Ok(DreamCommitOutcome::ConflictOrStale(
+                    "letter requires a Direct experience".into(),
+                ));
+            };
+            if !state.policy.is_owner(peer_user_id) {
+                return Ok(DreamCommitOutcome::ConflictOrStale(
+                    "letter requires the confirmed owner".into(),
+                ));
+            }
+            let Ok(clean) = normalize_experience_summary(raw) else {
+                return Ok(DreamCommitOutcome::ConflictOrStale(
+                    "invalid letter summary".into(),
+                ));
+            };
+            if clean.is_empty() {
+                return Ok(DreamCommitOutcome::ConflictOrStale(
+                    "empty letter summary".into(),
+                ));
+            }
+            Some((clean, peer_user_id.clone()))
+        } else {
+            None
+        };
+
+        // Step D: build the final atomic batch.
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_millis() as i64)
+            .unwrap_or(0);
+        let mut final_batch = Vec::new();
+        if !req.memory_events.is_empty() {
+            final_batch.extend(req.memory_events.iter().cloned());
+        } else {
+            final_batch.push(EventEnvelope::new(
+                Uuid::now_v7(),
+                req.character_uuid,
+                now_ms,
+                req.device_id.clone(),
+                EventPayload::DreamCheckpointRecorded {
+                    experience_id: req.source_experience_id.unwrap_or(Uuid::nil()),
+                    digested_event_ids: req.digested_event_ids.clone(),
+                },
+            )?);
+        }
+        if let Some((clean, owner)) = letter {
+            let letter_experience_id = Uuid::now_v7();
+            final_batch.push(EventEnvelope::new(
+                Uuid::now_v7(),
+                req.character_uuid,
+                now_ms,
+                req.device_id.clone(),
+                EventPayload::ExperienceCreated {
+                    experience_id: letter_experience_id,
+                    title: Some("给醒来的自己".into()),
+                    summary: Some(clean),
+                    kind: ExperienceKind::Direct {
+                        peer_user_id: owner.clone(),
+                    },
+                    participants: std::collections::BTreeSet::from([owner]),
+                    tags: std::collections::BTreeSet::from(["dream".into()]),
+                },
+            )?);
+            final_batch.push(EventEnvelope::new(
+                Uuid::now_v7(),
+                req.character_uuid,
+                now_ms,
+                req.device_id.clone(),
+                EventPayload::ExperienceUpdated {
+                    stream_tip: None,
+                    source_endpoint: None,
+                    experience_id: letter_experience_id,
+                    title: None,
+                    summary: None,
+                    status: Some(ExperienceStatus::Completed),
+                    participants: None,
+                    tags: None,
+                },
+            )?);
+        }
+
+        // Step E: validate, encrypt, insert, final cancel check, commit.
+        let mut encrypted = Vec::with_capacity(final_batch.len());
+        for event in &final_batch {
+            event.validate()?;
+            encrypted.push(encrypt_envelope_with_vault(&vault, event)?);
+        }
+        let mut inserted = 0usize;
+        for (header, payload_enc) in &encrypted {
+            let outcome = insert_encrypted_row(&tx, header, payload_enc)?;
+            if outcome == AppendOutcome::AlreadyExists {
+                return Ok(DreamCommitOutcome::ConflictOrStale(
+                    "dream event already exists".into(),
+                ));
+            }
+            inserted += 1;
+            #[cfg(test)]
+            dream_commit_test_hooks::after_insert(inserted, &req.cancel)?;
+        }
+        if req.cancel.load(Ordering::SeqCst) {
+            drop(tx);
+            return Ok(DreamCommitOutcome::Cancelled);
+        }
+        tx.commit()?;
+        Ok(DreamCommitOutcome::Committed(final_batch))
     }
 
     /// Validates and atomically appends multiple local pending events in one
@@ -1280,18 +1539,7 @@ impl SqliteStore {
         &self,
         event: &EventEnvelope,
     ) -> Result<(EventHeader, Vec<u8>), StorageError> {
-        let (dek_version, dek) = {
-            let guard = self
-                .vault
-                .read()
-                .map_err(|_| StorageError::Vault("vault lock poisoned".to_string()))?;
-            let (ver, key) = guard.active_dek(event.character_uuid)?;
-            (ver, Zeroizing::new(key))
-        };
-        let header = event_header_for_envelope(event, dek_version);
-        let plaintext = Zeroizing::new(serde_json::to_vec(&event.payload)?);
-        let payload_enc = encrypt_payload(&dek, &header, &plaintext)?;
-        Ok((header, payload_enc))
+        encrypt_envelope_with_vault(&self.vault, event)
     }
 
     fn decrypt_raw_row(&self, raw: RawEventRow) -> Result<StoredEvent, StorageError> {
@@ -1308,6 +1556,34 @@ fn get_dek_from_vault(
         .read()
         .map_err(|_| StorageError::Vault("vault lock poisoned".to_string()))?;
     guard.get_dek(character_uuid, dek_version)
+}
+
+fn memory_update_allowed(
+    state: &CoreState,
+    slot: &MemorySlot,
+    source: MemoryUpdateSource,
+    base_revision: u64,
+) -> bool {
+    let cur_rev = state.memory_revision(slot);
+    let cur_locked = state.memory(slot).is_some_and(|doc| doc.locked);
+    cur_rev == base_revision && !(cur_locked && source != MemoryUpdateSource::Manual)
+}
+
+fn encrypt_envelope_with_vault(
+    vault: &Arc<RwLock<LocalVault>>,
+    event: &EventEnvelope,
+) -> Result<(EventHeader, Vec<u8>), StorageError> {
+    let (dek_version, dek) = {
+        let guard = vault
+            .read()
+            .map_err(|_| StorageError::Vault("vault lock poisoned".to_string()))?;
+        let (ver, key) = guard.active_dek(event.character_uuid)?;
+        (ver, Zeroizing::new(key))
+    };
+    let header = event_header_for_envelope(event, dek_version);
+    let plaintext = Zeroizing::new(serde_json::to_vec(&event.payload)?);
+    let payload_enc = encrypt_payload(&dek, &header, &plaintext)?;
+    Ok((header, payload_enc))
 }
 
 fn decrypt_raw_row_with_vault(
@@ -1527,4 +1803,178 @@ fn parse_header_from_raw(raw: &RawEventRow) -> Result<EventHeader, StorageError>
 
 fn to_sqlite_seq(seq: u64) -> Result<i64, StorageError> {
     i64::try_from(seq).map_err(|_| StorageError::CorruptData(format!("cloud_seq overflow: {seq}")))
+}
+
+#[cfg(test)]
+mod dream_commit_test_hooks {
+    use std::cell::Cell;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::storage::StorageError;
+
+    #[derive(Clone, Copy)]
+    pub(super) enum Hook {
+        FailAfterInsert(usize),
+        SetCancelAfterInsert(usize),
+    }
+
+    thread_local! {
+        static HOOK: Cell<Option<Hook>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn set(hook: Option<Hook>) {
+        HOOK.with(|cell| cell.set(hook));
+    }
+
+    pub(super) fn after_insert(
+        inserted: usize,
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<(), StorageError> {
+        let hook = HOOK.with(|cell| cell.get());
+        match hook {
+            Some(Hook::FailAfterInsert(after)) if inserted >= after => Err(StorageError::CorruptData(
+                "injected dream commit failure".to_string(),
+            )),
+            Some(Hook::SetCancelAfterInsert(after)) if inserted >= after => {
+                cancel.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod dream_commit_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    use super::dream_commit_test_hooks::{Hook, set as set_hook};
+    use super::*;
+    use crate::core::CharacterPolicy;
+
+    fn seed_source(prefix: &str) -> (std::path::PathBuf, SqliteStore, Uuid, Uuid, Uuid) {
+        let dir = std::env::temp_dir().join(format!("animus-{prefix}-{}", Uuid::now_v7()));
+        let paths = DataPaths::from_root(&dir);
+        let mut store = SqliteStore::open_in_data_dir(&paths).unwrap();
+        let character_uuid = Uuid::now_v7();
+        store
+            .vault()
+            .write()
+            .unwrap()
+            .ensure_character_dek(character_uuid)
+            .unwrap();
+        let exp_id = Uuid::now_v7();
+        let msg = EventEnvelope::new(
+            Uuid::now_v7(),
+            character_uuid,
+            1_700_000_001_000,
+            "mac",
+            EventPayload::InputRecorded {
+                experience_id: exp_id,
+                origin: crate::core::InputOrigin::UserClient,
+                speaker_user_id: Some("owner".into()),
+                content: "FAULT_SOURCE".into(),
+            },
+        )
+        .unwrap();
+        let msg_id = msg.event_id;
+        store
+            .append_local_batch(&[
+                EventEnvelope::new(
+                    Uuid::now_v7(),
+                    character_uuid,
+                    1_700_000_000_000,
+                    "mac",
+                    EventPayload::CharacterPolicyUpdated {
+                        policy: CharacterPolicy::new("owner"),
+                        base_revision: 0,
+                        auth_claim: None,
+                    },
+                )
+                .unwrap(),
+                EventEnvelope::new(
+                    Uuid::now_v7(),
+                    character_uuid,
+                    1_700_000_000_500,
+                    "mac",
+                    EventPayload::ExperienceCreated {
+                        experience_id: exp_id,
+                        title: Some("Fault source".into()),
+                        summary: None,
+                        kind: ExperienceKind::Direct {
+                            peer_user_id: "owner".into(),
+                        },
+                        participants: std::collections::BTreeSet::from(["owner".to_string()]),
+                        tags: std::collections::BTreeSet::new(),
+                    },
+                )
+                .unwrap(),
+                msg,
+            ])
+            .unwrap();
+        (dir, store, character_uuid, exp_id, msg_id)
+    }
+
+    fn pure_letter_request(
+        character_uuid: Uuid,
+        exp_id: Uuid,
+        msg_id: Uuid,
+    ) -> DreamCommitRequest {
+        DreamCommitRequest {
+            character_uuid,
+            source_experience_id: Some(exp_id),
+            device_id: "mac".into(),
+            digested_event_ids: vec![msg_id],
+            memory_events: vec![],
+            letter_summary: Some("A letter".into()),
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    #[test]
+    fn dream_commit_fault_after_letter_created_rolls_back_every_event() {
+        let (dir, mut store, cid, exp_id, msg_id) = seed_source("dream-fault");
+        let before = store.load_events(cid).unwrap().len();
+        let request = pure_letter_request(cid, exp_id, msg_id);
+        // Pure-letter batch: checkpoint (1), ExperienceCreated (2), ExperienceUpdated (3).
+        set_hook(Some(Hook::FailAfterInsert(2)));
+        let result = store.commit_dream_unit(&request);
+        set_hook(None);
+        assert!(result.is_err(), "injected insert failure must abort the transaction");
+        let events = store.load_events(cid).unwrap();
+        assert_eq!(events.len(), before);
+        assert!(!events.iter().any(|event| {
+            matches!(event.payload, EventPayload::DreamCheckpointRecorded { .. })
+                || matches!(
+                    &event.payload,
+                    EventPayload::ExperienceCreated { title: Some(title), .. }
+                        if title == "给醒来的自己"
+                )
+        }));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn dream_commit_cancel_after_insert_rolls_back_every_event() {
+        let (dir, mut store, cid, exp_id, msg_id) = seed_source("dream-cancel");
+        let before = store.load_events(cid).unwrap().len();
+        let request = pure_letter_request(cid, exp_id, msg_id);
+        set_hook(Some(Hook::SetCancelAfterInsert(1)));
+        let result = store.commit_dream_unit(&request);
+        set_hook(None);
+        assert_eq!(result.unwrap(), DreamCommitOutcome::Cancelled);
+        let events = store.load_events(cid).unwrap();
+        assert_eq!(events.len(), before);
+        assert!(!events.iter().any(|event| {
+            matches!(event.payload, EventPayload::DreamCheckpointRecorded { .. })
+                || matches!(
+                    &event.payload,
+                    EventPayload::ExperienceCreated { title: Some(title), .. }
+                        if title == "给醒来的自己"
+                )
+        }));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
