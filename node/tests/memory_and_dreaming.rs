@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use common::dream_fixture::{
     DreamCallKind, DreamFixture, layer_no_update, layer_update, message, run_dream_outcome,
-    semantic_llm, skill_no_update,
+    run_dream_result, semantic_llm, skill_no_update,
 };
 use animus_node::core::{
     CharacterPolicy, CompactReference, CompactTrigger, CoreState, EventEnvelope, EventPayload,
@@ -1162,4 +1162,256 @@ async fn dreaming_letter_appears_in_directory_but_never_hijacks_active_chat_or_w
         calls_after_first,
         "no new stream events must mean zero additional model calls"
     );
+}
+
+
+#[tokio::test]
+async fn snow_in_compact_expands_into_note_memory_and_waking_letter_across_restart() {
+    use animus_node::core::{ContextItem, ModelOutputItem};
+
+    let fixture = DreamFixture::new();
+    let dir = TempDir::new("dream-snow-e2e");
+    let sqlite = SqliteStore::open_in_data_dir(&DataPaths::from_root(&dir.path)).unwrap();
+    sqlite
+        .vault()
+        .write()
+        .unwrap()
+        .ensure_character_dek(fixture.character_a)
+        .unwrap();
+    let store = StoreHandle::spawn(sqlite);
+    fixture.seed_a(&store).await;
+
+    let owner_exp_id = fixture.exp_owner_1;
+    let owner_user = fixture.owner.clone();
+    let owner_user_for_llm = owner_user.clone();
+    let checkpoint_id = fixture.checkpoint_event_id;
+    let note = "NOTE: 我还惦记着那场雪。";
+    let recent_update = "调同步调到一半，usr_owner 跟我说，长沙下了好大的雪。";
+    let letter = "我还惦记着那场雪。下次有机会，想问问他，雪积起来了没有。";
+
+    let (llm_concrete, llm) = semantic_llm(move |call| match &call.kind {
+        DreamCallKind::Explore => {
+            let text = call.text();
+            let for_owner_first = text.contains(&owner_exp_id.to_string())
+                || text.contains("E1_POST_COMPACT_SYNC_MSG");
+            if !for_owner_first {
+                return Ok(vec![message("")]);
+            }
+            let has_list_output = call.input.iter().any(|item| {
+                matches!(
+                    item,
+                    ContextItem::FunctionCallOutput { output, .. }
+                        if output.contains("experiences")
+                )
+            });
+            let has_expand_snow = call.input.iter().any(|item| {
+                matches!(
+                    item,
+                    ContextItem::FunctionCallOutput { output, .. }
+                        if output.contains("长沙下了好大的雪")
+                )
+            });
+            if has_expand_snow {
+                return Ok(vec![message(note)]);
+            }
+            // The compact header must expose the checkpoint id and covered time range.
+            assert!(
+                text.contains(&format!("checkpoint_id: {checkpoint_id}")),
+                "exploration context must expose the checkpoint id"
+            );
+            assert!(
+                text.contains("covered_at_ms:"),
+                "exploration context must expose the covered event time range"
+            );
+            if has_list_output {
+                return Ok(vec![ModelOutputItem::ToolCall {
+                    call_id: "call_expand_snow".into(),
+                    tool_name: "experience_expand_compact".into(),
+                    arguments_json: json!({
+                        "checkpoint_id": checkpoint_id.to_string(),
+                        "include_previous": false
+                    })
+                    .to_string(),
+                }]);
+            }
+            Ok(vec![ModelOutputItem::ToolCall {
+                call_id: "call_list_experiences".into(),
+                tool_name: "experience_list".into(),
+                arguments_json: "{}".into(),
+            }])
+        }
+        DreamCallKind::Layer(slot) => {
+            if matches!(
+                slot,
+                MemorySlot::PrivateRecent { user_id } if user_id == &owner_user_for_llm
+            ) && call.text().contains(&owner_exp_id.to_string())
+            {
+                Ok(layer_update(recent_update))
+            } else {
+                Ok(layer_no_update())
+            }
+        }
+        DreamCallKind::Letter => {
+            let text = call.text();
+            assert!(text.contains(note), "letter should receive the exploration note");
+            assert!(
+                text.contains(recent_update),
+                "letter should receive the allowed memory change"
+            );
+            Ok(vec![message(letter)])
+        }
+        DreamCallKind::SkillReflection => Ok(skill_no_update()),
+        other => panic!("unexpected call in snow-to-waking E2E: {other:?}"),
+    });
+
+    let first = run_dream_result(&store, &llm, fixture.character_a, "mac", "gpt-5")
+        .await
+        .expect("first dream pass");
+    match first.outcome {
+        DreamOutcome::Updated {
+            experiences_processed,
+            updated_layers,
+            digested_count,
+        } => {
+            assert_eq!(experiences_processed, 4);
+            assert_eq!(
+                updated_layers,
+                vec![MemorySlot::PrivateRecent {
+                    user_id: owner_user.clone(),
+                }]
+            );
+            assert!(digested_count > 0);
+        }
+        other => panic!("expected Updated, got {other:?}"),
+    }
+    assert!(matches!(
+        first.stop_reason,
+        animus_node::runtime::DreamStopReason::Completed
+    ));
+
+    // Simulate a node restart: close the worker, reopen SQLite, refold state.
+    drop(store);
+    let reopened = SqliteStore::open_in_data_dir(&DataPaths::from_root(&dir.path)).unwrap();
+    let store = StoreHandle::spawn(reopened);
+    let events = store.load_events(fixture.character_a).await.unwrap();
+    let state = CoreState::fold(fixture.character_a, &events);
+
+    let letters: Vec<_> = state
+        .experiences
+        .values()
+        .filter(|exp| exp.title.as_deref() == Some("给醒来的自己"))
+        .collect();
+    assert_eq!(letters.len(), 1, "exactly one waking letter must exist");
+    let letter_exp = letters[0];
+    assert!(letter_exp.tags.contains("dream"));
+    assert_eq!(
+        letter_exp.status,
+        animus_node::core::ExperienceStatus::Completed
+    );
+    assert_eq!(letter_exp.summary.as_deref(), Some(letter));
+    assert!(
+        store
+            .load_experience_stream(
+                &fixture.character_a.to_string(),
+                letter_exp.experience_id
+            )
+            .await
+            .unwrap()
+            .is_empty(),
+        "a waking letter is a completed directory entry, not a chat stream"
+    );
+    assert!(
+        !events.iter().any(|event| {
+            matches!(&event.payload, EventPayload::InputRecorded { experience_id, .. }
+                if *experience_id == letter_exp.experience_id)
+        }),
+        "a waking letter must not inject InputRecorded"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event.payload, EventPayload::WakeRuleUpserted { .. })),
+        "a waking letter must not create or trigger a WakeRule"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event.payload, EventPayload::AgentStepCompleted { .. })),
+        "Dreaming exploration must not write chat AgentStep records"
+    );
+    assert_eq!(
+        state.resolve_active_experience_for_device("mac"),
+        Some(fixture.exp_owner_1),
+        "completed letter must not hijack the active owner chat"
+    );
+
+    // Rebuilt owner chat context sees the letter in its directory.
+    let owner_ctx = LocalContext::build_for_experience(
+        &state,
+        "Base",
+        fixture.exp_owner_1,
+        &state.policy,
+        20,
+        &events,
+    );
+    let owner_ctx_json = serde_json::to_string(owner_ctx.items()).unwrap();
+    assert!(owner_ctx_json.contains("给醒来的自己"));
+    assert!(owner_ctx_json.contains(letter));
+
+    // A Group context must not see the private owner letter.
+    let group_ctx = LocalContext::build_for_experience(
+        &state,
+        "Base",
+        fixture.exp_group,
+        &state.policy,
+        20,
+        &events,
+    );
+    let group_ctx_json = serde_json::to_string(group_ctx.items()).unwrap();
+    assert!(
+        !group_ctx_json.contains("给醒来的自己"),
+        "group context must not expose the owner's waking letter"
+    );
+
+    // experience.list(tags=["dream"]) returns the full letter summary.
+    let scope_key = fixture.character_a.to_string();
+    let plugins = PluginRegistry::new();
+    register_memory_tools_for_uuid(
+        &plugins,
+        fixture.character_a,
+        scope_key.clone(),
+        "mac",
+        store.clone(),
+        None,
+        None,
+    )
+    .unwrap();
+    let listed = plugins
+        .invoke_in_experience(
+            "experience.list",
+            json!({ "tags": ["dream"] }),
+            Some(scope_key),
+            Some(fixture.exp_owner_1),
+        )
+        .await
+        .expect("list dream letters");
+    let items = listed["experiences"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(
+        items[0]["experience_id"],
+        letter_exp.experience_id.to_string()
+    );
+    assert_eq!(items[0]["summary"], letter);
+
+    // Re-running immediately makes zero LLM calls and skips.
+    let calls_after_first = llm_concrete.call_count();
+    let second = run_dream_result(&store, &llm, fixture.character_a, "mac", "gpt-5")
+        .await
+        .expect("second dream pass");
+    assert_eq!(second.outcome, DreamOutcome::SkippedNoNewEvents);
+    assert!(matches!(
+        second.stop_reason,
+        animus_node::runtime::DreamStopReason::Completed
+    ));
+    assert_eq!(llm_concrete.call_count(), calls_after_first);
 }
