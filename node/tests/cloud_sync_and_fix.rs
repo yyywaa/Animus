@@ -1,8 +1,13 @@
+mod common;
+
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use common::dream_fixture::{
+    DreamCallKind, layer_no_update, layer_update, semantic_llm, skill_no_update,
+};
 use animus_crypto::EventHeader;
 use animus_node::core::{
     CharacterPolicy, CoreState, EventEnvelope, EventPayload, ExperienceKind, InputOrigin,
@@ -1154,25 +1159,17 @@ async fn api_state_auto_fixes_conflicts_and_runs_lease_guarded_dreaming() {
         (dir, state)
     };
 
-    struct DreamOrMergeLlm;
-    impl LlmProvider for DreamOrMergeLlm {
-        fn complete<'a>(
-            &'a self,
-            request: ModelRequest<'a>,
-        ) -> BoxFuture<'a, Result<Vec<ModelOutputItem>, String>> {
-            let prompt = serde_json::to_string(request.input).unwrap();
-            let text = if prompt.contains("PrivateRecent (owner)") {
-                r#"{"should_update":true,"content":"Dreamed summary from VPS"}"#.to_string()
-            } else if prompt.contains("Dreaming") || prompt.contains("skill") {
-                r#"{"should_update":false,"content":null}"#.to_string()
-            } else {
-                "Merged summary from VPS and Mac".to_string()
-            };
-            Box::pin(async move { Ok(vec![ModelOutputItem::Message { text }]) })
+    let (_merger_concrete, merger_llm) = semantic_llm(|call| match &call.kind {
+        DreamCallKind::Fix => Ok(vec![ModelOutputItem::Message {
+            text: "Merged summary from VPS and Mac".to_string(),
+        }]),
+        DreamCallKind::Layer(MemorySlot::PrivateRecent { user_id }) if user_id == "owner" => {
+            Ok(layer_update("Dreamed summary from VPS"))
         }
-    }
-
-    let merger_llm: Arc<dyn LlmProvider> = Arc::new(DreamOrMergeLlm);
+        DreamCallKind::Layer(_) => Ok(layer_no_update()),
+        DreamCallKind::SkillReflection => Ok(skill_no_update()),
+        other => panic!("unexpected dream-or-merge call: {other:?}"),
+    });
     let (dir_vps, vps_state) = make_state("vps", merger_llm.clone());
     let (dir_mac, mac_state) = make_state("mac", merger_llm);
 

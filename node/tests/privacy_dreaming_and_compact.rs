@@ -1,8 +1,13 @@
+mod common;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 
+use common::dream_fixture::{
+    DreamCallKind, layer_no_update, layer_update, semantic_llm, skill_no_update,
+};
 use animus_node::core::{
     CharacterPolicy, ContextItem, CoreState, EventEnvelope, EventPayload, ExperienceKind,
     GroupAccessRole, InputOrigin, MemorySlot, MemoryUpdateSource, ModelOutputItem,
@@ -869,23 +874,24 @@ async fn dreaming_splits_direct_vs_group_and_emits_checkpoint_when_no_slot_updat
         .await
         .expect("seed group");
 
-    let (llm_group, recorded_group) = ScriptedLlm::new(|req, _idx| {
-        let prompt = all_text(req.input);
-        let reply = if prompt.contains("Relationship (u1:alice)") {
-            r#"{"should_update": true, "content": "Alice owns Rust backend."}"#
-        } else if prompt.contains("Relationship (u1:bob)") {
-            r#"{"should_update": true, "content": "Bob handles UI styling."}"#
-        } else {
-            r#"{"should_update": false, "content": null}"#
-        };
-        Ok(ModelCompletion {
-            items: vec![ModelOutputItem::Message {
-                text: reply.to_string(),
-            }],
-            usage: None,
-        })
+    let (llm_group_concrete, llm_group) = semantic_llm(|call| {
+        let text = call.text();
+        assert!(
+            !text.contains("PrivateRecent") && !text.contains("PrivateLongTerm"),
+            "Group dreaming must NEVER invoke Private* slots: {text}"
+        );
+        match &call.kind {
+            DreamCallKind::Layer(MemorySlot::Relationship { user_id }) if user_id == "u1:alice" => {
+                Ok(layer_update("Alice owns Rust backend."))
+            }
+            DreamCallKind::Layer(MemorySlot::Relationship { user_id }) if user_id == "u1:bob" => {
+                Ok(layer_update("Bob handles UI styling."))
+            }
+            DreamCallKind::Layer(MemorySlot::Soul) => Ok(layer_no_update()),
+            DreamCallKind::SkillReflection => panic!("Group dreaming must not run Skill Reflection"),
+            other => panic!("unexpected group dreaming call: {other:?}"),
+        }
     });
-    let llm_group: Arc<dyn LlmProvider> = Arc::new(llm_group);
 
     let outcome_group = DreamingEngine::run_dreaming_for_character(
         character_uuid,
@@ -910,18 +916,14 @@ async fn dreaming_splits_direct_vs_group_and_emits_checkpoint_when_no_slot_updat
         other => panic!("expected Updated for group dreaming, got {other:?}"),
     }
 
-    let group_prompts: Vec<String> = recorded_group
-        .lock()
-        .expect("lock")
-        .iter()
-        .map(|c| all_text(&c.input))
-        .collect();
+    let group_calls = llm_group_concrete.calls();
     assert_eq!(
-        group_prompts.len(),
+        group_calls.len(),
         3,
         "Group dreaming should inspect exactly Relationship(alice), Relationship(bob), Soul"
     );
-    for p in &group_prompts {
+    for call in &group_calls {
+        let p = call.text();
         assert!(
             !p.contains("PrivateRecent") && !p.contains("PrivateLongTerm"),
             "Group dreaming must NEVER invoke Private* slots: {p}"
@@ -962,27 +964,24 @@ async fn dreaming_splits_direct_vs_group_and_emits_checkpoint_when_no_slot_updat
         .await
         .expect("seed direct");
 
-    let (llm_direct, recorded_direct) = ScriptedLlm::new(|req, _idx| {
-        let prompt = all_text(req.input);
-        let reply = if prompt.contains("PrivateRecent (u1:alice)") {
-            r#"{"should_update": true, "content": "Alice is practicing piano this month."}"#
-        } else if prompt.contains("PrivateLongTerm (u1:alice)") {
-            r#"{"should_update": true, "content": "Alice loves classical music privately."}"#
-        } else if prompt.contains("Relationship (u1:alice)") {
-            r#"{"should_update": true, "content": "Alice owns Rust backend and communicates clearly."}"#
-        } else if prompt.contains("Soul") {
-            r#"{"should_update": true, "content": "I enjoy quiet artistic discipline."}"#
-        } else {
-            r#"{"should_update": false, "content": null}"#
-        };
-        Ok(ModelCompletion {
-            items: vec![ModelOutputItem::Message {
-                text: reply.to_string(),
-            }],
-            usage: None,
-        })
+    let (llm_direct_concrete, llm_direct) = semantic_llm(|call| match &call.kind {
+        DreamCallKind::Layer(MemorySlot::PrivateRecent { user_id }) if user_id == "u1:alice" => {
+            Ok(layer_update("Alice is practicing piano this month."))
+        }
+        DreamCallKind::Layer(MemorySlot::PrivateLongTerm { user_id }) if user_id == "u1:alice" => {
+            Ok(layer_update("Alice loves classical music privately."))
+        }
+        DreamCallKind::Layer(MemorySlot::Relationship { user_id }) if user_id == "u1:alice" => {
+            Ok(layer_update(
+                "Alice owns Rust backend and communicates clearly.",
+            ))
+        }
+        DreamCallKind::Layer(MemorySlot::Soul) => {
+            Ok(layer_update("I enjoy quiet artistic discipline."))
+        }
+        DreamCallKind::SkillReflection => panic!("non-owner Direct must not run Skill Reflection"),
+        other => panic!("unexpected direct dreaming call: {other:?}"),
     });
-    let llm_direct: Arc<dyn LlmProvider> = Arc::new(llm_direct);
 
     let outcome_direct = DreamingEngine::run_dreaming_for_character(
         character_uuid,
@@ -995,7 +994,7 @@ async fn dreaming_splits_direct_vs_group_and_emits_checkpoint_when_no_slot_updat
     .expect("direct dreaming");
 
     assert_eq!(
-        recorded_direct.lock().expect("lock").len(),
+        llm_direct_concrete.call_count(),
         4,
         "Direct dreaming should evaluate PrivateRecent, PrivateLongTerm, Relationship, Soul"
     );
@@ -1081,15 +1080,11 @@ async fn dreaming_splits_direct_vs_group_and_emits_checkpoint_when_no_slot_updat
         .await
         .expect("seed noop exp");
 
-    let (llm_noop, _) = ScriptedLlm::new(|_req, _idx| {
-        Ok(ModelCompletion {
-            items: vec![ModelOutputItem::Message {
-                text: r#"{"should_update": false, "content": null}"#.to_string(),
-            }],
-            usage: None,
-        })
+    let (_llm_noop_concrete, llm_noop) = semantic_llm(|call| match &call.kind {
+        DreamCallKind::Layer(_) => Ok(layer_no_update()),
+        DreamCallKind::SkillReflection => Ok(skill_no_update()),
+        other => panic!("unexpected noop dreaming call: {other:?}"),
     });
-    let llm_noop: Arc<dyn LlmProvider> = Arc::new(llm_noop);
 
     // Directory and a partial stream arrive first. No checkpoint until the tip arrives.
     store
