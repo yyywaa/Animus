@@ -79,14 +79,14 @@ function makeAssistantEvent(
   };
 }
 
-test("selectDirectTimelineExperiences filters group, job, and non-owner experiences and sorts oldest-to-newest", () => {
+test("selectDirectTimelineExperiences filters group, job, and non-owner experiences and sorts by last_active_at", () => {
   const list: ExperienceSummary[] = [
-    makeExp("exp-newest", 3000, 3500, { title: "Newest" }),
+    makeExp("exp-old-but-active", 1000, 5000, { title: "Long running chat" }),
     makeExp("exp-group", 2500, 2600, { kind: { kind: "group" } }),
     makeExp("exp-job", 2400, 2500, { title: "Daily Job" }),
     makeExp("exp-guest", 2300, 2400, { kind: { kind: "direct", peer_user_id: "guest-9" } }),
-    makeExp("exp-legacy", 1000, 1500, { kind: undefined, status: "completed", title: "Legacy" }),
-    makeExp("exp-owner-alias", 2000, 2200, {
+    makeExp("exp-legacy", 1200, 1500, { kind: undefined, status: "completed", title: "Legacy" }),
+    makeExp("exp-owner-alias", 2000, 3000, {
       kind: { kind: "direct", peer_user_id: "owner" },
       source_device_id: "vps-1",
       title: "From VPS",
@@ -97,12 +97,12 @@ test("selectDirectTimelineExperiences filters group, job, and non-owner experien
     list,
     new Set(["exp-job"]),
     "user-owner",
-    "exp-newest",
+    "exp-old-but-active",
   );
 
   assert.deepEqual(
     selected.map((e) => e.experience_id),
-    ["exp-legacy", "exp-owner-alias", "exp-newest"],
+    ["exp-legacy", "exp-owner-alias", "exp-old-but-active"],
   );
 });
 
@@ -165,6 +165,41 @@ test("assembleTimelineItems stitches non-empty segments with dividers, skips emp
   );
   assert.deepEqual(items[1]?.eventIds, []);
   assert.equal(items[1]?.id, "exp-divider-exp-2");
+});
+
+test("assembleTimelineItems interleaves events by occurred_at and inserts dividers on experience switches", () => {
+  const expMain = makeExp("exp-main", 1000, 5000, { title: "Main chat" });
+  const expSide = makeExp("exp-side", 2000, 2500, { title: "VPS side chat" });
+
+  const items = assembleTimelineItems(
+    [
+      {
+        experience: expMain,
+        events: [
+          makeUserEvent("u-1", 1100, "yesterday"),
+          makeUserEvent("u-3", 5000, "just now"),
+        ],
+      },
+      {
+        experience: expSide,
+        events: [makeUserEvent("u-2", 2200, "this morning on VPS")],
+      },
+    ],
+    new Set(),
+  );
+
+  assert.deepEqual(
+    items.map((i) => ({ role: i.role, text: i.text, exp: i.experienceId })),
+    [
+      { role: "user", text: "yesterday", exp: "exp-main" },
+      { role: "divider", text: "VPS side chat", exp: "exp-side" },
+      { role: "user", text: "this morning on VPS", exp: "exp-side" },
+      { role: "divider", text: "Main chat", exp: "exp-main" },
+      { role: "user", text: "just now", exp: "exp-main" },
+    ],
+  );
+  // Divider IDs must stay unique even when returning to an earlier experience
+  assert.notEqual(items[1]?.id, items[3]?.id);
 });
 
 test("resolveRevokeExperienceId returns the experienceId of the target item rather than fallback", () => {

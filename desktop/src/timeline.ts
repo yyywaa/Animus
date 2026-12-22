@@ -43,6 +43,9 @@ export function selectDirectTimelineExperiences(
   });
 
   return filtered.sort((a, b) => {
+    if (a.last_active_at !== b.last_active_at) {
+      return a.last_active_at - b.last_active_at;
+    }
     if (a.created_at !== b.created_at) {
       return a.created_at - b.created_at;
     }
@@ -111,23 +114,42 @@ export function assembleTimelineItems(
   revokedIds: ReadonlySet<string>,
 ): ChatTurnItem[] {
   const seenExpIds = new Set<string>();
-  const result: ChatTurnItem[] = [];
-  let nonEmptyCount = 0;
+  const expMeta = new Map<string, ExperienceSummary>();
+  const flat: Array<{ item: ChatTurnItem; expId: string }> = [];
 
   for (const seg of segments) {
     const expId = seg.experience.experience_id;
     if (seenExpIds.has(expId)) continue;
     seenExpIds.add(expId);
+    expMeta.set(expId, seg.experience);
 
     const converted = convertEventsToChatItems(seg.events, revokedIds, expId);
-    if (converted.length === 0) continue;
+    for (const item of converted) {
+      flat.push({ item, expId });
+    }
+  }
 
-    if (nonEmptyCount > 0) {
-      const title = seg.experience.title?.trim();
-      const ts = seg.experience.created_at || seg.experience.last_active_at || converted[0]?.time || 0;
+  flat.sort((a, b) => {
+    const ta = a.item.time ?? 0;
+    const tb = b.item.time ?? 0;
+    if (ta !== tb) return ta - tb;
+    return a.item.id.localeCompare(b.item.id);
+  });
+
+  const result: ChatTurnItem[] = [];
+  const dividerCounts = new Map<string, number>();
+  let prevExpId: string | null = null;
+
+  for (const { item, expId } of flat) {
+    if (prevExpId !== null && expId !== prevExpId) {
+      const meta = expMeta.get(expId);
+      const count = dividerCounts.get(expId) ?? 0;
+      dividerCounts.set(expId, count + 1);
+      const title = meta?.title?.trim();
+      const ts = item.time || meta?.last_active_at || meta?.created_at || 0;
       const label = title || formatDividerTimestamp(ts) || expId.slice(0, 8);
       result.push({
-        id: `exp-divider-${expId}`,
+        id: count === 0 ? `exp-divider-${expId}` : `exp-divider-${expId}-${item.id}`,
         eventIds: [],
         experienceId: expId,
         time: ts || undefined,
@@ -135,9 +157,8 @@ export function assembleTimelineItems(
         text: label,
       });
     }
-
-    result.push(...converted);
-    nonEmptyCount += 1;
+    result.push(item);
+    prevExpId = expId;
   }
 
   return result;
