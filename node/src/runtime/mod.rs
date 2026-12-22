@@ -33,7 +33,7 @@ pub use engine::{CharacterRuntime, PendingInput, RuntimeStreamEvent, TurnControl
 pub use fix::{ConflictFixEngine, ConflictFixOutcome};
 pub use llm::{
     LlmProvider, ModelCompletion, ModelRequest, RUN_JS_TOOL_NAME, ResponsesClient, StreamDelta,
-    StreamDeltaField, TokenUsage, run_js_tool_definition,
+    StreamDeltaField, TokenUsage, ToolTurnSession, run_js_tool_definition,
 };
 pub use oauth::{
     OAuthFlowKind, OAuthFlowStatusKind, OAuthFlowStatusView, OAuthManager, OAuthOwner,

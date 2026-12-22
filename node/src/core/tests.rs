@@ -1151,3 +1151,113 @@ fn chat_system_message_is_byte_identical_to_legacy_identity_layout() {
         other => panic!("expected system message, got {other:?}"),
     }
 }
+
+#[test]
+fn append_step_outputs_and_results_pairs_multiple_calls_and_multimodal_attachments() {
+    use super::{
+        FunctionCallOutputContent, InputContentPart, MediaAttachment, MediaKind,
+        ModelOutputItem, ToolCallResult, append_step_outputs_and_results,
+    };
+
+    let outputs = vec![
+        ModelOutputItem::Reasoning {
+            item_id: Some("rs_1".into()),
+            summary: vec!["think".into()],
+            encrypted_content: Some("enc_1".into()),
+        },
+        ModelOutputItem::Message {
+            text: "calling two tools".into(),
+        },
+        ModelOutputItem::ToolCall {
+            call_id: "call_a".into(),
+            tool_name: "run_js".into(),
+            arguments_json: "{}".into(),
+        },
+        ModelOutputItem::ToolCall {
+            call_id: "call_b".into(),
+            tool_name: "run_js".into(),
+            arguments_json: "{\"code\":\"return 2\"}".into(),
+        },
+    ];
+    let results = vec![
+        ToolCallResult {
+            call_id: "call_a".into(),
+            output: r#"{"attached":true}"#.into(),
+            is_error: false,
+            attachments: vec![MediaAttachment {
+                kind: MediaKind::Image,
+                mime_type: "image/png".into(),
+                bytes: 8,
+                source_path: "/tmp/a.png".into(),
+                source_device_id: Some("mac".into()),
+                inline_data_url: Some("data:image/png;base64,AA==".into()),
+            }],
+        },
+        ToolCallResult {
+            call_id: "call_b".into(),
+            output: "boom".into(),
+            is_error: true,
+            attachments: Vec::new(),
+        },
+        // Stray result for an unrequested call must be ignored.
+        ToolCallResult {
+            call_id: "call_ghost".into(),
+            output: "ghost".into(),
+            is_error: false,
+            attachments: Vec::new(),
+        },
+    ];
+    let mut items = Vec::new();
+    append_step_outputs_and_results(&mut items, &outputs, &results);
+    assert_eq!(items.len(), outputs.len() + 2);
+    assert!(matches!(&items[0], ContextItem::Reasoning { .. }));
+    assert!(matches!(&items[1], ContextItem::Message { content, .. } if content == "calling two tools"));
+    assert!(matches!(&items[2], ContextItem::FunctionCall { call_id, .. } if call_id == "call_a"));
+    assert!(matches!(&items[3], ContextItem::FunctionCall { call_id, .. } if call_id == "call_b"));
+    match &items[4] {
+        ContextItem::FunctionCallOutput { call_id, output } => {
+            assert_eq!(call_id, "call_a");
+            match output {
+                FunctionCallOutputContent::Parts(parts) => {
+                    assert!(matches!(&parts[0], InputContentPart::InputText { text } if text == r#"{"attached":true}"#));
+                    assert!(matches!(&parts[1], InputContentPart::InputImage { image_url } if image_url == "data:image/png;base64,AA=="));
+                }
+                other => panic!("expected multimodal parts, got {other:?}"),
+            }
+        }
+        other => panic!("expected function_call_output, got {other:?}"),
+    }
+    assert!(matches!(
+        &items[5],
+        ContextItem::FunctionCallOutput { call_id, output: FunctionCallOutputContent::Text(text) }
+            if call_id == "call_b" && text == "[tool_error] boom"
+    ));
+    assert_eq!(
+        items
+            .iter()
+            .filter(|item| matches!(item, ContextItem::FunctionCallOutput { .. }))
+            .count(),
+        2
+    );
+
+    // A tool call with no matching result still receives exactly one error output.
+    let mut missing = Vec::new();
+    let only_calls = vec![
+        ModelOutputItem::ToolCall {
+            call_id: "call_missing".into(),
+            tool_name: "run_js".into(),
+            arguments_json: "{}".into(),
+        },
+        ModelOutputItem::ToolCall {
+            call_id: "call_missing_second".into(),
+            tool_name: "run_js".into(),
+            arguments_json: "\"{}\": 1".into(),
+        },
+    ];
+    append_step_outputs_and_results(&mut missing, &only_calls, &[]);
+    let output_count = missing
+        .iter()
+        .filter(|item| matches!(item, ContextItem::FunctionCallOutput { .. }))
+        .count();
+    assert_eq!(output_count, 2, "each requested call gets one error output");
+}

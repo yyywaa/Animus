@@ -5,7 +5,7 @@ use uuid::Uuid;
 
 use super::event::{
     CharacterPolicy, CompactReference, EventEnvelope, EventPayload, ExperienceKind,
-    ExperienceStatus, InputOrigin, MemorySlot, ModelOutputItem,
+    ExperienceStatus, InputOrigin, MemorySlot, ModelOutputItem, ToolCallResult,
 };
 use super::state::{
     CheckpointRecord, CoreState, ExperienceSummary, ExperienceVisibilityScope,
@@ -479,6 +479,112 @@ fn push_owner_readonly_memory(
     );
 }
 
+/// Pairs one model step's output items with its tool results, preserving the
+/// exact Responses/ACP wire order (reasoning / message / function_call, then
+/// `function_call_output` items with multimodal attachments). Guarantees every
+/// `ToolCall` receives exactly one matching `FunctionCallOutput`, including
+/// multiple calls in one model output; missing results become explicit tool
+/// errors and stray results are ignored.
+pub fn append_step_outputs_and_results(
+    items: &mut Vec<ContextItem>,
+    outputs: &[ModelOutputItem],
+    tool_results: &[ToolCallResult],
+) {
+    let mut requested_call_ids: Vec<&str> = Vec::new();
+    for output in outputs {
+        match output {
+            ModelOutputItem::Reasoning {
+                item_id,
+                summary,
+                encrypted_content,
+            } => {
+                items.push(ContextItem::Reasoning {
+                    id: item_id.clone(),
+                    summary: summary
+                        .iter()
+                        .map(|s| ReasoningSummaryPart::summary_text(s.clone()))
+                        .collect(),
+                    encrypted_content: encrypted_content.clone(),
+                });
+            }
+            ModelOutputItem::ToolCall {
+                call_id,
+                tool_name,
+                arguments_json,
+            } => {
+                requested_call_ids.push(call_id.as_str());
+                items.push(ContextItem::FunctionCall {
+                    call_id: call_id.clone(),
+                    name: tool_name.clone(),
+                    arguments: arguments_json.clone(),
+                });
+            }
+            ModelOutputItem::Message { text } => {
+                items.push(ContextItem::Message {
+                    role: ContextRole::Assistant,
+                    content: text.clone(),
+                });
+            }
+        }
+    }
+
+    let mut answered: Vec<&str> = Vec::new();
+    for result in tool_results {
+        if !requested_call_ids.contains(&result.call_id.as_str())
+            || answered.contains(&result.call_id.as_str())
+        {
+            continue;
+        }
+        answered.push(result.call_id.as_str());
+        let mut text = if result.is_error {
+            format!("[tool_error] {}", result.output)
+        } else {
+            result.output.clone()
+        };
+        let output = if result.attachments.is_empty() {
+            FunctionCallOutputContent::Text(text)
+        } else {
+            let mut image_parts = Vec::new();
+            for att in &result.attachments {
+                if let Some(url) = &att.inline_data_url {
+                    image_parts.push(InputContentPart::InputImage {
+                        image_url: url.clone(),
+                    });
+                } else {
+                    let dev = att.source_device_id.as_deref().unwrap_or("unknown");
+                    if !text.is_empty() {
+                        text.push('\n');
+                    }
+                    text.push_str(&format!(
+                        "[image_unavailable: {} (device={}, mime={}); call read again if needed]",
+                        att.source_path, dev, att.mime_type
+                    ));
+                }
+            }
+            let mut parts = Vec::with_capacity(1 + image_parts.len());
+            parts.push(InputContentPart::InputText { text });
+            parts.extend(image_parts);
+            FunctionCallOutputContent::Parts(parts)
+        };
+        items.push(ContextItem::FunctionCallOutput {
+            call_id: result.call_id.clone(),
+            output,
+        });
+    }
+
+    for call_id in requested_call_ids {
+        if answered.contains(&call_id) {
+            continue;
+        }
+        items.push(ContextItem::FunctionCallOutput {
+            call_id: call_id.to_string(),
+            output: FunctionCallOutputContent::Text(
+                "[tool_error] missing tool result".to_string(),
+            ),
+        });
+    }
+}
+
 fn append_payload_items(
     items: &mut Vec<ContextItem>,
     event: &EventEnvelope,
@@ -507,78 +613,7 @@ fn append_payload_items(
             tool_results,
             ..
         } => {
-            for output in outputs {
-                match output {
-                    ModelOutputItem::Reasoning {
-                        item_id,
-                        summary,
-                        encrypted_content,
-                    } => {
-                        items.push(ContextItem::Reasoning {
-                            id: item_id.clone(),
-                            summary: summary
-                                .iter()
-                                .map(|s| ReasoningSummaryPart::summary_text(s.clone()))
-                                .collect(),
-                            encrypted_content: encrypted_content.clone(),
-                        });
-                    }
-                    ModelOutputItem::ToolCall {
-                        call_id,
-                        tool_name,
-                        arguments_json,
-                    } => {
-                        items.push(ContextItem::FunctionCall {
-                            call_id: call_id.clone(),
-                            name: tool_name.clone(),
-                            arguments: arguments_json.clone(),
-                        });
-                    }
-                    ModelOutputItem::Message { text } => {
-                        items.push(ContextItem::Message {
-                            role: ContextRole::Assistant,
-                            content: text.clone(),
-                        });
-                    }
-                }
-            }
-
-            for result in tool_results {
-                let mut text = if result.is_error {
-                    format!("[tool_error] {}", result.output)
-                } else {
-                    result.output.clone()
-                };
-                let output = if result.attachments.is_empty() {
-                    FunctionCallOutputContent::Text(text)
-                } else {
-                    let mut image_parts = Vec::new();
-                    for att in &result.attachments {
-                        if let Some(url) = &att.inline_data_url {
-                            image_parts.push(InputContentPart::InputImage {
-                                image_url: url.clone(),
-                            });
-                        } else {
-                            let dev = att.source_device_id.as_deref().unwrap_or("unknown");
-                            if !text.is_empty() {
-                                text.push('\n');
-                            }
-                            text.push_str(&format!(
-                                "[image_unavailable: {} (device={}, mime={}); call read again if needed]",
-                                att.source_path, dev, att.mime_type
-                            ));
-                        }
-                    }
-                    let mut parts = Vec::with_capacity(1 + image_parts.len());
-                    parts.push(InputContentPart::InputText { text });
-                    parts.extend(image_parts);
-                    FunctionCallOutputContent::Parts(parts)
-                };
-                items.push(ContextItem::FunctionCallOutput {
-                    call_id: result.call_id.clone(),
-                    output,
-                });
-            }
+            append_step_outputs_and_results(items, outputs, tool_results);
         }
         // Directory/Memory/Conflict/Compact/Policy/Dreaming events do not inject raw stream messages.
         EventPayload::MemoryUpdated { .. }

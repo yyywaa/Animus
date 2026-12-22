@@ -76,6 +76,87 @@ pub fn register_memory_tools_for_uuid(
     Ok(())
 }
 
+/// Provider-safe (alphanumeric + underscore only) tool names exposed to
+/// Dreaming exploration. Dotted chat tool names are deliberately not used.
+#[allow(dead_code)]
+pub(crate) const DREAM_READ_TOOL_NAMES: [&str; 4] = [
+    "experience_list",
+    "experience_search",
+    "experience_open",
+    "experience_expand_compact",
+];
+
+/// Explicit schemas for the four read-only Dreaming tools.
+#[allow(dead_code)]
+pub(crate) fn dream_read_tool_definitions() -> Vec<Value> {
+    vec![
+        json!({
+            "type": "function",
+            "name": "experience_list",
+            "description": "List the directory of past experiences you are allowed to read in this dream.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "since": {"type": "integer"},
+                    "until": {"type": "integer"},
+                    "status": {"type": "string", "enum": ["active", "completed"]},
+                    "tags": {"type": "array", "items": {"type": "string"}},
+                    "limit": {"type": "integer"}
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "type": "function",
+            "name": "experience_search",
+            "description": "Search allowed past experience text, titles, summaries, and tags.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "tags": {"type": "array", "items": {"type": "string"}},
+                    "source_device_id": {"type": "string"},
+                    "since": {"type": "integer"},
+                    "until": {"type": "integer"},
+                    "limit": {"type": "integer"}
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "type": "function",
+            "name": "experience_open",
+            "description": "Read events from one allowed past experience (local cache, then cloud, then paired device).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "experience_id": {"type": "string"},
+                    "offset": {"type": "integer"},
+                    "limit": {"type": "integer"}
+                },
+                "required": ["experience_id"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "type": "function",
+            "name": "experience_expand_compact",
+            "description": "Expand the original raw events covered by an allowed CompactCheckpoint.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "checkpoint_id": {"type": "string"},
+                    "include_previous": {"type": "boolean"},
+                    "offset": {"type": "integer"},
+                    "limit": {"type": "integer"}
+                },
+                "required": ["checkpoint_id"],
+                "additionalProperties": false
+            }
+        }),
+    ]
+}
+
 pub(crate) async fn read_experience_list(
     store: &StoreHandle,
     character_uuid: Uuid,

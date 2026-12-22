@@ -164,6 +164,30 @@ pub struct ModelRequest<'a> {
     pub reasoning_effort: Option<&'a str>,
 }
 
+/// Minimal short-lived multi-step session abstraction for callers that need a
+/// tool conversation (e.g. Dreaming exploration) without borrowing the chat
+/// provider's warm prefix cache. The default implementation is stateless.
+pub trait ToolTurnSession: Send {
+    fn step<'a>(
+        &'a mut self,
+        request: ModelRequest<'a>,
+    ) -> BoxFuture<'a, Result<Vec<ModelOutputItem>, String>>;
+}
+
+struct StatelessToolSession<'a, P: LlmProvider + ?Sized> {
+    provider: &'a P,
+    tools: Vec<Value>,
+}
+
+impl<'a, P: LlmProvider + ?Sized> ToolTurnSession for StatelessToolSession<'a, P> {
+    fn step<'b>(
+        &'b mut self,
+        request: ModelRequest<'b>,
+    ) -> BoxFuture<'b, Result<Vec<ModelOutputItem>, String>> {
+        self.provider.complete_with_tools(request, &self.tools)
+    }
+}
+
 /// Provider abstraction for stateless Responses-style model turns.
 pub trait LlmProvider: Send + Sync {
     /// Release a suspended local-agent tool request when a turn ends early.
@@ -193,6 +217,19 @@ pub trait LlmProvider: Send + Sync {
         _tools: &'a [Value],
     ) -> BoxFuture<'a, Result<Vec<ModelOutputItem>, String>> {
         self.complete(request)
+    }
+
+    /// Starts a short-lived tool-turn session with an explicit tool schema.
+    /// Providers that support reusable state (ACP) override this; everyone
+    /// else gets stateless replay through `complete_with_tools`.
+    fn start_tool_session<'a>(
+        &'a self,
+        tools: &'a [Value],
+    ) -> Box<dyn ToolTurnSession + 'a> {
+        Box::new(StatelessToolSession {
+            provider: self,
+            tools: tools.to_vec(),
+        })
     }
 
     /// Streaming variant that pushes field-tagged `StreamDelta` chunks as they

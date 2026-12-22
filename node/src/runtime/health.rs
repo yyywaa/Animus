@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-use super::{BoxFuture, LlmProvider, ModelCompletion, ModelRequest, StreamDelta};
+use super::{BoxFuture, LlmProvider, ModelCompletion, ModelRequest, StreamDelta, ToolTurnSession};
 use crate::core::ModelOutputItem;
 
 #[derive(Default)]
@@ -245,6 +245,35 @@ impl Observed {
     }
 }
 
+struct ObservedToolSession<'a> {
+    inner: Box<dyn ToolTurnSession + 'a>,
+    monitor: Monitor,
+}
+
+impl<'a> ToolTurnSession for ObservedToolSession<'a> {
+    fn step<'b>(
+        &'b mut self,
+        request: ModelRequest<'b>,
+    ) -> BoxFuture<'b, Result<Vec<ModelOutputItem>, String>> {
+        let scope = format!(
+            "{}:{}",
+            request.model,
+            request.prompt_cache_key.unwrap_or_default()
+        );
+        let monitor = self.monitor.clone();
+        let inner = &mut self.inner;
+        Box::pin(async move {
+            let _watch = monitor.begin();
+            let result = inner.step(request).await;
+            monitor.finish_items(
+                &scope,
+                result.as_ref().map(|items| items.as_slice()).map_err(|_| ()),
+            );
+            result
+        })
+    }
+}
+
 impl LlmProvider for Observed {
     fn end_turn(&self, key: &str) {
         self.inner.end_turn(key);
@@ -267,6 +296,16 @@ impl LlmProvider for Observed {
             &request,
             self.inner.complete_with_tools(request.clone(), tools),
         )
+    }
+
+    fn start_tool_session<'a>(
+        &'a self,
+        tools: &'a [Value],
+    ) -> Box<dyn ToolTurnSession + 'a> {
+        Box::new(ObservedToolSession {
+            inner: self.inner.start_tool_session(tools),
+            monitor: self.monitor.clone(),
+        })
     }
 
     fn complete_stream<'a>(

@@ -4,10 +4,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use animus_node::core::{ContextItem, ModelOutputItem};
+use animus_node::core::{ContextItem, EventPayload, ModelOutputItem};
 use animus_node::runtime::{
     BoxFuture, CapabilitySpec, CharacterConfig, CharacterRuntime, HostCapability, JsSandbox,
-    LlmProvider, ModelRequest, PluginRegistry, RUN_JS_TOOL_NAME, ResponsesClient, SandboxConfig,
+    LlmProvider, ModelCompletion, ModelRequest, PluginRegistry, RUN_JS_TOOL_NAME, ResponsesClient,
+    RuntimeStreamEvent, SandboxConfig, StreamDelta,
 };
 use animus_node::storage::{DataPaths, SqliteStore, StoreHandle};
 use axum::extract::State;
@@ -617,4 +618,307 @@ async fn runtime_read_image_normalizes_self_device_casing_for_reload_hydration()
         hydrated,
         "self-targeted device with different casing must normalize to local device_id and hydrate on reload"
     );
+}
+
+struct HallucinatingJobLlm {
+    calls: AtomicUsize,
+    seen_tool_counts: Mutex<Vec<usize>>,
+}
+
+impl LlmProvider for HallucinatingJobLlm {
+    fn complete<'a>(
+        &'a self,
+        _request: ModelRequest<'a>,
+    ) -> BoxFuture<'a, Result<Vec<ModelOutputItem>, String>> {
+        Box::pin(async { Err("tool-disabled job must call complete_with_tools(&[])".into()) })
+    }
+
+    fn complete_with_tools<'a>(
+        &'a self,
+        request: ModelRequest<'a>,
+        tools: &'a [Value],
+    ) -> BoxFuture<'a, Result<Vec<ModelOutputItem>, String>> {
+        self.seen_tool_counts.lock().unwrap().push(tools.len());
+        let step = self.calls.fetch_add(1, Ordering::SeqCst);
+        let saw_disabled_error = request.input.iter().any(|item| {
+            matches!(
+                item,
+                ContextItem::FunctionCallOutput { output, .. }
+                    if output.contains("[tool_error] Tools are disabled for this job step")
+            )
+        });
+        Box::pin(async move {
+            if step == 0 {
+                Ok(vec![ModelOutputItem::ToolCall {
+                    call_id: "call_hallucinated".into(),
+                    tool_name: RUN_JS_TOOL_NAME.into(),
+                    arguments_json: json!({ "code": "return 1;" }).to_string(),
+                }])
+            } else {
+                assert!(
+                    saw_disabled_error,
+                    "second turn must see an error output for the hallucinated tool call"
+                );
+                Ok(vec![ModelOutputItem::Message {
+                    text: "disabled tool rejected".into(),
+                }])
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn tool_disabled_job_sends_empty_tools_and_rejects_hallucinated_tool_call() {
+    let dir = TempDir::new("job-no-tools");
+    let paths = DataPaths::from_root(&dir.path);
+    let config = CharacterConfig::new("cloudra", "Cloudra", "Be direct.", "gpt-5");
+    let sqlite = SqliteStore::open_in_data_dir(&paths).unwrap();
+    sqlite
+        .vault()
+        .write()
+        .unwrap()
+        .ensure_character_dek(config.character_uuid)
+        .unwrap();
+    let store = StoreHandle::spawn(sqlite);
+    let llm = Arc::new(HallucinatingJobLlm {
+        calls: AtomicUsize::new(0),
+        seen_tool_counts: Mutex::new(Vec::new()),
+    });
+    let llm_dyn: Arc<dyn LlmProvider> = llm.clone();
+    let mut runtime = CharacterRuntime::load(
+        config.clone(),
+        "mac",
+        store.clone(),
+        llm_dyn,
+        PluginRegistry::new(),
+        JsSandbox::new(SandboxConfig::default()),
+    )
+    .await
+    .unwrap();
+
+    let (tx, _rx) = tokio::sync::mpsc::channel(32);
+    let experience_id = Uuid::now_v7();
+    let outcome = runtime
+        .handle_job_step_stream(
+            experience_id,
+            "Analysis job".into(),
+            "Analyze something".into(),
+            false,
+            false,
+            tx,
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.final_message.as_deref(), Some("disabled tool rejected"));
+    assert_eq!(outcome.steps_executed, 2);
+    assert_eq!(
+        llm.seen_tool_counts.lock().unwrap().as_slice(),
+        &[0, 0],
+        "allow_tools=false must pass an explicit empty tool schema"
+    );
+
+    let events = store.load_events(config.character_uuid).await.unwrap();
+    let tool_results = events
+        .iter()
+        .find_map(|event| match &event.payload {
+            EventPayload::AgentStepCompleted { tool_results, .. }
+                if !tool_results.is_empty() =>
+            {
+                Some(tool_results.clone())
+            }
+            _ => None,
+        })
+        .expect("hallucinated tool result must be recorded");
+    assert_eq!(tool_results.len(), 1);
+    assert_eq!(tool_results[0].call_id, "call_hallucinated");
+    assert!(tool_results[0].is_error);
+    assert!(
+        tool_results[0]
+            .output
+            .contains("Tools are disabled for this job step")
+    );
+}
+
+struct SlowStreamingLlm {
+    started: Arc<tokio::sync::Notify>,
+    dropped: Arc<tokio::sync::Notify>,
+}
+
+impl LlmProvider for SlowStreamingLlm {
+    fn complete<'a>(
+        &'a self,
+        _request: ModelRequest<'a>,
+    ) -> BoxFuture<'a, Result<Vec<ModelOutputItem>, String>> {
+        Box::pin(async { Err("streaming path should call complete_stream_with_usage".into()) })
+    }
+
+    fn complete_stream_with_usage<'a>(
+        &'a self,
+        _request: ModelRequest<'a>,
+        _tx: tokio::sync::mpsc::Sender<StreamDelta>,
+    ) -> BoxFuture<'a, Result<ModelCompletion, String>> {
+        let started = self.started.clone();
+        let dropped = self.dropped.clone();
+        Box::pin(async move {
+            struct DropNotify(Arc<tokio::sync::Notify>);
+            impl Drop for DropNotify {
+                fn drop(&mut self) {
+                    self.0.notify_one();
+                }
+            }
+            let _guard = DropNotify(dropped);
+            started.notify_one();
+            std::future::pending::<Result<ModelCompletion, String>>().await
+        })
+    }
+}
+
+#[tokio::test]
+async fn streaming_cancellation_drops_inflight_model_await_without_committing_a_step() {
+    let dir = TempDir::new("stream-cancel");
+    let paths = DataPaths::from_root(&dir.path);
+    let config = CharacterConfig::new("cloudra", "Cloudra", "Be direct.", "gpt-5");
+    let sqlite = SqliteStore::open_in_data_dir(&paths).unwrap();
+    sqlite
+        .vault()
+        .write()
+        .unwrap()
+        .ensure_character_dek(config.character_uuid)
+        .unwrap();
+    let store = StoreHandle::spawn(sqlite);
+    let started = Arc::new(tokio::sync::Notify::new());
+    let dropped = Arc::new(tokio::sync::Notify::new());
+    let llm: Arc<dyn LlmProvider> = Arc::new(SlowStreamingLlm {
+        started: started.clone(),
+        dropped: dropped.clone(),
+    });
+    let mut runtime = CharacterRuntime::load(
+        config.clone(),
+        "mac",
+        store.clone(),
+        llm,
+        PluginRegistry::new(),
+        JsSandbox::new(SandboxConfig::default()),
+    )
+    .await
+    .unwrap();
+    let control = runtime.turn_control();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+    let task = tokio::spawn(async move { runtime.handle_user_input_stream("cancel me", tx).await });
+
+    tokio::time::timeout(Duration::from_secs(3), started.notified())
+        .await
+        .expect("model stream should start");
+    assert!(control.cancel(), "active turn should be cancellable");
+    tokio::time::timeout(Duration::from_secs(3), dropped.notified())
+        .await
+        .expect("cancellation must drop the in-flight streaming await");
+    let outcome = tokio::time::timeout(Duration::from_secs(3), task)
+        .await
+        .expect("turn should finish promptly after cancellation")
+        .unwrap()
+        .unwrap();
+    assert_eq!(outcome.steps_executed, 0);
+    assert!(outcome.final_message.is_none());
+
+    let mut saw_cancelled = false;
+    let mut saw_step_committed = false;
+    while let Ok(event) = rx.try_recv() {
+        match event {
+            RuntimeStreamEvent::TurnCancelled { .. } => saw_cancelled = true,
+            RuntimeStreamEvent::StepCommitted { .. } => saw_step_committed = true,
+            _ => {}
+        }
+    }
+    assert!(saw_cancelled, "cancellation should emit TurnCancelled");
+    assert!(!saw_step_committed, "cancelled turn must not commit a step");
+    let events = store.load_events(config.character_uuid).await.unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event.payload, EventPayload::AgentStepCompleted { .. })),
+        "cancelled turn must persist no AgentStepCompleted"
+    );
+}
+
+struct ToolErrorLlm {
+    step: AtomicUsize,
+}
+
+impl LlmProvider for ToolErrorLlm {
+    fn complete<'a>(
+        &'a self,
+        request: ModelRequest<'a>,
+    ) -> BoxFuture<'a, Result<Vec<ModelOutputItem>, String>> {
+        let step = self.step.fetch_add(1, Ordering::SeqCst);
+        let saw_tool_error = request.input.iter().any(|item| {
+            matches!(
+                item,
+                ContextItem::FunctionCallOutput { output, .. }
+                    if output.contains("[tool_error]") && output.contains("boom")
+            )
+        });
+        Box::pin(async move {
+            if step == 0 {
+                Ok(vec![ModelOutputItem::ToolCall {
+                    call_id: "call_js_err".into(),
+                    tool_name: RUN_JS_TOOL_NAME.into(),
+                    arguments_json: json!({ "code": "throw new Error('boom');" }).to_string(),
+                }])
+            } else {
+                assert!(
+                    saw_tool_error,
+                    "second step must receive the paired [tool_error] FunctionCallOutput"
+                );
+                Ok(vec![ModelOutputItem::Message {
+                    text: "Recovered after tool error.".into(),
+                }])
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn tool_errors_are_paired_into_history_and_recovered_in_next_step() {
+    let dir = TempDir::new("tool-error");
+    let paths = DataPaths::from_root(&dir.path);
+    let config = CharacterConfig::new("cloudra", "Cloudra", "Be direct.", "gpt-5");
+    let sqlite = SqliteStore::open_in_data_dir(&paths).unwrap();
+    sqlite
+        .vault()
+        .write()
+        .unwrap()
+        .ensure_character_dek(config.character_uuid)
+        .unwrap();
+    let store = StoreHandle::spawn(sqlite);
+    let llm: Arc<dyn LlmProvider> = Arc::new(ToolErrorLlm {
+        step: AtomicUsize::new(0),
+    });
+    let mut runtime = CharacterRuntime::load(
+        config.clone(),
+        "mac",
+        store.clone(),
+        llm,
+        PluginRegistry::new(),
+        JsSandbox::new(SandboxConfig::default()),
+    )
+    .await
+    .unwrap();
+
+    let outcome = runtime.handle_user_input("run a failing tool").await.unwrap();
+    assert_eq!(outcome.steps_executed, 2);
+    assert_eq!(outcome.final_message.as_deref(), Some("Recovered after tool error."));
+
+    let events = store.load_events(config.character_uuid).await.unwrap();
+    let failed_result = events
+        .iter()
+        .find_map(|event| match &event.payload {
+            EventPayload::AgentStepCompleted { tool_results, .. } => tool_results
+                .iter()
+                .find(|result| result.call_id == "call_js_err"),
+            _ => None,
+        })
+        .expect("failing tool result must be recorded");
+    assert!(failed_result.is_error);
+    assert!(failed_result.output.contains("boom"), "{failed_result:?}");
 }

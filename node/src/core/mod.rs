@@ -13,7 +13,7 @@ mod tests;
 
 pub use context::{
     ContextItem, ContextRole, DEFAULT_SOUL_BOOTSTRAP, FunctionCallOutputContent, InputContentPart,
-    LocalContext, ReasoningSummaryPart, build_identity_sections,
+    LocalContext, ReasoningSummaryPart, append_step_outputs_and_results, build_identity_sections,
 };
 pub use event::{
     CharacterAuthClaim, CharacterPolicy, CompactReference, CompactTrigger, CoreError,
