@@ -1,9 +1,15 @@
-# 经历检索
+# 经历目录与检索
 
-桌面聊天栏的「查找经历」按时间倒序显示当前角色的本地经历，支持切换角色、输入精确来源设备 ID、点击结果中的设备名和筛选本地日期。空搜索展示时间线。「查看这段经历」会在当前角色下显示同一经历的全部本机记录。尚未下载的远端内容不在结果里。
+桌面端的「经历」面板默认展示当前角色的**经历目录**（按最后活跃时间倒序排列），每张卡片展示标题、状态、时间、来源设备、标签和摘要，不再默认平铺原始对话上下文。输入关键词时才会执行本地全文检索，并按经历聚合展示命中片段。
 
-接口 `POST /api/v1/characters/{id}/experiences/search` 支持 query、source_device_id、experience_id、since、until、before 和 limit。时间为 Unix 毫秒，包含边界。使用最后一行的 cursor 作为下一页 before。默认 40 条，最多 100 条。查询内容按字面值匹配，三个字符以上用 SQLite FTS5 trigram，一两个字符使用子串查找。
+进入单段经历后，可以维护该经历的标题、状态、标签和摘要，也可以点击「AI 总结」主动调用当前角色的模型为该段经历生成摘要；需要核对细节时可按时间正序展开原始对话记录。所有维护操作都会落盘为 `ExperienceUpdated` 事件并参与跨设备同步。
 
-本地派生索引首次查询时从账本构建，后续按本地入库顺序增量补齐。只索引标题、用户消息和可见回复。结果排除已撤回和被拒绝的事件。撤回不会物理擦除不可变账本、历史快照或其派生索引。
+接口：
+- `GET /api/v1/characters/{id}/experiences`：返回经历目录（含 `summary`、`tags`、`status`）。
+- `PATCH /api/v1/characters/{id}/experiences/{exp_id}`：维护 `title`、`summary`、`tags`、`status`（`summary` 最多 1000 字符，传空串可清空）。
+- `POST /api/v1/characters/{id}/experiences/{exp_id}/summarize`：读取该经历本机可见对话记录与最近 checkpoint，调用当前角色模型生成简洁摘要并写回 `ExperienceUpdated`。
+- `POST /api/v1/characters/{id}/experiences/search`：支持 `query`、`tags`、`source_device_id`、`experience_id`、`since`、`until`、`before` 和 `limit`。时间为 Unix 毫秒，包含边界；三个字符以上走 SQLite FTS5 trigram，一两个字符走子串查找。
 
-角色可主动调用 `experience.search` 查阅自己本机可见的记录，不自动向上下文注入结果。通用远程工具 RPC 不开放这一工具。
+本地派生索引首次查询时从账本构建，后续按本地入库顺序增量补齐。索引覆盖标题、摘要、标签、用户消息和可见回复，排除已撤回和被拒绝的事件。
+
+Agent 侧的新建上下文 `[experience_directory]`、`experience.list` 会直接带上各段经历的 `summary`；角色可主动调用 `experience.update` 维护标题、摘要、标签与状态，并通过 `experience.search` / `experience.open` 查阅自己本机可见的记录。通用远程工具 RPC 不开放 `experience.search`。

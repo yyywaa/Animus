@@ -118,6 +118,7 @@ async fn character_first_device_second_scopes_active_experience_stream_per_devic
                 EventPayload::ExperienceCreated {
                     experience_id: exp_mac,
                     title: Some("Mac debugging session".into()),
+                    summary: None,
                     kind: animus_node::core::ExperienceKind::Direct {
                         peer_user_id: "owner".into(),
                     },
@@ -217,6 +218,7 @@ async fn compact_engine_auto_extracts_skill_refs_rebuilds_context_and_stays_loss
                 EventPayload::ExperienceCreated {
                     experience_id: exp_id,
                     title: Some("Skill task".into()),
+                    summary: None,
                     kind: animus_node::core::ExperienceKind::Direct {
                         peer_user_id: "owner".into(),
                     },
@@ -427,6 +429,7 @@ async fn character_scoped_plugins_isolate_memory_tools_between_characters() {
                     EventPayload::ExperienceCreated {
                         experience_id: eid,
                         title: Some("Private".into()),
+                        summary: None,
                         kind: animus_node::core::ExperienceKind::Direct {
                             peer_user_id: "owner".into(),
                         },

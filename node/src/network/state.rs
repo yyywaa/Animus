@@ -896,6 +896,7 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
                     stream_tip: Some(tip),
                     source_endpoint: peer.as_ref().map(P2pNode::endpoint_id),
                     title: None,
+                    summary: None,
                     status: None,
                     participants: None,
                     tags: None,
@@ -2254,6 +2255,7 @@ impl ClientRpcHandler for ApiState {
                             source_endpoint: None,
                             experience_id,
                             title: None,
+                            summary: None,
                             status: None,
                             participants: Some(participants),
                             tags: None,
@@ -2612,6 +2614,7 @@ impl ClientRpcHandler for ApiState {
                                     EventPayload::ExperienceCreated {
                                         experience_id: new_id,
                                         title: None,
+                                        summary: None,
                                         kind: ExperienceKind::Direct {
                                             peer_user_id: caller.user_id.clone(),
                                         },

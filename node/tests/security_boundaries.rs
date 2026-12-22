@@ -385,6 +385,7 @@ async fn bash_llm_guard_enforces_clean_context_approve_tool_and_fail_closed() {
                 EventPayload::ExperienceCreated {
                     experience_id: exp_id,
                     title: Some("Cleanup".into()),
+                    summary: None,
                     kind: animus_node::core::ExperienceKind::Direct {
                         peer_user_id: "owner".into(),
                     },

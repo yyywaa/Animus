@@ -146,6 +146,7 @@ impl SqliteStore {
                 EventPayload::ExperienceCreated {
                     experience_id,
                     title,
+                    summary,
                     tags,
                     ..
                 } => {
@@ -161,6 +162,11 @@ impl SqliteStore {
                         && !t.is_empty()
                     {
                         parts.push(t);
+                    }
+                    if let Some(s) = summary
+                        && !s.trim().is_empty()
+                    {
+                        parts.push(s.trim().to_string());
                     }
                     if !norm_tags.is_empty() {
                         parts.push(
@@ -178,6 +184,7 @@ impl SqliteStore {
                 EventPayload::ExperienceUpdated {
                     experience_id,
                     title,
+                    summary,
                     tags,
                     ..
                 } => {
@@ -186,6 +193,11 @@ impl SqliteStore {
                         && !t.is_empty()
                     {
                         parts.push(t);
+                    }
+                    if let Some(s) = summary
+                        && !s.trim().is_empty()
+                    {
+                        parts.push(s.trim().to_string());
                     }
                     if let Some(raw_tags) = tags {
                         let norm_tags: Vec<String> = raw_tags
@@ -394,6 +406,7 @@ mod tests {
             EventPayload::ExperienceCreated {
                 experience_id: exp_a,
                 title: Some("量子化学讨论".into()),
+                summary: Some("讨论 DFT 基组选择与过渡态验证".into()),
                 kind: ExperienceKind::Direct {
                     peer_user_id: "usr_owner".into(),
                 },
@@ -537,6 +550,7 @@ mod tests {
                 source_endpoint: None,
                 experience_id: exp_a,
                 title: None,
+                summary: Some("已确认转投 JCIM 并整理好摘要索引".into()),
                 status: None,
                 participants: None,
                 tags: Some(BTreeSet::from(["jcim".into()])),
@@ -567,6 +581,19 @@ mod tests {
             .unwrap();
         assert_eq!(new_tag_hits.len(), 1);
         assert_eq!(new_tag_hits[0].tags, vec!["jcim"]);
+
+        // Summary text from both ExperienceCreated and ExperienceUpdated is searchable.
+        let summary_hits = store
+            .search_experiences(
+                char_a,
+                ExperienceQuery {
+                    query: "转投 JCIM".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(summary_hits.len(), 1);
+        assert_eq!(summary_hits[0].experience_id, exp_a.to_string());
 
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -233,6 +233,7 @@ fn duplicate_delivery_is_idempotent_and_replay_matches_incremental_fold() {
         EventPayload::ExperienceCreated {
             experience_id: exp_id,
             title: None,
+            summary: None,
             kind: ExperienceKind::Direct {
                 peer_user_id: "owner".into(),
             },
@@ -248,6 +249,7 @@ fn duplicate_delivery_is_idempotent_and_replay_matches_incremental_fold() {
             source_endpoint: None,
             experience_id: exp_id,
             title: Some("Design core events".into()),
+            summary: None,
             status: None,
             participants: None,
             tags: None,
@@ -287,6 +289,7 @@ fn duplicate_delivery_is_idempotent_and_replay_matches_incremental_fold() {
             source_endpoint: None,
             experience_id: exp_id,
             title: None,
+            summary: None,
             status: Some(ExperienceStatus::Completed),
             participants: None,
             tags: None,
@@ -348,6 +351,7 @@ fn fold_builds_valid_append_only_responses_context_with_compact_references() {
         EventPayload::ExperienceCreated {
             experience_id: exp_id,
             title: Some("Core event fold".into()),
+            summary: None,
             kind: ExperienceKind::Direct {
                 peer_user_id: "owner".into(),
             },
@@ -535,6 +539,7 @@ fn character_isolation_prevents_cross_character_leakage_in_fold_and_context() {
         EventPayload::ExperienceCreated {
             experience_id: exp_a,
             title: Some("Alpha private".into()),
+            summary: None,
             kind: ExperienceKind::Direct {
                 peer_user_id: "owner".into(),
             },
@@ -549,6 +554,7 @@ fn character_isolation_prevents_cross_character_leakage_in_fold_and_context() {
         EventPayload::ExperienceCreated {
             experience_id: exp_b,
             title: Some("Beta private".into()),
+            summary: None,
             kind: ExperienceKind::Direct {
                 peer_user_id: "owner".into(),
             },
@@ -598,6 +604,7 @@ fn cross_channel_out_of_order_fold_preserves_stream_and_checkpoint() {
         EventPayload::ExperienceCreated {
             experience_id: exp_id,
             title: Some("Initial Title".into()),
+            summary: None,
             kind: ExperienceKind::Direct {
                 peer_user_id: "owner".into(),
             },
@@ -636,6 +643,7 @@ fn cross_channel_out_of_order_fold_preserves_stream_and_checkpoint() {
             source_endpoint: None,
             experience_id: exp_id,
             title: Some("Renamed Title".into()),
+            summary: None,
             status: None,
             participants: None,
             tags: None,
@@ -710,6 +718,7 @@ fn function_call_output_renders_plain_string_without_attachments_and_parts_with_
         EventPayload::ExperienceCreated {
             experience_id: exp_id,
             title: Some("Multimodal".into()),
+            summary: None,
             kind: ExperienceKind::Direct {
                 peer_user_id: "owner".into(),
             },
@@ -821,6 +830,7 @@ fn local_context_estimate_tokens_scales_with_text_and_caps_base64_images() {
         EventPayload::ExperienceCreated {
             experience_id: exp_id,
             title: Some("Estimate".into()),
+            summary: None,
             kind: ExperienceKind::Direct {
                 peer_user_id: "owner".into(),
             },

@@ -637,6 +637,8 @@ pub enum EventPayload {
     ExperienceCreated {
         experience_id: Uuid,
         title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
         kind: ExperienceKind,
         #[serde(default)]
         participants: BTreeSet<String>,
@@ -651,6 +653,8 @@ pub enum EventPayload {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source_endpoint: Option<String>,
         title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
         status: Option<ExperienceStatus>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         participants: Option<BTreeSet<String>>,
@@ -789,6 +793,7 @@ impl EventPayload {
                 kind,
                 participants,
                 tags,
+                summary,
                 ..
             } => {
                 kind.validate()?;
@@ -803,10 +808,16 @@ impl EventPayload {
                     )));
                 }
                 validate_experience_tags(tags)?;
+                if let Some(s) = summary {
+                    validate_experience_summary(s)?;
+                }
                 Ok(())
             }
             EventPayload::ExperienceUpdated {
-                participants, tags, ..
+                participants,
+                tags,
+                summary,
+                ..
             } => {
                 if let Some(parts) = participants
                     && parts.iter().any(|p| p.trim().is_empty())
@@ -815,6 +826,9 @@ impl EventPayload {
                 }
                 if let Some(t) = tags {
                     validate_experience_tags(t)?;
+                }
+                if let Some(s) = summary {
+                    validate_experience_summary(s)?;
                 }
                 Ok(())
             }
@@ -1141,6 +1155,31 @@ fn validate_experience_tags(tags: &BTreeSet<String>) -> Result<(), CoreError> {
         if normalize_experience_tag(tag).is_none() {
             return Err(CoreError::EmptyField("tags"));
         }
+    }
+    Ok(())
+}
+
+pub const MAX_EXPERIENCE_SUMMARY_CHARS: usize = 1000;
+
+/// Normalizes an experience summary string: trims outer whitespace and enforces
+/// the character limit and absence of NUL bytes. An empty string is allowed so
+/// callers can explicitly clear an existing summary.
+pub fn normalize_experience_summary(raw: &str) -> Result<String, String> {
+    if raw.contains('\0') {
+        return Err("experience summary must not contain NUL bytes".to_string());
+    }
+    let trimmed = raw.trim();
+    if trimmed.chars().count() > MAX_EXPERIENCE_SUMMARY_CHARS {
+        return Err(format!(
+            "experience summary too long (max {MAX_EXPERIENCE_SUMMARY_CHARS} chars)"
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_experience_summary(summary: &str) -> Result<(), CoreError> {
+    if summary.contains('\0') || summary.trim().chars().count() > MAX_EXPERIENCE_SUMMARY_CHARS {
+        return Err(CoreError::EmptyField("summary (max 1000 chars)"));
     }
     Ok(())
 }

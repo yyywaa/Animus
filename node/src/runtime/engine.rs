@@ -566,6 +566,7 @@ impl CharacterRuntime {
             batch.push(self.make_envelope(EventPayload::ExperienceCreated {
                 experience_id,
                 title: Some(experience_title),
+                summary: None,
                 kind: ExperienceKind::Direct {
                     peer_user_id: owner_uid.clone(),
                 },
@@ -846,6 +847,7 @@ impl CharacterRuntime {
                 initial_batch.push(self.make_envelope(EventPayload::ExperienceCreated {
                     experience_id: new_id,
                     title: None,
+                    summary: None,
                     kind: ExperienceKind::Direct {
                         peer_user_id: owner_uid.clone(),
                     },
@@ -1475,6 +1477,7 @@ impl CharacterRuntime {
         let created = self.make_envelope(EventPayload::ExperienceCreated {
             experience_id: new_id,
             title: None,
+            summary: None,
             kind: ExperienceKind::Direct {
                 peer_user_id: owner_uid.clone(),
             },

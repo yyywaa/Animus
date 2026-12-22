@@ -21,7 +21,8 @@ pub use event::{
     GroupAccessRole, HybridSignature, HybridVerifyKey, InputOrigin, MAX_WAKE_RULES_PER_CHARACTER,
     MIN_WAKE_INTERVAL_SECS, MIN_WAKE_POLL_SECS, MediaAttachment, MediaKind, MemorySlot,
     MemoryUpdateSource, ModelOutputItem, PeerScope, StdoutMatchMode, SyncChannel, ToolCallResult,
-    WakeRule, WakeTriggerKind, normalize_experience_tag, normalize_experience_tags,
+    WakeRule, WakeTriggerKind, MAX_EXPERIENCE_SUMMARY_CHARS, normalize_experience_summary,
+    normalize_experience_tag, normalize_experience_tags,
     owner_key_rotation_signing_bytes, validate_readonly_bash_command,
 };
 pub use skills::{

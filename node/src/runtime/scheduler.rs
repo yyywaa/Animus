@@ -787,6 +787,7 @@ mod tests {
                         stream_tip: Some(tip),
                         source_endpoint: None,
                         title: None,
+                        summary: None,
                         status: None,
                         participants: None,
                         tags: None,

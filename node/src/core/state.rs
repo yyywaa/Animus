@@ -45,6 +45,7 @@ pub struct CheckpointRecord {
 pub struct ExperienceSummary {
     pub experience_id: Uuid,
     pub title: Option<String>,
+    pub summary: Option<String>,
     pub kind: ExperienceKind,
     pub participants: BTreeSet<String>,
     pub tags: BTreeSet<String>,
@@ -294,6 +295,7 @@ impl CoreState {
             EventPayload::ExperienceCreated {
                 experience_id,
                 title,
+                summary,
                 kind,
                 participants,
                 tags,
@@ -313,6 +315,11 @@ impl CoreState {
                     .iter()
                     .filter_map(|t| normalize_experience_tag(t))
                     .collect();
+                let normalized_summary = summary
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
 
                 self.experiences
                     .entry(*experience_id)
@@ -332,6 +339,9 @@ impl CoreState {
                         if exp.title.is_none() {
                             exp.title = title.clone();
                         }
+                        if exp.summary.is_none() {
+                            exp.summary = normalized_summary.clone();
+                        }
                         if exp.tags.is_empty() && !normalized_tags.is_empty() {
                             exp.tags = normalized_tags.clone();
                         }
@@ -343,6 +353,7 @@ impl CoreState {
                     .or_insert_with(|| ExperienceSummary {
                         experience_id: *experience_id,
                         title: title.clone(),
+                        summary: normalized_summary,
                         kind: kind.clone(),
                         participants: normalized_participants,
                         tags: normalized_tags,
@@ -363,6 +374,7 @@ impl CoreState {
                 source_endpoint,
                 experience_id,
                 title,
+                summary,
                 status,
                 participants,
                 tags,
@@ -379,7 +391,20 @@ impl CoreState {
                     }
                 }
                 if let Some(new_title) = title {
-                    exp.title = Some(new_title.clone());
+                    let trimmed = new_title.trim();
+                    exp.title = if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    };
+                }
+                if let Some(new_summary) = summary {
+                    let trimmed = new_summary.trim();
+                    exp.summary = if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    };
                 }
                 if let Some(new_status) = status {
                     exp.status = *new_status;
@@ -556,6 +581,7 @@ impl CoreState {
             .or_insert_with(|| ExperienceSummary {
                 experience_id,
                 title: None,
+                summary: None,
                 // Fail-closed provisional kind until authoritative ExperienceCreated arrives.
                 kind: ExperienceKind::Group,
                 participants: BTreeSet::new(),

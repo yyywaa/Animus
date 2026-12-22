@@ -7,8 +7,8 @@ use uuid::Uuid;
 
 use crate::core::{
     CharacterPolicy, CoreState, EventEnvelope, EventPayload, ExperienceKind, ExperienceStatus,
-    ExperienceSummary, MemorySlot, MemoryUpdateSource, normalize_experience_tag,
-    normalize_experience_tags,
+    ExperienceSummary, MemorySlot, MemoryUpdateSource, normalize_experience_summary,
+    normalize_experience_tag, normalize_experience_tags,
 };
 use crate::network::P2pNode;
 use crate::runtime::plugin::{BoxFuture, CapabilitySpec, HostCapability, PluginRegistry};
@@ -248,6 +248,7 @@ impl HostCapability for ExperienceListTool {
                     json!({
                         "experience_id": exp.experience_id,
                         "title": exp.title,
+                        "summary": exp.summary,
                         "tags": exp.tags,
                         "status": exp.status,
                         "source_device_id": exp.source_device_id,
@@ -270,7 +271,7 @@ impl HostCapability for ExperienceSearchTool {
         CapabilitySpec {
             name: "experience.search".into(),
             signature: "{ query?: string, tags?: string[], source_device_id?: string, since?: number, until?: number, limit?: number } -> { hits }".into(),
-            description: "Full-text and tag search in this character's locally available visible experience titles, tags, and messages, newest first. Times in Unix ms. Use experience.open for context.".into(),
+            description: "Full-text and tag search in this character's locally available visible experience titles, summaries, tags, and messages, newest first. Times in Unix ms. Use experience.open for context.".into(),
         }
     }
 
@@ -561,8 +562,8 @@ impl HostCapability for ExperienceCreateTool {
     fn spec(&self) -> CapabilitySpec {
         CapabilitySpec {
             name: "experience.create".into(),
-            signature: "{ title?: string, tags?: string[] } -> { experience_id, title, tags }".into(),
-            description: "Start a new Experience for the current character with optional tags.".into(),
+            signature: "{ title?: string, summary?: string, tags?: string[] } -> { experience_id, title, summary, tags }".into(),
+            description: "Start a new Experience for the current character with optional title, summary, and tags.".into(),
         }
     }
 
@@ -602,6 +603,10 @@ impl HostCapability for ExperienceCreateTool {
             };
 
             let title = args.get("title").and_then(Value::as_str).map(str::to_string);
+            let summary = match args.get("summary").and_then(Value::as_str) {
+                Some(raw) => Some(normalize_experience_summary(raw)?),
+                None => None,
+            };
             let tags = match args.get("tags").and_then(Value::as_array) {
                 Some(arr) => {
                     let raw: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
@@ -613,6 +618,7 @@ impl HostCapability for ExperienceCreateTool {
             let envelope = ctx.make_envelope(EventPayload::ExperienceCreated {
                 experience_id: exp_id,
                 title: title.clone(),
+                summary: summary.clone(),
                 kind,
                 participants,
                 tags: tags.clone(),
@@ -621,7 +627,7 @@ impl HostCapability for ExperienceCreateTool {
                 .append_local(envelope)
                 .await
                 .map_err(|e| format!("failed to create experience: {e}"))?;
-            Ok(json!({ "experience_id": exp_id, "title": title, "tags": tags }))
+            Ok(json!({ "experience_id": exp_id, "title": title, "summary": summary, "tags": tags }))
         })
     }
 }
@@ -632,8 +638,8 @@ impl HostCapability for ExperienceUpdateTool {
     fn spec(&self) -> CapabilitySpec {
         CapabilitySpec {
             name: "experience.update".into(),
-            signature: "{ experience_id?: string, title?: string, status?: 'active'|'completed', tags?: string[], add_tags?: string[], remove_tags?: string[] } -> { experience_id, tags, updated: true }".into(),
-            description: "Rename, complete, or maintain tags on a visible Experience (defaults to current active Experience; cannot modify participants).".into(),
+            signature: "{ experience_id?: string, title?: string, summary?: string, status?: 'active'|'completed', tags?: string[], add_tags?: string[], remove_tags?: string[] } -> { experience_id, title, summary, tags, updated: true }".into(),
+            description: "Maintain title, concise summary (for future recall/search), status, or tags on a visible Experience (defaults to current active Experience; pass empty string to clear title/summary; cannot modify participants).".into(),
         }
     }
 
@@ -659,6 +665,10 @@ impl HostCapability for ExperienceUpdateTool {
             check_experience_visibility(&state, exp_id, active_experience_id)?;
 
             let title = args.get("title").and_then(Value::as_str).map(str::to_string);
+            let summary = match args.get("summary").and_then(Value::as_str) {
+                Some(raw) => Some(normalize_experience_summary(raw)?),
+                None => None,
+            };
             let status = match args.get("status").and_then(Value::as_str) {
                 None => None,
                 Some("active") => Some(ExperienceStatus::Active),
@@ -705,12 +715,24 @@ impl HostCapability for ExperienceUpdateTool {
                 next_tags = Some(merged);
             }
 
+            let existing_exp = state.experiences.get(&exp_id);
+            let resulting_title = match &title {
+                Some(t) if t.trim().is_empty() => None,
+                Some(t) => Some(t.trim().to_string()),
+                None => existing_exp.and_then(|e| e.title.clone()),
+            };
+            let resulting_summary = match &summary {
+                Some(s) if s.trim().is_empty() => None,
+                Some(s) => Some(s.trim().to_string()),
+                None => existing_exp.and_then(|e| e.summary.clone()),
+            };
             let resulting_tags = next_tags.clone().unwrap_or(existing_tags);
             let envelope = ctx.make_envelope(EventPayload::ExperienceUpdated {
                 stream_tip: None,
                 source_endpoint: None,
                 experience_id: exp_id,
                 title,
+                summary,
                 status,
                 participants: None,
                 tags: next_tags,
@@ -719,7 +741,13 @@ impl HostCapability for ExperienceUpdateTool {
                 .append_local(envelope)
                 .await
                 .map_err(|e| format!("failed to update experience: {e}"))?;
-            Ok(json!({ "experience_id": exp_id, "tags": resulting_tags, "updated": true }))
+            Ok(json!({
+                "experience_id": exp_id,
+                "title": resulting_title,
+                "summary": resulting_summary,
+                "tags": resulting_tags,
+                "updated": true
+            }))
         })
     }
 }

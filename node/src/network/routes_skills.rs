@@ -346,6 +346,7 @@ mod tests {
                     EventPayload::ExperienceCreated {
                         experience_id: direct_exp,
                         title: Some("Owner chat".into()),
+                        summary: None,
                         kind: ExperienceKind::Direct {
                             peer_user_id: "usr_owner".into(),
                         },
@@ -367,6 +368,7 @@ mod tests {
                     EventPayload::ExperienceCreated {
                         experience_id: group_exp,
                         title: Some("Group chat".into()),
+                        summary: None,
                         kind: ExperienceKind::Group,
                         participants: BTreeSet::from(["usr_owner".into(), "usr_bob".into()]),
                         tags: BTreeSet::new(),

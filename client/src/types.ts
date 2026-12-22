@@ -241,6 +241,7 @@ export type ExperienceKind =
 export interface ExperienceSummary {
   experience_id: string;
   title: string | null;
+  summary?: string | null;
   kind?: ExperienceKind;
   participants?: string[];
   tags?: string[];

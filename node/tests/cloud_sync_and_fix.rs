@@ -583,6 +583,7 @@ async fn scoped_pull_keeps_each_characters_cursor_across_rounds() {
                     EventPayload::ExperienceCreated {
                         experience_id: Uuid::now_v7(),
                         title: None,
+                        summary: None,
                         kind: ExperienceKind::Group,
                         participants: BTreeSet::new(),
                         tags: BTreeSet::new(),
@@ -623,6 +624,7 @@ async fn bidirectional_sync_and_independent_channel_cursors() {
         EventPayload::ExperienceCreated {
             experience_id: exp_id,
             title: Some("Debug sync".into()),
+            summary: None,
             kind: ExperienceKind::Direct {
                 peer_user_id: "owner".into(),
             },
@@ -857,6 +859,7 @@ async fn cloud_outage_preserves_pending_events_and_recovers() {
         EventPayload::ExperienceCreated {
             experience_id: Uuid::now_v7(),
             title: Some("Offline work".into()),
+            summary: None,
             kind: ExperienceKind::Direct {
                 peer_user_id: "owner".into(),
             },
@@ -1026,6 +1029,7 @@ async fn experience_open_pulls_from_cloud_d1_on_demand_without_advancing_global_
                 EventPayload::ExperienceCreated {
                     experience_id: exp_id,
                     title: Some("Archived Mac session".into()),
+                    summary: None,
                     kind: ExperienceKind::Direct {
                         peer_user_id: "owner".into(),
                     },
@@ -1182,6 +1186,7 @@ async fn api_state_auto_fixes_conflicts_and_runs_lease_guarded_dreaming() {
         EventPayload::ExperienceCreated {
             experience_id: exp_id,
             title: Some("VPS chat".into()),
+            summary: None,
             kind: ExperienceKind::Direct {
                 peer_user_id: "owner".into(),
             },

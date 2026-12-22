@@ -186,6 +186,7 @@ fn experience_visibility_and_reject_direct_to_group_transition() {
         EventPayload::ExperienceCreated {
             experience_id: Uuid::now_v7(),
             title: Some("Bad direct".into()),
+            summary: None,
             kind: ExperienceKind::Direct {
                 peer_user_id: alice.clone(),
             },
@@ -205,6 +206,7 @@ fn experience_visibility_and_reject_direct_to_group_transition() {
         EventPayload::ExperienceCreated {
             experience_id: direct_alice_id,
             title: Some("Alice 1:1".into()),
+            summary: None,
             kind: ExperienceKind::Direct {
                 peer_user_id: alice.clone(),
             },
@@ -219,6 +221,7 @@ fn experience_visibility_and_reject_direct_to_group_transition() {
         EventPayload::ExperienceCreated {
             experience_id: group_ab_id,
             title: Some("Alice + Bob Group".into()),
+            summary: None,
             kind: ExperienceKind::Group,
             participants: BTreeSet::from([alice.clone(), bob.clone()]),
             tags: BTreeSet::new(),
@@ -249,6 +252,7 @@ fn experience_visibility_and_reject_direct_to_group_transition() {
         EventPayload::ExperienceCreated {
             experience_id: direct_alice_id,
             title: Some("Hijacked group".into()),
+            summary: None,
             kind: ExperienceKind::Group,
             participants: BTreeSet::from([alice.clone(), bob.clone()]),
             tags: BTreeSet::new(),
@@ -277,6 +281,7 @@ fn experience_visibility_and_reject_direct_to_group_transition() {
             source_endpoint: None,
             experience_id: direct_alice_id,
             title: None,
+            summary: None,
             status: Some(ExperienceStatus::Active),
             participants: Some(BTreeSet::from([alice.clone(), bob.clone()])),
             tags: None,
@@ -483,6 +488,7 @@ fn build_multi_user_fixture(
             EventPayload::ExperienceCreated {
                 experience_id: direct_owner_id,
                 title: Some("EXP_DIRECT_OWNER".into()),
+                summary: None,
                 kind: ExperienceKind::Direct {
                     peer_user_id: owner.clone(),
                 },
@@ -497,6 +503,7 @@ fn build_multi_user_fixture(
             EventPayload::ExperienceCreated {
                 experience_id: direct_alice_id,
                 title: Some("EXP_DIRECT_ALICE".into()),
+                summary: None,
                 kind: ExperienceKind::Direct {
                     peer_user_id: alice.clone(),
                 },
@@ -511,6 +518,7 @@ fn build_multi_user_fixture(
             EventPayload::ExperienceCreated {
                 experience_id: group_ab_id,
                 title: Some("EXP_GROUP_ALICE_BOB".into()),
+                summary: None,
                 kind: ExperienceKind::Group,
                 participants: BTreeSet::from([alice.clone(), bob.clone()]),
                 tags: BTreeSet::new(),
@@ -698,6 +706,7 @@ fn group_with_owner_and_alice_excludes_direct_alice_from_directory() {
         EventPayload::ExperienceCreated {
             experience_id: group_owner_alice_id,
             title: Some("EXP_GROUP_OWNER_ALICE".into()),
+            summary: None,
             kind: ExperienceKind::Group,
             participants: BTreeSet::from(["u1:owner".into(), "u1:alice".into()]),
             tags: BTreeSet::new(),
@@ -931,6 +940,7 @@ fn input_recorded_requires_non_empty_speaker_for_new_user_client_but_allows_lega
         EventPayload::ExperienceCreated {
             experience_id: exp_id,
             title: Some("Speaker test".into()),
+            summary: None,
             kind: ExperienceKind::Direct {
                 peer_user_id: "u1:owner".into(),
             },

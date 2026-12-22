@@ -6,7 +6,7 @@ use animus_crypto::{CharacterAuthClaim, DEFAULT_AUTH_CLAIM_TTL_MS, PeerScope};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
-use axum::routing::{get, post, put};
+use axum::routing::{get, patch, post, put};
 use axum::{Json, Router};
 use futures_util::Stream;
 use serde::Deserialize;
@@ -15,10 +15,14 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::core::{
-    CharacterPolicy, CompactReference, CompactTrigger, CoreState, EventEnvelope, EventPayload,
-    ExperienceKind, GroupAccessRole, MemorySlot, MemoryUpdateSource,
+    CharacterPolicy, CompactReference, CompactTrigger, ContextItem, ContextRole, CoreState,
+    EventEnvelope, EventPayload, ExperienceKind, ExperienceStatus, GroupAccessRole, InputOrigin,
+    MAX_EXPERIENCE_SUMMARY_CHARS, MemorySlot, MemoryUpdateSource, ModelOutputItem,
+    normalize_experience_summary,
 };
-use crate::runtime::{CharacterConfig, DreamingEngine, PendingInput, RuntimeStreamEvent};
+use crate::runtime::{
+    CharacterConfig, DreamingEngine, ModelRequest, PendingInput, RuntimeStreamEvent,
+};
 
 use super::p2p::{AuthResult, CharacterTarget};
 use super::state::ApiState;
@@ -72,6 +76,14 @@ pub fn router() -> Router<ApiState> {
         .route(
             "/api/v1/characters/{id}/experiences/search",
             post(search_experiences),
+        )
+        .route(
+            "/api/v1/characters/{id}/experiences/{exp_id}",
+            patch(update_experience),
+        )
+        .route(
+            "/api/v1/characters/{id}/experiences/{exp_id}/summarize",
+            post(summarize_experience),
         )
         .route(
             "/api/v1/characters/{id}/experiences/{exp_id}/participants",
@@ -900,6 +912,7 @@ async fn list_experiences(
             json!({
                 "experience_id": e.experience_id,
                 "title": e.title,
+                "summary": e.summary,
                 "kind": e.kind,
                 "participants": e.participants,
                 "tags": e.tags,
@@ -918,6 +931,8 @@ async fn list_experiences(
 struct CreateExperienceBody {
     #[serde(default)]
     title: Option<String>,
+    #[serde(default)]
+    summary: Option<String>,
     kind: ExperienceKind,
     #[serde(default)]
     participants: BTreeSet<String>,
@@ -946,6 +961,13 @@ async fn create_experience(
 
     let tags = crate::core::normalize_experience_tags(body.tags)
         .map_err(bad_request)?;
+    let summary = match body.summary.as_deref() {
+        Some(raw) => {
+            let norm = normalize_experience_summary(raw).map_err(bad_request)?;
+            if norm.is_empty() { None } else { Some(norm) }
+        }
+        None => None,
+    };
     let envelope = EventEnvelope::new(
         Uuid::now_v7(),
         char_uuid,
@@ -954,6 +976,7 @@ async fn create_experience(
         EventPayload::ExperienceCreated {
             experience_id,
             title: body.title.clone(),
+            summary: summary.clone(),
             kind: body.kind.clone(),
             participants: participants.clone(),
             tags: tags.clone(),
@@ -973,6 +996,7 @@ async fn create_experience(
         "character_uuid": char_uuid,
         "experience_id": experience_id,
         "title": body.title,
+        "summary": summary,
         "kind": body.kind,
         "participants": participants,
         "tags": tags,
@@ -1019,6 +1043,7 @@ async fn update_experience_participants(
             source_endpoint: None,
             experience_id: exp_id,
             title: None,
+            summary: None,
             status: None,
             participants: Some(body.participants.clone()),
             tags: None,
@@ -1078,6 +1103,7 @@ async fn update_experience_tags(
             source_endpoint: None,
             experience_id: exp_id,
             title: None,
+            summary: None,
             status: None,
             participants: None,
             tags: Some(tags.clone()),
@@ -1099,6 +1125,296 @@ async fn update_experience_tags(
         "character_uuid": char_uuid,
         "experience_id": exp_id,
         "tags": tags,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateExperienceBody {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    summary: Option<String>,
+    #[serde(default)]
+    tags: Option<Vec<String>>,
+    #[serde(default)]
+    status: Option<ExperienceStatus>,
+}
+
+async fn update_experience(
+    State(state): State<ApiState>,
+    Path((id, exp_id)): Path<(String, Uuid)>,
+    Json(body): Json<UpdateExperienceBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let char_uuid = resolve_character_uuid(&state, &id);
+    let store_key = char_uuid.to_string();
+    let events = state
+        .store
+        .load_for_fold(&store_key)
+        .await
+        .map_err(|e| internal_err(e.to_string()))?;
+    let core = CoreState::fold(char_uuid, &events);
+    let Some(existing) = core.experiences.get(&exp_id) else {
+        return Err(not_found(format!("experience `{exp_id}` not found")));
+    };
+
+    let title = body.title.map(|t| t.trim().to_string());
+    let summary = match body.summary {
+        Some(raw) => Some(normalize_experience_summary(&raw).map_err(bad_request)?),
+        None => None,
+    };
+    let tags = match body.tags {
+        Some(raw) => Some(crate::core::normalize_experience_tags(raw).map_err(bad_request)?),
+        None => None,
+    };
+
+    let resulting_title = match &title {
+        Some(t) if t.is_empty() => None,
+        Some(t) => Some(t.clone()),
+        None => existing.title.clone(),
+    };
+    let resulting_summary = match &summary {
+        Some(s) if s.is_empty() => None,
+        Some(s) => Some(s.clone()),
+        None => existing.summary.clone(),
+    };
+    let resulting_tags = tags.clone().unwrap_or_else(|| existing.tags.clone());
+    let resulting_status = body.status.unwrap_or(existing.status);
+
+    let device_id = state.config_snapshot().device_id;
+    let now_ms = now_unix_ms();
+    let envelope = EventEnvelope::new(
+        Uuid::now_v7(),
+        char_uuid,
+        now_ms,
+        device_id,
+        EventPayload::ExperienceUpdated {
+            stream_tip: None,
+            source_endpoint: None,
+            experience_id: exp_id,
+            title,
+            summary,
+            status: body.status,
+            participants: None,
+            tags,
+        },
+    )
+    .map_err(|e| bad_request(e.to_string()))?;
+    core.validate_event(&envelope)
+        .map_err(|e| bad_request(e.to_string()))?;
+
+    state
+        .store
+        .append_local(envelope)
+        .await
+        .map_err(|e| internal_err(e.to_string()))?;
+    state.evict_runtime(&id);
+    state.coordinator.notify_priority_change();
+    state.publish_event(super::ServerPushEvent::StateChanged {
+        character_id: Some(id.clone()),
+    });
+
+    Ok(Json(json!({
+        "character_uuid": char_uuid,
+        "experience_id": exp_id,
+        "title": resulting_title,
+        "summary": resulting_summary,
+        "tags": resulting_tags,
+        "status": resulting_status,
+    })))
+}
+
+async fn summarize_experience(
+    State(state): State<ApiState>,
+    Path((id, exp_id)): Path<(String, Uuid)>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if let Err(err) = CharacterConfig::validate_id(&id) {
+        return Err(bad_request(&err));
+    }
+    let mut char_cfg = state.load_character(&id).map_err(not_found)?;
+    let char_uuid = char_cfg.resolved_uuid();
+    let store_key = char_uuid.to_string();
+
+    let events = state
+        .store
+        .load_for_fold(&store_key)
+        .await
+        .map_err(|e| internal_err(e.to_string()))?;
+    let core = CoreState::fold(char_uuid, &events);
+    let Some(exp) = core.experiences.get(&exp_id) else {
+        return Err(not_found(format!("experience `{exp_id}` not found")));
+    };
+
+    let stream = state
+        .store
+        .load_experience_stream(&store_key, exp_id)
+        .await
+        .map_err(|e| internal_err(e.to_string()))?;
+
+    let char_name = if char_cfg.display_name.trim().is_empty() {
+        id.as_str()
+    } else {
+        char_cfg.display_name.trim()
+    };
+
+    let mut lines: Vec<String> = Vec::new();
+    if let Some(title) = exp.title.as_deref().filter(|t| !t.trim().is_empty()) {
+        lines.push(format!("[Title] {}", title.trim()));
+    }
+    if let Some(cp) = core.latest_checkpoint(exp_id) {
+        lines.push(format!("[Prior Checkpoint]\n{}", cp.summary.trim()));
+    }
+    for ev in &stream {
+        if core.revoked_event_ids.contains(&ev.event_id) {
+            continue;
+        }
+        match &ev.payload {
+            EventPayload::InputRecorded {
+                origin: InputOrigin::UserClient,
+                content,
+                ..
+            } if !content.trim().is_empty() => {
+                let snippet: String = content.trim().chars().take(1200).collect();
+                lines.push(format!("User: {snippet}"));
+            }
+            EventPayload::AgentStepCompleted { outputs, .. } => {
+                let text: String = outputs
+                    .iter()
+                    .filter_map(|o| match o {
+                        ModelOutputItem::Message { text } if !text.trim().is_empty() => {
+                            Some(text.trim())
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if !text.is_empty() {
+                    let snippet: String = text.chars().take(1200).collect();
+                    lines.push(format!("{char_name}: {snippet}"));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Require at least one message or checkpoint beyond an optional title line.
+    let has_content = lines.iter().any(|l| !l.starts_with("[Title] "));
+    if !has_content {
+        return Err(bad_request(
+            "experience has no local conversation content to summarize",
+        ));
+    }
+
+    // Keep transcript bounded while preserving the most recent turns.
+    const MAX_TRANSCRIPT_CHARS: usize = 20_000;
+    let mut transcript = String::new();
+    for line in lines.iter().rev() {
+        let needed = line.chars().count() + 2;
+        if !transcript.is_empty() && transcript.chars().count() + needed > MAX_TRANSCRIPT_CHARS {
+            break;
+        }
+        if !transcript.is_empty() {
+            transcript = format!("{line}\n\n{transcript}");
+        } else {
+            transcript = line.clone();
+        }
+    }
+
+    let mut persona_parts = vec![format!("You are {char_name}.")];
+    if !char_cfg.base_instructions.trim().is_empty() {
+        persona_parts.push(char_cfg.base_instructions.trim().to_string());
+    }
+    let soul = core.soul().content.trim();
+    if !soul.is_empty() {
+        persona_parts.push(format!("[Soul]\n{soul}"));
+    }
+    persona_parts.push(
+        "Write a short first-person note for your own experience directory so you and the other person can recognize what happened here at a glance later. Stay naturally in your own voice and tone — do not sound like a third-party narrator or meeting minutes. Keep it to 1-3 sentences (under 280 characters), plain text only (no markdown headings, bullet lists, or meta explanations), in the same language as the conversation, capturing what you talked about, what was decided or resolved, and anything left unfinished.".to_string(),
+    );
+
+    let prompt = vec![
+        ContextItem::Message {
+            role: ContextRole::System,
+            content: persona_parts.join("\n\n"),
+        },
+        ContextItem::Message {
+            role: ContextRole::User,
+            content: format!(
+                "Look back over this experience of yours and jot down a brief directory note in your own voice:\n\n{transcript}"
+            ),
+        },
+    ];
+
+    let llm = state.character_llm(&mut char_cfg);
+    let outputs = llm
+        .complete_with_tools(
+            ModelRequest {
+                model: &char_cfg.model,
+                input: &prompt,
+                prompt_cache_key: None,
+                reasoning_effort: None,
+            },
+            &[],
+        )
+        .await
+        .map_err(|e| internal_err(format!("failed to generate experience summary: {e}")))?;
+
+    let raw_summary = outputs
+        .into_iter()
+        .rev()
+        .find_map(|item| match item {
+            ModelOutputItem::Message { text } if !text.trim().is_empty() => Some(text),
+            _ => None,
+        })
+        .ok_or_else(|| internal_err("model returned an empty experience summary"))?;
+
+    let cleaned: String = raw_summary
+        .trim()
+        .chars()
+        .filter(|&c| c != '\0')
+        .take(MAX_EXPERIENCE_SUMMARY_CHARS)
+        .collect();
+    let summary = normalize_experience_summary(&cleaned).map_err(internal_err)?;
+    if summary.is_empty() {
+        return Err(internal_err("model returned an empty experience summary"));
+    }
+
+    let device_id = state.config_snapshot().device_id;
+    let now_ms = now_unix_ms();
+    let envelope = EventEnvelope::new(
+        Uuid::now_v7(),
+        char_uuid,
+        now_ms,
+        device_id,
+        EventPayload::ExperienceUpdated {
+            stream_tip: None,
+            source_endpoint: None,
+            experience_id: exp_id,
+            title: None,
+            summary: Some(summary.clone()),
+            status: None,
+            participants: None,
+            tags: None,
+        },
+    )
+    .map_err(|e| internal_err(e.to_string()))?;
+    core.validate_event(&envelope)
+        .map_err(|e| internal_err(e.to_string()))?;
+
+    state
+        .store
+        .append_local(envelope)
+        .await
+        .map_err(|e| internal_err(e.to_string()))?;
+    state.evict_runtime(&id);
+    state.coordinator.notify_priority_change();
+    state.publish_event(super::ServerPushEvent::StateChanged {
+        character_id: Some(id.clone()),
+    });
+
+    Ok(Json(json!({
+        "character_uuid": char_uuid,
+        "experience_id": exp_id,
+        "summary": summary,
     })))
 }
 

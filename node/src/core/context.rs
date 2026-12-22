@@ -707,13 +707,27 @@ fn format_experience_directory(
                 .join(" ");
             format!(" | tags=[{joined}]")
         };
+        let summary_suffix = exp
+            .summary
+            .as_deref()
+            .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                let mut truncated: String = s.chars().take(180).collect();
+                if s.chars().count() > 180 {
+                    truncated.push('…');
+                }
+                format!(" | summary={truncated}")
+            })
+            .unwrap_or_default();
         lines.push(format!(
-            "- {} | {} | {} | device={}{}",
+            "- {} | {} | {} | device={}{}{}",
             exp.experience_id,
             title,
             format_status(exp.status),
             exp.last_active_device_id,
-            tags_suffix
+            tags_suffix,
+            summary_suffix
         ));
     }
     Some(lines.join("\n"))

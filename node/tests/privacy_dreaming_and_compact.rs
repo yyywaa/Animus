@@ -206,6 +206,7 @@ async fn group_turn_rejects_private_write_and_direct_open_but_allows_relationshi
                 EventPayload::ExperienceCreated {
                     experience_id: exp_direct_alice,
                     title: Some("Alice Private Diary".to_string()),
+                    summary: None,
                     kind: ExperienceKind::Direct {
                         peer_user_id: alice_uid.to_string(),
                     },
@@ -231,6 +232,7 @@ async fn group_turn_rejects_private_write_and_direct_open_but_allows_relationshi
                 EventPayload::ExperienceCreated {
                     experience_id: exp_group,
                     title: Some("Alice & Bob Sprint".to_string()),
+                    summary: None,
                     kind: ExperienceKind::Group,
                     participants: BTreeSet::from([alice_uid.to_string(), bob_uid.to_string()]),
                     tags: BTreeSet::new(),
@@ -374,6 +376,7 @@ async fn group_turn_rejects_private_write_and_direct_open_but_allows_relationshi
                 source_endpoint: None,
                 experience_id: exp_direct_alice,
                 title: Some("SECRET_DIRECT_TITLE_SHOULD_NOT_LEAK".to_string()),
+                summary: None,
                 status: None,
                 participants: None,
                 tags: None,
@@ -445,6 +448,7 @@ async fn direct_external_turn_with_shared_owner_memory_keeps_owner_private_reado
                 EventPayload::ExperienceCreated {
                     experience_id: exp_direct_alice,
                     title: Some("Chat with Alice".to_string()),
+                    summary: None,
                     kind: ExperienceKind::Direct {
                         peer_user_id: alice_uid.to_string(),
                     },
@@ -675,6 +679,7 @@ async fn auto_compact_on_group_passes_zero_system_prefix_text_to_llm() {
                 EventPayload::ExperienceCreated {
                     experience_id: exp_group,
                     title: Some("Group Design".to_string()),
+                    summary: None,
                     kind: ExperienceKind::Group,
                     participants: BTreeSet::from([alice_uid.to_string(), bob_uid.to_string()]),
                     tags: BTreeSet::new(),
@@ -832,6 +837,7 @@ async fn dreaming_splits_direct_vs_group_and_emits_checkpoint_when_no_slot_updat
                 EventPayload::ExperienceCreated {
                     experience_id: exp_group,
                     title: Some("Team Sync".to_string()),
+                    summary: None,
                     kind: ExperienceKind::Group,
                     participants: BTreeSet::from([alice_uid.to_string(), bob_uid.to_string()]),
                     tags: BTreeSet::new(),
@@ -933,6 +939,7 @@ async fn dreaming_splits_direct_vs_group_and_emits_checkpoint_when_no_slot_updat
                 EventPayload::ExperienceCreated {
                     experience_id: exp_direct,
                     title: Some("Alice 1:1".to_string()),
+                    summary: None,
                     kind: ExperienceKind::Direct {
                         peer_user_id: alice_uid.to_string(),
                     },
@@ -1047,6 +1054,7 @@ async fn dreaming_splits_direct_vs_group_and_emits_checkpoint_when_no_slot_updat
                 EventPayload::ExperienceCreated {
                     experience_id: exp_noop,
                     title: Some("Small talk".to_string()),
+                    summary: None,
                     kind: ExperienceKind::Direct {
                         peer_user_id: alice_uid.to_string(),
                     },
@@ -1063,6 +1071,7 @@ async fn dreaming_splits_direct_vs_group_and_emits_checkpoint_when_no_slot_updat
                     stream_tip: Some(noop_msg_id),
                     source_endpoint: None,
                     title: None,
+                    summary: None,
                     status: None,
                     participants: None,
                     tags: None,
@@ -1208,6 +1217,7 @@ async fn owner_input_never_leaks_into_group_or_peer_and_guards_fail_closed() {
                 EventPayload::ExperienceCreated {
                     experience_id: exp_group,
                     title: Some("Group Room".to_string()),
+                    summary: None,
                     kind: ExperienceKind::Group,
                     participants: BTreeSet::from([alice_uid.to_string(), observer_uid.to_string()]),
                     tags: BTreeSet::new(),
@@ -1220,6 +1230,7 @@ async fn owner_input_never_leaks_into_group_or_peer_and_guards_fail_closed() {
                 EventPayload::ExperienceCreated {
                     experience_id: exp_direct_alice,
                     title: Some("Direct Alice".to_string()),
+                    summary: None,
                     kind: ExperienceKind::Direct {
                         peer_user_id: alice_uid.to_string(),
                     },

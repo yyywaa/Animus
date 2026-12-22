@@ -121,6 +121,7 @@ async fn lossless_chained_compact_exposes_index_and_expands_for_js_filtering() {
         EventPayload::ExperienceCreated {
             experience_id: exp_id,
             title: Some("Chained compact test".into()),
+            summary: None,
             kind: ExperienceKind::Direct {
                 peer_user_id: "owner".into(),
             },
@@ -374,6 +375,7 @@ async fn dreaming_consolidates_incrementally_skips_when_idle_and_catches_late_ev
                 EventPayload::ExperienceCreated {
                     experience_id: exp_id,
                     title: Some("Rust chat".into()),
+                    summary: None,
                     kind: ExperienceKind::Direct {
                         peer_user_id: "owner".into(),
                     },
@@ -496,6 +498,7 @@ async fn soul_bootstrap_guides_character_and_update_soul_tool_persists_evolution
             EventPayload::ExperienceCreated {
                 experience_id: exp_id,
                 title: Some("Soul bootstrap".into()),
+                summary: None,
                 kind: ExperienceKind::Direct {
                     peer_user_id: "owner".into(),
                 },
@@ -671,6 +674,7 @@ async fn dreaming_processes_multiple_changed_experiences_in_order_and_uses_compa
                 EventPayload::ExperienceCreated {
                     experience_id: e1,
                     title: Some("First Exp".into()),
+                    summary: None,
                     kind: ExperienceKind::Direct {
                         peer_user_id: "owner".into(),
                     },
@@ -711,6 +715,7 @@ async fn dreaming_processes_multiple_changed_experiences_in_order_and_uses_compa
                 EventPayload::ExperienceCreated {
                     experience_id: e2,
                     title: Some("Second Exp".into()),
+                    summary: None,
                     kind: ExperienceKind::Direct {
                         peer_user_id: "owner".into(),
                     },

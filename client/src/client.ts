@@ -839,6 +839,45 @@ export class AnimusClient {
     );
   }
 
+  async updateExperience(
+    characterId: string,
+    experienceId: string,
+    patch: {
+      title?: string;
+      summary?: string;
+      tags?: string[];
+      status?: "active" | "completed";
+    },
+  ): Promise<{
+    character_uuid: string;
+    experience_id: string;
+    title: string | null;
+    summary: string | null;
+    tags: string[];
+    status: "active" | "completed";
+  }> {
+    return this.jsonRequest(
+      "PATCH",
+      `/api/v1/characters/${encodeURIComponent(characterId)}/experiences/${encodeURIComponent(experienceId)}`,
+      patch,
+    );
+  }
+
+  async summarizeExperience(
+    characterId: string,
+    experienceId: string,
+  ): Promise<{
+    character_uuid: string;
+    experience_id: string;
+    summary: string;
+  }> {
+    return this.jsonRequest(
+      "POST",
+      `/api/v1/characters/${encodeURIComponent(characterId)}/experiences/${encodeURIComponent(experienceId)}/summarize`,
+      {},
+    );
+  }
+
   async getExperienceStream(
     characterId: string,
     experienceId: string,

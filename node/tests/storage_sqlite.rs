@@ -133,6 +133,7 @@ fn local_append_is_idempotent_validates_and_survives_reopen() {
         EventPayload::ExperienceCreated {
             experience_id: exp_id,
             title: Some("SQLite test".into()),
+            summary: None,
             kind: ExperienceKind::Direct {
                 peer_user_id: "owner".into(),
             },
@@ -370,6 +371,7 @@ fn online_backup_restores_synced_pending_and_cursors_identically() {
         EventPayload::ExperienceCreated {
             experience_id: exp_id,
             title: Some("Backup check".into()),
+            summary: None,
             kind: ExperienceKind::Direct {
                 peer_user_id: "owner".into(),
             },
@@ -445,6 +447,7 @@ async fn store_handle_serializes_concurrent_async_writes_without_lock_errors() {
             EventPayload::ExperienceCreated {
                 experience_id: exp_id,
                 title: Some("Concurrent writes".into()),
+                summary: None,
                 kind: ExperienceKind::Direct {
                     peer_user_id: "owner".into(),
                 },

@@ -207,6 +207,7 @@ async fn slow_bash_transitions_to_background_and_injects_completion_event() {
                 animus_node::core::EventPayload::ExperienceCreated {
                     experience_id: Uuid::now_v7(),
                     title: Some("Background task".into()),
+                    summary: None,
                     kind: animus_node::core::ExperienceKind::Direct {
                         peer_user_id: "owner".into(),
                     },

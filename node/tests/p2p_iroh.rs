@@ -1412,6 +1412,7 @@ async fn observe_group_member_pulls_stream_but_cannot_chat_and_stranger_hidden_f
                 EventPayload::ExperienceCreated {
                     experience_id: exp_owner_direct,
                     title: Some("Private Solo".into()),
+                    summary: None,
                     kind: ExperienceKind::Direct {
                         peer_user_id: alice_user.user_id(),
                     },
@@ -1441,6 +1442,7 @@ async fn observe_group_member_pulls_stream_but_cannot_chat_and_stranger_hidden_f
                 EventPayload::ExperienceCreated {
                     experience_id: exp_group,
                     title: Some("Group Room".into()),
+                    summary: None,
                     kind: ExperienceKind::Group,
                     participants: BTreeSet::from([alice_user.user_id(), bob_obs_user.user_id()]),
                     tags: BTreeSet::new(),
@@ -1845,6 +1847,7 @@ async fn p2p_remote_read_image_and_provisional_tail_work_over_animus_rpc_2() {
         EventPayload::ExperienceCreated {
             experience_id: tail_exp_id,
             title: Some("Tail Exp".into()),
+            summary: None,
             kind: ExperienceKind::Direct {
                 peer_user_id: owner_user.user_id(),
             },
@@ -2977,6 +2980,7 @@ async fn update_participants_requires_monotonic_seq_and_fresh_root_signature() {
                 EventPayload::ExperienceCreated {
                     experience_id: exp_group,
                     title: Some("Council".into()),
+                    summary: None,
                     kind: ExperienceKind::Group,
                     participants: initial_set.clone(),
                     tags: BTreeSet::new(),

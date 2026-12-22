@@ -147,6 +147,7 @@ async fn per_experience_upload_and_metered_backup_prompt_flow_end_to_end() {
                     EventPayload::ExperienceCreated {
                         experience_id: exp_id,
                         title: Some(title.into()),
+                        summary: None,
                         kind: ExperienceKind::Direct {
                             peer_user_id: "owner".into(),
                         },
