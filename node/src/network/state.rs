@@ -1516,6 +1516,14 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
             self.store.clone(),
         )?;
         if self.personal_node {
+            crate::runtime::tools::skills::habitat::register(
+                &plugins,
+                char_cfg.resolved_uuid(),
+                char_cfg.scope_key(),
+                &node_cfg.device_id,
+                self.store.clone(),
+                self.plugin_manager.plugins_dir().to_owned(),
+            )?;
             super::routes_files::register_publish(
                 &plugins,
                 &char_cfg.scope_key(),

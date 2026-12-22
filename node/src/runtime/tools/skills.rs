@@ -7,6 +7,8 @@
 //!   or external friend contexts) and every mutation is recorded as an immutable
 //!   `EventPayload::SkillChanged` event with `actor: SkillActor::Agent` and `reason`.
 
+pub mod habitat;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};

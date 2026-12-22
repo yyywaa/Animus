@@ -236,6 +236,17 @@ impl PluginRegistry {
         Ok(slugs)
     }
 
+    /// Plugin Center needs only the names, not the contents of every reference file.
+    pub(super) fn skill_slugs(&self, id: &str, scope: Option<&str>) -> Vec<String> {
+        let Ok(skills) = self.skills.read() else {
+            return Vec::new();
+        };
+        skills.keys()
+            .filter(|(pid, _, cid)| pid == id && cid.as_deref() == scope)
+            .map(|(_, slug, _)| slug.clone())
+            .collect()
+    }
+
     /// Lists all read-only plugin skills visible to `cid_from_runtime`
     /// (global `None` skills plus character-scoped skills).
     pub fn list_plugin_skills(&self, cid_from_runtime: Option<&str>) -> Vec<PluginSkillEntry> {

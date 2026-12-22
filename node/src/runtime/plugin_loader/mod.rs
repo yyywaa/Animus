@@ -886,6 +886,7 @@ impl PluginManager {
                 continue;
             }
             let (name, desc) = builtin_metadata(&reg.plugin_id);
+            let skills = self.registry.skill_slugs(&reg.plugin_id, reg.character_scope.as_deref());
             out.push(PluginRecord {
                 id: reg.plugin_id,
                 name: name.to_string(),
@@ -909,7 +910,7 @@ impl PluginManager {
                 permission_schema: Vec::new(),
                 permissions: BTreeMap::new(),
                 auth_status: None,
-                skills: Vec::new(),
+                skills,
                 capabilities: reg.capabilities,
             });
         }
@@ -1197,6 +1198,10 @@ fn builtin_metadata(plugin_id: &str) -> (&'static str, &'static str) {
             "Core Iroh P2P",
             "Built-in peer discovery and cross-device tool routing.",
         ),
+        "core.habitat" => (
+            "Nest Field Guide",
+            "Private device notes, plugin location and a guide to making tools.",
+        ),
         "core.memory" => (
             "Core Memory & Experience",
             "Built-in memory layers, experience timeline, and compact expansion tools.",
@@ -1457,7 +1462,7 @@ fn save_state_file(path: &Path, state: &PluginsStateFile) -> Result<(), String> 
 pub const CORE_PLUGINS_PLUGIN_ID: &str = "core.plugins";
 
 /// Registers the built-in `plugins.reload` tool so an agent can hot-reload
-/// disk-backed plugins on the current (or a remote peer) device without
+/// disk-backed plugins on the current device without
 /// rebuilding its warm Prefix Cache.
 pub fn register_plugin_reload_tool(
     registry: &PluginRegistry,
@@ -1475,8 +1480,8 @@ impl crate::runtime::plugin::HostCapability for PluginReloadTool {
     fn spec(&self) -> CapabilitySpec {
         CapabilitySpec {
             name: "plugins.reload".into(),
-            signature: "{ plugin_id?: string, device?: string } -> { loaded, disabled, errors, plugins }".into(),
-            description: "Hot-reload disk-backed plugins (`js`, `command`, `mcp`) on this or a paired peer device so newly written/edited tools become immediately callable without resetting Prefix Cache.".into(),
+            signature: "{ plugin_id?: string } -> { loaded, disabled, errors, plugins }".into(),
+            description: "Hot-reload disk-backed plugins (`js`, `command`, `mcp`) on this device only. All plugins are rescanned. plugin_id filters the returned plugin details.".into(),
         }
     }
 

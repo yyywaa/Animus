@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "id": "first-light",
+  "name": "First Light",
+  "scope": "node",
+  "kind": "js",
+  "entry": "index.js",
+  "capabilities": [{
+    "name": "first-light.greet",
+    "signature": "{} -> { greeting: string }",
+    "description": "A small greeting from this nest.",
+    "export": "greet"
+  }]
+}

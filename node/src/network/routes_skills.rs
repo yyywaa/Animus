@@ -324,7 +324,7 @@ mod tests {
 
         let registry = PluginRegistry::new();
         let guardrails = SecurityGuardrails::default_for_data_dir(Some(&root), &[], None, true);
-        let pm = PluginManager::new(&root, registry.clone(), guardrails);
+        let pm = PluginManager::new(&root, registry.clone(), guardrails.clone());
         let summary = pm.reload_all().await;
         assert!(summary.errors.is_empty(), "errors: {:?}", summary.errors);
         assert!(summary.loaded.contains(&"chem-bundle".to_string()));
@@ -477,6 +477,56 @@ mod tests {
         registry.unregister_plugin_all_scopes("chem-bundle").unwrap();
         assert!(registry.list_plugin_skills(None).is_empty());
         assert!(!registry.list_specs(None).iter().any(|s| s.name == "chem.ping"));
+
+        // The built-in guide must work from its shipped files in an actual nest.
+        crate::runtime::register_plugin_reload_tool(&registry, pm.clone()).unwrap();
+        let register_nest = |device| {
+            crate::runtime::tools::skills::habitat::register(
+                &registry, char_uuid, "cloudra".into(), device, store.clone(),
+                pm.plugins_dir().to_owned(),
+            ).unwrap();
+        };
+        register_nest("mac");
+        let call = |name, args, exp| {
+            registry.invoke_in_experience(name, args, Some("cloudra".into()), Some(exp))
+        };
+        let here = call("habitat.here", json!({}), direct_exp).await.unwrap();
+        assert_eq!(here["plugins_dir"], json!(pm.plugins_dir()));
+        let dir = std::path::Path::new(here["plugins_dir"].as_str().unwrap()).join("first-light");
+        registry.register_plugin(
+            "core.coding", None,
+            vec![Arc::new(crate::runtime::tools::WriteTool::with_guardrails(root.clone(), guardrails))],
+        ).unwrap();
+        for file in ["index.js", "manifest.json"] {
+            let example = call(
+                "skill.read",
+                json!({"slug":"animus-habitat","path":format!("refs/{file}")}),
+                direct_exp,
+            ).await.unwrap();
+            assert_eq!(example["readonly"], true);
+            call("write", json!({"path":dir.join(file), "content":example["content"]}), direct_exp)
+                .await.unwrap();
+        }
+        let reload = call("plugins.reload", json!({}), direct_exp).await.unwrap();
+        assert_eq!(reload["errors"], json!({}));
+        let reply = call("first-light.greet", json!({}), direct_exp).await.unwrap();
+        assert_eq!(reply["greeting"], "Good morning, little ghost.");
+
+        let note = json!({"notes":"First Light works here", "reason":"tested locally"});
+        assert!(call("habitat.record", note.clone(), group_exp).await.is_err());
+        call("habitat.record", note.clone(), direct_exp).await.unwrap();
+        assert!(call("habitat.here", json!({}), group_exp).await.is_err());
+        let page = json!({"slug":here["slug"]});
+        assert!(call("skill.read", page.clone(), group_exp).await.is_err());
+        register_nest("vps");
+        let away = call("habitat.here", json!({}), direct_exp).await.unwrap();
+        assert_ne!(here["slug"], away["slug"]);
+        assert!(away["notes"].is_null());
+        let mac = call("skill.read", page, direct_exp).await.unwrap();
+        assert_eq!(mac["content"], note["notes"]);
+        register_nest("mac");
+        let home = call("habitat.here", json!({}), direct_exp).await.unwrap();
+        assert_eq!(home["notes"], note["notes"]);
 
         let _ = fs::remove_dir_all(root);
     }
