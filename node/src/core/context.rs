@@ -7,7 +7,10 @@ use super::event::{
     CharacterPolicy, CompactReference, EventEnvelope, EventPayload, ExperienceKind,
     ExperienceStatus, InputOrigin, MemorySlot, ModelOutputItem,
 };
-use super::state::{CheckpointRecord, CoreState, ExperienceSummary};
+use super::state::{
+    CheckpointRecord, CoreState, ExperienceSummary, ExperienceVisibilityScope,
+    is_experience_visible,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -676,12 +679,13 @@ fn format_experience_directory(
     let mut recent: Vec<&ExperienceSummary> = state
         .experiences
         .values()
-        .filter(|exp| match &active_exp.kind {
-            ExperienceKind::Direct { peer_user_id } => exp.is_visible_to(peer_user_id, viewer_policy),
-            ExperienceKind::Group => {
-                matches!(exp.kind, ExperienceKind::Group)
-                    && exp.is_visible_to_all(&active_exp.participants, viewer_policy)
-            }
+        .filter(|exp| {
+            is_experience_visible(
+                exp,
+                active_exp,
+                viewer_policy,
+                ExperienceVisibilityScope::Chat,
+            )
         })
         .collect();
 

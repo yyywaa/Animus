@@ -586,9 +586,26 @@ fn build_experience_context(
         .and_then(|s| s.title.as_deref())
         .unwrap_or("(untitled)");
 
-    let (checkpoint_summary, events_to_show): (Option<&str>, Vec<EventEnvelope>) =
+    let (previous_compact, events_to_show): (Option<String>, Vec<EventEnvelope>) =
         if let Some(cp) = state.latest_checkpoint(experience_id) {
             let covered = state.cumulative_covered_event_ids(cp.checkpoint_event_id);
+            let mut covered_range: Option<(i64, i64)> = None;
+            for ev in full_stream
+                .iter()
+                .filter(|ev| covered.contains(&ev.event_id))
+            {
+                covered_range = Some(match covered_range {
+                    None => (ev.occurred_at, ev.occurred_at),
+                    Some((min, max)) => (min.min(ev.occurred_at), max.max(ev.occurred_at)),
+                });
+            }
+            let range = covered_range
+                .map(|(min, max)| format!(", covered_at_ms: {min}..{max}"))
+                .unwrap_or_default();
+            let block = format!(
+                "## Previous Compact Summary (checkpoint_id: {}{range})\n{}",
+                cp.checkpoint_event_id, cp.summary
+            );
             let remaining = full_stream
                 .iter()
                 .filter(|ev| {
@@ -598,7 +615,7 @@ fn build_experience_context(
                 })
                 .cloned()
                 .collect();
-            (Some(cp.summary.as_str()), remaining)
+            (Some(block), remaining)
         } else {
             let all = full_stream
                 .iter()
@@ -612,18 +629,18 @@ fn build_experience_context(
         };
 
     let header = format!("# Experience: {title} ({experience_id})\n\n");
-    let body = format_events_section(checkpoint_summary, &events_to_show, undigested_ids);
+    let body = format_events_section(previous_compact, &events_to_show, undigested_ids);
     format!("{header}{body}")
 }
 
 fn format_events_section(
-    checkpoint_summary: Option<&str>,
+    previous_compact: Option<String>,
     events: &[EventEnvelope],
     undigested_ids: &BTreeSet<Uuid>,
 ) -> String {
     let mut sections = Vec::new();
-    if let Some(summary) = checkpoint_summary {
-        sections.push(format!("## Previous Compact Summary\n{summary}"));
+    if let Some(block) = previous_compact {
+        sections.push(block);
     }
 
     let mut lines = Vec::new();

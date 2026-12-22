@@ -22,7 +22,7 @@ use super::plugin::PluginRegistry;
 use super::sandbox::JsSandbox;
 use super::tools::TaskCompletionNotice;
 use super::tools::fs::read_local_image_data_url;
-use super::tools::memory::is_experience_visible_in_context;
+use crate::core::{ExperienceVisibilityScope, is_experience_visible};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnOutcome {
@@ -304,7 +304,12 @@ impl CharacterRuntime {
         }
         for (&(_, active), ctx) in &mut self.contexts {
             if self.state.experiences.get(&active).is_some_and(|current| {
-                is_experience_visible_in_context(exp, current, &self.state.policy)
+                is_experience_visible(
+                    exp,
+                    current,
+                    &self.state.policy,
+                    ExperienceVisibilityScope::Chat,
+                )
             }) {
                 ctx.append_peer_hint(exp_id, source);
             }
@@ -415,7 +420,12 @@ impl CharacterRuntime {
                 continue;
             };
             for summary in &hints {
-                if is_experience_visible_in_context(summary, active_exp, &new_state.policy) {
+                if is_experience_visible(
+                    summary,
+                    active_exp,
+                    &new_state.policy,
+                    ExperienceVisibilityScope::Chat,
+                ) {
                     ctx.append_directory_hint(summary);
                     any_hint_appended = true;
                 }

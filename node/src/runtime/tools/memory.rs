@@ -6,12 +6,13 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::core::{
-    CharacterPolicy, CoreState, EventEnvelope, EventPayload, ExperienceKind, ExperienceStatus,
-    ExperienceSummary, MemorySlot, MemoryUpdateSource, normalize_experience_summary,
-    normalize_experience_tag, normalize_experience_tags,
+    CoreState, EventEnvelope, EventPayload, ExperienceKind, ExperienceStatus,
+    ExperienceVisibilityScope, MemorySlot, MemoryUpdateSource, is_experience_visible,
+    normalize_experience_summary, normalize_experience_tag, normalize_experience_tags,
 };
 use crate::network::P2pNode;
 use crate::runtime::plugin::{BoxFuture, CapabilitySpec, HostCapability, PluginRegistry};
+use crate::storage::sqlite::ExperienceQuery;
 use crate::storage::{CloudSyncClient, StoreHandle};
 
 pub const CORE_MEMORY_PLUGIN_ID: &str = "core.memory";
@@ -55,7 +56,6 @@ pub fn register_memory_tools_for_uuid(
 ) -> Result<(), String> {
     let scope_key = scope_key.into();
     let ctx = MemoryToolContext {
-        character_id: character_uuid.to_string(),
         character_uuid,
         device_id: device_id.into(),
         store,
@@ -76,28 +76,373 @@ pub fn register_memory_tools_for_uuid(
     Ok(())
 }
 
-/// Returns whether `target` experience is visible from within `active` experience
-/// under `policy`:
-/// - `Direct { peer_user_id }`: `target.is_visible_to(peer_user_id, policy)`
-/// - `Group`: `target` must also be `Group` AND jointly visible to every participant in `active`.
-pub(crate) fn is_experience_visible_in_context(
-    target: &ExperienceSummary,
-    active: &ExperienceSummary,
-    policy: &CharacterPolicy,
-) -> bool {
-    match &active.kind {
-        ExperienceKind::Direct { peer_user_id } => target.is_visible_to(peer_user_id, policy),
-        ExperienceKind::Group => {
-            matches!(target.kind, ExperienceKind::Group)
-                && target.is_visible_to_all(&active.participants, policy)
+pub(crate) async fn read_experience_list(
+    store: &StoreHandle,
+    character_uuid: Uuid,
+    active_experience_id: Option<Uuid>,
+    scope: ExperienceVisibilityScope,
+    args: &Value,
+) -> Result<Value, String> {
+    let since = args.get("since").and_then(Value::as_i64);
+    let until = args.get("until").and_then(Value::as_i64);
+    let status_filter = match args.get("status").and_then(Value::as_str) {
+        None => None,
+        Some("active") => Some(ExperienceStatus::Active),
+        Some("completed") => Some(ExperienceStatus::Completed),
+        Some(other) => return Err(format!("invalid status `{other}`")),
+    };
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .map(|v| v as usize)
+        .unwrap_or(100);
+    let tag_filters: Vec<String> = args
+        .get("tags")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .filter_map(normalize_experience_tag)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let active_id = active_experience_id.ok_or_else(|| {
+        "forbidden: experience.list requires an active experience context (fail-closed)"
+            .to_string()
+    })?;
+    let state = load_read_state(store, character_uuid).await?;
+    let active_exp = state.experiences.get(&active_id).ok_or_else(|| {
+        format!("forbidden: active experience `{active_id}` is unknown (fail-closed)")
+    })?;
+
+    let mut list: Vec<_> = state
+        .experiences
+        .values()
+        .filter(|exp| {
+            if !is_experience_visible(exp, active_exp, &state.policy, scope) {
+                return false;
+            }
+            if let Some(s) = since
+                && exp.last_active_at < s
+            {
+                return false;
+            }
+            if let Some(u) = until
+                && exp.created_at > u
+            {
+                return false;
+            }
+            if let Some(st) = status_filter
+                && exp.status != st
+            {
+                return false;
+            }
+            if !tag_filters.is_empty() && !tag_filters.iter().all(|t| exp.tags.contains(t)) {
+                return false;
+            }
+            true
+        })
+        .collect();
+
+    list.sort_by(|a, b| {
+        b.last_active_at
+            .cmp(&a.last_active_at)
+            .then_with(|| b.experience_id.cmp(&a.experience_id))
+    });
+    list.truncate(limit);
+
+    let items: Vec<Value> = list
+        .into_iter()
+        .map(|exp| {
+            json!({
+                "experience_id": exp.experience_id,
+                "title": exp.title,
+                "summary": exp.summary,
+                "tags": exp.tags,
+                "status": exp.status,
+                "source_device_id": exp.source_device_id,
+                "created_at": exp.created_at,
+                "last_active_at": exp.last_active_at,
+                "latest_checkpoint_id": exp.latest_checkpoint_id,
+            })
+        })
+        .collect();
+
+    Ok(json!({ "experiences": items }))
+}
+
+pub(crate) async fn read_experience_search(
+    store: &StoreHandle,
+    character_uuid: Uuid,
+    active_experience_id: Option<Uuid>,
+    scope: ExperienceVisibilityScope,
+    mut query: ExperienceQuery,
+) -> Result<Value, String> {
+    let active_id = active_experience_id.ok_or_else(|| {
+        "forbidden: experience.search requires an active experience context (fail-closed)"
+            .to_string()
+    })?;
+    query.validate()?;
+    let desired_limit = query.limit.unwrap_or(8).min(20);
+
+    let state = load_read_state(store, character_uuid).await?;
+    let active_exp = state.experiences.get(&active_id).ok_or_else(|| {
+        format!("forbidden: active experience `{active_id}` is unknown (fail-closed)")
+    })?;
+    let allowed_ids: Vec<Uuid> = state
+        .experiences
+        .values()
+        .filter(|exp| is_experience_visible(exp, active_exp, &state.policy, scope))
+        .map(|exp| exp.experience_id)
+        .collect();
+
+    query.allowed_experience_ids = Some(allowed_ids);
+    query.limit = Some(desired_limit);
+    let mut hits = store
+        .search_experiences(character_uuid, query)
+        .await
+        .map_err(|e| e.to_string())?;
+    for hit in &mut hits {
+        hit.text = hit.text.chars().take(1000).collect();
+    }
+    Ok(json!({ "hits": hits }))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn read_experience_open(
+    store: &StoreHandle,
+    peer: Option<&P2pNode>,
+    cloud: Option<&CloudSyncClient>,
+    character_uuid: Uuid,
+    active_experience_id: Option<Uuid>,
+    scope: ExperienceVisibilityScope,
+    args: &Value,
+) -> Result<Value, String> {
+    let exp_id_str = args
+        .get("experience_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing string `experience_id`".to_string())?;
+    let exp_id = Uuid::parse_str(exp_id_str)
+        .map_err(|e| format!("invalid `experience_id`: {e}"))?;
+    let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(100) as usize;
+
+    if scope == ExperienceVisibilityScope::Dream
+        && (args.get("source_peer").is_some_and(|v| !v.is_null())
+            || args.get("device").is_some_and(|v| !v.is_null()))
+    {
+        return Err(
+            "forbidden: source_peer/device overrides are not available during Dreaming".to_string(),
+        );
+    }
+
+    let state = load_read_state(store, character_uuid).await?;
+    check_experience_visibility(&state, exp_id, active_experience_id, scope)?;
+
+    let character_key = character_uuid.to_string();
+    let mut stream = store
+        .load_experience_stream(&character_key, exp_id)
+        .await
+        .map_err(|e| format!("failed to load stream: {e}"))?;
+
+    // Tier 2: on-demand pull from Cloudflare D1 (always check for newer cloud events when configured).
+    let mut pulled_from_cloud = false;
+    let mut cloud_warning: Option<String> = None;
+    if let Some(client) = cloud {
+        match client
+            .pull_experience_stream(store, &character_key, exp_id, 500)
+            .await
+        {
+            Ok(pulled) if pulled > 0 => {
+                pulled_from_cloud = true;
+                stream = store
+                    .load_experience_stream(&character_key, exp_id)
+                    .await
+                    .map_err(|e| format!("failed to reload cached stream: {e}"))?;
+            }
+            Ok(_) => {}
+            Err(err) => {
+                cloud_warning = Some(err);
+            }
         }
     }
+
+    // Tier 3: optional Iroh direct pull for unsynced provisional tail from source peer.
+    let mut provisional_ids = Vec::new();
+    let mut peer_warning: Option<String> = None;
+    let requested = if scope == ExperienceVisibilityScope::Dream {
+        None
+    } else {
+        args.get("source_peer")
+            .map(|v| v.as_str().ok_or("source_peer must be a string"))
+            .transpose()?
+    };
+    let missing = state.experiences.get(&exp_id).filter(|exp| {
+        exp.stream_tip
+            .is_some_and(|tip| !stream.iter().any(|e| e.event_id == tip))
+    });
+    let inferred = missing
+        .and_then(|exp| exp.source_endpoint.as_deref())
+        .filter(|source| state.policy.sync_device_ids.contains(*source))
+        .filter(|source| peer.is_none_or(|node| node.endpoint_id() != *source));
+    if let Some(source) = requested.or(inferred) {
+        match peer {
+            None => {
+                peer_warning = Some("P2P unavailable on this device".to_string());
+            }
+            Some(node) => {
+                match node
+                    .pull_paired_tail(
+                        source,
+                        character_uuid,
+                        exp_id,
+                        stream.last().map(|event| event.event_id),
+                    )
+                    .await
+                {
+                    Ok(tail) => {
+                        let mut seen: BTreeSet<_> =
+                            stream.iter().map(|event| event.event_id).collect();
+                        for event in tail {
+                            if seen.insert(event.event_id) {
+                                provisional_ids.push(event.event_id);
+                                stream.push(event);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        if stream.is_empty() {
+                            return Err(err);
+                        }
+                        peer_warning = Some(format!(
+                            "source peer `{source}` unreachable (returning cached events only): {err}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(tip) = missing.and_then(|exp| exp.stream_tip)
+        && !stream.iter().any(|ev| ev.event_id == tip)
+        && peer_warning.is_none()
+    {
+        peer_warning = Some("Latest stream events are not yet available on this device".into());
+    }
+    state.retain_visible_stream(&mut stream);
+    let total = stream.len();
+    let page: Vec<_> = stream.into_iter().skip(offset).take(limit).collect();
+
+    let mut result = json!({
+        "experience_id": exp_id,
+        "offset": offset,
+        "total": total,
+        "events": page,
+    });
+    if pulled_from_cloud {
+        result["fetched_from_cloud"] = json!(true);
+    }
+    if let Some(warn) = cloud_warning {
+        result["cloud_warning"] = json!(warn);
+    }
+    if requested.or(inferred).is_some() {
+        result["provisional_event_ids"] = json!(provisional_ids);
+    }
+    if let Some(warn) = peer_warning {
+        result["peer_warning"] = json!(warn);
+    }
+    Ok(result)
+}
+
+pub(crate) async fn read_experience_expand_compact(
+    store: &StoreHandle,
+    character_uuid: Uuid,
+    active_experience_id: Option<Uuid>,
+    scope: ExperienceVisibilityScope,
+    args: &Value,
+) -> Result<Value, String> {
+    let cp_id_str = args
+        .get("checkpoint_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing string `checkpoint_id`".to_string())?;
+    let cp_id = Uuid::parse_str(cp_id_str)
+        .map_err(|e| format!("invalid `checkpoint_id`: {e}"))?;
+    let include_previous = args
+        .get("include_previous")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(200) as usize;
+
+    let state = load_read_state(store, character_uuid).await?;
+    let record = state
+        .checkpoints
+        .get(&cp_id)
+        .ok_or_else(|| format!("unknown compact checkpoint `{cp_id}`"))?;
+    check_experience_visibility(&state, record.experience_id, active_experience_id, scope)?;
+
+    let mut target_ids = BTreeSet::new();
+    let mut visited = BTreeSet::new();
+    let mut cursor = Some(cp_id);
+    while let Some(cp) = cursor {
+        if !visited.insert(cp) {
+            break;
+        }
+        let node = state
+            .checkpoints
+            .get(&cp)
+            .ok_or_else(|| format!("unknown compact checkpoint `{cp}`"))?;
+        if node.experience_id != record.experience_id {
+            return Err(format!(
+                "forbidden: checkpoint `{cp}` belongs to another experience"
+            ));
+        }
+        target_ids.extend(node.direct_covered_event_ids.iter().copied());
+        cursor = if include_previous {
+            node.previous_checkpoint_id
+        } else {
+            None
+        };
+    }
+
+    let mut stream = store
+        .load_experience_stream(&character_uuid.to_string(), record.experience_id)
+        .await
+        .map_err(|e| format!("failed to load stream: {e}"))?;
+
+    state.retain_visible_stream(&mut stream);
+    let matched: Vec<EventEnvelope> = stream
+        .into_iter()
+        .filter(|ev| target_ids.contains(&ev.event_id))
+        .collect();
+    let total = matched.len();
+    let page: Vec<_> = matched.into_iter().skip(offset).take(limit).collect();
+
+    Ok(json!({
+        "checkpoint_id": record.checkpoint_event_id,
+        "experience_id": record.experience_id,
+        "previous_checkpoint_id": record.previous_checkpoint_id,
+        "include_previous": include_previous,
+        "offset": offset,
+        "total": total,
+        "events": page,
+    }))
+}
+
+async fn load_read_state(store: &StoreHandle, character_uuid: Uuid) -> Result<CoreState, String> {
+    let events = store
+        .load_events(character_uuid)
+        .await
+        .map_err(|e| format!("failed to load events: {e}"))?;
+    Ok(CoreState::fold(character_uuid, &events))
 }
 
 fn check_experience_visibility(
     state: &CoreState,
     target_exp_id: Uuid,
     active_experience_id: Option<Uuid>,
+    scope: ExperienceVisibilityScope,
 ) -> Result<(), String> {
     let active_id = active_experience_id.ok_or_else(|| {
         "forbidden: active experience context is required (fail-closed)".to_string()
@@ -108,7 +453,7 @@ fn check_experience_visibility(
     let target_exp = state.experiences.get(&target_exp_id).ok_or_else(|| {
         format!("forbidden: experience `{target_exp_id}` is not visible in current context")
     })?;
-    if !is_experience_visible_in_context(target_exp, active_exp, &state.policy) {
+    if !is_experience_visible(target_exp, active_exp, &state.policy, scope) {
         return Err(format!(
             "forbidden: experience `{target_exp_id}` is not visible in current context"
         ));
@@ -118,7 +463,6 @@ fn check_experience_visibility(
 
 #[derive(Clone)]
 struct MemoryToolContext {
-    character_id: String,
     character_uuid: Uuid,
     device_id: String,
     store: StoreHandle,
@@ -173,93 +517,14 @@ impl HostCapability for ExperienceListTool {
     ) -> BoxFuture<'_, Result<Value, String>> {
         let ctx = self.0.clone();
         Box::pin(async move {
-            let since = args.get("since").and_then(Value::as_i64);
-            let until = args.get("until").and_then(Value::as_i64);
-            let status_filter = match args.get("status").and_then(Value::as_str) {
-                None => None,
-                Some("active") => Some(ExperienceStatus::Active),
-                Some("completed") => Some(ExperienceStatus::Completed),
-                Some(other) => return Err(format!("invalid status `{other}`")),
-            };
-            let limit = args
-                .get("limit")
-                .and_then(Value::as_u64)
-                .map(|v| v as usize)
-                .unwrap_or(100);
-            let tag_filters: Vec<String> = args
-                .get("tags")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .filter_map(normalize_experience_tag)
-                        .collect()
-                })
-                .unwrap_or_default();
-
-            let active_id = experience_id.ok_or_else(|| {
-                "forbidden: experience.list requires an active experience context (fail-closed)"
-                    .to_string()
-            })?;
-            let state = ctx.load_state().await?;
-            let active_exp = state.experiences.get(&active_id).ok_or_else(|| {
-                format!("forbidden: active experience `{active_id}` is unknown (fail-closed)")
-            })?;
-
-            let mut list: Vec<_> = state
-                .experiences
-                .values()
-                .filter(|exp| {
-                    if !is_experience_visible_in_context(exp, active_exp, &state.policy) {
-                        return false;
-                    }
-                    if let Some(s) = since
-                        && exp.last_active_at < s
-                    {
-                        return false;
-                    }
-                    if let Some(u) = until
-                        && exp.created_at > u
-                    {
-                        return false;
-                    }
-                    if let Some(st) = status_filter
-                        && exp.status != st
-                    {
-                        return false;
-                    }
-                    if !tag_filters.is_empty() && !tag_filters.iter().all(|t| exp.tags.contains(t)) {
-                        return false;
-                    }
-                    true
-                })
-                .collect();
-
-            list.sort_by(|a, b| {
-                b.last_active_at
-                    .cmp(&a.last_active_at)
-                    .then_with(|| b.experience_id.cmp(&a.experience_id))
-            });
-            list.truncate(limit);
-
-            let items: Vec<Value> = list
-                .into_iter()
-                .map(|exp| {
-                    json!({
-                        "experience_id": exp.experience_id,
-                        "title": exp.title,
-                        "summary": exp.summary,
-                        "tags": exp.tags,
-                        "status": exp.status,
-                        "source_device_id": exp.source_device_id,
-                        "created_at": exp.created_at,
-                        "last_active_at": exp.last_active_at,
-                        "latest_checkpoint_id": exp.latest_checkpoint_id,
-                    })
-                })
-                .collect();
-
-            Ok(json!({ "experiences": items }))
+            read_experience_list(
+                &ctx.store,
+                ctx.character_uuid,
+                experience_id,
+                ExperienceVisibilityScope::Chat,
+                &args,
+            )
+            .await
         })
     }
 }
@@ -287,38 +552,16 @@ impl HostCapability for ExperienceSearchTool {
     ) -> BoxFuture<'_, Result<Value, String>> {
         let ctx = self.0.clone();
         Box::pin(async move {
-            let active_id = experience_id.ok_or_else(|| {
-                "forbidden: experience.search requires an active experience context (fail-closed)"
-                    .to_string()
-            })?;
-            let mut query: crate::storage::sqlite::ExperienceQuery =
+            let query: ExperienceQuery =
                 serde_json::from_value(args).map_err(|e| e.to_string())?;
-            query.validate()?;
-            let desired_limit = query.limit.unwrap_or(8).min(20);
-            query.limit = Some(100);
-
-            let state = ctx.load_state().await?;
-            let active_exp = state.experiences.get(&active_id).ok_or_else(|| {
-                format!("forbidden: active experience `{active_id}` is unknown (fail-closed)")
-            })?;
-            let allowed_exp_ids: std::collections::HashSet<String> = state
-                .experiences
-                .values()
-                .filter(|exp| is_experience_visible_in_context(exp, active_exp, &state.policy))
-                .map(|exp| exp.experience_id.to_string())
-                .collect();
-
-            let mut hits = ctx
-                .store
-                .search_experiences(ctx.character_uuid, query)
-                .await
-                .map_err(|e| e.to_string())?;
-            hits.retain(|hit| allowed_exp_ids.contains(&hit.experience_id));
-            hits.truncate(desired_limit);
-            for hit in &mut hits {
-                hit.text = hit.text.chars().take(1000).collect();
-            }
-            Ok(json!({ "hits": hits }))
+            read_experience_search(
+                &ctx.store,
+                ctx.character_uuid,
+                experience_id,
+                ExperienceVisibilityScope::Chat,
+                query,
+            )
+            .await
         })
     }
 }
@@ -348,133 +591,16 @@ impl HostCapability for ExperienceOpenTool {
         let peer = self.1.clone();
         let cloud = self.2.clone();
         Box::pin(async move {
-            let exp_id_str = args
-                .get("experience_id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "missing string `experience_id`".to_string())?;
-            let exp_id = Uuid::parse_str(exp_id_str)
-                .map_err(|e| format!("invalid `experience_id`: {e}"))?;
-            let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
-            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(100) as usize;
-
-            let state = ctx.load_state().await?;
-            check_experience_visibility(&state, exp_id, active_experience_id)?;
-
-            let mut stream = ctx
-                .store
-                .load_experience_stream(&ctx.character_id, exp_id)
-                .await
-                .map_err(|e| format!("failed to load stream: {e}"))?;
-
-            // Tier 2: on-demand pull from Cloudflare D1 (always check for newer cloud events when configured).
-            let mut pulled_from_cloud = false;
-            let mut cloud_warning: Option<String> = None;
-            if let Some(client) = &cloud {
-                match client
-                    .pull_experience_stream(&ctx.store, &ctx.character_id, exp_id, 500)
-                    .await
-                {
-                    Ok(pulled) if pulled > 0 => {
-                        pulled_from_cloud = true;
-                        stream = ctx
-                            .store
-                            .load_experience_stream(&ctx.character_id, exp_id)
-                            .await
-                            .map_err(|e| format!("failed to reload cached stream: {e}"))?;
-                    }
-                    Ok(_) => {}
-                    Err(err) => {
-                        cloud_warning = Some(err);
-                    }
-                }
-            }
-
-            // Tier 3: optional Iroh direct pull for unsynced provisional tail from source peer.
-            let mut provisional_ids = Vec::new();
-            let mut peer_warning: Option<String> = None;
-            let requested = args
-                .get("source_peer")
-                .map(|v| v.as_str().ok_or("source_peer must be a string"))
-                .transpose()?;
-            let missing = state.experiences.get(&exp_id).filter(|exp| {
-                exp.stream_tip
-                    .is_some_and(|tip| !stream.iter().any(|e| e.event_id == tip))
-            });
-            let inferred = missing
-                .and_then(|exp| exp.source_endpoint.as_deref())
-                .filter(|source| state.policy.sync_device_ids.contains(*source))
-                .filter(|source| {
-                    peer.as_ref()
-                        .is_none_or(|node| node.endpoint_id() != *source)
-                });
-            if let Some(source) = requested.or(inferred) {
-                match peer.as_ref() {
-                    None => {
-                        peer_warning = Some("P2P unavailable on this device".to_string());
-                    }
-                    Some(node) => {
-                        match node
-                            .pull_paired_tail(
-                                source,
-                                ctx.character_uuid,
-                                exp_id,
-                                stream.last().map(|event| event.event_id),
-                            )
-                            .await
-                        {
-                            Ok(tail) => {
-                                let mut seen: BTreeSet<_> =
-                                    stream.iter().map(|event| event.event_id).collect();
-                                for event in tail {
-                                    if seen.insert(event.event_id) {
-                                        provisional_ids.push(event.event_id);
-                                        stream.push(event);
-                                    }
-                                }
-                            }
-                            Err(err) => {
-                                if stream.is_empty() {
-                                    return Err(err);
-                                }
-                                peer_warning = Some(format!(
-                                    "source peer `{source}` unreachable (returning cached events only): {err}"
-                                ));
-                            }
-                        }
-                    }
-                }
-            }
-
-            if let Some(tip) = missing.and_then(|exp| exp.stream_tip)
-                && !stream.iter().any(|ev| ev.event_id == tip)
-                && peer_warning.is_none()
-            {
-                peer_warning =
-                    Some("Latest stream events are not yet available on this device".into());
-            }
-            state.retain_visible_stream(&mut stream);
-            let total = stream.len();
-            let page: Vec<_> = stream.into_iter().skip(offset).take(limit).collect();
-
-            let mut result = json!({
-                "experience_id": exp_id,
-                "offset": offset,
-                "total": total,
-                "events": page,
-            });
-            if pulled_from_cloud {
-                result["fetched_from_cloud"] = json!(true);
-            }
-            if let Some(warn) = cloud_warning {
-                result["cloud_warning"] = json!(warn);
-            }
-            if requested.or(inferred).is_some() {
-                result["provisional_event_ids"] = json!(provisional_ids);
-            }
-            if let Some(warn) = peer_warning {
-                result["peer_warning"] = json!(warn);
-            }
-            Ok(result)
+            read_experience_open(
+                &ctx.store,
+                peer.as_ref(),
+                cloud.as_ref(),
+                ctx.character_uuid,
+                active_experience_id,
+                ExperienceVisibilityScope::Chat,
+                &args,
+            )
+            .await
         })
     }
 }
@@ -502,56 +628,14 @@ impl HostCapability for ExperienceExpandCompactTool {
     ) -> BoxFuture<'_, Result<Value, String>> {
         let ctx = self.0.clone();
         Box::pin(async move {
-            let cp_id_str = args
-                .get("checkpoint_id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "missing string `checkpoint_id`".to_string())?;
-            let cp_id = Uuid::parse_str(cp_id_str)
-                .map_err(|e| format!("invalid `checkpoint_id`: {e}"))?;
-            let include_previous = args
-                .get("include_previous")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
-            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(200) as usize;
-
-            let state = ctx.load_state().await?;
-            let record = state
-                .checkpoints
-                .get(&cp_id)
-                .ok_or_else(|| format!("unknown compact checkpoint `{cp_id}`"))?;
-
-            check_experience_visibility(&state, record.experience_id, active_experience_id)?;
-
-            let target_ids: BTreeSet<Uuid> = if include_previous {
-                state.cumulative_covered_event_ids(cp_id)
-            } else {
-                record.direct_covered_event_ids.iter().copied().collect()
-            };
-
-            let mut stream = ctx
-                .store
-                .load_experience_stream(&ctx.character_id, record.experience_id)
-                .await
-                .map_err(|e| format!("failed to load stream: {e}"))?;
-
-            state.retain_visible_stream(&mut stream);
-            let matched: Vec<EventEnvelope> = stream
-                .into_iter()
-                .filter(|ev| target_ids.contains(&ev.event_id))
-                .collect();
-            let total = matched.len();
-            let page: Vec<_> = matched.into_iter().skip(offset).take(limit).collect();
-
-            Ok(json!({
-                "checkpoint_id": record.checkpoint_event_id,
-                "experience_id": record.experience_id,
-                "previous_checkpoint_id": record.previous_checkpoint_id,
-                "include_previous": include_previous,
-                "offset": offset,
-                "total": total,
-                "events": page,
-            }))
+            read_experience_expand_compact(
+                &ctx.store,
+                ctx.character_uuid,
+                active_experience_id,
+                ExperienceVisibilityScope::Chat,
+                &args,
+            )
+            .await
         })
     }
 }
@@ -662,7 +746,12 @@ impl HostCapability for ExperienceUpdateTool {
                     .or_else(|| state.resolve_target_experience())
                     .ok_or_else(|| "no active experience to update".to_string())?,
             };
-            check_experience_visibility(&state, exp_id, active_experience_id)?;
+            check_experience_visibility(
+                &state,
+                exp_id,
+                active_experience_id,
+                ExperienceVisibilityScope::Chat,
+            )?;
 
             let title = args.get("title").and_then(Value::as_str).map(str::to_string);
             let summary = match args.get("summary").and_then(Value::as_str) {
@@ -1070,5 +1159,802 @@ impl HostCapability for MemoryUpdatePrivateTool {
                 "updated": true,
             }))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use serde_json::json;
+    use uuid::Uuid;
+
+    use super::{
+        read_experience_expand_compact, read_experience_list, read_experience_open,
+        read_experience_search,
+    };
+    use crate::core::{
+        CharacterPolicy, CompactTrigger, EventEnvelope, EventPayload, ExperienceKind,
+        ExperienceVisibilityScope, GroupAccessRole, InputOrigin,
+    };
+    use crate::storage::sqlite::ExperienceQuery;
+    use crate::storage::{DataPaths, SqliteStore, StoreHandle};
+
+    fn env(
+        character_uuid: Uuid,
+        occurred_at: i64,
+        payload: EventPayload,
+    ) -> EventEnvelope {
+        EventEnvelope::new(
+            Uuid::now_v7(),
+            character_uuid,
+            occurred_at,
+            "device-a",
+            payload,
+        )
+        .expect("valid test event")
+    }
+
+    fn ids_from_list(value: &serde_json::Value) -> Vec<Uuid> {
+        value["experiences"]
+            .as_array()
+            .expect("experiences array")
+            .iter()
+            .map(|exp| {
+                Uuid::parse_str(exp["experience_id"].as_str().expect("experience id")).unwrap()
+            })
+            .collect()
+    }
+
+    fn ids_from_hits(value: &serde_json::Value) -> Vec<Uuid> {
+        value["hits"]
+            .as_array()
+            .expect("hits array")
+            .iter()
+            .map(|hit| Uuid::parse_str(hit["experience_id"].as_str().expect("hit id")).unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn experience_read_functions_enforce_chat_and_dream_visibility_matrix() {
+        let owner = "usr_owner".to_string();
+        let friend = "usr_friend".to_string();
+        let character_a = Uuid::now_v7();
+        let character_b = Uuid::now_v7();
+        let exp_owner = Uuid::now_v7();
+        let exp_letter = Uuid::now_v7();
+        let exp_friend = Uuid::now_v7();
+        let exp_group = Uuid::now_v7();
+        let exp_other_character = Uuid::now_v7();
+
+        let dir = std::env::temp_dir().join(format!("animus-visibility-matrix-{}", Uuid::now_v7()));
+        let paths = DataPaths::from_root(&dir);
+        paths.ensure_dirs().unwrap();
+        let mut sqlite = SqliteStore::open_in_data_dir(&paths).unwrap();
+        for cid in [character_a, character_b] {
+            sqlite.vault().write().unwrap().ensure_character_dek(cid).unwrap();
+        }
+
+        let policy = CharacterPolicy {
+            owner_user_id: owner.clone(),
+            direct_chat_users: BTreeSet::from([friend.clone()]),
+            group_members: BTreeMap::from([(friend.clone(), GroupAccessRole::Chat)]),
+            ..CharacterPolicy::default()
+        };
+        let owner_msg = env(
+            character_a,
+            10,
+            EventPayload::InputRecorded {
+                experience_id: exp_owner,
+                origin: InputOrigin::UserClient,
+                speaker_user_id: Some(owner.clone()),
+                content: "OWNER_MARKER_ONE".into(),
+            },
+        );
+        let friend_msg = env(
+            character_a,
+            20,
+            EventPayload::InputRecorded {
+                experience_id: exp_friend,
+                origin: InputOrigin::UserClient,
+                speaker_user_id: Some(friend.clone()),
+                content: "FRIEND_ONLY_SECRET_TOKEN".into(),
+            },
+        );
+        let group_owner_msg = env(
+            character_a,
+            30,
+            EventPayload::InputRecorded {
+                experience_id: exp_group,
+                origin: InputOrigin::UserClient,
+                speaker_user_id: Some(owner.clone()),
+                content: "GROUP_MARKER_OWNER".into(),
+            },
+        );
+        let group_friend_msg = env(
+            character_a,
+            31,
+            EventPayload::InputRecorded {
+                experience_id: exp_group,
+                origin: InputOrigin::UserClient,
+                speaker_user_id: Some(friend.clone()),
+                content: "GROUP_MARKER_FRIEND".into(),
+            },
+        );
+        let group_revoked_msg = env(
+            character_a,
+            32,
+            EventPayload::InputRecorded {
+                experience_id: exp_group,
+                origin: InputOrigin::UserClient,
+                speaker_user_id: Some(friend.clone()),
+                content: "GROUP_REVOKED_TOKEN".into(),
+            },
+        );
+        let cp_owner = env(
+            character_a,
+            40,
+            EventPayload::CompactCheckpoint {
+                experience_id: exp_owner,
+                trigger: CompactTrigger::ContextLimit,
+                model: "test-model".into(),
+                previous_checkpoint_id: None,
+                covered_event_ids: vec![owner_msg.event_id],
+                references: vec![],
+                summary: "OWNER_CP_SUMMARY".into(),
+            },
+        );
+        let cp_friend = env(
+            character_a,
+            50,
+            EventPayload::CompactCheckpoint {
+                experience_id: exp_friend,
+                trigger: CompactTrigger::ContextLimit,
+                model: "test-model".into(),
+                previous_checkpoint_id: Some(cp_owner.event_id),
+                covered_event_ids: vec![friend_msg.event_id],
+                references: vec![],
+                summary: "FRIEND_CP_SUMMARY".into(),
+            },
+        );
+        let cp_group = env(
+            character_a,
+            60,
+            EventPayload::CompactCheckpoint {
+                experience_id: exp_group,
+                trigger: CompactTrigger::ContextLimit,
+                model: "test-model".into(),
+                previous_checkpoint_id: None,
+                covered_event_ids: vec![group_owner_msg.event_id, group_revoked_msg.event_id],
+                references: vec![],
+                summary: "GROUP_CP_SUMMARY".into(),
+            },
+        );
+
+        let events_a = vec![
+            env(
+                character_a,
+                1,
+                EventPayload::CharacterPolicyUpdated {
+                    policy: policy.clone(),
+                    base_revision: 0,
+                    auth_claim: None,
+                },
+            ),
+            env(
+                character_a,
+                2,
+                EventPayload::ExperienceCreated {
+                    experience_id: exp_owner,
+                    title: Some("Owner direct".into()),
+                    summary: None,
+                    kind: ExperienceKind::Direct {
+                        peer_user_id: owner.clone(),
+                    },
+                    participants: BTreeSet::from([owner.clone()]),
+                    tags: BTreeSet::new(),
+                },
+            ),
+            owner_msg.clone(),
+            env(
+                character_a,
+                3,
+                EventPayload::ExperienceCreated {
+                    experience_id: exp_letter,
+                    title: Some("给醒来的自己".into()),
+                    summary: Some("LETTER_MARKER_TWO".into()),
+                    kind: ExperienceKind::Direct {
+                        peer_user_id: owner.clone(),
+                    },
+                    participants: BTreeSet::from([owner.clone()]),
+                    tags: BTreeSet::from(["dream".into()]),
+                },
+            ),
+            env(
+                character_a,
+                4,
+                EventPayload::ExperienceUpdated {
+                    stream_tip: None,
+                    source_endpoint: None,
+                    experience_id: exp_letter,
+                    title: None,
+                    summary: None,
+                    status: Some(crate::core::ExperienceStatus::Completed),
+                    participants: None,
+                    tags: None,
+                },
+            ),
+            env(
+                character_a,
+                5,
+                EventPayload::ExperienceCreated {
+                    experience_id: exp_friend,
+                    title: Some("Friend direct".into()),
+                    summary: None,
+                    kind: ExperienceKind::Direct {
+                        peer_user_id: friend.clone(),
+                    },
+                    participants: BTreeSet::from([friend.clone()]),
+                    tags: BTreeSet::new(),
+                },
+            ),
+            friend_msg.clone(),
+            env(
+                character_a,
+                6,
+                EventPayload::ExperienceCreated {
+                    experience_id: exp_group,
+                    title: Some("Group chat".into()),
+                    summary: None,
+                    kind: ExperienceKind::Group,
+                    participants: BTreeSet::from([owner.clone(), friend.clone()]),
+                    tags: BTreeSet::new(),
+                },
+            ),
+            group_owner_msg.clone(),
+            group_friend_msg.clone(),
+            group_revoked_msg.clone(),
+            env(
+                character_a,
+                33,
+                EventPayload::EventRevoked {
+                    experience_id: exp_group,
+                    target_event_ids: vec![group_revoked_msg.event_id],
+                    reason: Some("test revoke".into()),
+                },
+            ),
+            cp_owner.clone(),
+            cp_friend.clone(),
+            cp_group.clone(),
+        ];
+        let events_b = vec![
+            env(
+                character_b,
+                1,
+                EventPayload::CharacterPolicyUpdated {
+                    policy: CharacterPolicy::new(owner.clone()),
+                    base_revision: 0,
+                    auth_claim: None,
+                },
+            ),
+            env(
+                character_b,
+                2,
+                EventPayload::ExperienceCreated {
+                    experience_id: exp_other_character,
+                    title: Some("Other character".into()),
+                    summary: Some("CHAR_B_SECRET".into()),
+                    kind: ExperienceKind::Direct {
+                        peer_user_id: owner.clone(),
+                    },
+                    participants: BTreeSet::from([owner.clone()]),
+                    tags: BTreeSet::new(),
+                },
+            ),
+        ];
+        sqlite.append_local_batch(&events_a).unwrap();
+        sqlite.append_local_batch(&events_b).unwrap();
+        let store = StoreHandle::spawn(sqlite);
+
+        let empty_args = json!({});
+        let query_marker = || ExperienceQuery {
+            query: "MARKER".into(),
+            ..Default::default()
+        };
+
+        // Chat from owner Direct: owner still sees everything (cross-character excluded).
+        let chat_owner_list = ids_from_list(
+            &read_experience_list(
+                &store,
+                character_a,
+                Some(exp_owner),
+                ExperienceVisibilityScope::Chat,
+                &empty_args,
+            )
+            .await
+            .unwrap(),
+        );
+        for exp in [exp_owner, exp_letter, exp_friend, exp_group] {
+            assert!(chat_owner_list.contains(&exp), "Chat owner should see {exp}");
+        }
+        assert!(!chat_owner_list.contains(&exp_other_character));
+        let chat_owner_hits = ids_from_hits(
+            &read_experience_search(
+                &store,
+                character_a,
+                Some(exp_owner),
+                ExperienceVisibilityScope::Chat,
+                query_marker(),
+            )
+            .await
+            .unwrap(),
+        );
+        assert!(chat_owner_hits.contains(&exp_owner));
+        assert!(chat_owner_hits.contains(&exp_letter));
+        assert!(chat_owner_hits.contains(&exp_group));
+        assert!(!chat_owner_hits.contains(&exp_other_character));
+        let opened_friend = read_experience_open(
+            &store,
+            None,
+            None,
+            character_a,
+            Some(exp_owner),
+            ExperienceVisibilityScope::Chat,
+            &json!({ "experience_id": exp_friend }),
+        )
+        .await
+        .unwrap();
+        assert!(opened_friend["total"].as_u64().unwrap() >= 1);
+        assert!(
+            opened_friend["events"]
+                .to_string()
+                .contains("FRIEND_ONLY_SECRET_TOKEN")
+        );
+        let opened_group = read_experience_open(
+            &store,
+            None,
+            None,
+            character_a,
+            Some(exp_owner),
+            ExperienceVisibilityScope::Chat,
+            &json!({ "experience_id": exp_group }),
+        )
+        .await
+        .unwrap();
+        assert!(!opened_group["events"].to_string().contains("GROUP_REVOKED_TOKEN"));
+        let chat_owner_expand = read_experience_expand_compact(
+            &store,
+            character_a,
+            Some(exp_owner),
+            ExperienceVisibilityScope::Chat,
+            &json!({ "checkpoint_id": cp_friend.event_id }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(chat_owner_expand["total"], 1);
+
+        // Chat from Group: only jointly visible Group experiences.
+        let chat_group_list = ids_from_list(
+            &read_experience_list(
+                &store,
+                character_a,
+                Some(exp_group),
+                ExperienceVisibilityScope::Chat,
+                &empty_args,
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(chat_group_list, vec![exp_group]);
+        let chat_group_hits = ids_from_hits(
+            &read_experience_search(
+                &store,
+                character_a,
+                Some(exp_group),
+                ExperienceVisibilityScope::Chat,
+                query_marker(),
+            )
+            .await
+            .unwrap(),
+        );
+        assert!(chat_group_hits.iter().all(|id| *id == exp_group));
+        assert!(
+            read_experience_open(
+                &store,
+                None,
+                None,
+                character_a,
+                Some(exp_group),
+                ExperienceVisibilityScope::Chat,
+                &json!({ "experience_id": exp_owner }),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            read_experience_expand_compact(
+                &store,
+                character_a,
+                Some(exp_group),
+                ExperienceVisibilityScope::Chat,
+                &json!({ "checkpoint_id": cp_owner.event_id }),
+            )
+            .await
+            .is_err()
+        );
+        let chat_group_opened = read_experience_open(
+            &store,
+            None,
+            None,
+            character_a,
+            Some(exp_group),
+            ExperienceVisibilityScope::Chat,
+            &json!({ "experience_id": exp_group }),
+        )
+        .await
+        .unwrap();
+        let group_events_text = chat_group_opened["events"].to_string();
+        assert!(group_events_text.contains("GROUP_MARKER_OWNER"));
+        assert!(group_events_text.contains("GROUP_MARKER_FRIEND"));
+        assert!(!group_events_text.contains("GROUP_REVOKED_TOKEN"));
+        let chat_group_expand = read_experience_expand_compact(
+            &store,
+            character_a,
+            Some(exp_group),
+            ExperienceVisibilityScope::Chat,
+            &json!({ "checkpoint_id": cp_group.event_id }),
+        )
+        .await
+        .unwrap();
+        let expanded_text = chat_group_expand["events"].to_string();
+        assert!(expanded_text.contains("GROUP_MARKER_OWNER"));
+        assert!(!expanded_text.contains("GROUP_REVOKED_TOKEN"));
+
+        // Dream from owner Direct: ONLY owner Direct experiences (including a letter).
+        let dream_owner_list = ids_from_list(
+            &read_experience_list(
+                &store,
+                character_a,
+                Some(exp_owner),
+                ExperienceVisibilityScope::Dream,
+                &empty_args,
+            )
+            .await
+            .unwrap(),
+        );
+        assert!(dream_owner_list.contains(&exp_owner));
+        assert!(dream_owner_list.contains(&exp_letter));
+        assert!(!dream_owner_list.contains(&exp_friend));
+        assert!(!dream_owner_list.contains(&exp_group));
+        assert!(!dream_owner_list.contains(&exp_other_character));
+        let dream_owner_hits = ids_from_hits(
+            &read_experience_search(
+                &store,
+                character_a,
+                Some(exp_owner),
+                ExperienceVisibilityScope::Dream,
+                query_marker(),
+            )
+            .await
+            .unwrap(),
+        );
+        assert!(dream_owner_hits.contains(&exp_owner));
+        assert!(dream_owner_hits.contains(&exp_letter));
+        assert!(!dream_owner_hits.contains(&exp_friend));
+        assert!(!dream_owner_hits.contains(&exp_group));
+        assert!(
+            read_experience_open(
+                &store,
+                None,
+                None,
+                character_a,
+                Some(exp_owner),
+                ExperienceVisibilityScope::Dream,
+                &json!({ "experience_id": exp_friend }),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            read_experience_open(
+                &store,
+                None,
+                None,
+                character_a,
+                Some(exp_owner),
+                ExperienceVisibilityScope::Dream,
+                &json!({ "experience_id": exp_group }),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            read_experience_open(
+                &store,
+                None,
+                None,
+                character_a,
+                Some(exp_owner),
+                ExperienceVisibilityScope::Dream,
+                &json!({ "experience_id": exp_owner, "source_peer": "evil-peer" }),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            read_experience_open(
+                &store,
+                None,
+                None,
+                character_a,
+                Some(exp_owner),
+                ExperienceVisibilityScope::Dream,
+                &json!({ "experience_id": exp_owner, "device": "evil-device" }),
+            )
+            .await
+            .is_err()
+        );
+        let dream_owner_open = read_experience_open(
+            &store,
+            None,
+            None,
+            character_a,
+            Some(exp_owner),
+            ExperienceVisibilityScope::Dream,
+            &json!({ "experience_id": exp_owner }),
+        )
+        .await
+        .unwrap();
+        assert!(dream_owner_open["total"].as_u64().unwrap() >= 1);
+        let dream_owner_expand = read_experience_expand_compact(
+            &store,
+            character_a,
+            Some(exp_owner),
+            ExperienceVisibilityScope::Dream,
+            &json!({ "checkpoint_id": cp_owner.event_id }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(dream_owner_expand["total"], 1);
+        assert!(
+            read_experience_expand_compact(
+                &store,
+                character_a,
+                Some(exp_owner),
+                ExperienceVisibilityScope::Dream,
+                &json!({ "checkpoint_id": cp_friend.event_id }),
+            )
+            .await
+            .is_err()
+        );
+
+        // Dream from friend Direct: only that friend's Direct experiences.
+        let dream_friend_list = ids_from_list(
+            &read_experience_list(
+                &store,
+                character_a,
+                Some(exp_friend),
+                ExperienceVisibilityScope::Dream,
+                &empty_args,
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(dream_friend_list, vec![exp_friend]);
+        assert!(
+            read_experience_open(
+                &store,
+                None,
+                None,
+                character_a,
+                Some(exp_friend),
+                ExperienceVisibilityScope::Dream,
+                &json!({ "experience_id": exp_group }),
+            )
+            .await
+            .is_err()
+        );
+        let dream_friend_expand = read_experience_expand_compact(
+            &store,
+            character_a,
+            Some(exp_friend),
+            ExperienceVisibilityScope::Dream,
+            &json!({ "checkpoint_id": cp_friend.event_id }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(dream_friend_expand["total"], 1);
+        assert!(
+            read_experience_expand_compact(
+                &store,
+                character_a,
+                Some(exp_friend),
+                ExperienceVisibilityScope::Dream,
+                &json!({ "checkpoint_id": cp_friend.event_id, "include_previous": true }),
+            )
+            .await
+            .is_err(),
+            "a previous_checkpoint_id chain crossing experiences must be rejected"
+        );
+
+        // Dream from Group: only jointly visible Group experiences.
+        let dream_group_list = ids_from_list(
+            &read_experience_list(
+                &store,
+                character_a,
+                Some(exp_group),
+                ExperienceVisibilityScope::Dream,
+                &empty_args,
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(dream_group_list, vec![exp_group]);
+        let dream_group_hits = ids_from_hits(
+            &read_experience_search(
+                &store,
+                character_a,
+                Some(exp_group),
+                ExperienceVisibilityScope::Dream,
+                query_marker(),
+            )
+            .await
+            .unwrap(),
+        );
+        assert!(dream_group_hits.iter().all(|id| *id == exp_group));
+        assert!(
+            read_experience_open(
+                &store,
+                None,
+                None,
+                character_a,
+                Some(exp_group),
+                ExperienceVisibilityScope::Dream,
+                &json!({ "experience_id": exp_owner }),
+            )
+            .await
+            .is_err()
+        );
+        let dream_group_expand = read_experience_expand_compact(
+            &store,
+            character_a,
+            Some(exp_group),
+            ExperienceVisibilityScope::Dream,
+            &json!({ "checkpoint_id": cp_group.event_id }),
+        )
+        .await
+        .unwrap();
+        assert!(dream_group_expand["events"].to_string().contains("GROUP_MARKER_OWNER"));
+
+        // Forged IDs and other-character experience IDs are rejected.
+        let forged_exp = Uuid::now_v7();
+        let forged_cp = Uuid::now_v7();
+        assert!(
+            read_experience_open(
+                &store,
+                None,
+                None,
+                character_a,
+                Some(exp_owner),
+                ExperienceVisibilityScope::Dream,
+                &json!({ "experience_id": forged_exp }),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            read_experience_open(
+                &store,
+                None,
+                None,
+                character_a,
+                Some(exp_owner),
+                ExperienceVisibilityScope::Dream,
+                &json!({ "experience_id": exp_other_character }),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            read_experience_expand_compact(
+                &store,
+                character_a,
+                Some(exp_owner),
+                ExperienceVisibilityScope::Dream,
+                &json!({ "checkpoint_id": forged_cp }),
+            )
+            .await
+            .is_err()
+        );
+
+        // Policy change: remove the friend from direct chats and group membership.
+        let restricted_policy = CharacterPolicy {
+            owner_user_id: owner.clone(),
+            direct_chat_users: BTreeSet::new(),
+            group_members: BTreeMap::new(),
+            ..policy
+        };
+        store
+            .append_local(env(
+                character_a,
+                100,
+                EventPayload::CharacterPolicyUpdated {
+                    policy: restricted_policy,
+                    base_revision: 1,
+                    auth_claim: None,
+                },
+            ))
+            .await
+            .unwrap();
+
+        let dream_friend_after_removal = ids_from_list(
+            &read_experience_list(
+                &store,
+                character_a,
+                Some(exp_friend),
+                ExperienceVisibilityScope::Dream,
+                &empty_args,
+            )
+            .await
+            .unwrap(),
+        );
+        assert!(
+            dream_friend_after_removal.is_empty(),
+            "Dream must fail closed once the peer loses direct-chat permission"
+        );
+        assert!(
+            read_experience_open(
+                &store,
+                None,
+                None,
+                character_a,
+                Some(exp_friend),
+                ExperienceVisibilityScope::Dream,
+                &json!({ "experience_id": exp_friend }),
+            )
+            .await
+            .is_err()
+        );
+        let dream_group_after_removal = ids_from_list(
+            &read_experience_list(
+                &store,
+                character_a,
+                Some(exp_group),
+                ExperienceVisibilityScope::Dream,
+                &empty_args,
+            )
+            .await
+            .unwrap(),
+        );
+        assert!(
+            dream_group_after_removal.is_empty(),
+            "Dream Group visibility must fail closed when membership changes"
+        );
+        assert!(
+            read_experience_open(
+                &store,
+                None,
+                None,
+                character_a,
+                Some(exp_group),
+                ExperienceVisibilityScope::Dream,
+                &json!({ "experience_id": exp_group }),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            read_experience_expand_compact(
+                &store,
+                character_a,
+                Some(exp_group),
+                ExperienceVisibilityScope::Dream,
+                &json!({ "checkpoint_id": cp_group.event_id }),
+            )
+            .await
+            .is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

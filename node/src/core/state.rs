@@ -92,6 +92,56 @@ impl ExperienceSummary {
     }
 }
 
+/// Which privacy regime is asking to read an Experience.
+///
+/// `Chat` keeps the existing per-active-experience visibility rules (owner
+/// Direct sees everything). `Dream` additionally intersects with the active
+/// experience's own kind: an owner Direct dream can only read the same owner
+/// Direct experience, and a Group dream can only read jointly visible groups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExperienceVisibilityScope {
+    Chat,
+    Dream,
+}
+
+/// Returns whether `target` experience is visible from within `active`
+/// experience under `policy` and the current visibility scope.
+pub fn is_experience_visible(
+    target: &ExperienceSummary,
+    active: &ExperienceSummary,
+    policy: &CharacterPolicy,
+    scope: ExperienceVisibilityScope,
+) -> bool {
+    match scope {
+        ExperienceVisibilityScope::Chat => match &active.kind {
+            ExperienceKind::Direct { peer_user_id } => target.is_visible_to(peer_user_id, policy),
+            ExperienceKind::Group => {
+                matches!(target.kind, ExperienceKind::Group)
+                    && target.is_visible_to_all(&active.participants, policy)
+            }
+        },
+        ExperienceVisibilityScope::Dream => {
+            if !active.kind_established || !target.kind_established {
+                return false;
+            }
+            match &active.kind {
+                ExperienceKind::Direct { peer_user_id } => {
+                    target.is_visible_to(peer_user_id, policy)
+                        && matches!(
+                            &target.kind,
+                            ExperienceKind::Direct { peer_user_id: target_peer }
+                                if target_peer == peer_user_id
+                        )
+                }
+                ExperienceKind::Group => {
+                    matches!(target.kind, ExperienceKind::Group)
+                        && target.is_visible_to_all(&active.participants, policy)
+                }
+            }
+        }
+    }
+}
+
 /// Deterministic state for a single character derived solely by folding
 /// that character's immutable events.
 #[derive(Debug, Clone, PartialEq, Eq)]

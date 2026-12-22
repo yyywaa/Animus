@@ -18,6 +18,10 @@ pub struct ExperienceQuery {
     pub until: Option<i64>,
     pub before: Option<(i64, i64)>,
     pub limit: Option<usize>,
+    /// Host-computed allow-list of visible Experience IDs. Never accepted
+    /// from JSON callers (`#[serde(skip)]`) so callers cannot widen scope.
+    #[serde(skip)]
+    pub allowed_experience_ids: Option<Vec<Uuid>>,
 }
 
 impl ExperienceQuery {
@@ -271,6 +275,9 @@ impl SqliteStore {
         query: ExperienceQuery,
     ) -> Result<Vec<SearchHit>, StorageError> {
         self.refresh_search()?;
+        if matches!(&query.allowed_experience_ids, Some(ids) if ids.is_empty()) {
+            return Ok(Vec::new());
+        }
         let literal = query.query.trim();
         // FTS5 trigram MATCH cannot find one- or two-character Chinese words.
         // The short-query path treats wildcard and operator characters literally too.
@@ -299,6 +306,16 @@ impl SqliteStore {
                     AND t{idx}.tag = ?{param_idx})"
             ));
         }
+        let mut allowed_clause = String::new();
+        let mut allowed_json: Option<String> = None;
+        if let Some(ids) = &query.allowed_experience_ids {
+            let param_idx = 10 + norm_tags.len();
+            let ids_json: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
+            allowed_json = Some(serde_json::to_string(&ids_json)?);
+            allowed_clause = format!(
+                " AND e.experience_id IN (SELECT value FROM json_each(?{param_idx}))"
+            );
+        }
 
         let sql = format!(
             "SELECT e.event_id, e.experience_id, e.source_device_id, f.kind, f.body, e.occurred_at, e.local_seq
@@ -319,6 +336,7 @@ impl SqliteStore {
                    AND r.event_id = e.event_id
                )
                {tag_clauses}
+               {allowed_clause}
              ORDER BY e.occurred_at DESC, e.local_seq DESC
              LIMIT ?9"
         );
@@ -340,6 +358,9 @@ impl SqliteStore {
         ];
         for tag in &norm_tags {
             bound_params.push(tag);
+        }
+        if let Some(json) = &allowed_json {
+            bound_params.push(json);
         }
 
         let mut stmt = self.conn.prepare(&sql)?;
@@ -594,6 +615,121 @@ mod tests {
             .unwrap();
         assert_eq!(summary_hits.len(), 1);
         assert_eq!(summary_hits[0].experience_id, exp_a.to_string());
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn visible_experience_prefilter_prevents_limit_starvation_with_and_without_tags() {
+        use crate::core::{CharacterPolicy, ExperienceVisibilityScope};
+        use crate::runtime::tools::memory::read_experience_search;
+        use crate::storage::StoreHandle;
+
+        let dir = std::env::temp_dir().join(format!("animus-search-prefilter-{}", Uuid::now_v7()));
+        let paths = DataPaths::from_root(&dir);
+        paths.ensure_dirs().unwrap();
+        let mut store = SqliteStore::open_in_data_dir(&paths).unwrap();
+        let character_uuid = Uuid::now_v7();
+        store
+            .vault()
+            .write()
+            .unwrap()
+            .ensure_character_dek(character_uuid)
+            .unwrap();
+
+        let owner = "usr_owner".to_string();
+        let friend = "usr_friend".to_string();
+        let exp_invisible = Uuid::now_v7();
+        let exp_visible = Uuid::now_v7();
+        let mut ts = 1_700_000_000_000i64;
+        let next_event = |ts: &mut i64, payload: EventPayload| {
+            *ts += 1;
+            EventEnvelope::new(Uuid::now_v7(), character_uuid, *ts, "mac", payload).unwrap()
+        };
+        let mut events = vec![next_event(
+            &mut ts,
+            EventPayload::CharacterPolicyUpdated {
+                policy: CharacterPolicy {
+                    owner_user_id: owner.clone(),
+                    direct_chat_users: BTreeSet::from([friend.clone()]),
+                    ..CharacterPolicy::default()
+                },
+                base_revision: 0,
+                auth_claim: None,
+            },
+        )];
+        events.push(next_event(
+            &mut ts,
+            EventPayload::ExperienceCreated {
+                experience_id: exp_invisible,
+                title: Some("Owner private".into()),
+                summary: None,
+                kind: ExperienceKind::Direct {
+                    peer_user_id: owner.clone(),
+                },
+                participants: BTreeSet::from([owner.clone()]),
+                tags: BTreeSet::from(["shared".into()]),
+            },
+        ));
+        for _ in 0..120 {
+            events.push(next_event(
+                &mut ts,
+                EventPayload::InputRecorded {
+                    experience_id: exp_invisible,
+                    origin: InputOrigin::UserClient,
+                    speaker_user_id: Some(owner.clone()),
+                    content: "NEEDLE_INVISIBLE".into(),
+                },
+            ));
+        }
+        events.push(next_event(
+            &mut ts,
+            EventPayload::ExperienceCreated {
+                experience_id: exp_visible,
+                title: Some("Friend private".into()),
+                summary: None,
+                kind: ExperienceKind::Direct {
+                    peer_user_id: friend.clone(),
+                },
+                participants: BTreeSet::from([friend.clone()]),
+                tags: BTreeSet::from(["shared".into()]),
+            },
+        ));
+        events.push(next_event(
+            &mut ts,
+            EventPayload::InputRecorded {
+                experience_id: exp_visible,
+                origin: InputOrigin::UserClient,
+                speaker_user_id: Some(friend.clone()),
+                content: "NEEDLE_VISIBLE".into(),
+            },
+        ));
+        store.append_local_batch(&events).unwrap();
+        let store = StoreHandle::spawn(store);
+
+        for tags in [Vec::new(), vec!["shared".to_string()]] {
+            let result = read_experience_search(
+                &store,
+                character_uuid,
+                Some(exp_visible),
+                ExperienceVisibilityScope::Chat,
+                ExperienceQuery {
+                    query: "NEEDLE".into(),
+                    tags: tags.clone(),
+                    limit: Some(8),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            let hits = result["hits"].as_array().unwrap();
+            assert_eq!(
+                hits.len(),
+                1,
+                "invisible hits must not starve the visible hit (tags={tags:?})"
+            );
+            assert_eq!(hits[0]["experience_id"], exp_visible.to_string());
+        }
 
         let _ = std::fs::remove_dir_all(dir);
     }
