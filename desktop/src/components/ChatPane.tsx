@@ -13,9 +13,10 @@ function basename(filePath: string): string {
 export interface ChatTurnItem {
   id: string;
   eventIds: string[];
+  experienceId?: string;
   time?: number;
   unreadId?: string;
-  role: "user" | "assistant" | "system";
+  role: "user" | "assistant" | "system" | "divider";
   text: string;
   reasoning?: string;
   toolLog?: string[];
@@ -38,6 +39,9 @@ interface ChatPaneProps {
   onStop: () => void;
   search: React.ReactNode;
   onRevoke: (eventIds: string[]) => void;
+  hasOlderExperiences?: boolean;
+  loadingOlderExperiences?: boolean;
+  onLoadOlderExperiences?: () => void;
   draft: string;
   setDraft: (value: string) => void;
   attachedFiles: string[];
@@ -63,6 +67,9 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   onStop,
   search,
   onRevoke,
+  hasOlderExperiences,
+  loadingOlderExperiences,
+  onLoadOlderExperiences,
   draft,
   setDraft,
   attachedFiles,
@@ -79,7 +86,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
   const lastItem = items[items.length - 1];
-  const scrollSignal = `${items.length}:${lastItem?.text.length ?? 0}:${lastItem?.toolLog?.length ?? 0}:${isStreaming}`;
+  const scrollSignal = `${lastItem?.id ?? ""}:${lastItem?.text.length ?? 0}:${lastItem?.toolLog?.length ?? 0}:${isStreaming}`;
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -193,6 +200,19 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       {/* Message Stream */}
       <div className="flex-1 overflow-y-auto px-5 py-4">
         <div className="max-w-3xl mx-auto space-y-3">
+          {hasOlderExperiences && onLoadOlderExperiences && (
+            <div className="flex justify-center pb-1">
+              <button
+                type="button"
+                disabled={loadingOlderExperiences}
+                onClick={onLoadOlderExperiences}
+                className="px-3 py-1 rounded-full border border-[var(--border)] bg-[var(--surface)] text-[11px] font-mono text-[var(--fg-muted)] hover:text-[var(--fg)] hover:border-[var(--accent)] disabled:opacity-50 cursor-pointer disabled:cursor-wait"
+              >
+                {loadingOlderExperiences ? t.loadingOlderExperiences : t.loadOlderExperiences}
+              </button>
+            </div>
+          )}
+
           {items.length === 0 && (
             <div className="py-14 text-center space-y-2 text-[var(--fg-muted)]">
               {activePlugin ? (
@@ -214,6 +234,19 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
           )}
 
           {items.map((item) => {
+            if (item.role === "divider") {
+              return (
+                <div
+                  key={item.id}
+                  className="flex items-center gap-3 py-2 text-[11px] font-mono text-[var(--fg-muted)] select-none"
+                >
+                  <div className="flex-1 h-px bg-[var(--border)]" />
+                  <span className="truncate max-w-[65%] opacity-80">{item.text}</span>
+                  <div className="flex-1 h-px bg-[var(--border)]" />
+                </div>
+              );
+            }
+
             if (item.revoked) {
               return (
                 <div

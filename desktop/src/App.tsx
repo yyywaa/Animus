@@ -7,6 +7,7 @@ import {
   type CharacterConfig,
   type CharacterMemorySnapshot,
   type CharacterPatch,
+  type ExperienceSummary,
   type MeteredDecision,
   type NetworkIdentity,
   type NodeConfigPatch,
@@ -49,6 +50,17 @@ import {
   saveAndApplyAppearance,
   type AppearanceSettings,
 } from "./theme";
+import {
+  assembleTimelineItems,
+  convertEventsToChatItems,
+  resolveRevokeExperienceId,
+  selectDirectTimelineExperiences,
+  type TimelineEvent,
+  type TimelineExperienceSegment,
+} from "./timeline";
+
+const INITIAL_TIMELINE_EXPERIENCES = 3;
+const LOAD_OLDER_EXPERIENCES_BATCH = 2;
 
 interface LiveToolEntry {
   callId: string;
@@ -195,57 +207,6 @@ function applyRuntimeEventToLiveTurn(
   return base;
 }
 
-function convertStreamToChatItems(res: ActiveStreamResponse): ChatTurnItem[] {
-  const revoked = new Set(res.revoked_event_ids);
-  const items: ChatTurnItem[] = [];
-
-  for (const ev of res.events) {
-    const isRevoked = revoked.has(ev.event_id);
-    const p = ev.payload;
-    if (p.type === "input_recorded") {
-      const origin = String(p.origin ?? "");
-      const content = String(p.content ?? "");
-      items.push({
-        id: ev.event_id,
-        eventIds: [ev.event_id],
-        time: ev.occurred_at,
-        role: origin === "user_client" ? "user" : "system",
-        text: content,
-        revoked: isRevoked,
-      });
-    } else if (p.type === "agent_step_completed") {
-      const outputs = Array.isArray(p.outputs) ? (p.outputs as Array<Record<string, unknown>>) : [];
-      const reasoningParts: string[] = [];
-      const toolLogs: string[] = [];
-      const messageParts: string[] = [];
-
-      for (const out of outputs) {
-        if (out.type === "reasoning" && Array.isArray(out.summary)) {
-          reasoningParts.push(...out.summary.map(String));
-        } else if (out.type === "tool_call") {
-          toolLogs.push(`call ${String(out.tool_name ?? "tool")}`);
-        } else if (out.type === "message") {
-          messageParts.push(String(out.text ?? ""));
-        }
-      }
-
-      if (messageParts.length > 0 || toolLogs.length > 0 || reasoningParts.length > 0) {
-        items.push({
-          id: ev.event_id,
-          eventIds: [ev.event_id],
-          time: ev.occurred_at,
-          role: "assistant",
-          text: messageParts.join("\n"),
-          reasoning: reasoningParts.join("\n") || undefined,
-          toolLog: toolLogs.length > 0 ? toolLogs : undefined,
-          revoked: isRevoked,
-        });
-      }
-    }
-  }
-  return items;
-}
-
 const nodeMessages = {
   zh: {
     fields: ["配置", "角色列表", "网络身份", "设备列表", "同步状态", "主人身份", "信任列表"],
@@ -284,6 +245,8 @@ export const App: React.FC = () => {
   const [nodeConfig, setNodeConfig] = useState<PublicNodeConfig | null>(null);
   const [identity, setIdentity] = useState<NetworkIdentity | null>(null);
   const [rootIdentity, setRootIdentity] = useState<RootIdentityResponse | null>(null);
+  const rootUserIdRef = useRef<string | null>(null);
+  rootUserIdRef.current = rootIdentity?.user_id ?? null;
   const [trustedUsers, setTrustedUsers] = useState<TrustedUserRecord[]>([]);
   const [peers, setPeers] = useState<PeerRecord[]>([]);
   const [syncStatus, setSyncStatus] = useState<BackupSyncStatus | null>(null);
@@ -306,12 +269,21 @@ export const App: React.FC = () => {
     key: string;
     memory: CharacterMemorySnapshot | null;
     experienceId: string | null;
+    timelineExperiences: ExperienceSummary[];
+    loadedCount: number;
+    revokedIds: string[];
     items: ChatTurnItem[];
   } | null>(null);
+  const experienceStreamsRef = useRef<Map<string, TimelineEvent[]>>(new Map());
+  const loadedExpCountRef = useRef<Record<string, number>>({});
+  const [loadingOlderExperiences, setLoadingOlderExperiences] = useState(false);
   const current = snapshot?.key === characterKey ? snapshot : null;
   const memory = current?.memory ?? null;
   const activeExpId = current?.experienceId ?? null;
   const committedItems = current?.items ?? [];
+  const hasOlderExperiences = Boolean(
+    current && current.timelineExperiences.length > current.loadedCount,
+  );
   const [viewFailure, setViewFailure] = useState<{ key: string; message: string } | null>(null);
   const [liveTurns, setLiveTurns] = useState<Record<string, LiveTurnState>>({});
   const liveTurnsRef = useRef<Record<string, LiveTurnState>>({});
@@ -535,24 +507,120 @@ export const App: React.FC = () => {
       if (!key || selectedCharRef.current !== cid) return;
       const seq = ++viewReqSeqRef.current;
       try {
-        const [memResult, streamResult] = await Promise.allSettled([
+        const [memResult, streamResult, expsResult, jobsResult] = await Promise.allSettled([
           client.getMemory(cid),
           client.getActiveStream(cid),
+          client.listExperiences(cid),
+          client.listJobs(cid),
         ]);
         if (viewReqSeqRef.current !== seq || characterKeyRef.current !== key) {
           return;
         }
-        const failures = [memResult, streamResult].flatMap(r => r.status === "rejected" ? [String(r.reason)] : []);
+        const failures = [memResult, streamResult].flatMap((r) =>
+          r.status === "rejected" ? [String(r.reason)] : [],
+        );
         setViewFailure(failures.length ? { key, message: failures.join(" · ") } : null);
         if (streamResult.status === "rejected") return;
         const stream = streamResult.value;
         const mem = memResult.status === "fulfilled" ? memResult.value : null;
-        const nextCommitted = convertStreamToChatItems(stream);
+        const revokedSet = new Set(stream.revoked_event_ids);
+
+        if (stream.experience_id) {
+          experienceStreamsRef.current.set(`${key}:${stream.experience_id}`, stream.events);
+        }
+
+        const jobExpIds = new Set<string>(
+          jobsResult.status === "fulfilled"
+            ? jobsResult.value.jobs
+                .map((j) => j.job.experience_id)
+                .filter((eid): eid is string => Boolean(eid))
+            : [],
+        );
+        const rawExps = expsResult.status === "fulfilled" ? expsResult.value : [];
+        const orderedExps = selectDirectTimelineExperiences(
+          rawExps,
+          jobExpIds,
+          rootUserIdRef.current,
+          stream.experience_id,
+        );
+        if (
+          stream.experience_id &&
+          !orderedExps.some((e) => e.experience_id === stream.experience_id)
+        ) {
+          const fallbackTs = stream.events[0]?.occurred_at ?? Date.now();
+          orderedExps.push({
+            experience_id: stream.experience_id,
+            title: null,
+            status: "active",
+            source_device_id: "",
+            created_at: fallbackTs,
+            last_active_at: stream.events[stream.events.length - 1]?.occurred_at ?? fallbackTs,
+            latest_checkpoint_id: null,
+          });
+        }
+
+        const targetCount = Math.max(
+          INITIAL_TIMELINE_EXPERIENCES,
+          loadedExpCountRef.current[key] ?? 0,
+        );
+        const windowExps = orderedExps.slice(Math.max(0, orderedExps.length - targetCount));
+        const missingOlder = windowExps.filter(
+          (exp) =>
+            exp.experience_id !== stream.experience_id &&
+            !experienceStreamsRef.current.has(`${key}:${exp.experience_id}`),
+        );
+        if (missingOlder.length > 0) {
+          const fetched = await Promise.allSettled(
+            missingOlder.map(async (exp) => ({
+              expId: exp.experience_id,
+              res: await client.getExperienceStream(cid, exp.experience_id),
+            })),
+          );
+          if (viewReqSeqRef.current !== seq || characterKeyRef.current !== key) {
+            return;
+          }
+          for (const item of fetched) {
+            if (item.status === "fulfilled") {
+              experienceStreamsRef.current.set(
+                `${key}:${item.value.expId}`,
+                item.value.res.events as TimelineEvent[],
+              );
+            }
+          }
+        }
+
+        let nextCommitted: ChatTurnItem[];
+        if (windowExps.length > 0) {
+          const segments: TimelineExperienceSegment[] = windowExps.map((exp) => ({
+            experience: exp,
+            events:
+              exp.experience_id === stream.experience_id
+                ? stream.events
+                : (experienceStreamsRef.current.get(`${key}:${exp.experience_id}`) ?? []),
+          }));
+          nextCommitted = assembleTimelineItems(segments, revokedSet);
+        } else {
+          nextCommitted = convertEventsToChatItems(
+            stream.events,
+            revokedSet,
+            stream.experience_id,
+          );
+        }
+
+        loadedExpCountRef.current[key] = windowExps.length;
         const committedIds = new Set<string>();
         for (const item of nextCommitted) {
           for (const eid of item.eventIds) committedIds.add(eid);
         }
-        setSnapshot({ key, memory: mem, experienceId: stream.experience_id, items: nextCommitted });
+        setSnapshot({
+          key,
+          memory: mem,
+          experienceId: stream.experience_id,
+          timelineExperiences: orderedExps,
+          loadedCount: windowExps.length,
+          revokedIds: stream.revoked_event_ids,
+          items: nextCommitted,
+        });
         setLiveTurns((prev) => {
           const cur = prev[cid];
           const backendBusy = Boolean(stream.active_turn);
@@ -861,11 +929,69 @@ export const App: React.FC = () => {
   }
 
   async function handleRevoke(eventIds: string[]) {
-    if (!selectedCharId || !activeExpId || eventIds.length === 0) return;
+    if (!selectedCharId || eventIds.length === 0) return;
+    const targetExpId = resolveRevokeExperienceId(committedItems, eventIds, activeExpId);
+    if (!targetExpId) return;
     await runWithErrorSurface(async () => {
-      await client.revokeEvents(selectedCharId, activeExpId, eventIds, "user_revoked");
+      await client.revokeEvents(selectedCharId, targetExpId, eventIds, "user_revoked");
       await refreshCharacterView(selectedCharId);
     });
+  }
+
+  async function handleLoadOlderExperiences() {
+    if (!selectedCharId || !characterKey || !current || loadingOlderExperiences) return;
+    if (current.loadedCount >= current.timelineExperiences.length) return;
+    const cid = selectedCharId;
+    const key = characterKey;
+    const nextCount = Math.min(
+      current.timelineExperiences.length,
+      current.loadedCount + LOAD_OLDER_EXPERIENCES_BATCH,
+    );
+    const windowExps = current.timelineExperiences.slice(
+      Math.max(0, current.timelineExperiences.length - nextCount),
+    );
+    const missing = windowExps.filter(
+      (exp) => !experienceStreamsRef.current.has(`${key}:${exp.experience_id}`),
+    );
+    setLoadingOlderExperiences(true);
+    try {
+      if (missing.length > 0) {
+        const fetched = await Promise.allSettled(
+          missing.map(async (exp) => ({
+            expId: exp.experience_id,
+            res: await client.getExperienceStream(cid, exp.experience_id),
+          })),
+        );
+        for (const item of fetched) {
+          if (item.status === "fulfilled") {
+            experienceStreamsRef.current.set(
+              `${key}:${item.value.expId}`,
+              item.value.res.events as TimelineEvent[],
+            );
+          }
+        }
+      }
+      if (characterKeyRef.current !== key) return;
+      loadedExpCountRef.current[key] = windowExps.length;
+      setSnapshot((prev) => {
+        if (!prev || prev.key !== key) return prev;
+        const latestWindow = prev.timelineExperiences.slice(
+          Math.max(0, prev.timelineExperiences.length - nextCount),
+        );
+        const segments: TimelineExperienceSegment[] = latestWindow.map((exp) => ({
+          experience: exp,
+          events: experienceStreamsRef.current.get(`${key}:${exp.experience_id}`) ?? [],
+        }));
+        const nextItems = assembleTimelineItems(segments, new Set(prev.revokedIds));
+        return {
+          ...prev,
+          loadedCount: latestWindow.length,
+          items: nextItems,
+        };
+      });
+    } finally {
+      setLoadingOlderExperiences(false);
+    }
   }
 
   const warning = [nodeWarning, viewFailure?.key === characterKey && viewFailure.message]
@@ -907,6 +1033,9 @@ export const App: React.FC = () => {
       />
     ),
     onRevoke: (ids: string[]) => void handleRevoke(ids),
+    hasOlderExperiences,
+    loadingOlderExperiences,
+    onLoadOlderExperiences: () => void handleLoadOlderExperiences(),
     draft,
     setDraft,
     attachedFiles,
@@ -1035,6 +1164,9 @@ export const App: React.FC = () => {
               onStop={handleStop}
               search={!sections.rightOpen && shellProps.search}
               onRevoke={(ids) => void handleRevoke(ids)}
+              hasOlderExperiences={hasOlderExperiences}
+              loadingOlderExperiences={loadingOlderExperiences}
+              onLoadOlderExperiences={() => void handleLoadOlderExperiences()}
               attachedFiles={attachedFiles}
               onPickFiles={handlePickFiles}
               onAddAttachedFiles={handleAddAttachedFiles}

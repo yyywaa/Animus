@@ -139,6 +139,7 @@ export function withProactiveMessages(items: ChatTurnItem[], rows: Items, charac
   }
   const unread = new Set(rows.filter((r) => !r.read && belongs(r, character)).map((r) => r.id));
   return result.map((item) => {
+    if (item.role === "divider") return item;
     const id = item.eventIds[0] ?? item.id;
     return !item.revoked && item.text && unread.has(id) ? { ...item, unreadId: id } : item;
   });

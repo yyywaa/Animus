@@ -29,6 +29,9 @@ export const CaffeineRoomShell: React.FC<AnimusShellProps> = ({
   onStop,
   search,
   onRevoke,
+  hasOlderExperiences,
+  loadingOlderExperiences,
+  onLoadOlderExperiences,
   draft,
   setDraft,
   attachedFiles,
@@ -51,7 +54,7 @@ export const CaffeineRoomShell: React.FC<AnimusShellProps> = ({
   const bottomRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const lastChatItem = chatItems[chatItems.length - 1];
-  const scrollSignal = `${chatItems.length}:${lastChatItem?.text.length ?? 0}:${lastChatItem?.toolLog?.length ?? 0}:${isStreaming}`;
+  const scrollSignal = `${lastChatItem?.id ?? ""}:${lastChatItem?.text.length ?? 0}:${lastChatItem?.toolLog?.length ?? 0}:${isStreaming}`;
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "auto" });
@@ -409,6 +412,20 @@ export const CaffeineRoomShell: React.FC<AnimusShellProps> = ({
           className="flex-1 min-h-0 overflow-y-auto px-4 py-3 space-y-2 select-text"
           style={boxStyle}
         >
+          {hasOlderExperiences && onLoadOlderExperiences && (
+            <div className="flex justify-center pb-1">
+              <button
+                type="button"
+                disabled={loadingOlderExperiences}
+                onClick={onLoadOlderExperiences}
+                className="px-2.5 py-0.5 text-[12px] cursor-pointer disabled:opacity-50"
+                style={btnStyle}
+              >
+                {loadingOlderExperiences ? t.loadingOlderExperiences : t.loadOlderExperiences}
+              </button>
+            </div>
+          )}
+
           {chatItems.length === 0 && (
             <div className="py-10 text-center text-[13px]" style={{ color: p.comment }}>
               * {t.emptyChatHint}
@@ -416,6 +433,17 @@ export const CaffeineRoomShell: React.FC<AnimusShellProps> = ({
           )}
 
           {chatItems.map((item) => {
+            if (item.role === "divider") {
+              return (
+                <div
+                  key={item.id}
+                  className="py-1.5 text-center text-[11px] opacity-75 select-none"
+                  style={{ color: p.comment }}
+                >
+                  ── {item.text} ──
+                </div>
+              );
+            }
             if (item.revoked) {
               return (
                 <div key={item.id} className="text-[12px]" style={{ color: p.comment }}>

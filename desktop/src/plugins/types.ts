@@ -64,6 +64,9 @@ export interface AnimusShellProps {
   onStop: () => void;
   search: React.ReactNode;
   onRevoke: (eventIds: string[]) => void;
+  hasOlderExperiences?: boolean;
+  loadingOlderExperiences?: boolean;
+  onLoadOlderExperiences?: () => void;
   draft: string;
   setDraft: (value: string) => void;
   attachedFiles: string[];

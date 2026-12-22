@@ -27,6 +27,8 @@ export interface Messages {
   reasoningSummary: string;
   revokeTooltip: string;
   revokeAction: string;
+  loadOlderExperiences: string;
+  loadingOlderExperiences: string;
   composerPlaceholder: string;
   attachFileAction: string;
   attachFileTooltip: string;
@@ -161,6 +163,8 @@ export const MESSAGES: Record<Locale, Messages> = {
     reasoningSummary: "思考摘要",
     revokeTooltip: "撤回此条（不可变标记，模型将不再看到）",
     revokeAction: "撤回",
+    loadOlderExperiences: "加载更早的经历",
+    loadingOlderExperiences: "正在加载…",
     composerPlaceholder: "发消息… (Enter 发送，Shift+Enter 换行，支持拖入文件)",
     attachFileAction: "文件",
     attachFileTooltip: "附上本地文件路径（也可直接拖入窗口）",
@@ -307,6 +311,8 @@ export const MESSAGES: Record<Locale, Messages> = {
     reasoningSummary: "思考サマリー",
     revokeTooltip: "この発言を取り消す（履歴は保持しモデルには非表示）",
     revokeAction: "取り消す",
+    loadOlderExperiences: "以前の履歴を読み込む",
+    loadingOlderExperiences: "読み込み中…",
     composerPlaceholder: "メッセージを入力… (Enter で送信、Shift+Enter で改行、ファイル投下可)",
     attachFileAction: "ファイル",
     attachFileTooltip: "ローカルファイルのパスを添付（ドラッグ＆ドロップ可）",
@@ -453,6 +459,8 @@ export const MESSAGES: Record<Locale, Messages> = {
     reasoningSummary: "Reasoning summary",
     revokeTooltip: "Revoke this item (immutable marker, hidden from future model turns)",
     revokeAction: "Revoke",
+    loadOlderExperiences: "Load older experiences",
+    loadingOlderExperiences: "Loading…",
     composerPlaceholder: "Message… (Enter to send, Shift+Enter for newline, drop files to attach)",
     attachFileAction: "File",
     attachFileTooltip: "Attach local file paths (or drag & drop files here)",

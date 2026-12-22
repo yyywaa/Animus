@@ -1,0 +1,184 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import type { ExperienceSummary } from "@animus/client";
+import {
+  assembleTimelineItems,
+  convertEventsToChatItems,
+  resolveRevokeExperienceId,
+  selectDirectTimelineExperiences,
+  type TimelineEvent,
+} from "../src/timeline.ts";
+
+function makeExp(
+  id: string,
+  createdAt: number,
+  lastActiveAt: number,
+  overrides: Partial<ExperienceSummary> = {},
+): ExperienceSummary {
+  return {
+    experience_id: id,
+    title: null,
+    kind: { kind: "direct", peer_user_id: "user-owner" },
+    status: "active",
+    source_device_id: "mac-1",
+    created_at: createdAt,
+    last_active_at: lastActiveAt,
+    latest_checkpoint_id: null,
+    ...overrides,
+  };
+}
+
+function makeUserEvent(id: string, occurredAt: number, content: string): TimelineEvent {
+  return {
+    event_id: id,
+    character_id: "char-1",
+    occurred_at: occurredAt,
+    source_device_id: "mac-1",
+    payload: {
+      type: "input_recorded",
+      origin: "user_client",
+      content,
+    },
+  };
+}
+
+function makeTriggerEvent(id: string, occurredAt: number, content: string): TimelineEvent {
+  return {
+    event_id: id,
+    character_id: "char-1",
+    occurred_at: occurredAt,
+    source_device_id: "vps-1",
+    payload: {
+      type: "input_recorded",
+      origin: "external_trigger",
+      content,
+    },
+  };
+}
+
+function makeAssistantEvent(
+  id: string,
+  occurredAt: number,
+  text: string,
+  reasoning?: string,
+  toolName?: string,
+): TimelineEvent {
+  const outputs: Array<Record<string, unknown>> = [];
+  if (reasoning) outputs.push({ type: "reasoning", summary: [reasoning] });
+  if (toolName) outputs.push({ type: "tool_call", tool_name: toolName });
+  if (text) outputs.push({ type: "message", text });
+  return {
+    event_id: id,
+    character_id: "char-1",
+    occurred_at: occurredAt,
+    source_device_id: "mac-1",
+    payload: {
+      type: "agent_step_completed",
+      outputs,
+    },
+  };
+}
+
+test("selectDirectTimelineExperiences filters group, job, and non-owner experiences and sorts oldest-to-newest", () => {
+  const list: ExperienceSummary[] = [
+    makeExp("exp-newest", 3000, 3500, { title: "Newest" }),
+    makeExp("exp-group", 2500, 2600, { kind: { kind: "group" } }),
+    makeExp("exp-job", 2400, 2500, { title: "Daily Job" }),
+    makeExp("exp-guest", 2300, 2400, { kind: { kind: "direct", peer_user_id: "guest-9" } }),
+    makeExp("exp-legacy", 1000, 1500, { kind: undefined, status: "completed", title: "Legacy" }),
+    makeExp("exp-owner-alias", 2000, 2200, {
+      kind: { kind: "direct", peer_user_id: "owner" },
+      source_device_id: "vps-1",
+      title: "From VPS",
+    }),
+  ];
+
+  const selected = selectDirectTimelineExperiences(
+    list,
+    new Set(["exp-job"]),
+    "user-owner",
+    "exp-newest",
+  );
+
+  assert.deepEqual(
+    selected.map((e) => e.experience_id),
+    ["exp-legacy", "exp-owner-alias", "exp-newest"],
+  );
+});
+
+test("selectDirectTimelineExperiences always preserves activeExperienceId even if peer_user_id differs", () => {
+  const list: ExperienceSummary[] = [
+    makeExp("exp-active", 5000, 5000, { kind: { kind: "direct", peer_user_id: "alt-owner" } }),
+  ];
+
+  const selected = selectDirectTimelineExperiences(list, new Set(), "user-owner", "exp-active");
+  assert.deepEqual(selected.map((e) => e.experience_id), ["exp-active"]);
+});
+
+test("convertEventsToChatItems maps roles, attaches experienceId, and honors revokedIds", () => {
+  const events: TimelineEvent[] = [
+    makeUserEvent("ev-1", 100, "hello"),
+    makeTriggerEvent("ev-2", 200, "[wake:plugin_event] mail"),
+    makeAssistantEvent("ev-3", 300, "hi there", "thinking", "mail.get_message"),
+  ];
+
+  const items = convertEventsToChatItems(events, new Set(["ev-2"]), "exp-1");
+  assert.equal(items.length, 3);
+  assert.equal(items[0]?.role, "user");
+  assert.equal(items[0]?.experienceId, "exp-1");
+  assert.equal(items[0]?.revoked, false);
+
+  assert.equal(items[1]?.role, "system");
+  assert.equal(items[1]?.experienceId, "exp-1");
+  assert.equal(items[1]?.revoked, true);
+
+  assert.equal(items[2]?.role, "assistant");
+  assert.equal(items[2]?.experienceId, "exp-1");
+  assert.equal(items[2]?.reasoning, "thinking");
+  assert.deepEqual(items[2]?.toolLog, ["call mail.get_message"]);
+  assert.equal(items[2]?.text, "hi there");
+});
+
+test("assembleTimelineItems stitches non-empty segments with dividers, skips empty intermediate segments, and deduplicates", () => {
+  const exp1 = makeExp("exp-1", 1000, 1200, { title: "Morning chat" });
+  const expEmpty = makeExp("exp-empty", 2000, 2000, { title: "Empty" });
+  const exp2 = makeExp("exp-2", 3000, 3200, { title: "Mail webhook follow-up" });
+
+  const items = assembleTimelineItems(
+    [
+      { experience: exp1, events: [makeUserEvent("u1", 1100, "first")] },
+      { experience: expEmpty, events: [] },
+      { experience: exp2, events: [makeUserEvent("u2", 3100, "second")] },
+      // Duplicate segment should be ignored
+      { experience: exp2, events: [makeUserEvent("u2", 3100, "second")] },
+    ],
+    new Set(),
+  );
+
+  assert.deepEqual(
+    items.map((i) => ({ role: i.role, text: i.text, exp: i.experienceId })),
+    [
+      { role: "user", text: "first", exp: "exp-1" },
+      { role: "divider", text: "Mail webhook follow-up", exp: "exp-2" },
+      { role: "user", text: "second", exp: "exp-2" },
+    ],
+  );
+  assert.deepEqual(items[1]?.eventIds, []);
+  assert.equal(items[1]?.id, "exp-divider-exp-2");
+});
+
+test("resolveRevokeExperienceId returns the experienceId of the target item rather than fallback", () => {
+  const exp1 = makeExp("exp-1", 1000, 1200, { title: "Older" });
+  const exp2 = makeExp("exp-2", 2000, 2200, { title: "Active" });
+  const items = assembleTimelineItems(
+    [
+      { experience: exp1, events: [makeUserEvent("u-old", 1100, "old msg")] },
+      { experience: exp2, events: [makeUserEvent("u-new", 2100, "new msg")] },
+    ],
+    new Set(),
+  );
+
+  assert.equal(resolveRevokeExperienceId(items, ["u-old"], "exp-2"), "exp-1");
+  assert.equal(resolveRevokeExperienceId(items, ["u-new"], "exp-2"), "exp-2");
+  assert.equal(resolveRevokeExperienceId(items, ["missing"], "exp-2"), "exp-2");
+});
