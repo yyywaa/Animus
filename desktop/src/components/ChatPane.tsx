@@ -4,6 +4,7 @@ import { PluginSlot } from "../plugins/PluginSlot";
 import type { UiPluginContext, UiPluginDefinition } from "../plugins/types";
 import { ChevronIcon, CloseIcon, PaperclipIcon, RevokeIcon, SendIcon, SidebarIcon, StopIcon } from "./Icons";
 import { MarkdownContent } from "./MarkdownContent";
+import { useTimelineScroll } from "../useTimelineScroll";
 
 function basename(filePath: string): string {
   const parts = filePath.split(/[/\\]/).filter(Boolean);
@@ -82,15 +83,14 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   const [expandedInput, setExpandedInput] = useState(false);
   const [dragActive, setDragActive] = useState(false);
   const [openReasoning, setOpenReasoning] = useState<Record<string, boolean>>({});
-  const bottomRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
-
-  const lastItem = items[items.length - 1];
-  const scrollSignal = `${lastItem?.id ?? ""}:${lastItem?.text.length ?? 0}:${lastItem?.toolLog?.length ?? 0}:${isStreaming}`;
-
-  useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [scrollSignal]);
+  const { containerRef, bottomRef, handleScroll, triggerLoadOlder } = useTimelineScroll({
+    items,
+    isStreaming,
+    hasOlder: hasOlderExperiences,
+    loadingOlder: loadingOlderExperiences,
+    onLoadOlder: onLoadOlderExperiences,
+  });
 
   // Auto-grow textarea cleanly for long messages
   useEffect(() => {
@@ -198,14 +198,18 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       )}
 
       {/* Message Stream */}
-      <div className="flex-1 overflow-y-auto px-5 py-4">
+      <div
+        ref={containerRef}
+        onScroll={handleScroll}
+        className="flex-1 overflow-y-auto px-5 py-4"
+      >
         <div className="max-w-3xl mx-auto space-y-3">
           {hasOlderExperiences && onLoadOlderExperiences && (
             <div className="flex justify-center pb-1">
               <button
                 type="button"
                 disabled={loadingOlderExperiences}
-                onClick={onLoadOlderExperiences}
+                onClick={triggerLoadOlder}
                 className="px-3 py-1 rounded-full border border-[var(--border)] bg-[var(--surface)] text-[11px] font-mono text-[var(--fg-muted)] hover:text-[var(--fg)] hover:border-[var(--accent)] disabled:opacity-50 cursor-pointer disabled:cursor-wait"
               >
                 {loadingOlderExperiences ? t.loadingOlderExperiences : t.loadOlderExperiences}

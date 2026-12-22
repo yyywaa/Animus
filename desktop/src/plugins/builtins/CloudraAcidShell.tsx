@@ -10,6 +10,7 @@ import {
   StopIcon,
 } from "../../components/Icons";
 import { MarkdownContent } from "../../components/MarkdownContent";
+import { useTimelineScroll } from "../../useTimelineScroll";
 import { saveAndApplyAppearance } from "../../theme";
 import type { AnimusShellProps } from "../types";
 
@@ -92,14 +93,14 @@ export const CloudraAcidShell: React.FC<AnimusShellProps> = ({
   const [expandedInput, setExpandedInput] = useState(false);
   const [dragActive, setDragActive] = useState(false);
   const [openReasoning, setOpenReasoning] = useState<Record<string, boolean>>({});
-  const bottomRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
-  const lastChatItem = chatItems[chatItems.length - 1];
-  const scrollSignal = `${lastChatItem?.id ?? ""}:${lastChatItem?.text.length ?? 0}:${lastChatItem?.toolLog?.length ?? 0}:${isStreaming}`;
-
-  useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [scrollSignal]);
+  const { containerRef, bottomRef, handleScroll, triggerLoadOlder } = useTimelineScroll({
+    items: chatItems,
+    isStreaming,
+    hasOlder: hasOlderExperiences,
+    loadingOlder: loadingOlderExperiences,
+    onLoadOlder: onLoadOlderExperiences,
+  });
 
   useEffect(() => {
     const el = textareaRef.current;
@@ -390,14 +391,18 @@ export const CloudraAcidShell: React.FC<AnimusShellProps> = ({
         )}
 
         {/* Message Stream */}
-        <div className="flex-1 overflow-y-auto px-8 py-7">
+        <div
+          ref={containerRef}
+          onScroll={handleScroll}
+          className="flex-1 overflow-y-auto px-8 py-7"
+        >
           <div className="max-w-[820px] mx-auto space-y-6">
             {hasOlderExperiences && onLoadOlderExperiences && (
               <div className="flex justify-center">
                 <button
                   type="button"
                   disabled={loadingOlderExperiences}
-                  onClick={onLoadOlderExperiences}
+                  onClick={triggerLoadOlder}
                   className="px-3.5 py-1 rounded-full text-[11px] cursor-pointer disabled:opacity-50"
                   style={{ border: `1px solid ${ACID.border}`, color: ACID.fgSecondary }}
                 >

@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { saveAndApplyAppearance } from "../../theme";
 import type { AnimusShellProps } from "../types";
 import { MarkdownContent } from "../../components/MarkdownContent";
+import { useTimelineScroll } from "../../useTimelineScroll";
 
 type CaffeineMode = "light" | "dark" | "mono";
 
@@ -51,14 +52,14 @@ export const CaffeineRoomShell: React.FC<AnimusShellProps> = ({
   const [expandedInput, setExpandedInput] = useState(false);
   const [dragActive, setDragActive] = useState(false);
   const [openReasoning, setOpenReasoning] = useState<Record<string, boolean>>({});
-  const bottomRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
-  const lastChatItem = chatItems[chatItems.length - 1];
-  const scrollSignal = `${lastChatItem?.id ?? ""}:${lastChatItem?.text.length ?? 0}:${lastChatItem?.toolLog?.length ?? 0}:${isStreaming}`;
-
-  useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "auto" });
-  }, [scrollSignal]);
+  const { containerRef, bottomRef, handleScroll, triggerLoadOlder } = useTimelineScroll({
+    items: chatItems,
+    isStreaming,
+    hasOlder: hasOlderExperiences,
+    loadingOlder: loadingOlderExperiences,
+    onLoadOlder: onLoadOlderExperiences,
+  });
 
   useEffect(() => {
     const el = textareaRef.current;
@@ -409,6 +410,8 @@ export const CaffeineRoomShell: React.FC<AnimusShellProps> = ({
 
         {/* Chat log box (plain typographic lines, no SVG bubbles) */}
         <div
+          ref={containerRef}
+          onScroll={handleScroll}
           className="flex-1 min-h-0 overflow-y-auto px-4 py-3 space-y-2 select-text"
           style={boxStyle}
         >
@@ -417,7 +420,7 @@ export const CaffeineRoomShell: React.FC<AnimusShellProps> = ({
               <button
                 type="button"
                 disabled={loadingOlderExperiences}
-                onClick={onLoadOlderExperiences}
+                onClick={triggerLoadOlder}
                 className="px-2.5 py-0.5 text-[12px] cursor-pointer disabled:opacity-50"
                 style={btnStyle}
               >

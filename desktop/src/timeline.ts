@@ -179,3 +179,21 @@ export function resolveRevokeExperienceId(
   }
   return fallbackExperienceId;
 }
+
+export function sliceTimelineWindow(
+  items: ChatTurnItem[],
+  visibleLimit: number,
+): { items: ChatTurnItem[]; hasHidden: boolean } {
+  const limit = Math.max(1, visibleLimit);
+  if (items.length <= limit) {
+    return { items, hasHidden: false };
+  }
+  let start = items.length - limit;
+  while (start < items.length && items[start]?.role === "divider") {
+    start += 1;
+  }
+  return {
+    items: items.slice(start),
+    hasHidden: start > 0,
+  };
+}

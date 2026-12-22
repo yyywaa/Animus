@@ -6,6 +6,7 @@ import {
   convertEventsToChatItems,
   resolveRevokeExperienceId,
   selectDirectTimelineExperiences,
+  sliceTimelineWindow,
   type TimelineEvent,
 } from "../src/timeline.ts";
 
@@ -216,4 +217,25 @@ test("resolveRevokeExperienceId returns the experienceId of the target item rath
   assert.equal(resolveRevokeExperienceId(items, ["u-old"], "exp-2"), "exp-1");
   assert.equal(resolveRevokeExperienceId(items, ["u-new"], "exp-2"), "exp-2");
   assert.equal(resolveRevokeExperienceId(items, ["missing"], "exp-2"), "exp-2");
+});
+
+test("sliceTimelineWindow returns trailing items, reports hasHidden, and strips leading orphan divider", () => {
+  const exp1 = makeExp("exp-1", 1000, 1200, { title: "Older" });
+  const exp2 = makeExp("exp-2", 2000, 2200, { title: "Newer" });
+  const items = assembleTimelineItems(
+    [
+      { experience: exp1, events: [makeUserEvent("u1", 1100, "m1"), makeUserEvent("u2", 1150, "m2")] },
+      { experience: exp2, events: [makeUserEvent("u3", 2100, "m3"), makeUserEvent("u4", 2150, "m4")] },
+    ],
+    new Set(),
+  );
+  // Full items: [m1, m2, divider(Newer), m3, m4] (length 5)
+  const win3 = sliceTimelineWindow(items, 3);
+  // Trailing 3 starts with divider(Newer), which should be stripped so the top doesn't start with an orphan divider
+  assert.deepEqual(win3.items.map((i) => i.text), ["m3", "m4"]);
+  assert.equal(win3.hasHidden, true);
+
+  const winAll = sliceTimelineWindow(items, 10);
+  assert.equal(winAll.items.length, 5);
+  assert.equal(winAll.hasHidden, false);
 });

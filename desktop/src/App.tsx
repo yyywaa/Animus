@@ -55,12 +55,15 @@ import {
   convertEventsToChatItems,
   resolveRevokeExperienceId,
   selectDirectTimelineExperiences,
+  sliceTimelineWindow,
   type TimelineEvent,
   type TimelineExperienceSegment,
 } from "./timeline";
 
 const INITIAL_TIMELINE_EXPERIENCES = 3;
 const LOAD_OLDER_EXPERIENCES_BATCH = 2;
+const INITIAL_VISIBLE_ITEMS = 60;
+const LOAD_MORE_ITEMS_BATCH = 60;
 
 interface LiveToolEntry {
   callId: string;
@@ -276,13 +279,20 @@ export const App: React.FC = () => {
   } | null>(null);
   const experienceStreamsRef = useRef<Map<string, TimelineEvent[]>>(new Map());
   const loadedExpCountRef = useRef<Record<string, number>>({});
+  const [visibleLimitByChar, setVisibleLimitByChar] = useState<Record<string, number>>({});
   const [loadingOlderExperiences, setLoadingOlderExperiences] = useState(false);
   const current = snapshot?.key === characterKey ? snapshot : null;
   const memory = current?.memory ?? null;
   const activeExpId = current?.experienceId ?? null;
   const committedItems = current?.items ?? [];
+  const visibleLimit = (characterKey && visibleLimitByChar[characterKey]) || INITIAL_VISIBLE_ITEMS;
+  const { items: visibleCommittedItems, hasHidden: hasHiddenCommittedItems } = useMemo(
+    () => sliceTimelineWindow(committedItems, visibleLimit),
+    [committedItems, visibleLimit],
+  );
   const hasOlderExperiences = Boolean(
-    current && current.timelineExperiences.length > current.loadedCount,
+    hasHiddenCommittedItems ||
+      (current && current.timelineExperiences.length > current.loadedCount),
   );
   const [viewFailure, setViewFailure] = useState<{ key: string; message: string } | null>(null);
   const [liveTurns, setLiveTurns] = useState<Record<string, LiveTurnState>>({});
@@ -312,14 +322,14 @@ export const App: React.FC = () => {
   const isStreaming = Boolean(selectedLiveTurn?.active);
 
   const streamItems = useMemo<ChatTurnItem[]>(() => {
-    if (!selectedLiveTurn) return committedItems;
+    if (!selectedLiveTurn) return visibleCommittedItems;
 
     const committedEventIds = new Set<string>();
     for (const item of committedItems) {
       for (const eid of item.eventIds) committedEventIds.add(eid);
     }
 
-    const merged: ChatTurnItem[] = [...committedItems];
+    const merged: ChatTurnItem[] = [...visibleCommittedItems];
 
     // Append uncommitted in-progress assistant steps first, then any still-queued user inputs.
     const uncommittedSteps = selectedLiveTurn.steps.filter(
@@ -381,7 +391,7 @@ export const App: React.FC = () => {
     }
 
     return merged;
-  }, [committedItems, selectedLiveTurn]);
+  }, [committedItems, visibleCommittedItems, selectedLiveTurn]);
 
   const { rows, unreadBadge, read } = useProactiveMessages(client, nodeOnline, appearance.locale);
   const chatItems = useMemo(() => withProactiveMessages(streamItems, rows, selectedChar), [streamItems, rows, selectedChar]);
@@ -940,9 +950,19 @@ export const App: React.FC = () => {
 
   async function handleLoadOlderExperiences() {
     if (!selectedCharId || !characterKey || !current || loadingOlderExperiences) return;
-    if (current.loadedCount >= current.timelineExperiences.length) return;
     const cid = selectedCharId;
     const key = characterKey;
+    const curLimit = visibleLimitByChar[key] || INITIAL_VISIBLE_ITEMS;
+    const nextLimit = curLimit + LOAD_MORE_ITEMS_BATCH;
+    const hasMoreUnfetchedExps = current.loadedCount < current.timelineExperiences.length;
+
+    // Always expand the DOM window first; if we're already reaching the start of fetched items
+    // and older experiences exist on the node, fetch the next batch in the same step.
+    setVisibleLimitByChar((prev) => ({ ...prev, [key]: nextLimit }));
+    if (!hasMoreUnfetchedExps || nextLimit < committedItems.length) {
+      return;
+    }
+
     const nextCount = Math.min(
       current.timelineExperiences.length,
       current.loadedCount + LOAD_OLDER_EXPERIENCES_BATCH,
