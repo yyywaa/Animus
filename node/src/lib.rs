@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+// Lets crate-internal unit tests share the integration-test fixtures (`tests/common`).
+extern crate self as animus_node;
+
 pub mod core;
 pub mod network;
 pub mod runtime;

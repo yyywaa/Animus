@@ -78,7 +78,6 @@ pub fn register_memory_tools_for_uuid(
 
 /// Provider-safe (alphanumeric + underscore only) tool names exposed to
 /// Dreaming exploration. Dotted chat tool names are deliberately not used.
-#[allow(dead_code)]
 pub(crate) const DREAM_READ_TOOL_NAMES: [&str; 4] = [
     "experience_list",
     "experience_search",
@@ -87,7 +86,6 @@ pub(crate) const DREAM_READ_TOOL_NAMES: [&str; 4] = [
 ];
 
 /// Explicit schemas for the four read-only Dreaming tools.
-#[allow(dead_code)]
 pub(crate) fn dream_read_tool_definitions() -> Vec<Value> {
     vec![
         json!({
