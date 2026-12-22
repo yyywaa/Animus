@@ -27,7 +27,8 @@ pub use event::{
 };
 pub use skills::{
     MAX_SKILL_FILE_BYTES, MAX_SKILL_FILES_PER_SKILL, SkillActor, SkillAuditEntry, SkillChangeOp,
-    SkillDoc, normalize_skill_slug, parse_skill_frontmatter, validate_skill_path,
+    SkillDoc, is_habitat_notebook_slug, normalize_skill_slug, parse_skill_frontmatter,
+    validate_skill_path,
 };
 pub use state::{
     CheckpointRecord, CoreState, ExperienceSummary, ExperienceVisibilityScope, MemoryDoc,

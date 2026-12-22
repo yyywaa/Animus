@@ -92,6 +92,30 @@ pub fn normalize_skill_slug(raw: &str) -> Option<String> {
     Some(trimmed)
 }
 
+/// Returns true when `raw_slug` normalizes to a Habitat nest notebook slug
+/// (`nest-` followed by 32 lowercase hex characters). Used to keep Dreaming's
+/// Skill Reflection from editing or deleting a nest's private field notes.
+pub fn is_habitat_notebook_slug(raw_slug: &str) -> bool {
+    normalize_skill_slug(raw_slug).is_some_and(|slug| {
+        slug.strip_prefix("nest-").is_some_and(|hex| {
+            hex.len() == 32
+                && hex
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
+    })
+}
+
+impl SkillChangeOp {
+    pub fn slug(&self) -> &str {
+        match self {
+            SkillChangeOp::UpsertFile { slug, .. }
+            | SkillChangeOp::DeleteFile { slug, .. }
+            | SkillChangeOp::DeleteSkill { slug } => slug,
+        }
+    }
+}
+
 /// Validates a relative path inside a skill bundle.
 /// Allows `"SKILL.md"` or `"refs/<clean_relative_path>"` (no traversal, no backslashes, no control chars).
 pub fn validate_skill_path(raw: &str, allow_main: bool) -> Result<String, CoreError> {

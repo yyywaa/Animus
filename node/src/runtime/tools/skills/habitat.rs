@@ -136,3 +136,20 @@ impl HostCapability for Record {
         Box::pin(async move { tool.invoke_with_context(args, cid.as_deref(), exp).await })
     }
 }
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::is_habitat_notebook_slug;
+
+    #[test]
+    fn habitat_notebook_slug_is_protected_in_all_normalized_forms() {
+        let slug = notebook("any-device");
+        assert!(is_habitat_notebook_slug(&slug));
+        assert!(is_habitat_notebook_slug(&slug.to_uppercase()));
+        assert!(is_habitat_notebook_slug(&format!("  {}  ", slug.to_uppercase())));
+        assert!(!is_habitat_notebook_slug("nest-not-hex"));
+        assert!(!is_habitat_notebook_slug("ordinary-skill"));
+    }
+}

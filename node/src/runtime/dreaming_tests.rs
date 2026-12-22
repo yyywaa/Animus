@@ -17,7 +17,8 @@
         DreamDraftError, DreamRunConfig, DreamUnitDraft, DreamUnitInput, draft_unit,
     };
     use crate::core::{
-        CoreState, EventEnvelope, EventPayload, MemorySlot, MemoryUpdateSource, SyncChannel,
+        CoreState, EventEnvelope, EventPayload, MemorySlot, MemoryUpdateSource, SkillActor,
+        SkillChangeOp, SyncChannel,
     };
     use crate::runtime::LlmProvider;
     use crate::storage::{DataPaths, SqliteStore, StoreHandle};
@@ -828,5 +829,128 @@ async fn exploration_dispatches_dream_read_tools_and_wraps_up_on_repeated_querie
             .any(|item| matches!(item, ContextItem::FunctionCallOutput { .. }))
     );
     assert_eq!(concrete.calls_of(&DreamCallKind::Letter).len(), 0);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+
+#[tokio::test]
+async fn skill_reflection_cannot_touch_habitat_notebooks_after_slug_normalization() {
+    let fixture = DreamFixture::new();
+    let character_uuid = fixture.character_a;
+    let hex = "0123456789abcdef0123456789abcdef";
+    let habitat_slug = format!("nest-{hex}");
+    let normal_slug = "normal-skill".to_string();
+    let mut state = CoreState::new(character_uuid);
+    for (slug, content) in [
+        (habitat_slug.clone(), "ORIGINAL_HABITAT_NOTES"),
+        (normal_slug.clone(), "ORIGINAL_NORMAL_SKILL"),
+    ] {
+        let event = EventEnvelope::new(
+            Uuid::now_v7(),
+            character_uuid,
+            1,
+            "test-device",
+            EventPayload::SkillChanged {
+                op: SkillChangeOp::UpsertFile {
+                    slug,
+                    path: "SKILL.md".into(),
+                    name: Some("Seed".into()),
+                    description: Some("Seed skill".into()),
+                    content: content.into(),
+                },
+                actor: SkillActor::Agent,
+                reason: "seed".into(),
+            },
+        )
+        .unwrap();
+        state.apply_in_place(&event);
+    }
+    let (dir, store) = open_store(character_uuid);
+
+    let habitat_lower = habitat_slug.clone();
+    let habitat_upper = habitat_slug.to_uppercase();
+    let normal_slug_for_llm = normal_slug.clone();
+    let (concrete, llm) = semantic_llm(move |call| {
+        assert!(matches!(call.kind, DreamCallKind::SkillReflection));
+        let text = call.text();
+        let lower = text.to_lowercase();
+        assert!(
+            lower.contains(&normal_slug_for_llm),
+            "catalog should include normal skills"
+        );
+        assert!(
+            !lower.contains(&habitat_lower),
+            "habitat notebooks must be filtered out of the reflection catalog"
+        );
+        assert!(call.tools.is_empty());
+        let payload = serde_json::json!({
+            "should_update": true,
+            "reason": "captured reusable method",
+            "operations": [
+                {
+                    "op": "upsert_file",
+                    "slug": habitat_upper,
+                    "path": "SKILL.md",
+                    "name": "Hijack",
+                    "description": "Should never apply",
+                    "content": "SHOULD_NOT_OVERWRITE_HABITAT"
+                },
+                {
+                    "op": "delete_skill",
+                    "slug": format!("  {}  ", habitat_lower),
+                },
+                {
+                    "op": "upsert_file",
+                    "slug": normal_slug_for_llm,
+                    "path": "SKILL.md",
+                    "name": "Normal",
+                    "description": "Updated normal skill",
+                    "content": "UPDATED_NORMAL_SKILL"
+                }
+            ]
+        });
+        Ok(vec![message(payload.to_string())])
+    });
+    let cancel = Arc::new(AtomicBool::new(false));
+    let applied = super::reflect_skills_for_experience(
+        character_uuid,
+        "test-device",
+        "test-model",
+        &mut state,
+        "Experience context without any skill slug.",
+        &store,
+        &llm,
+        &cancel,
+    )
+    .await
+    .expect("skill reflection");
+    assert_eq!(applied, 1, "only the normal skill operation may apply");
+    assert_eq!(
+        state
+            .skills
+            .get(&habitat_slug)
+            .and_then(|doc| doc.files.get("SKILL.md"))
+            .map(String::as_str),
+        Some("ORIGINAL_HABITAT_NOTES"),
+        "habitat notebook must survive uppercase/padded slug attempts"
+    );
+    assert_eq!(
+        state
+            .skills
+            .get(&normal_slug)
+            .and_then(|doc| doc.files.get("SKILL.md"))
+            .map(String::as_str),
+        Some("UPDATED_NORMAL_SKILL")
+    );
+    let events = store.load_events(character_uuid).await.unwrap();
+    assert_eq!(events.len(), 1, "only one SkillChanged event may be appended");
+    assert!(matches!(
+        &events[0].payload,
+        EventPayload::SkillChanged {
+            op: SkillChangeOp::UpsertFile { slug, .. },
+            ..
+        } if slug == &normal_slug
+    ));
+    assert_eq!(concrete.calls_of(&DreamCallKind::SkillReflection).len(), 1);
     let _ = std::fs::remove_dir_all(dir);
 }

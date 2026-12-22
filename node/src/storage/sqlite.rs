@@ -854,6 +854,7 @@ impl SqliteStore {
             event.validate()?;
             encrypted.push(encrypt_envelope_with_vault(&vault, event)?);
         }
+        #[cfg(test)]
         let mut inserted = 0usize;
         for (header, payload_enc) in &encrypted {
             let outcome = insert_encrypted_row(&tx, header, payload_enc)?;
@@ -862,9 +863,11 @@ impl SqliteStore {
                     "dream event already exists".into(),
                 ));
             }
-            inserted += 1;
             #[cfg(test)]
-            dream_commit_test_hooks::after_insert(inserted, &req.cancel)?;
+            {
+                inserted += 1;
+                dream_commit_test_hooks::after_insert(inserted, &req.cancel)?;
+            }
         }
         if req.cancel.load(Ordering::SeqCst) {
             drop(tx);

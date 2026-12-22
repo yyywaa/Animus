@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use common::dream_fixture::{
-    DreamCallKind, layer_no_update, layer_update, semantic_llm, semantic_llm_async, skill_no_update,
+    DreamCallKind, layer_no_update, layer_update, message, semantic_llm, semantic_llm_async,
+    skill_no_update,
 };
 use animus_crypto::{DeviceTrustTier, EventHeader};
 use animus_node::core::{
@@ -1163,6 +1164,7 @@ async fn api_state_auto_fixes_conflicts_and_runs_lease_guarded_dreaming() {
         DreamCallKind::Fix => Ok(vec![ModelOutputItem::Message {
             text: "Merged summary from VPS and Mac".to_string(),
         }]),
+        DreamCallKind::Explore => Ok(vec![message("")]),
         DreamCallKind::Layer(MemorySlot::PrivateRecent { user_id }) if user_id == "owner" => {
             Ok(layer_update("Dreamed summary from VPS"))
         }
@@ -1507,7 +1509,14 @@ async fn entrypoint_identity_case(entry: DreamEntryPoint) {
             call.model, "dream-model-x",
             "every Dreaming entrypoint must resolve the character's model"
         );
+        if matches!(call.kind, DreamCallKind::Explore | DreamCallKind::Layer(_)) {
+            assert!(
+                call.text().contains("BE_IDENTITY_BASE"),
+                "Dreaming identity prompts must carry the resolved base instructions"
+            );
+        }
         match &call.kind {
+            DreamCallKind::Explore => Ok(vec![message("")]),
             DreamCallKind::Layer(_) => Ok(layer_no_update()),
             DreamCallKind::SkillReflection => Ok(skill_no_update()),
             other => panic!("unexpected identity check call: {other:?}"),
@@ -1564,6 +1573,7 @@ async fn switching_characters_and_models_does_not_leak_config_across_runs() {
             panic!("unexpected request without a character marker: {:?}", call.kind);
         }
         match &call.kind {
+            DreamCallKind::Explore => Ok(vec![message("")]),
             DreamCallKind::Layer(_) => Ok(layer_no_update()),
             DreamCallKind::SkillReflection => Ok(skill_no_update()),
             other => panic!("unexpected cross-character call: {other:?}"),
@@ -1592,15 +1602,14 @@ async fn switching_characters_and_models_does_not_leak_config_across_runs() {
 #[tokio::test]
 async fn required_layer_failure_after_one_commit_still_refreshes_ui() {
     let cid = Uuid::now_v7();
-    let (_concrete, llm) = semantic_llm(move |call| {
-        if call.text().contains("SECOND_UNIT_MARKER") {
-            return Err("simulated required-layer failure".to_string());
+    let (_concrete, llm) = semantic_llm(move |call| match &call.kind {
+        DreamCallKind::Explore => Ok(vec![message("")]),
+        DreamCallKind::Layer(_) if call.text().contains("SECOND_UNIT_MARKER") => {
+            Err("simulated required-layer failure".to_string())
         }
-        match &call.kind {
-            DreamCallKind::Layer(_) => Ok(layer_no_update()),
-            DreamCallKind::SkillReflection => Ok(skill_no_update()),
-            other => panic!("unexpected failure-path call: {other:?}"),
-        }
+        DreamCallKind::Layer(_) => Ok(layer_no_update()),
+        DreamCallKind::SkillReflection => Ok(skill_no_update()),
+        other => panic!("unexpected failure-path call: {other:?}"),
     });
     let (dir, state) =
         open_dream_state("mac", None, llm, &[(cid, "cloudra", "BASE", "mock")]);
@@ -1658,6 +1667,7 @@ async fn lease_loss_cancellation_case(entry: DreamEntryPoint) {
             })
         } else {
             let response = match &call.kind {
+                DreamCallKind::Explore => vec![message("")],
                 DreamCallKind::Layer(_) => layer_no_update(),
                 DreamCallKind::SkillReflection => skill_no_update(),
                 other => panic!("unexpected lease-loss call: {other:?}"),

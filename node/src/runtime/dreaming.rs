@@ -12,11 +12,12 @@ use crate::core::{
     ContextItem, ContextRole, CoreState, EventEnvelope, EventPayload, ExperienceKind,
     ExperienceSummary, ExperienceVisibilityScope, MAX_EXPERIENCE_SUMMARY_CHARS, MemorySlot,
     MemoryUpdateSource, ModelOutputItem, SkillActor, SkillChangeOp, SyncChannel, ToolCallResult,
-    append_step_outputs_and_results, build_identity_sections, normalize_experience_summary,
+    append_step_outputs_and_results, build_identity_sections, is_habitat_notebook_slug,
+    normalize_experience_summary,
 };
 use crate::network::P2pNode;
 use crate::storage::sqlite::ExperienceQuery;
-use crate::storage::{CloudSyncClient, StoreHandle};
+use crate::storage::{CloudSyncClient, DreamCommitOutcome, DreamCommitRequest, StoreHandle};
 
 use super::llm::{LlmProvider, ModelRequest};
 use super::tools::memory::{
@@ -85,12 +86,6 @@ pub struct DreamRunResult {
     pub stop_reason: DreamStopReason,
 }
 
-enum ProcessUnitError {
-    Cancelled,
-    Conflict(String),
-    Failed(String),
-}
-
 fn dream_outcome(
     digested_count: usize,
     experiences_processed: usize,
@@ -131,9 +126,11 @@ where
 impl DreamingEngine {
     /// Single Dreaming entrypoint for scheduler, HTTP, P2P, and tests.
     ///
-    /// The returned `DreamRunResult` preserves every already-committed unit
-    /// even when a later unit is cancelled, conflicts, or fails. A fatal error
-    /// before any unit commits is returned as `Err(String)`.
+    /// Each experience is drafted in memory (`draft_unit`) and committed
+    /// atomically (`commit_dream_unit`). The returned `DreamRunResult`
+    /// preserves every already-committed unit even when a later unit is
+    /// cancelled, conflicts, or fails. A fatal error before any unit commits
+    /// is returned as `Err(String)`.
     pub async fn run(
         config: DreamRunConfig<'_>,
         store: &StoreHandle,
@@ -142,11 +139,8 @@ impl DreamingEngine {
         cloud: Option<CloudSyncClient>,
         cancel: Arc<AtomicBool>,
     ) -> Result<DreamRunResult, String> {
-        let _ = (&peer, &cloud);
         let character_uuid = config.character_uuid;
         let character_key = character_uuid.to_string();
-        let device_id = config.device_id;
-        let model = config.model;
 
         let all_events = match race_cancel(&cancel, store.load_events(character_uuid)).await {
             Some(Ok(events)) => events,
@@ -251,34 +245,61 @@ impl DreamingEngine {
             let context_text =
                 build_experience_context(&state, exp_id, &full_stream, &undigested_ids);
             let digested_vec: Vec<Uuid> = undigested_evs.iter().map(|e| e.event_id).collect();
-
             let slot_order = select_slots_for_experience(&state, exp_id, &undigested_evs);
 
-            let changed_layers = match process_unit(
+            let draft = {
+                let input = DreamUnitInput {
+                    state: &state,
+                    source_experience_id: Some(exp_id),
+                    slot_order: &slot_order,
+                    experience_context: &context_text,
+                    digested_event_ids: &digested_vec,
+                };
+                match draft_unit(
+                    input,
+                    &config,
+                    store,
+                    llm,
+                    peer.as_ref(),
+                    cloud.as_ref(),
+                    &cancel,
+                )
+                .await
+                {
+                    Ok(draft) => draft,
+                    Err(DreamDraftError::Cancelled) => {
+                        stop_reason = DreamStopReason::Cancelled;
+                        break;
+                    }
+                    Err(DreamDraftError::Failed(msg)) => {
+                        if experiences_processed > 0 {
+                            return Ok(DreamRunResult {
+                                outcome: dream_outcome(
+                                    total_digested,
+                                    experiences_processed,
+                                    updated_layers_set,
+                                ),
+                                stop_reason: DreamStopReason::Failed(msg),
+                            });
+                        }
+                        return Err(msg);
+                    }
+                }
+            };
+
+            let request = DreamCommitRequest {
                 character_uuid,
-                exp_id,
-                device_id,
-                model,
-                &mut state,
-                &slot_order,
-                &context_text,
-                &digested_vec,
-                store,
-                llm,
-                &cancel,
-            )
-            .await
-            {
-                Ok(layers) => layers,
-                Err(ProcessUnitError::Cancelled) => {
-                    stop_reason = DreamStopReason::Cancelled;
-                    break;
-                }
-                Err(ProcessUnitError::Conflict(msg)) => {
-                    stop_reason = DreamStopReason::ConflictOrStale(msg);
-                    break;
-                }
-                Err(ProcessUnitError::Failed(msg)) => {
+                source_experience_id: draft.source_experience_id,
+                device_id: config.device_id.to_string(),
+                digested_event_ids: draft.digested_event_ids.clone(),
+                memory_events: draft.memory_events.clone(),
+                letter_summary: draft.letter_summary.clone(),
+                cancel: cancel.clone(),
+            };
+            let commit = match store.commit_dream_unit(request).await {
+                Ok(commit) => commit,
+                Err(e) => {
+                    let msg = format!("dreaming failed to persist memory updates: {e}");
                     if experiences_processed > 0 {
                         return Ok(DreamRunResult {
                             outcome: dream_outcome(
@@ -292,44 +313,59 @@ impl DreamingEngine {
                     return Err(msg);
                 }
             };
-
-            total_digested += digested_vec.len();
-            experiences_processed += 1;
-            for layer in changed_layers {
-                if !updated_layers_set.contains(&layer) {
-                    updated_layers_set.push(layer);
-                }
-            }
-
-            // Reuse-gated autonomous Skill Reflection for owner Direct experiences only.
-            let is_owner_direct = state.experiences.get(&exp_id).is_some_and(|exp| {
-                matches!(
-                    &exp.kind,
-                    ExperienceKind::Direct { peer_user_id }
-                        if state.policy.owner_user_id.is_empty()
-                            || peer_user_id == &state.policy.owner_user_id
-                )
-            });
-            if is_owner_direct && !cancel.load(Ordering::SeqCst) {
-                match race_cancel(
-                    &cancel,
-                    reflect_skills_for_experience(
-                        character_uuid,
-                        device_id,
-                        model,
-                        &mut state,
-                        &context_text,
-                        store,
-                        llm,
-                    ),
-                )
-                .await
-                {
-                    Some(_) => {}
-                    None => {
-                        stop_reason = DreamStopReason::Cancelled;
-                        break;
+            match commit {
+                DreamCommitOutcome::Committed(events) => {
+                    total_digested += draft.digested_event_ids.len();
+                    experiences_processed += 1;
+                    for layer in &draft.updated_layers {
+                        if !updated_layers_set.contains(layer) {
+                            updated_layers_set.push(layer.clone());
+                        }
                     }
+                    for event in &events {
+                        state.apply_in_place(event);
+                    }
+
+                    // Strict owner check; never infer ownership from an empty policy.
+                    let is_owner_direct = state.experiences.get(&exp_id).is_some_and(|exp| {
+                        matches!(
+                            &exp.kind,
+                            ExperienceKind::Direct { peer_user_id }
+                                if state.policy.is_owner(peer_user_id)
+                        )
+                    });
+                    if is_owner_direct && !cancel.load(Ordering::SeqCst) {
+                        match race_cancel(
+                            &cancel,
+                            reflect_skills_for_experience(
+                                character_uuid,
+                                config.device_id,
+                                config.model,
+                                &mut state,
+                                &context_text,
+                                store,
+                                llm,
+                                &cancel,
+                            ),
+                        )
+                        .await
+                        {
+                            Some(_) => {}
+                            None => {
+                                stop_reason = DreamStopReason::Cancelled;
+                                break;
+                            }
+                        }
+                    }
+                }
+                DreamCommitOutcome::AlreadyDigested => continue,
+                DreamCommitOutcome::ConflictOrStale(msg) => {
+                    stop_reason = DreamStopReason::ConflictOrStale(msg);
+                    break;
+                }
+                DreamCommitOutcome::Cancelled => {
+                    stop_reason = DreamStopReason::Cancelled;
+                    break;
                 }
             }
         }
@@ -344,38 +380,32 @@ impl DreamingEngine {
                 let digested_vec: Vec<Uuid> = orphan_events.iter().map(|e| e.event_id).collect();
                 // Fail-closed for orphan events without an ExperienceKind: Soul only.
                 let slot_order = vec![MemorySlot::Soul];
-
-                match process_unit(
-                    character_uuid,
-                    Uuid::nil(),
-                    device_id,
-                    model,
-                    &mut state,
-                    &slot_order,
-                    &context_text,
-                    &digested_vec,
-                    store,
-                    llm,
-                    &cancel,
-                )
-                .await
-                {
-                    Ok(changed_layers) => {
-                        total_digested += digested_vec.len();
-                        experiences_processed += 1;
-                        for layer in changed_layers {
-                            if !updated_layers_set.contains(&layer) {
-                                updated_layers_set.push(layer);
-                            }
-                        }
-                    }
-                    Err(ProcessUnitError::Cancelled) => {
+                let draft_result = {
+                    let input = DreamUnitInput {
+                        state: &state,
+                        source_experience_id: None,
+                        slot_order: &slot_order,
+                        experience_context: &context_text,
+                        digested_event_ids: &digested_vec,
+                    };
+                    draft_unit(
+                        input,
+                        &config,
+                        store,
+                        llm,
+                        peer.as_ref(),
+                        cloud.as_ref(),
+                        &cancel,
+                    )
+                    .await
+                };
+                let draft = match draft_result {
+                    Ok(draft) => Some(draft),
+                    Err(DreamDraftError::Cancelled) => {
                         stop_reason = DreamStopReason::Cancelled;
+                        None
                     }
-                    Err(ProcessUnitError::Conflict(msg)) => {
-                        stop_reason = DreamStopReason::ConflictOrStale(msg);
-                    }
-                    Err(ProcessUnitError::Failed(msg)) => {
+                    Err(DreamDraftError::Failed(msg)) => {
                         if experiences_processed > 0 {
                             return Ok(DreamRunResult {
                                 outcome: dream_outcome(
@@ -387,6 +417,52 @@ impl DreamingEngine {
                             });
                         }
                         return Err(msg);
+                    }
+                };
+                if let Some(draft) = draft {
+                    let request = DreamCommitRequest {
+                        character_uuid,
+                        source_experience_id: None,
+                        device_id: config.device_id.to_string(),
+                        digested_event_ids: draft.digested_event_ids.clone(),
+                        memory_events: draft.memory_events.clone(),
+                        letter_summary: None,
+                        cancel: cancel.clone(),
+                    };
+                    match store.commit_dream_unit(request).await {
+                        Ok(DreamCommitOutcome::Committed(events)) => {
+                            total_digested += draft.digested_event_ids.len();
+                            experiences_processed += 1;
+                            for layer in &draft.updated_layers {
+                                if !updated_layers_set.contains(layer) {
+                                    updated_layers_set.push(layer.clone());
+                                }
+                            }
+                            for event in &events {
+                                state.apply_in_place(event);
+                            }
+                        }
+                        Ok(DreamCommitOutcome::AlreadyDigested) => {}
+                        Ok(DreamCommitOutcome::ConflictOrStale(msg)) => {
+                            stop_reason = DreamStopReason::ConflictOrStale(msg);
+                        }
+                        Ok(DreamCommitOutcome::Cancelled) => {
+                            stop_reason = DreamStopReason::Cancelled;
+                        }
+                        Err(e) => {
+                            let msg = format!("dreaming failed to persist memory updates: {e}");
+                            if experiences_processed > 0 {
+                                return Ok(DreamRunResult {
+                                    outcome: dream_outcome(
+                                        total_digested,
+                                        experiences_processed,
+                                        updated_layers_set,
+                                    ),
+                                    stop_reason: DreamStopReason::Failed(msg),
+                                });
+                            }
+                            return Err(msg);
+                        }
                     }
                 }
             }
@@ -429,7 +505,6 @@ Leave yourself a few lines if you like. You can want to do something without pro
 /// Pure in-memory result of dreaming one experience unit. Nothing here has
 /// touched storage or the live chat context.
 #[derive(Debug)]
-#[allow(dead_code)]
 pub(crate) struct DreamUnitDraft {
     pub source_experience_id: Option<Uuid>,
     pub digested_event_ids: Vec<Uuid>,
@@ -1189,138 +1264,6 @@ fn select_slots_for_experience(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn process_unit(
-    character_uuid: Uuid,
-    experience_id: Uuid,
-    device_id: &str,
-    model: &str,
-    state: &mut CoreState,
-    slot_order: &[MemorySlot],
-    experience_context: &str,
-    digested_ids: &[Uuid],
-    store: &StoreHandle,
-    llm: &Arc<dyn LlmProvider>,
-    cancel: &Arc<AtomicBool>,
-) -> Result<Vec<MemorySlot>, ProcessUnitError> {
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
-
-    let mut batch = Vec::new();
-    let mut updated_layers = Vec::new();
-
-    for slot in slot_order {
-        if cancel.load(Ordering::SeqCst) {
-            return Err(ProcessUnitError::Cancelled);
-        }
-        if state.memory(slot).is_some_and(|d| d.locked) {
-            continue;
-        }
-        let current_content = state.memory_content(slot).to_string();
-        let prompt_items = build_layer_prompt(slot, &current_content, experience_context);
-        let outputs = match race_cancel(
-            cancel,
-            llm.complete(ModelRequest {
-                model,
-                input: &prompt_items,
-                prompt_cache_key: None,
-                reasoning_effort: None,
-            }),
-        )
-        .await
-        {
-            Some(Ok(outputs)) => outputs,
-            Some(Err(e)) => {
-                return Err(ProcessUnitError::Failed(format!(
-                    "dreaming layer {slot:?} failed: {e}"
-                )));
-            }
-            None => return Err(ProcessUnitError::Cancelled),
-        };
-
-        let raw_text = outputs
-            .into_iter()
-            .rev()
-            .find_map(|item| match item {
-                ModelOutputItem::Message { text } => Some(text),
-                _ => None,
-            })
-            .ok_or_else(|| {
-                ProcessUnitError::Failed(format!("dreaming model returned no message for {slot:?}"))
-            })?;
-
-        let decision = parse_layer_decision(&raw_text).map_err(ProcessUnitError::Failed)?;
-        if decision.should_update
-            && let Some(new_content) = decision.content
-        {
-            let trimmed = new_content.trim();
-            if !trimmed.is_empty() && trimmed != current_content.trim() {
-                let base_rev = state.memory_revision(slot);
-                let ev = EventEnvelope::new(
-                    Uuid::now_v7(),
-                    character_uuid,
-                    now_ms,
-                    device_id,
-                    EventPayload::MemoryUpdated {
-                        slot: slot.clone(),
-                        source: MemoryUpdateSource::Dreaming,
-                        content: new_content,
-                        base_revision: base_rev,
-                        digested_event_ids: digested_ids.to_vec(),
-                        locked: None,
-                        resolves_conflict_id: None,
-                    },
-                )
-                .map_err(|e| {
-                    ProcessUnitError::Failed(format!("invalid dreaming {slot:?} event: {e}"))
-                })?;
-                batch.push(ev);
-                updated_layers.push(slot.clone());
-            }
-        }
-    }
-
-    if batch.is_empty() {
-        let ev = EventEnvelope::new(
-            Uuid::now_v7(),
-            character_uuid,
-            now_ms,
-            device_id,
-            EventPayload::DreamCheckpointRecorded {
-                experience_id,
-                digested_event_ids: digested_ids.to_vec(),
-            },
-        )
-        .map_err(|e| {
-            ProcessUnitError::Failed(format!("invalid dreaming checkpoint event: {e}"))
-        })?;
-        batch.push(ev);
-    }
-
-    if cancel.load(Ordering::SeqCst) {
-        return Err(ProcessUnitError::Cancelled);
-    }
-    if !store
-        .commit_memory(batch.clone())
-        .await
-        .map_err(|e| {
-            ProcessUnitError::Failed(format!("dreaming failed to persist memory updates: {e}"))
-        })?
-    {
-        return Err(ProcessUnitError::Conflict(
-            "Memory changed or was locked during Dreaming, retry with current revisions".into(),
-        ));
-    }
-
-    for ev in &batch {
-        state.apply_in_place(ev);
-    }
-
-    Ok(updated_layers)
-}
-
 /// Builds the full current context for a single Experience so the model always
 /// sees continuity rather than isolated delta fragments:
 /// - If compacted before: latest `CompactCheckpoint` summary + all uncovered events.
@@ -1412,36 +1355,6 @@ fn format_events_section(
     sections.join("\n\n")
 }
 
-fn build_layer_prompt(
-    slot: &MemorySlot,
-    current_content: &str,
-    experience_context: &str,
-) -> Vec<ContextItem> {
-    let (slot_label, guidance) = slot_prompt_parts(slot);
-    let rules = layer_rules(&slot_label, guidance);
-
-    let user_body = format!(
-        "# Current {slot_label}\n{}\n\n{}",
-        if current_content.trim().is_empty() {
-            "(empty)"
-        } else {
-            current_content
-        },
-        experience_context,
-    );
-
-    vec![
-        ContextItem::Message {
-            role: ContextRole::System,
-            content: rules,
-        },
-        ContextItem::Message {
-            role: ContextRole::User,
-            content: user_body,
-        },
-    ]
-}
-
 fn parse_layer_decision(raw: &str) -> Result<LayerDreamDecision, String> {
     let trimmed = raw.trim();
     let json_slice = trimmed
@@ -1466,9 +1379,16 @@ async fn reflect_skills_for_experience(
     experience_context: &str,
     store: &StoreHandle,
     llm: &Arc<dyn LlmProvider>,
+    cancel: &Arc<AtomicBool>,
 ) -> Result<usize, String> {
+    if cancel.load(Ordering::SeqCst) {
+        return Ok(0);
+    }
     let mut existing_summary = Vec::new();
     for doc in state.skills.values() {
+        if is_habitat_notebook_slug(&doc.slug) {
+            continue;
+        }
         let files: Vec<&str> = doc.files.keys().map(String::as_str).collect();
         existing_summary.push(format!(
             "- slug=`{}` | name=`{}` | desc=`{}` | files={:?}",
@@ -1512,14 +1432,21 @@ async fn reflect_skills_for_experience(
         },
     ];
 
+    let empty_tools: [Value; 0] = [];
     let outputs = llm
-        .complete(ModelRequest {
-            model,
-            input: &input,
-            prompt_cache_key: None,
-            reasoning_effort: None,
-        })
+        .complete_with_tools(
+            ModelRequest {
+                model,
+                input: &input,
+                prompt_cache_key: None,
+                reasoning_effort: None,
+            },
+            &empty_tools,
+        )
         .await?;
+    if cancel.load(Ordering::SeqCst) {
+        return Ok(0);
+    }
 
     let raw_text = outputs
         .into_iter()
@@ -1556,6 +1483,12 @@ async fn reflect_skills_for_experience(
 
     let mut applied = 0usize;
     for op in decision.operations.into_iter().take(8) {
+        if cancel.load(Ordering::SeqCst) {
+            break;
+        }
+        if is_habitat_notebook_slug(op.slug()) {
+            continue;
+        }
         let Ok(env) = EventEnvelope::new(
             Uuid::now_v7(),
             character_uuid,

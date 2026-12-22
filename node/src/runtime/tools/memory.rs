@@ -90,7 +90,7 @@ pub(crate) fn dream_read_tool_definitions() -> Vec<Value> {
     vec![
         json!({
             "type": "function",
-            "name": "experience_list",
+            "name": DREAM_READ_TOOL_NAMES[0],
             "description": "List the directory of past experiences you are allowed to read in this dream.",
             "parameters": {
                 "type": "object",
@@ -106,7 +106,7 @@ pub(crate) fn dream_read_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "type": "function",
-            "name": "experience_search",
+            "name": DREAM_READ_TOOL_NAMES[1],
             "description": "Search allowed past experience text, titles, summaries, and tags.",
             "parameters": {
                 "type": "object",
@@ -123,7 +123,7 @@ pub(crate) fn dream_read_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "type": "function",
-            "name": "experience_open",
+            "name": DREAM_READ_TOOL_NAMES[2],
             "description": "Read events from one allowed past experience (local cache, then cloud, then paired device).",
             "parameters": {
                 "type": "object",
@@ -138,7 +138,7 @@ pub(crate) fn dream_read_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "type": "function",
-            "name": "experience_expand_compact",
+            "name": DREAM_READ_TOOL_NAMES[3],
             "description": "Expand the original raw events covered by an allowed CompactCheckpoint.",
             "parameters": {
                 "type": "object",

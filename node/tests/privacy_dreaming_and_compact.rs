@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 
 use common::dream_fixture::{
-    DreamCallKind, layer_no_update, layer_update, run_dream_outcome, semantic_llm,
+    DreamCallKind, layer_no_update, layer_update, message, run_dream_outcome, semantic_llm,
     skill_no_update,
 };
 use animus_node::core::{
@@ -882,6 +882,7 @@ async fn dreaming_splits_direct_vs_group_and_emits_checkpoint_when_no_slot_updat
             "Group dreaming must NEVER invoke Private* slots: {text}"
         );
         match &call.kind {
+            DreamCallKind::Explore => Ok(vec![message("")]),
             DreamCallKind::Layer(MemorySlot::Relationship { user_id }) if user_id == "u1:alice" => {
                 Ok(layer_update("Alice owns Rust backend."))
             }
@@ -889,6 +890,7 @@ async fn dreaming_splits_direct_vs_group_and_emits_checkpoint_when_no_slot_updat
                 Ok(layer_update("Bob handles UI styling."))
             }
             DreamCallKind::Layer(MemorySlot::Soul) => Ok(layer_no_update()),
+            DreamCallKind::Letter => panic!("Group dreaming must never request a Letter"),
             DreamCallKind::SkillReflection => panic!("Group dreaming must not run Skill Reflection"),
             other => panic!("unexpected group dreaming call: {other:?}"),
         }
@@ -913,7 +915,10 @@ async fn dreaming_splits_direct_vs_group_and_emits_checkpoint_when_no_slot_updat
 
     let group_calls = llm_group_concrete.calls();
     assert_eq!(
-        group_calls.len(),
+        group_calls
+            .iter()
+            .filter(|call| matches!(call.kind, DreamCallKind::Layer(_)))
+            .count(),
         3,
         "Group dreaming should inspect exactly Relationship(alice), Relationship(bob), Soul"
     );
@@ -960,6 +965,7 @@ async fn dreaming_splits_direct_vs_group_and_emits_checkpoint_when_no_slot_updat
         .expect("seed direct");
 
     let (llm_direct_concrete, llm_direct) = semantic_llm(|call| match &call.kind {
+        DreamCallKind::Explore => Ok(vec![message("")]),
         DreamCallKind::Layer(MemorySlot::PrivateRecent { user_id }) if user_id == "u1:alice" => {
             Ok(layer_update("Alice is practicing piano this month."))
         }
@@ -974,6 +980,7 @@ async fn dreaming_splits_direct_vs_group_and_emits_checkpoint_when_no_slot_updat
         DreamCallKind::Layer(MemorySlot::Soul) => {
             Ok(layer_update("I enjoy quiet artistic discipline."))
         }
+        DreamCallKind::Letter => panic!("non-owner Direct must not request a Letter"),
         DreamCallKind::SkillReflection => panic!("non-owner Direct must not run Skill Reflection"),
         other => panic!("unexpected direct dreaming call: {other:?}"),
     });
@@ -983,10 +990,25 @@ async fn dreaming_splits_direct_vs_group_and_emits_checkpoint_when_no_slot_updat
             .await
             .expect("direct dreaming");
 
+    let direct_calls = llm_direct_concrete.calls();
     assert_eq!(
-        llm_direct_concrete.call_count(),
+        direct_calls
+            .iter()
+            .filter(|call| matches!(call.kind, DreamCallKind::Layer(_)))
+            .count(),
         4,
         "Direct dreaming should evaluate PrivateRecent, PrivateLongTerm, Relationship, Soul"
+    );
+    assert_eq!(
+        direct_calls
+            .iter()
+            .filter(|call| matches!(
+                call.kind,
+                DreamCallKind::Letter | DreamCallKind::SkillReflection
+            ))
+            .count(),
+        0,
+        "non-owner Direct must neither write a letter nor run Skill Reflection"
     );
     match outcome_direct {
         DreamOutcome::Updated { updated_layers, .. } => {
@@ -1071,6 +1093,7 @@ async fn dreaming_splits_direct_vs_group_and_emits_checkpoint_when_no_slot_updat
         .expect("seed noop exp");
 
     let (_llm_noop_concrete, llm_noop) = semantic_llm(|call| match &call.kind {
+        DreamCallKind::Explore => Ok(vec![message("")]),
         DreamCallKind::Layer(_) => Ok(layer_no_update()),
         DreamCallKind::SkillReflection => Ok(skill_no_update()),
         other => panic!("unexpected noop dreaming call: {other:?}"),

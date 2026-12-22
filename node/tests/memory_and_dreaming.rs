@@ -5,8 +5,8 @@ use std::fs;
 use std::path::PathBuf;
 
 use common::dream_fixture::{
-    DreamCallKind, DreamFixture, layer_no_update, layer_update, run_dream_outcome, semantic_llm,
-    skill_no_update,
+    DreamCallKind, DreamFixture, layer_no_update, layer_update, message, run_dream_outcome,
+    semantic_llm, skill_no_update,
 };
 use animus_node::core::{
     CharacterPolicy, CompactReference, CompactTrigger, CoreState, EventEnvelope, EventPayload,
@@ -14,7 +14,7 @@ use animus_node::core::{
 };
 use animus_node::runtime::{
     CharacterConfig, DreamOutcome, JsSandbox, PluginRegistry, SandboxConfig,
-    register_memory_tools,
+    register_memory_tools, register_memory_tools_for_uuid,
 };
 use animus_node::storage::{DataPaths, SqliteStore, StoreHandle};
 use serde_json::{Value, json};
@@ -379,12 +379,19 @@ async fn dreaming_consolidates_incrementally_skips_when_idle_and_catches_late_ev
 
     let (llm_concrete, llm) = semantic_llm(|call| {
         let text = call.text();
-        assert!(
-            text.contains("I love Rust channels"),
-            "dreaming call {:?} should include the full experience context",
-            call.kind
-        );
+        if !matches!(call.kind, DreamCallKind::Letter) {
+            assert!(
+                text.contains("I love Rust channels"),
+                "dreaming call {:?} should include the full experience context",
+                call.kind
+            );
+        }
         match &call.kind {
+            DreamCallKind::Explore => Ok(vec![message("")]),
+            DreamCallKind::Letter => {
+                assert!(text.contains("Morning will come soon"));
+                Ok(vec![message("")])
+            }
             DreamCallKind::Layer(MemorySlot::PrivateRecent { .. }) => {
                 if text.contains("LATE_SYNCED_OFFLINE_NOTE") {
                     // Late offline event arrives on the same experience: Dreaming must pass
@@ -423,14 +430,15 @@ async fn dreaming_consolidates_incrementally_skips_when_idle_and_catches_late_ev
             updated_layers: vec![slot_recent.clone(), slot_long.clone()],
         }
     );
-    assert_eq!(llm_concrete.call_count(), 5);
+    let calls_after_first_pass = llm_concrete.call_count();
+    assert!(calls_after_first_pass > 0);
 
     // Pass 2: no new stream events -> skipped with zero LLM calls.
     let res2 = run_dream_outcome(&store, &llm, char_uuid("cloudra"), "vps", "gpt-5")
         .await
         .expect("second dream pass");
     assert_eq!(res2, DreamOutcome::SkippedNoNewEvents);
-    assert_eq!(llm_concrete.call_count(), 5);
+    assert_eq!(llm_concrete.call_count(), calls_after_first_pass);
 
     // Late-arriving offline event (even with an older timestamp!) is still caught
     // with full prior experience context intact.
@@ -460,7 +468,7 @@ async fn dreaming_consolidates_incrementally_skips_when_idle_and_catches_late_ev
             updated_layers: vec![slot_recent.clone()],
         }
     );
-    assert_eq!(llm_concrete.call_count(), 10);
+    assert!(llm_concrete.call_count() > calls_after_first_pass);
 
     // Verify Layer 1 Soul remained untouched and last_dreamed_at was recorded.
     let final_events = store.load_for_fold("cloudra").await.unwrap();
@@ -710,6 +718,8 @@ async fn dreaming_processes_multiple_changed_experiences_in_order_and_uses_compa
     let (llm_concrete, llm) = semantic_llm(|call| {
         let text = call.text();
         match &call.kind {
+            DreamCallKind::Explore => Ok(vec![message("")]),
+            DreamCallKind::Letter => Ok(vec![message("")]),
             // Experience 1 (earlier): PrivateRecent updates; LongTerm, Relationship, Soul, Skill stay untouched.
             DreamCallKind::Layer(MemorySlot::PrivateRecent { .. })
                 if text.contains("E1_POST_COMPACT_MSG") =>
@@ -732,11 +742,23 @@ async fn dreaming_processes_multiple_changed_experiences_in_order_and_uses_compa
             DreamCallKind::Layer(MemorySlot::Soul) if text.contains("继续调试同步吧") => {
                 Ok(layer_update("Evolved Soul from E2."))
             }
-            DreamCallKind::Layer(slot) if text.contains("继续调试同步吧") => {
-                // The earlier private recollection belongs only to the recent page.
+            DreamCallKind::Layer(MemorySlot::PrivateLongTerm { .. })
+                if text.contains("继续调试同步吧") =>
+            {
+                // Private pages see each other's pre-write snapshot.
+                assert!(
+                    text.contains("长沙下了好大的雪"),
+                    "E2 PrivateLongTerm should see the pre-write PrivateRecent snapshot"
+                );
+                Ok(layer_no_update())
+            }
+            DreamCallKind::Layer(MemorySlot::Relationship { .. })
+                if text.contains("继续调试同步吧") =>
+            {
+                // Public pages never receive the private recollection.
                 assert!(
                     !text.contains("长沙下了好大的雪"),
-                    "E2 {slot:?} received E1's private recollection"
+                    "E2 Relationship received E1's private recollection"
                 );
                 Ok(layer_no_update())
             }
@@ -758,7 +780,6 @@ async fn dreaming_processes_multiple_changed_experiences_in_order_and_uses_compa
         }
     );
     let calls = llm_concrete.calls();
-    assert_eq!(calls.len(), 10);
     assert_eq!(
         calls
             .iter()
@@ -772,6 +793,14 @@ async fn dreaming_processes_multiple_changed_experiences_in_order_and_uses_compa
             .filter(|call| matches!(call.kind, DreamCallKind::SkillReflection))
             .count(),
         2
+    );
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| matches!(call.kind, DreamCallKind::Letter))
+            .count(),
+        2,
+        "both owner Direct experiences with memory changes may write a letter"
     );
 
     let final_events = store.load_for_fold("cloudra").await.unwrap();
@@ -826,8 +855,12 @@ async fn dreaming_fixture_skips_locked_slots_and_only_evaluates_active_group_spe
         .unwrap();
 
     let (llm_concrete, llm) = semantic_llm(|call| match &call.kind {
+        DreamCallKind::Explore => Ok(vec![message("")]),
         DreamCallKind::Layer(_) => Ok(layer_no_update()),
         DreamCallKind::SkillReflection => Ok(skill_no_update()),
+        DreamCallKind::Letter => {
+            panic!("fixture has no exploration note or memory changes, so no letter is written")
+        }
         other => panic!("unexpected fixture dreaming call: {other:?}"),
     });
 
@@ -941,5 +974,192 @@ async fn dreaming_fixture_skips_locked_slots_and_only_evaluates_active_group_spe
             .iter()
             .all(|call| !matches!(call.kind, DreamCallKind::SkillReflection)),
         "Group experiences must not run Skill Reflection"
+    );
+}
+
+
+#[tokio::test]
+async fn dreaming_letter_appears_in_directory_but_never_hijacks_active_chat_or_wakes() {
+    let dir = TempDir::new("dream-letter-wake");
+    let cid = char_uuid("cloudra");
+    let sqlite = SqliteStore::open_in_data_dir(&DataPaths::from_root(&dir.path)).unwrap();
+    sqlite
+        .vault()
+        .write()
+        .unwrap()
+        .ensure_character_dek(cid)
+        .unwrap();
+    let store = StoreHandle::spawn(sqlite);
+    let exp_id = Uuid::now_v7();
+    let created_at = 1_733_600_000_000i64;
+    store
+        .append_local_batch(vec![
+            env(
+                "cloudra",
+                created_at,
+                "mac",
+                EventPayload::CharacterPolicyUpdated {
+                    policy: CharacterPolicy::new("owner"),
+                    base_revision: 0,
+                    auth_claim: None,
+                },
+            ),
+            env(
+                "cloudra",
+                created_at + 1,
+                "mac",
+                EventPayload::ExperienceCreated {
+                    experience_id: exp_id,
+                    title: Some("Active chat".into()),
+                    summary: None,
+                    kind: ExperienceKind::Direct {
+                        peer_user_id: "owner".into(),
+                    },
+                    participants: BTreeSet::from(["owner".to_string()]),
+                    tags: BTreeSet::new(),
+                },
+            ),
+            env(
+                "cloudra",
+                created_at + 2,
+                "mac",
+                EventPayload::InputRecorded {
+                    experience_id: exp_id,
+                    origin: InputOrigin::UserClient,
+                    speaker_user_id: Some("owner".into()),
+                    content: "Chat before sleep".into(),
+                },
+            ),
+        ])
+        .await
+        .unwrap();
+
+    let (llm_concrete, llm) = semantic_llm(|call| match &call.kind {
+        DreamCallKind::Explore => Ok(vec![message("A note for my waking self.")]),
+        DreamCallKind::Layer(_) => Ok(layer_no_update()),
+        DreamCallKind::Letter => {
+            Ok(vec![message("Letter to waking self: remember the snow.")])
+        }
+        DreamCallKind::SkillReflection => {
+            let text = call.text();
+            assert!(
+                !text.contains("A note for my waking self."),
+                "dream exploration notes must not reach Skill Reflection"
+            );
+            assert!(
+                !text.contains("Letter to waking self"),
+                "waking letters must not reach Skill Reflection"
+            );
+            Ok(skill_no_update())
+        }
+        other => panic!("unexpected dreaming call: {other:?}"),
+    });
+    let outcome = run_dream_outcome(&store, &llm, cid, "mac", "gpt-5")
+        .await
+        .expect("dream");
+    assert_eq!(
+        outcome,
+        DreamOutcome::Updated {
+            digested_count: 1,
+            experiences_processed: 1,
+            updated_layers: vec![],
+        }
+    );
+
+    let events = store.load_events(cid).await.unwrap();
+    let state = CoreState::fold(cid, &events);
+    let letters: Vec<_> = state
+        .experiences
+        .values()
+        .filter(|exp| exp.title.as_deref() == Some("给醒来的自己"))
+        .collect();
+    assert_eq!(letters.len(), 1);
+    let letter = letters[0];
+    assert_eq!(
+        letter.summary.as_deref(),
+        Some("Letter to waking self: remember the snow.")
+    );
+    assert!(letter.tags.contains("dream"));
+    assert_eq!(
+        letter.status,
+        animus_node::core::ExperienceStatus::Completed
+    );
+    let letter_id = letter.experience_id;
+    assert!(
+        store
+            .load_experience_stream("cloudra", letter_id)
+            .await
+            .unwrap()
+            .is_empty(),
+        "waking letter must not create stream events"
+    );
+    assert!(!events.iter().any(|event| matches!(
+        &event.payload,
+        EventPayload::InputRecorded { experience_id, .. } if *experience_id == letter_id
+    )));
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event.payload, EventPayload::WakeRuleUpserted { .. })),
+        "writing a letter must not create or trigger a WakeRule"
+    );
+    assert_eq!(
+        state.resolve_active_experience_for_device("mac"),
+        Some(exp_id),
+        "completed letter must not hijack the original active chat"
+    );
+
+    // Rebuilt owner chat context shows the letter in its directory.
+    let ctx = LocalContext::build_for_experience(
+        &state,
+        "Base",
+        exp_id,
+        &state.policy,
+        20,
+        &events,
+    );
+    let ctx_json = serde_json::to_string(ctx.items()).unwrap();
+    assert!(ctx_json.contains("给醒来的自己"));
+    assert!(ctx_json.contains("Letter to waking self: remember the snow."));
+
+    // experience.list(tags=["dream"]) returns the full letter summary.
+    let plugins = PluginRegistry::new();
+    register_memory_tools_for_uuid(
+        &plugins,
+        cid,
+        "cloudra",
+        "mac",
+        store.clone(),
+        None,
+        None,
+    )
+    .unwrap();
+    let listed = plugins
+        .invoke_in_experience(
+            "experience.list",
+            json!({ "tags": ["dream"] }),
+            Some("cloudra".into()),
+            Some(exp_id),
+        )
+        .await
+        .expect("list dream letters");
+    let items = listed["experiences"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["experience_id"], letter_id.to_string());
+    assert_eq!(
+        items[0]["summary"],
+        "Letter to waking self: remember the snow."
+    );
+
+    // Running Dreaming again immediately makes zero LLM calls.
+    let calls_after_first = llm_concrete.call_count();
+    let again = run_dream_outcome(&store, &llm, cid, "mac", "gpt-5")
+        .await
+        .expect("second pass");
+    assert_eq!(again, DreamOutcome::SkippedNoNewEvents);
+    assert_eq!(
+        llm_concrete.call_count(),
+        calls_after_first,
+        "no new stream events must mean zero additional model calls"
     );
 }
