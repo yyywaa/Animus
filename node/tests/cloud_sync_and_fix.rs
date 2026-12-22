@@ -1628,7 +1628,7 @@ async fn required_layer_failure_after_one_commit_still_refreshes_ui() {
         .run_scheduled_dreaming_once()
         .await
         .expect_err("required layer failure after a commit should be reported");
-    assert!(err.contains("simulated required-layer failure"), "{err}");
+    assert!(err.contains("dreaming reflection failed"), "{err}");
     assert_state_changed_event(&mut updates);
     let folded = CoreState::fold(cid, &state.store.load_events(cid).await.unwrap());
     let digested = folded.all_digested_event_ids();

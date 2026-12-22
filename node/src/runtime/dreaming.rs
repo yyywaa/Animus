@@ -985,10 +985,10 @@ async fn reflect_layers(
         .await
         {
             None => return Err(DreamDraftError::Cancelled),
-            Some(Err(e)) => {
-                return Err(DreamDraftError::Failed(format!(
-                    "dreaming layer {slot:?} failed: {e}"
-                )));
+            Some(Err(_)) => {
+                return Err(DreamDraftError::Failed(
+                    "dreaming reflection failed".to_string(),
+                ));
             }
             Some(Ok(outputs)) => outputs,
         };

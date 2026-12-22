@@ -566,7 +566,7 @@
         .await;
         match result {
             Err(DreamDraftError::Failed(message)) => {
-                assert!(message.contains("required-layer-broken"), "{message}");
+                assert!(message.contains("reflection failed"), "{message}");
             }
             other => panic!("expected Failed draft error, got {other:?}"),
         }
@@ -952,5 +952,42 @@ async fn skill_reflection_cannot_touch_habitat_notebooks_after_slug_normalizatio
         } if slug == &normal_slug
     ));
     assert_eq!(concrete.calls_of(&DreamCallKind::SkillReflection).len(), 1);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn required_layer_provider_errors_do_not_echo_model_content() {
+    let fixture = DreamFixture::new();
+    let state = fold_fixture(&fixture, vec![]);
+    let (dir, store) = open_store(fixture.character_a);
+    let slots = vec![MemorySlot::PrivateRecent {
+        user_id: fixture.owner.clone(),
+    }];
+    let secret = "PROVIDER_ERROR_SECRET_MEMORY_TEXT";
+    let (_concrete, llm) = semantic_llm(move |call| match &call.kind {
+        DreamCallKind::Explore => Ok(vec![message("")]),
+        DreamCallKind::Layer(_) => Err(format!("provider echoed {secret}")),
+        other => panic!("unexpected call {other:?}"),
+    });
+    let result = run_draft(
+        &state,
+        fixture.exp_owner_1,
+        &slots,
+        &llm,
+        &fixture,
+        &store,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .await;
+    match result {
+        Err(DreamDraftError::Failed(message)) => {
+            assert!(
+                !message.contains(secret),
+                "provider error text leaked model content: {message}"
+            );
+            assert!(message.contains("reflection failed"));
+        }
+        other => panic!("expected sanitized Failed error, got {other:?}"),
+    }
     let _ = std::fs::remove_dir_all(dir);
 }
