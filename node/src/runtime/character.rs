@@ -17,6 +17,12 @@ pub struct CharacterConfig {
     pub display_name: String,
     pub base_instructions: String,
     pub model: String,
+    #[serde(default)]
+    pub connection_id: Option<String>,
+    #[serde(default)]
+    pub background: String,
+    #[serde(default)]
+    pub fallback: String,
     #[serde(default = "default_max_steps")]
     pub max_steps: usize,
     #[serde(default = "default_max_recent_experiences")]
@@ -57,6 +63,9 @@ impl CharacterConfig {
             display_name: display_name.into(),
             base_instructions: base_instructions.into(),
             model: model.into(),
+            connection_id: None,
+            background: String::new(),
+            fallback: String::new(),
             max_steps: default_max_steps(),
             max_recent_experiences: default_max_recent_experiences(),
             auto_compact_threshold_tokens: default_auto_compact_threshold_tokens(),
@@ -76,6 +85,9 @@ impl CharacterConfig {
             display_name: display_name.into(),
             base_instructions: base_instructions.into(),
             model: model.into(),
+            connection_id: None,
+            background: String::new(),
+            fallback: String::new(),
             max_steps: default_max_steps(),
             max_recent_experiences: default_max_recent_experiences(),
             auto_compact_threshold_tokens: default_auto_compact_threshold_tokens(),

@@ -430,7 +430,8 @@ export const App: React.FC = () => {
   const handleChangeSections = useCallback((patch: Partial<InspectorSectionsState>) => {
     setSections((prev) => ({ ...prev, ...patch }));
   }, []);
-  const [modelsOpen, setModelsOpen] = useState(false);
+  const [modelScope, setModelScope] = useState<"global" | "character" | null>(null);
+  const openCharacterModels = () => setModelScope("character");
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [activityModalOpen, setActivityModalOpen] = useState(false);
   const [backupModalOpen, setBackupModalOpen] = useState(false);
@@ -694,6 +695,7 @@ export const App: React.FC = () => {
         character_id: id,
         display_name: displayName,
         base_instructions: "Be direct, logical, and concise.",
+        connection_id: "global",
         model,
       });
       await refreshGlobal();
@@ -985,9 +987,9 @@ export const App: React.FC = () => {
     },
   };
 
-  const navigation = <Navigation {...shellProps} onModels={() => setModelsOpen(true)} onSettings={() => setSettingsOpen(true)} />;
+  const navigation = <Navigation {...shellProps} onModels={() => setModelScope("global")} onSettings={() => setSettingsOpen(true)} />;
   const inspector = sections.rightOpen && (
-    <RightInspector key={characterKey} {...shellProps} activePlugin={activePlugin} pluginCtx={pluginCtx}
+    <RightInspector onModels={openCharacterModels} key={characterKey} {...shellProps} activePlugin={activePlugin} pluginCtx={pluginCtx}
       assignments={selectedChar && (
         <Assignments client={client} locale={appearance.locale} title={t.assignments}
           character={selectedChar.character_id} name={selectedChar.display_name} />
@@ -1021,6 +1023,7 @@ export const App: React.FC = () => {
               setDraft={setDraft}
               t={t}
               characterName={selectedChar?.display_name ?? ""}
+              onModels={openCharacterModels}
               model={selectedChar?.model ?? ""}
               items={chatItems}
               isStreaming={isStreaming}
@@ -1053,7 +1056,11 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      {modelsOpen && <Models {...shellProps} client={client} refresh={refreshGlobal} onClose={() => setModelsOpen(false)} />}
+      {modelScope && (modelScope === "global" || selectedChar) && (
+        <Models {...shellProps} key={modelScope === "global" ? "global" : characterKey}
+          selectedChar={modelScope === "global" ? null : selectedChar}
+          client={client} refresh={refreshGlobal} onClose={() => setModelScope(null)} />
+      )}
       {settingsOpen && <Settings {...shellProps} onClose={() => setSettingsOpen(false)} />}
       {activityModalOpen && (
         <ActivitySpaceModal

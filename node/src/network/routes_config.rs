@@ -43,34 +43,70 @@ async fn diagnostics(
         .diagnostics(policy["rates"].to_string())
         .await
         .map_err(|e| internal_err(e.to_string()))?;
-    Ok(Json(
-        state
-            .health
-            .report(db, policy, state.shell_observer.running()),
-    ))
+    Ok(Json(state.health.report(
+        db,
+        policy,
+        state.shell_observer.running(),
+    )))
 }
 
 async fn patch_config(
     State(state): State<ApiState>,
     Json(patch): Json<NodeConfigPatch>,
 ) -> Result<Json<PublicNodeConfig>, (StatusCode, Json<Value>)> {
+    let invalid = |msg: String| (StatusCode::BAD_REQUEST, Json(json!({"error":msg})));
+    let models_only = patch.llm.is_some()
+        && patch.device_id.is_none()
+        && patch.workspace_root.is_none()
+        && patch.sandbox.is_none()
+        && patch.bash.is_none()
+        && patch.cloud.is_none()
+        && patch.p2p.is_none();
+    let mut affected = Vec::new();
     let updated = {
         let mut guard = state.config.write().unwrap();
         let mut next = guard.clone();
-        next.apply_patch(patch);
-        if next.llm.backend == ModelBackend::Chatgpt {
-            if next.llm.base_url.trim_end_matches('/') != chatgpt::RESOURCE {
-                return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "Invalid ChatGPT endpoint"}))));
-            }
-            if guard.llm.backend != ModelBackend::Chatgpt && state.oauth.get_token(&chatgpt::owner()).is_none() {
-                return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "Sign in with ChatGPT first"}))));
+        let deleted = patch.llm.as_ref().and_then(|p| p.delete_connection.clone());
+        if let Some(c) = patch.llm.as_ref().and_then(|p| p.connection.as_ref())
+            && c.backend == ModelBackend::Chatgpt
+            && (c.base_url != chatgpt::RESOURCE
+                || state.oauth.get_token(&chatgpt::owner()).is_none())
+        {
+            return Err(invalid("Sign in with ChatGPT first".into()));
+        }
+        next.apply_patch(patch).map_err(invalid)?;
+        if next.llm != guard.llm {
+            for mut ch in state.stored_characters().map_err(internal_err)? {
+                let legacy = ch.connection_id.is_none();
+                guard.llm.resolve(&mut ch);
+                if deleted.is_some() && ch.connection_id == deleted {
+                    return Err(invalid(format!("Connection in use by {}", ch.display_name)));
+                }
+                // Pin old per-character choices before replacing the node default.
+                if legacy && ch.connection_id.is_some() {
+                    state.save_character(&ch).map_err(internal_err)?;
+                }
+                let mut after = ch.clone();
+                next.llm.resolve(&mut after);
+                let old = guard.llm.connection_for(&ch);
+                let new = next.llm.connection_for(&after);
+                if ch != after || old != new || guard.llm.policy != next.llm.policy {
+                    affected.push(ch.scope_key());
+                }
             }
         }
-        next.save_atomic(&state.config_file_path()).map_err(internal_err)?;
+        next.save_atomic(&state.config_file_path())
+            .map_err(internal_err)?;
         *guard = next.clone();
         next
     };
-    state.evict_all_runtimes();
+    if models_only {
+        for id in affected {
+            state.evict_runtime(&id);
+        }
+    } else {
+        state.evict_all_runtimes();
+    }
 
     Ok(Json(updated.to_public()))
 }
@@ -80,10 +116,7 @@ struct ScopeQuery {
     character_id: Option<String>,
 }
 
-async fn list_tools(
-    State(state): State<ApiState>,
-    Query(query): Query<ScopeQuery>,
-) -> Json<Value> {
+async fn list_tools(State(state): State<ApiState>, Query(query): Query<ScopeQuery>) -> Json<Value> {
     let specs: Vec<Value> = state
         .plugins
         .list_specs(query.character_id.as_deref())

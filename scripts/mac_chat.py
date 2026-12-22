@@ -48,7 +48,6 @@ def chat(base, api_token):
             raise RuntimeError(err.read().decode(errors="replace")) from err
 
     config = api("config")
-    key_set = config["llm"]["api_key_set"]
     model = config["llm"]["default_model"]
     characters = api("characters")["characters"]
     character = next((c for c in characters if c["character_id"] == "mac-demo"), None)
@@ -57,6 +56,12 @@ def chat(base, api_token):
                            "base_instructions": "请用中文回答。", "model": model})
     else:
         model = character["model"]
+    llm = config["llm"]
+    active = (character or {}).get("connection_id")
+    if not active or active == "global":
+        active = llm["connection_id"]
+    connection = next((c for c in llm["connections"] if c["id"] == active), None)
+    key_set = connection and (connection["api_key_set"] or connection["backend"] in ("agy", "chatgpt"))
     print(f"当前模型：{model}。输入 /model 切换，/quit 退出。")
     while True:
         message = input("你 > ").strip()
@@ -81,7 +86,14 @@ def chat(base, api_token):
                 if not key:
                     continue
                 try:
-                    api("config", {"llm": {"api_key": key}}, "PATCH")
+                    if connection:
+                        edit = {k: connection[k] for k in ("id", "name", "backend", "base_url")}
+                        patch = {"connection": {**edit, "api_key": key}}
+                    else:
+                        patch = {"connection": {"id": "mac-demo", "name": "OpenAI · Mac",
+                                 "backend": "responses", "base_url": "https://api.openai.com/v1", "api_key": key},
+                                 "connection_id": "mac-demo", "default_model": model}
+                    api("config", {"llm": patch}, "PATCH")
                 except (OSError, RuntimeError) as exc:
                     print("保存 API Key 失败：", exc)
                     continue

@@ -217,7 +217,7 @@ fn action(name: &str, description: &str, text: bool) -> Value {
 }
 
 async fn respond(state: &ApiState, id: Uuid, prompt: Uuid, actor: &str) -> Result<Response, String> {
-    let cfg = state.load_character(actor)?;
+    let mut cfg = state.load_character(actor)?;
     let char_uuid = cfg.character_uuid;
     let own = state
         .store
@@ -243,7 +243,7 @@ async fn respond(state: &ApiState, id: Uuid, prompt: Uuid, actor: &str) -> Resul
         },
     ];
     let cache = format!("board-{id}-{actor}");
-    let llm = state.current_llm();
+    let llm = state.character_llm(&mut cfg);
     let pass = action("board_pass", "Remain silent.", false);
     let first = llm
         .complete_with_tools(
@@ -251,7 +251,7 @@ async fn respond(state: &ApiState, id: Uuid, prompt: Uuid, actor: &str) -> Resul
                 model: &cfg.model,
                 input: &input,
                 prompt_cache_key: Some(&cache),
-                reasoning_effort: None,
+                reasoning_effort: cfg.reasoning_effort.as_deref(),
             },
             &[
                 action("board_read", "Read recent public posts for this invitation.", false),
@@ -325,7 +325,7 @@ async fn respond(state: &ApiState, id: Uuid, prompt: Uuid, actor: &str) -> Resul
                 model: &cfg.model,
                 input: &input,
                 prompt_cache_key: Some(&cache),
-                reasoning_effort: None,
+                reasoning_effort: cfg.reasoning_effort.as_deref(),
             },
             &[
                 action("board_post", "Post a public reply as yourself.", true),

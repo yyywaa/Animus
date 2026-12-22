@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -20,36 +20,298 @@ pub enum ModelBackend {
 }
 
 impl Default for ModelBackend {
-    fn default() -> Self { Self::Responses }
+    fn default() -> Self {
+        Self::Responses
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LlmSettings {
-    #[serde(default)]
-    pub policy: super::usage::ModelPolicy,
-    #[serde(default)]
+pub struct Connection {
+    pub name: String,
     pub backend: ModelBackend,
     pub base_url: String,
+    #[serde(default)]
     pub api_key: String,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub api_keys: BTreeMap<String, String>,
-    pub default_model: String,
+    #[serde(default)]
+    pub models: Vec<String>,
 }
 
-fn normalize_endpoint(url: &str) -> &str {
-    url.trim().trim_end_matches('/')
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "StoredModels")]
+pub struct LlmSettings {
+    pub policy: super::usage::ModelPolicy,
+    pub connections: BTreeMap<String, Connection>,
+    pub connection_id: String,
+    pub default_model: String,
+    pub max_steps: usize,
+    pub max_recent_experiences: usize,
+    pub reasoning_effort: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct StoredModels {
+    #[serde(default)]
+    policy: super::usage::ModelPolicy,
+    default_model: String,
+    #[serde(flatten)]
+    source: StoredConnections,
+    max_steps: Option<usize>,
+    max_recent_experiences: Option<usize>,
+    reasoning_effort: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StoredConnections {
+    Current {
+        connections: BTreeMap<String, Connection>,
+        connection_id: String,
+    },
+    Legacy {
+        #[serde(default)]
+        backend: ModelBackend,
+        base_url: String,
+        api_key: String,
+        #[serde(default)]
+        api_keys: BTreeMap<String, String>,
+    },
+}
+
+impl From<StoredModels> for LlmSettings {
+    fn from(raw: StoredModels) -> Self {
+        let (connections, connection_id) = match raw.source {
+            StoredConnections::Current {
+                connections,
+                connection_id,
+            } => (connections, connection_id),
+            StoredConnections::Legacy {
+                backend,
+                base_url,
+                api_key,
+                mut api_keys,
+            } => {
+                let endpoint = base_url.trim_end_matches('/');
+                if !matches!(backend, ModelBackend::Chatgpt | ModelBackend::Agy) {
+                    api_keys.remove(endpoint);
+                }
+                let name = match backend {
+                    ModelBackend::Chatgpt => "ChatGPT",
+                    ModelBackend::Agy => "Antigravity",
+                    _ => endpoint
+                        .trim_start_matches("https://")
+                        .split('/')
+                        .next()
+                        .unwrap_or(endpoint),
+                }
+                .to_string();
+                let mut connections = BTreeMap::new();
+                let initial = if endpoint == "https://api.openai.com/v1"
+                    && backend == ModelBackend::Responses
+                    && api_key.is_empty()
+                    && raw.default_model == "gpt-5"
+                {
+                    String::new()
+                } else {
+                    connections.insert(
+                        "initial".into(),
+                        Connection {
+                            name,
+                            backend,
+                            base_url,
+                            api_key,
+                            models: vec![raw.default_model.clone()],
+                        },
+                    );
+                    "initial".into()
+                };
+                for (url, key) in api_keys {
+                    let backend = if url.starts_with("https://generativelanguage.googleapis.com/") {
+                        ModelBackend::ChatCompletions
+                    } else {
+                        ModelBackend::Responses
+                    };
+                    connections.insert(
+                        format!("saved-{}", connections.len()),
+                        Connection {
+                            name: url
+                                .trim_start_matches("https://")
+                                .split('/')
+                                .next()
+                                .unwrap_or(&url)
+                                .to_string(),
+                            backend,
+                            base_url: url,
+                            api_key: key,
+                            models: vec![],
+                        },
+                    );
+                }
+                (connections, initial)
+            }
+        };
+        Self {
+            connections,
+            connection_id,
+            policy: raw.policy,
+            default_model: raw.default_model,
+            max_steps: raw.max_steps.unwrap_or(12),
+            max_recent_experiences: raw.max_recent_experiences.unwrap_or(20),
+            reasoning_effort: raw.reasoning_effort,
+        }
+    }
 }
 
 impl Default for LlmSettings {
     fn default() -> Self {
         Self {
             policy: Default::default(),
-            backend: ModelBackend::default(),
-            base_url: "https://api.openai.com/v1".to_string(),
-            api_key: String::new(),
-            api_keys: BTreeMap::new(),
-            default_model: "gpt-5".to_string(),
+            connections: BTreeMap::new(),
+            connection_id: String::new(),
+            default_model: "gpt-5".into(),
+            max_steps: 12,
+            max_recent_experiences: 20,
+            reasoning_effort: None,
         }
+    }
+}
+
+impl LlmSettings {
+    pub fn active_id(&self) -> Option<String> {
+        (!self.connection_id.is_empty()).then(|| self.connection_id.clone())
+    }
+
+    pub fn resolve(&self, ch: &mut super::CharacterConfig) {
+        // Old character files stored the model even when following node defaults.
+        if ch.connection_id.is_none() {
+            let follows = ch.model == self.default_model
+                && ch.max_steps == 12
+                && ch.max_recent_experiences == 20
+                && ch.reasoning_effort.is_none();
+            if !follows && !ch.model.is_empty() && !self.connection_id.is_empty() {
+                ch.connection_id = Some(self.connection_id.clone());
+                ch.background = self.policy.background.clone();
+                ch.fallback = self.policy.fallback.clone();
+            } else if follows || ch.model.is_empty() {
+                ch.connection_id = Some("global".into());
+            }
+        }
+        if ch.connection_id.as_deref() == Some("global") {
+            ch.model = self.default_model.clone();
+            ch.max_steps = self.max_steps;
+            ch.max_recent_experiences = self.max_recent_experiences;
+            ch.reasoning_effort = self.reasoning_effort.clone();
+            ch.background = self.policy.background.clone();
+            ch.fallback = self.policy.fallback.clone();
+        }
+    }
+
+    pub fn connection_for(&self, ch: &super::CharacterConfig) -> Option<&Connection> {
+        let id = match ch.connection_id.as_deref() {
+            Some("global") | None => &self.connection_id,
+            Some(id) => id,
+        };
+        self.connections.get(id)
+    }
+
+    pub fn select_for_character(&mut self, ch: &mut super::CharacterConfig) {
+        self.resolve(ch);
+        if let Some(id) = &ch.connection_id
+            && id != "global"
+        {
+            self.connection_id = id.clone();
+            self.policy.background = ch.background.clone();
+            self.policy.fallback = ch.fallback.clone();
+        }
+    }
+
+    pub fn remember(&mut self, id: &str, model: &str) -> Result<(), String> {
+        let conn = self.connections.get_mut(id).ok_or("Unknown connection")?;
+        if model.trim().is_empty() {
+            return Err("Missing model".into());
+        }
+        if !conn.models.iter().any(|m| m == model) {
+            conn.models.push(model.into());
+        }
+        Ok(())
+    }
+
+    fn update(&mut self, patch: LlmSettingsPatch) -> Result<(), String> {
+        if let Some(policy) = patch.policy {
+            self.policy.rates = policy.rates;
+            self.policy.monthly_tokens = policy.monthly_tokens;
+            self.policy.monthly_budget_nanos = policy.monthly_budget_nanos;
+        }
+        if let Some(id) = patch.delete_connection {
+            if self.connection_id == id {
+                return Err("Connection in use by global default".into());
+            }
+            self.connections.remove(&id).ok_or("Unknown connection")?;
+        }
+        if let Some(edit) = patch.connection {
+            let old = self.connections.get(&edit.id);
+            if edit.id.is_empty()
+                || edit.id == "global"
+                || edit.name.trim().is_empty()
+                || edit.base_url.trim().is_empty()
+            {
+                return Err("Missing connection details".into());
+            }
+            if old.is_some_and(|c| c.base_url != edit.base_url || c.backend != edit.backend) {
+                return Err("Create a new connection to change endpoints".into());
+            }
+            if self.connections.iter().any(|(id, c)| {
+                id != &edit.id
+                    && (c.name == edit.name
+                        || (matches!(edit.backend, ModelBackend::Chatgpt | ModelBackend::Agy)
+                            && c.backend == edit.backend))
+            }) {
+                return Err("Duplicate connection".into());
+            }
+            let api_key = edit
+                .api_key
+                .or_else(|| old.map(|c| c.api_key.clone()))
+                .unwrap_or_default();
+            self.connections.insert(
+                edit.id,
+                Connection {
+                    name: edit.name,
+                    backend: edit.backend,
+                    base_url: edit.base_url,
+                    api_key,
+                    models: old.map(|c| c.models.clone()).unwrap_or_default(),
+                },
+            );
+        }
+        if let Some(id) = patch.connection_id {
+            if patch.default_model.is_none() {
+                return Err("Select a model with the connection".into());
+            }
+            if id != self.connection_id {
+                self.policy.background.clear();
+                self.policy.fallback.clear();
+            }
+            self.connection_id = id;
+        }
+        if let Some(model) = patch.default_model {
+            self.remember(&self.connection_id.clone(), &model)?;
+            self.default_model = model;
+        }
+        if let Some(v) = patch.background {
+            self.policy.background = v;
+        }
+        if let Some(v) = patch.fallback {
+            self.policy.fallback = v;
+        }
+        if let Some(v) = patch.max_steps {
+            self.max_steps = v.max(1);
+        }
+        if let Some(v) = patch.max_recent_experiences {
+            self.max_recent_experiences = v.max(1);
+        }
+        if let Some(v) = patch.reasoning_effort {
+            self.reasoning_effort = super::CharacterConfig::normalize_reasoning_effort(&v)?;
+        }
+        Ok(())
     }
 }
 
@@ -253,7 +515,7 @@ impl NodeConfig {
         res
     }
 
-    pub fn apply_patch(&mut self, patch: NodeConfigPatch) {
+    pub fn apply_patch(&mut self, patch: NodeConfigPatch) -> Result<(), String> {
         if let Some(device_id) = patch.device_id {
             self.device_id = device_id;
         }
@@ -261,42 +523,7 @@ impl NodeConfig {
             self.workspace_root = workspace_root;
         }
         if let Some(llm) = patch.llm {
-            if let Some(policy) = llm.policy {
-                self.llm.policy = policy;
-            }
-            if let Some(v) = llm.base_url {
-                let old_ep = normalize_endpoint(&self.llm.base_url).to_string();
-                let new_ep = normalize_endpoint(&v).to_string();
-                if old_ep != new_ep {
-                    if !old_ep.is_empty() && !self.llm.api_key.trim().is_empty() {
-                        self.llm.api_keys.insert(old_ep, self.llm.api_key.clone());
-                    }
-                    self.llm.api_key = self
-                        .llm
-                        .api_keys
-                        .get(&new_ep)
-                        .cloned()
-                        .unwrap_or_default();
-                }
-                self.llm.base_url = v;
-            }
-            if let Some(backend) = llm.backend {
-                self.llm.backend = backend;
-            }
-            if let Some(v) = llm.api_key {
-                let ep = normalize_endpoint(&self.llm.base_url).to_string();
-                if !ep.is_empty() {
-                    if v.trim().is_empty() {
-                        self.llm.api_keys.remove(&ep);
-                    } else {
-                        self.llm.api_keys.insert(ep, v.clone());
-                    }
-                }
-                self.llm.api_key = v;
-            }
-            if let Some(v) = llm.default_model {
-                self.llm.default_model = v;
-            }
+            self.llm.update(llm)?;
         }
         if let Some(sandbox) = patch.sandbox {
             if let Some(v) = sandbox.memory_limit_mb {
@@ -354,29 +581,32 @@ impl NodeConfig {
                 self.cloud.backup_retention_count = v.clamp(1, 100);
             }
         }
+        Ok(())
     }
 
     pub fn to_public(&self) -> PublicNodeConfig {
-        let mut api_key_endpoints: BTreeSet<String> = self
-            .llm
-            .api_keys
-            .iter()
-            .filter(|(_, k)| !k.trim().is_empty())
-            .map(|(ep, _)| ep.clone())
-            .collect();
-        let active_ep = normalize_endpoint(&self.llm.base_url);
-        if !active_ep.is_empty() && !self.llm.api_key.trim().is_empty() {
-            api_key_endpoints.insert(active_ep.to_string());
-        }
         PublicNodeConfig {
             device_id: self.device_id.clone(),
             workspace_root: self.workspace_root.clone(),
             llm: PublicLlmSettings {
                 policy: self.llm.policy.clone(),
-                backend: self.llm.backend.clone(),
-                base_url: self.llm.base_url.clone(),
-                api_key_set: !self.llm.api_key.trim().is_empty(),
-                api_key_endpoints: api_key_endpoints.into_iter().collect(),
+                connection_id: self.llm.connection_id.clone(),
+                max_steps: self.llm.max_steps,
+                max_recent_experiences: self.llm.max_recent_experiences,
+                reasoning_effort: self.llm.reasoning_effort.clone(),
+                connections: self
+                    .llm
+                    .connections
+                    .iter()
+                    .map(|(id, c)| PublicConnection {
+                        id: id.clone(),
+                        name: c.name.clone(),
+                        backend: c.backend.clone(),
+                        base_url: c.base_url.clone(),
+                        api_key_set: !c.api_key.is_empty(),
+                        models: c.models.clone(),
+                    })
+                    .collect(),
                 default_model: self.llm.default_model.clone(),
             },
             sandbox: self.sandbox.clone(),
@@ -420,15 +650,23 @@ pub struct PublicCloudSettings {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublicLlmSettings {
-    #[serde(default)]
     pub policy: super::usage::ModelPolicy,
-    #[serde(default)]
+    pub connections: Vec<PublicConnection>,
+    pub connection_id: String,
+    pub default_model: String,
+    pub max_steps: usize,
+    pub max_recent_experiences: usize,
+    pub reasoning_effort: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicConnection {
+    pub id: String,
+    pub name: String,
     pub backend: ModelBackend,
     pub base_url: String,
     pub api_key_set: bool,
-    #[serde(default)]
-    pub api_key_endpoints: Vec<String>,
-    pub default_model: String,
+    pub models: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -459,12 +697,27 @@ pub struct P2pSettingsPatch {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LlmSettingsPatch {
     pub policy: Option<super::usage::ModelPolicy>,
-    pub backend: Option<ModelBackend>,
-    pub base_url: Option<String>,
-    pub api_key: Option<String>,
+    pub connection: Option<ConnectionEdit>,
+    pub delete_connection: Option<String>,
+    pub connection_id: Option<String>,
     pub default_model: Option<String>,
+    pub background: Option<String>,
+    pub fallback: Option<String>,
+    pub max_steps: Option<usize>,
+    pub max_recent_experiences: Option<usize>,
+    pub reasoning_effort: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ConnectionEdit {
+    pub id: String,
+    pub name: String,
+    pub backend: ModelBackend,
+    pub base_url: String,
+    pub api_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -484,24 +737,22 @@ pub struct BashSettingsPatch {
 }
 
 #[test]
-fn legacy_config_keeps_responses_and_caches_keys_per_endpoint() {
-    let mut config = NodeConfig::default_for_root(PathBuf::new());
-    config.llm = serde_json::from_value(serde_json::json!({
-        "base_url": "https://example.com/v1", "api_key": "private", "default_model": "legacy"
-    })).unwrap();
-    assert_eq!(config.llm.backend, ModelBackend::Responses);
-    for (url, expected) in [
-        ("https://example.com/v1/", "private"),
-        ("https://other.example/v1", ""),
-        ("https://example.com/v1", "private"),
-    ] {
-        config.apply_patch(NodeConfigPatch {
-            llm: Some(LlmSettingsPatch { base_url: Some(url.into()), ..Default::default() }),
-            ..Default::default()
-        });
-        assert_eq!(config.llm.api_key, expected);
-        let public = config.to_public();
-        assert!(public.llm.api_key_endpoints.contains(&"https://example.com/v1".to_string()));
-        assert!(!serde_json::to_string(&public).unwrap().contains("private"));
-    }
+fn legacy_connections_preserve_secrets_only_on_disk() {
+    let mut cfg = NodeConfig::default_for_root(PathBuf::new());
+    cfg.llm = serde_json::from_value(serde_json::json!({
+        "base_url": "https://example.com/v1/", "api_key": "private", "default_model": "legacy",
+        "api_keys":{"https://example.com/v1":"private", "https://other.example":"private2"}
+    }))
+    .unwrap();
+    assert_eq!(cfg.llm.connections.len(), 2);
+    assert_eq!(cfg.llm.connections["initial"].api_key, "private");
+    assert_eq!(
+        serde_json::from_str::<NodeConfig>(&serde_json::to_string(&cfg).unwrap()).unwrap(),
+        cfg
+    );
+    assert!(
+        !serde_json::to_string(&cfg.to_public())
+            .unwrap()
+            .contains("private")
+    );
 }

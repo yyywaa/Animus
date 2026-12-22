@@ -27,6 +27,7 @@ interface ChatPaneProps {
   t: Messages;
   characterName: string;
   model: string;
+  onModels: () => void;
   items: ChatTurnItem[];
   isStreaming: boolean;
   errorBanner: string | null;
@@ -51,6 +52,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   t,
   characterName,
   model,
+  onModels,
   items,
   isStreaming,
   errorBanner,
@@ -157,9 +159,9 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
             {characterName || t.noCharacterSelected}
           </span>
           {model && (
-            <span className="text-[11px] font-mono px-1.5 py-0.5 rounded border border-[var(--border)] text-[var(--fg-muted)]">
-              {model}
-            </span>
+            <button onClick={onModels} className="no-drag cursor-pointer truncate text-[11px] font-mono px-1.5 py-0.5 rounded border border-[var(--border)] text-[var(--fg-muted)] hover:text-[var(--accent)]">
+              {model} ⌄
+            </button>
           )}
         </div>
         {search}

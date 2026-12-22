@@ -305,8 +305,7 @@ fn pack(
     if cfg_path.is_file() {
         let mut cfg: NodeConfig = serde_json::from_slice(&fs::read(cfg_path)?)?;
         collect_media(paths, &cfg, media_candidates, scratch)?;
-        cfg.llm.api_key.clear();
-        cfg.llm.api_keys.clear();
+        for connection in cfg.llm.connections.values_mut() { connection.api_key.clear(); }
         cfg.cloud.sync_token = None;
         cfg.cloud.sync_url = None;
         let redacted = scratch.join("config.json");

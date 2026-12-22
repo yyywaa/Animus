@@ -8,12 +8,25 @@ export interface ModelPolicy {
 
 export type ModelBackend = "responses" | "chat_completions" | "chatgpt" | "agy";
 
-export interface PublicLlmSettings {
-  backend?: ModelBackend;
-  policy: ModelPolicy;
+export interface ModelConnection {
+  id: string;
+  name: string;
+  backend: ModelBackend;
   base_url: string;
   api_key_set: boolean;
-  api_key_endpoints?: string[];
+  models: string[];
+}
+
+export interface ModelOptions {
+  max_steps: number;
+  max_recent_experiences: number;
+  reasoning_effort: string | null;
+}
+
+export interface PublicLlmSettings extends ModelOptions {
+  policy: ModelPolicy;
+  connections: ModelConnection[];
+  connection_id: string;
   default_model: string;
 }
 
@@ -58,12 +71,14 @@ export interface PublicNodeConfig {
 export interface NodeConfigPatch {
   device_id?: string;
   workspace_root?: string;
-  llm?: {
+  llm?: Partial<ModelOptions> & {
     policy?: ModelPolicy;
-    backend?: ModelBackend;
-    base_url?: string;
-    api_key?: string;
+    connection?: Omit<ModelConnection, "api_key_set" | "models"> & { api_key?: string };
+    delete_connection?: string;
+    connection_id?: string;
     default_model?: string;
+    background?: string;
+    fallback?: string;
   };
   sandbox?: {
     memory_limit_mb?: number;
@@ -88,6 +103,9 @@ export interface NodeConfigPatch {
 }
 
 export interface CharacterConfig {
+  connection_id?: string | null;
+  background?: string;
+  fallback?: string;
   character_id: string;
   character_uuid?: string;
   display_name: string;
@@ -99,6 +117,9 @@ export interface CharacterConfig {
 }
 
 export interface CharacterPatch {
+  connection_id?: string | null;
+  background?: string;
+  fallback?: string;
   display_name?: string;
   base_instructions?: string;
   model?: string;

@@ -150,7 +150,7 @@ pub(super) async fn install(
     payload: Value,
 ) -> Result<Value, String> {
     let Install {
-        config,
+        mut config,
         claim,
         keys,
     } = serde_json::from_value(payload).map_err(|e| e.to_string())?;
@@ -226,6 +226,9 @@ pub(super) async fn install(
         }
     }
     if !installed {
+        // Model connections belong to the destination node.
+        config.connection_id = Some("global".into());
+        state.config_snapshot().llm.resolve(&mut config);
         state.save_character(&config)?;
     }
     drop(_creation);

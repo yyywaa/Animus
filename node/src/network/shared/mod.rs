@@ -65,7 +65,8 @@ fn enroll(root: &Path, name: &str) -> Result<String, Box<dyn std::error::Error>>
     fs::DirBuilder::new().mode(0o700).create(&staging)?;
     let result = (|| {
         let cfg = NodeConfig::load_or_create(&staging.join("config.json"), dir)?;
-        let character = CharacterConfig::new("assistant", "Assistant", "", cfg.llm.default_model);
+        let mut character = CharacterConfig::new("assistant", "Assistant", "", cfg.llm.default_model);
+        character.connection_id = Some("global".into());
         character.save_to_file(&CharacterConfig::default_config_path(&staging, "assistant"))?;
         let key = write_credential(&staging)?;
         fs::rename(&staging, root.join(name))?;

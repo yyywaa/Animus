@@ -13,6 +13,17 @@ use super::{config::ModelBackend, oauth::{OAuthManager, chatgpt}};
 
 pub(crate) mod acp;
 mod chat;
+#[cfg(test)]
+mod model_routing;
+
+/// Tools and ledger access remain available before a model is configured.
+pub(crate) struct Unconfigured;
+
+impl LlmProvider for Unconfigured {
+    fn complete<'a>(&'a self, _: ModelRequest<'a>) -> BoxFuture<'a, Result<Vec<ModelOutputItem>, String>> {
+        Box::pin(async { Err("Select a model connection on this node".into()) })
+    }
+}
 
 pub const RUN_JS_TOOL_NAME: &str = "run_js";
 
@@ -254,6 +265,8 @@ pub trait LlmProvider: Send + Sync {
 
 #[derive(Clone)]
 pub struct ResponsesClient {
+    #[cfg(test)]
+    test_upstream: Option<axum::Router>,
     http: reqwest::Client,
     base_url: String,
     api_key: String,
@@ -292,6 +305,8 @@ impl ResponsesClient {
         api_key: impl Into<String>,
     ) -> Self {
         Self {
+            #[cfg(test)]
+            test_upstream: None,
             http,
             base_url: base_url.into().trim_end_matches('/').to_string(),
             api_key: api_key.into(),
@@ -299,6 +314,12 @@ impl ResponsesClient {
             oauth: None,
             meter: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_upstream(mut self, router: Option<axum::Router>) -> Self {
+        self.test_upstream = router;
+        self
     }
 
     pub fn with_backend(mut self, backend: ModelBackend, oauth: OAuthManager) -> Self {
@@ -376,7 +397,13 @@ impl ResponsesClient {
                 self.http.post(format!("{}/responses", self.base_url))
                     .bearer_auth(&self.api_key).json(&*payload)
             };
+            #[cfg(not(test))]
             let result = request.send().await;
+            #[cfg(test)]
+            let result = match &self.test_upstream {
+                Some(router) => Ok(model_routing::dispatch(router, request.build().unwrap()).await),
+                None => request.send().await,
+            };
             let elapsed = started.elapsed();
             if let Err(err) = result.as_ref()
                 && is_retryable_send_error(err)

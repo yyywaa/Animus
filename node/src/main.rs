@@ -125,8 +125,9 @@ async fn main() {
         let state_for_resolver = state_for_guard.clone();
         let resolver = Arc::new(move || -> Option<(Arc<dyn LlmProvider>, String)> {
             let mut cfg = state_for_resolver.config_snapshot();
-            if cfg.llm.api_key.trim().is_empty()
-                && !matches!(cfg.llm.backend, animus_node::runtime::config::ModelBackend::Chatgpt | animus_node::runtime::config::ModelBackend::Agy)
+            let conn = cfg.llm.connections.get(&cfg.llm.connection_id)?;
+            if conn.api_key.trim().is_empty()
+                && !matches!(conn.backend, animus_node::runtime::config::ModelBackend::Chatgpt | animus_node::runtime::config::ModelBackend::Agy)
             {
                 return None;
             }

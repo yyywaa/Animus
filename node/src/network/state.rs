@@ -98,6 +98,8 @@ pub struct ApiState {
     events_tx: broadcast::Sender<ServerPushEvent>,
     /// Optional custom provider (used by tests or custom backends).
     pub llm_override: Option<Arc<dyn LlmProvider>>,
+    #[cfg(test)]
+    pub(crate) test_upstream: Option<axum::Router>,
     /// Optional Bearer token required for local HTTP API requests (except `/health`).
     api_token: Option<String>,
     personal_node: bool,
@@ -208,6 +210,8 @@ impl ApiState {
             stale_runtimes: Arc::new(Mutex::new(HashSet::new())),
             events_tx,
             llm_override: None,
+            #[cfg(test)]
+            test_upstream: None,
             api_token: None,
             personal_node,
             wake_state: Arc::new(Mutex::new(HashMap::new())),
@@ -401,7 +405,13 @@ impl ApiState {
             if needs_reload {
                 let mut guard = rt_arc.lock().await;
                 if self.stale_runtimes.lock().unwrap().remove(character_id) {
-                    *guard = self.open_character_runtime(character_id).await?;
+                    match self.open_character_runtime(character_id).await {
+                        Ok(loaded) => *guard = loaded,
+                        Err(err) => {
+                            self.evict_runtime(character_id);
+                            return Err(err);
+                        }
+                    }
                 }
             }
             return Ok(rt_arc);
@@ -409,7 +419,6 @@ impl ApiState {
 
         let loaded = self.open_character_runtime(character_id).await?;
         let mut guard = self.runtimes.lock().unwrap();
-        self.stale_runtimes.lock().unwrap().remove(character_id);
         let entry = guard
             .entry(character_id.to_string())
             .or_insert_with(|| Arc::new(AsyncMutex::new(loaded)));
@@ -540,11 +549,11 @@ impl ApiState {
         let _fix = self.fix_lock.lock().await;
         let characters = self.list_characters()?;
         let device_id = self.config_snapshot().device_id;
-        let llm = self.current_llm();
         let mut total_resolved = 0usize;
         let mut failed = false;
 
-        for ch in characters {
+        for mut ch in characters {
+            let llm = self.character_llm(&mut ch);
             match ConflictFixEngine::resolve_open_conflicts_for_uuid(
                 ch.resolved_uuid(),
                 &device_id,
@@ -638,7 +647,6 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
     pub async fn run_scheduled_dreaming_once(&self) -> Result<usize, String> {
         let characters = self.list_characters()?;
         let device_id = self.config_snapshot().device_id;
-        let llm = self.current_llm();
         let cloud_client = self.coordinator.cloud_client();
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -646,7 +654,7 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
             .unwrap_or(0);
         let mut updated_characters = 0usize;
 
-        for ch in characters {
+        for mut ch in characters {
             let char_uuid = ch.resolved_uuid();
             // Fast local idle & 24h cooldown check: skip without touching cloud leases.
             let events = self
@@ -674,6 +682,7 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
                 continue;
             }
 
+            let llm = self.character_llm(&mut ch);
             let dream = async {
                 self.hydrate_for_dream(&folded).await?;
                 DreamingEngine::run_dreaming_for_character(
@@ -1249,38 +1258,33 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
         self.config.read().unwrap().clone()
     }
 
-    pub fn current_llm(&self) -> Arc<dyn LlmProvider> {
-        self.health.track(self.raw_llm())
-    }
-
-    fn raw_llm(&self) -> Arc<dyn LlmProvider> {
+    pub(super) fn character_llm(&self, ch: &mut CharacterConfig) -> Arc<dyn LlmProvider> {
+        let mut cfg = self.config_snapshot();
+        cfg.llm.select_for_character(ch);
         if let Some(custom) = &self.llm_override {
-            return Arc::clone(custom);
+            return self.health.track(Arc::clone(custom));
         }
-        self.configured_llm(self.config_snapshot())
+        self.health.track(self.configured_llm(cfg))
     }
 
-    pub fn configured_llm(&self, cfg: NodeConfig) -> Arc<dyn LlmProvider> {
-        if cfg.llm.backend == crate::runtime::config::ModelBackend::Agy {
+    pub fn configured_llm(&self, mut cfg: NodeConfig) -> Arc<dyn LlmProvider> {
+        let Some(conn) = cfg.llm.connections.remove(&cfg.llm.connection_id) else {
+            return Arc::new(crate::runtime::llm::Unconfigured);
+        };
+        if conn.backend == crate::runtime::config::ModelBackend::Agy {
             return Arc::new(crate::runtime::llm::acp::Agy::new(
-                cfg.workspace_root,
-                cfg.llm.policy,
-                self.store.clone(),
-                self.budget_gate.clone(),
+                cfg.workspace_root, cfg.llm.policy, self.store.clone(), self.budget_gate.clone(),
             ));
         }
-        Arc::new(
-            ResponsesClient::new(cfg.llm.base_url, cfg.llm.api_key)
-                .with_backend(cfg.llm.backend, self.oauth.clone())
-                .metered(
-                    cfg.llm.policy,
-                    self.store.clone(),
-                    self.budget_gate.clone(),
-                ),
-        )
+        let client = ResponsesClient::new(conn.base_url, conn.api_key)
+            .with_backend(conn.backend, self.oauth.clone())
+            .metered(cfg.llm.policy, self.store.clone(), self.budget_gate.clone());
+        #[cfg(test)]
+        let client = client.with_test_upstream(self.test_upstream.clone());
+        Arc::new(client)
     }
 
-    pub fn list_characters(&self) -> Result<Vec<CharacterConfig>, String> {
+    pub(super) fn stored_characters(&self) -> Result<Vec<CharacterConfig>, String> {
         let dir = self.paths.root().join("characters");
         if !dir.is_dir() {
             return Ok(Vec::new());
@@ -1299,11 +1303,20 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
         Ok(out)
     }
 
+    pub fn list_characters(&self) -> Result<Vec<CharacterConfig>, String> {
+        let mut chars = self.stored_characters()?;
+        let config = self.config.read().unwrap();
+        for ch in &mut chars { config.llm.resolve(ch); }
+        Ok(chars)
+    }
+
     pub fn load_character(&self, character_id: &str) -> Result<CharacterConfig, String> {
         CharacterConfig::validate_id(character_id)?;
         let path = CharacterConfig::default_config_path(self.paths.root(), character_id);
-        CharacterConfig::load_from_file(&path)
-            .map_err(|e| format!("character `{character_id}` not found: {e}"))
+        let mut ch = CharacterConfig::load_from_file(&path)
+            .map_err(|e| format!("character `{character_id}` not found: {e}"))?;
+        self.config.read().unwrap().llm.resolve(&mut ch);
+        Ok(ch)
     }
 
     pub async fn recover_character_creations(&self) -> Result<(), String> {
@@ -1478,10 +1491,10 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
         &self,
         character_id: &str,
     ) -> Result<CharacterRuntime, String> {
-        let char_cfg = self.load_character(character_id)?;
+        let mut char_cfg = self.load_character(character_id)?;
         let node_cfg = self.config_snapshot();
         let sandbox = JsSandbox::new(node_cfg.sandbox.to_sandbox_config());
-        let llm = self.current_llm();
+        let llm = self.character_llm(&mut char_cfg);
 
         // Ensure `get-tool-docs` and this character's memory + wake tools are registered.
         let plugins = self.plugins.clone();
@@ -1837,6 +1850,7 @@ impl ClientRpcHandler for ApiState {
                         cfg.character_id = custom_id.to_string();
                     }
 
+                    if model == default_model { cfg.connection_id = Some("global".into()); }
                     let _creation = self.character_creation.lock().await;
                     self.recover_pending_locked().await?;
                     let existing = self.list_characters()?;
@@ -1872,12 +1886,18 @@ impl ClientRpcHandler for ApiState {
                     if let Some(model) = payload.get("model").and_then(|v| v.as_str())
                         && !model.trim().is_empty()
                     {
+                        if cfg.connection_id.as_deref() == Some("global") {
+                            cfg.connection_id = self.config_snapshot().llm.active_id();
+                        }
                         cfg.model = model.trim().to_string();
                     }
                     if let Some(instr) = payload.get("base_instructions").and_then(|v| v.as_str()) {
                         cfg.base_instructions = instr.to_string();
                     }
                     if let Some(effort_val) = payload.get("reasoning_effort") {
+                        if cfg.connection_id.as_deref() == Some("global") {
+                            cfg.connection_id = self.config_snapshot().llm.active_id();
+                        }
                         if effort_val.is_null() {
                             cfg.reasoning_effort = None;
                         } else if let Some(effort_str) = effort_val.as_str() {
@@ -2445,7 +2465,8 @@ impl ClientRpcHandler for ApiState {
 
                     let scope = cfg.scope_key();
                     let device_id = self.config_snapshot().device_id;
-                    let llm = self.current_llm();
+                    let mut cfg = cfg;
+                    let llm = self.character_llm(&mut cfg);
                     let _lease = if let Some(cloud) = self.coordinator.cloud_client() {
                         match cloud
                             .acquire_lease_with_watchdog(

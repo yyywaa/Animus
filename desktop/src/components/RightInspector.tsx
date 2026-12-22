@@ -5,6 +5,7 @@ import { ChevronIcon } from "./Icons";
 
 type Props = Pick<
   AnimusShellProps,
+  | "nodeConfig"
   | "t"
   | "appearance"
   | "selectedChar"
@@ -18,6 +19,7 @@ type Props = Pick<
   | "onTriggerDream"
   | "search"
 > & {
+  onModels: () => void;
   activePlugin: UiPluginDefinition | null;
   pluginCtx: UiPluginContext;
   assignments: React.ReactNode;
@@ -27,6 +29,8 @@ export function RightInspector({
   t,
   appearance,
   selectedChar: character,
+  nodeConfig,
+  onModels,
   sections: { instructionsOpen },
   onChangeSections,
   onSaveCharacter,
@@ -40,12 +44,11 @@ export function RightInspector({
   activePlugin,
   pluginCtx,
 }: Props) {
+  const follows = character?.connection_id === "global";
+  const llm = nodeConfig?.llm;
+  const connection = llm?.connections?.find(c => c.id === (follows ? llm.connection_id : character?.connection_id));
   const [displayName, setDisplayName] = useState(character?.display_name ?? "");
-  const [model, setModel] = useState(character?.model ?? "");
   const [instructions, setInstructions] = useState(character?.base_instructions ?? "");
-  const [maxSteps, setMaxSteps] = useState(String(character?.max_steps ?? 12));
-  const [maxExps, setMaxExps] = useState(String(character?.max_recent_experiences ?? 20));
-  const [reasoningEffort, setReasoningEffort] = useState(character?.reasoning_effort ?? "");
   const [saving, setSaving] = useState(false);
   const [savedHint, setSavedHint] = useState<string | null>(null);
 
@@ -56,11 +59,7 @@ export function RightInspector({
       if (character) {
         await onSaveCharacter({
           display_name: displayName.trim() || character.display_name,
-          model: model.trim() || character.model,
           base_instructions: instructions,
-          max_steps: Math.max(1, Number(maxSteps) || 12),
-          max_recent_experiences: Math.max(1, Number(maxExps) || 20),
-          reasoning_effort: reasoningEffort,
         });
       }
       setSavedHint(t.savedHint);
@@ -93,52 +92,24 @@ export function RightInspector({
           {/* Character basics */}
           {character ? (
             <div className="space-y-2">
-              <div className="grid grid-cols-2 gap-2">
-                <label className="space-y-1">
-                  <span className="text-[11px] text-[var(--fg-muted)]">{t.characterNameLabel}</span>
-                  <input
-                    value={displayName}
-                    onChange={(e) => setDisplayName(e.target.value)}
-                    className="w-full px-2 py-1 text-xs rounded border border-[var(--border)] bg-[var(--bg)] text-[var(--fg)] focus:outline-none focus:border-[var(--accent)]"
-                  />
-                </label>
-                <label className="space-y-1">
-                  <span className="text-[11px] text-[var(--fg-muted)]">{t.modelLabel}</span>
-                  <input
-                    value={model}
-                    onChange={(e) => setModel(e.target.value)}
-                    className="w-full px-2 py-1 text-xs font-mono rounded border border-[var(--border)] bg-[var(--bg)] text-[var(--fg)] focus:outline-none focus:border-[var(--accent)]"
-                  />
-                </label>
-              </div>
               <label className="block space-y-1">
-                <span className="text-[11px] text-[var(--fg-muted)]">
-                  {appearance.locale === "zh"
-                    ? "思考强度"
-                    : appearance.locale === "ja"
-                      ? "思考強度"
-                      : "Reasoning effort"}
-                </span>
-                <select
-                  value={reasoningEffort}
-                  onChange={(e) => setReasoningEffort(e.target.value)}
-                  className="w-full px-2 py-1 text-xs font-mono rounded border border-[var(--border)] bg-[var(--bg)] text-[var(--fg)] focus:outline-none focus:border-[var(--accent)]"
-                >
-                  <option value="">
-                    {appearance.locale === "zh"
-                      ? "默认（模型决定）"
-                      : appearance.locale === "ja"
-                        ? "デフォルト"
-                        : "Default"}
-                  </option>
-                  <option value="low">low</option>
-                  <option value="medium">medium</option>
-                  <option value="high">high</option>
-                  <option value="xhigh">xhigh</option>
-                  <option value="max">max</option>
-                </select>
+                <span className="text-[11px] text-[var(--fg-muted)]">{t.characterNameLabel}</span>
+                <input
+                  value={displayName}
+                  onChange={(e) => setDisplayName(e.target.value)}
+                  className="w-full px-2 py-1 text-xs rounded border border-[var(--border)] bg-[var(--bg)] text-[var(--fg)] focus:outline-none focus:border-[var(--accent)]"
+                />
               </label>
-
+              <button type="button" onClick={onModels}
+                className="block w-full text-left cursor-pointer rounded-lg border border-[var(--border)] p-2.5 hover:border-[var(--accent)]">
+                <span className="flex gap-2 text-[11px] text-[var(--fg-muted)]">
+                  <span className="truncate">{connection?.name || t.modelLabel}</span>
+                  {follows && <span className="ml-auto shrink-0">{{ zh: "跟随全局", en: "Global", ja: "既定" }[appearance.locale]}</span>}
+                </span>
+                <span className="flex items-center justify-between gap-2 mt-1">
+                  <span className="truncate">{connection ? character.model : "＋ " + t.modelLabel}</span><span>›</span>
+                </span>
+              </button>
               <div className="pt-2 border-t border-[var(--border)] space-y-1.5">
                 <button
                   type="button"
@@ -169,31 +140,6 @@ export function RightInspector({
           )}
           {character && (
             <>
-              <details>
-                <summary className="cursor-pointer text-[var(--fg-muted)]">{t.limits}</summary>
-                <div className="grid grid-cols-2 gap-2">
-                  <label className="space-y-1">
-                    <span className="text-[11px] text-[var(--fg-muted)]">{t.maxStepsLabel}</span>
-                    <input
-                      type="number"
-                      min={1}
-                      value={maxSteps}
-                      onChange={(e) => setMaxSteps(e.target.value)}
-                      className="w-full px-2 py-1 text-xs font-mono rounded border border-[var(--border)] bg-[var(--bg)] text-[var(--fg)]"
-                    />
-                  </label>
-                  <label className="space-y-1">
-                    <span className="text-[11px] text-[var(--fg-muted)]">{t.maxExpsLabel}</span>
-                    <input
-                      type="number"
-                      min={1}
-                      value={maxExps}
-                      onChange={(e) => setMaxExps(e.target.value)}
-                      className="w-full px-2 py-1 text-xs font-mono rounded border border-[var(--border)] bg-[var(--bg)] text-[var(--fg)]"
-                    />
-                  </label>
-                </div>
-              </details>
               <button
                 type="submit"
                 disabled={saving}

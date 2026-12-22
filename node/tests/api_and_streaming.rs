@@ -146,7 +146,9 @@ async fn api_config_characters_memory_and_field_tagged_sse_stream_work_end_to_en
     let patched: Value = http
         .patch(format!("{base}/api/v1/config"))
         .json(&json!({
-            "llm": { "api_key": "sk-secret", "default_model": "gpt-5.2" },
+            "llm": { "connection": { "id":"openai", "name":"OpenAI", "backend":"responses",
+                "base_url":"https://api.openai.com/v1", "api_key":"sk-secret" },
+                "connection_id":"openai", "default_model": "gpt-5.2" },
             "sandbox": { "default_timeout_ms": 90000 }
         }))
         .send()
@@ -155,10 +157,10 @@ async fn api_config_characters_memory_and_field_tagged_sse_stream_work_end_to_en
         .json()
         .await
         .unwrap();
-    assert_eq!(patched["llm"]["api_key_set"], json!(true));
+    assert_eq!(patched["llm"]["connections"][0]["api_key_set"], json!(true));
     assert_eq!(patched["llm"]["default_model"], json!("gpt-5.2"));
     assert_eq!(patched["sandbox"]["default_timeout_ms"], json!(90000));
-    assert!(patched["llm"].get("api_key").is_none());
+    assert!(!patched.to_string().contains("sk-secret"));
 
     // 2. Create character & manually edit Layer 1 Soul.
     let char_cfg = CharacterConfig::new("cloudra", "Cloudra", "Be direct.", "gpt-5.2");
@@ -1508,4 +1510,76 @@ async fn stop_endpoint_cancels_running_turn_and_releases_runtime_immediately() {
     assert!(next_sse.contains("Fresh turn after stop."));
 
     server.abort();
+}
+
+#[tokio::test]
+async fn model_connections_are_scoped_and_switch_on_the_next_cached_turn() {
+    use axum::body::{Body, to_bytes};
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    async fn patch(app: &Router, path: &str, body: Value, expected: u16) -> Value {
+        let req = Request::patch(format!("/api/v1/{path}"))
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string())).unwrap();
+        let response = app.clone().oneshot(req).await.unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        assert_eq!(status.as_u16(), expected, "{bytes:?}");
+        assert!(!String::from_utf8_lossy(&bytes).contains("secret-"));
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    let dir = TempDir::new("model-connections");
+    let paths = DataPaths::from_root(&dir.path);
+    paths.ensure_dirs().unwrap();
+    let sqlite = SqliteStore::open_in_data_dir(&paths).unwrap();
+    let mut endra = CharacterConfig::new("endra", "Endra", "", "gpt-5");
+    endra.connection_id = Some("global".into());
+    let cloudra = CharacterConfig::new("cloudra", "Cloudra", "", "gpt-5");
+    for ch in [&endra, &cloudra] {
+        sqlite.vault().write().unwrap().ensure_character_dek(ch.resolved_uuid()).unwrap();
+    }
+    let recorder = Arc::new(WakeupRecordingLlm { models_seen: Default::default() });
+    let state = ApiState::new(paths, StoreHandle::spawn(sqlite), PluginRegistry::new(),
+        NodeConfig::default_for_root(dir.path.clone())).with_llm_override(recorder.clone());
+    state.save_character(&endra).unwrap();
+    state.save_character(&cloudra).unwrap();
+    let app = build_api_router(state.clone());
+    for id in ["first", "second", "acp"] {
+        let connection = if id == "acp" {
+            json!({"id":id,"name":id,"backend":"agy","base_url":"acp://agy"})
+        } else {
+            json!({"id":id,"name":id,"backend":"responses","base_url":"https://example.com/v1",
+                "api_key":format!("secret-{id}")})
+        };
+        patch(&app, "config", json!({"llm":{"connection":connection}}), 200).await;
+    }
+    patch(&app, "config", json!({"llm":{"connection_id":"first","default_model":"main","max_steps":14}}), 200).await;
+    let rt = state.get_or_load_runtime("endra").await.unwrap();
+    rt.lock().await.handle_user_input("one").await.unwrap();
+    let local = patch(&app, "characters/endra", json!({"connection_id":"second","model":"local","max_steps":7,"reasoning_effort":"high"}), 200).await;
+    assert_eq!(local["max_steps"], 7);
+    assert_eq!(state.load_character("cloudra").unwrap().model, "main");
+    patch(&app, "config", json!({"llm":{"delete_connection":"second"}}), 400).await;
+    let mut resolved = state.config_snapshot().llm;
+    resolved.select_for_character(&mut state.load_character("endra").unwrap());
+    assert_eq!(resolved.connections[&resolved.connection_id].api_key, "secret-second");
+    assert_eq!(state.config_snapshot().llm.connection_id, "first");
+    patch(&app, "config", json!({"llm":{"connection_id":"acp","default_model":"auto"}}), 200).await;
+    let warm = state.get_or_load_runtime("endra").await.unwrap();
+    assert!(Arc::ptr_eq(&rt, &warm));
+    warm.lock().await.handle_user_input("two").await.unwrap();
+    assert_eq!(state.load_character("cloudra").unwrap().model, "auto");
+    assert_eq!(state.load_character("endra").unwrap().connection_id.as_deref(), Some("second"));
+    let inherited = patch(&app, "characters/endra", json!({"connection_id":"global"}), 200).await;
+    assert_eq!(inherited["max_steps"], 14);
+    assert_eq!(inherited["model"], "auto");
+    assert!(inherited["reasoning_effort"].is_null());
+    state.get_or_load_runtime("endra").await.unwrap().lock().await.handle_user_input("three").await.unwrap();
+    assert_eq!(*recorder.models_seen.lock().unwrap(), ["main", "local", "auto"]);
+    let stored = NodeConfig::load_or_create(&state.config_file_path(), dir.path.clone()).unwrap();
+    assert_eq!(stored.llm.connections["first"].api_key, "secret-first");
+    assert_eq!(stored.llm.connections["second"].api_key, "secret-second");
+    patch(&app, "config", json!({"llm":{"delete_connection":"second"}}), 200).await;
 }

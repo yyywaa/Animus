@@ -57,6 +57,26 @@ cargo run --release --locked --manifest-path node/Cargo.toml --target-dir node/t
 
 首次启动会在数据目录下自动生成 `config.json`、`device.key`、`peers.json` 与 `api.token`。
 
+桌面端左下角「全局模型」设置当前节点的默认模型。先添加服务商，再点选模型。点击聊天标题的模型名或右栏的模型卡片可单独设置当前角色，选「跟随全局」恢复继承。连接凭据只保留在当前节点，同一服务商可添加多个不同名称的 API Key 连接。修改连接凭据会影响引用它的所有角色。
+
+无桌面环境可在 `config.json` 的 `llm` 对象中配置以下字段，保留原有预算等其他字段。模型连接 ID 应在节点内唯一，`global` 保留给角色继承。
+
+```json
+{
+  "connections": {
+    "work": {
+      "name": "OpenAI",
+      "backend": "responses",
+      "base_url": "https://api.openai.com/v1",
+      "api_key": "YOUR_API_KEY"
+    }
+  },
+  "connection_id": "work",
+  "default_model": "gpt-5"
+}
+```
+
+
 ---
 
 ## 2. 多设备互联与权限隔离
@@ -142,7 +162,7 @@ Animus 内嵌 Iroh P2P 网络，设备配对后即可通过 QUIC 加密直连（
 **部署**　在独立的系统服务账号或受信的远程主机上运行节点。数据目录及其父目录由管理员控制。无论大家共用一个系统账号还是分别登录系统，都从浏览器进入同一个 HTTPS 地址，各用自己的 Animus 登录密钥。共用操作系统账号时，使用受信的临时浏览器配置并关闭密码保存；能控制浏览器、键盘或服务进程的人仍能看到正在使用的凭据和明文。
 
 1. 以服务账号运行 `animus-node shared add-user alice`，然后为 Bob 重复一次。命令只输出一次个人随机密钥，通过私密渠道交给本人。数据保存在节点数据目录下的 `shared-users/<用户名>/`，首次创建的账号是空账本。服务端只保存登录密钥的 SHA-256 摘要。
-2. 在各账号目录的 `config.json` 中配置 `llm.base_url` 和 `llm.api_key`，并在 `characters/assistant.json` 选择模型。使用同一个 `ANIMUS_DATA_DIR` 启动 `animus-node shared`。本机开发默认监听 `127.0.0.1:8788`。
+2. 在各账号目录的 `config.json` 中配置 `llm.connections`，将 `llm.connection_id` 指向对应连接并设置 `llm.default_model`。使用同一个 `ANIMUS_DATA_DIR` 启动 `animus-node shared`。本机开发默认监听 `127.0.0.1:8788`。
 3. 在共享主机上给浏览器提供独立的 HTTPS 域名。反向代理转发到由 `ANIMUS_SHARED_SOCKET` 指定的 Unix socket。将 socket 放在只有服务账号可写、代理账号有遍历权限的目录，并让代理所在组可访问该 socket（模式为 `0660`）。这样其他本地用户无法接管代理的后端地址。进程异常退出后若 socket 残留，管理员需先确认原进程已停止，再清理它。
 4. 浏览器输入用户名和个人密钥即可聊天。点击「退出账号」、切走标签页或刷新页面会清除页面内容和内存中的会话。服务端会话最多有效 30 分钟，同账号再次登录会撤销旧会话。节点启动时加载账号；新增账号或运行 `animus-node shared rotate-key alice` 后重启共享节点生效。禁用账号可移走其 `credential.sha256` 后重启，账本仍保留。
 

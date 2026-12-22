@@ -3,9 +3,9 @@ import type { AnimusClient, ModelPolicy } from "@animus/client";
 import type { Locale } from "../i18n";
 
 const labels = {
-  zh: { title: "模型、用量与预算", month: "本机本月 · UTC", prices: "每百万 Token 单价（美元）", budget: "月预算（美元）", tokens: "月 Token 限额", fallback: "备用模型", background: "后台整理模型", hint: "留空沿用角色模型。限额填 0 表示不限制。达到限额后停止下一次调用。", input: "输入", cached: "缓存输入", output: "输出", cost: "估算费用", unknown: "费用或用量未知", save: "保存", add: "添加模型", close: "关闭", calls: "调用", invalid: "请检查模型名、重复项和非负数值。", empty: "本月尚无调用" },
-  en: { title: "Models & budget", month: "Local · Current UTC month", prices: "USD per million tokens", budget: "Monthly USD", tokens: "Monthly tokens", fallback: "Fallback model", background: "Background model", hint: "Blank uses character model. Zero disables a limit. Limits stop the next request.", input: "Input", cached: "Cached", output: "Output", cost: "Estimated", unknown: "Unpriced or unreported", save: "Save", add: "Add model", close: "Close", calls: "Calls", invalid: "Check for duplicate names and invalid or negative values.", empty: "No usage yet" },
-  ja: { title: "モデル・使用量・予算", month: "この端末 · 今月 UTC", prices: "100万トークンあたりの米ドル", budget: "月額上限 USD", tokens: "月間トークン上限", fallback: "予備モデル", background: "バックグラウンドモデル", hint: "空欄はキャラクター設定。0は制限なし。上限に達すると次のリクエストを停止します。", input: "入力", cached: "キャッシュ", output: "出力", cost: "推定料金", unknown: "不明な料金または使用量", save: "保存", add: "モデル追加", close: "閉じる", calls: "回数", invalid: "モデル名・重複・数値を確認してください。", empty: "使用履歴なし" },
+  zh: { title: "用量与预算", month: "本机本月 · UTC", prices: "每百万 Token 单价（美元）", budget: "月预算（美元）", tokens: "月 Token 限额", hint: "限额填 0 表示不限制。达到限额后停止下一次调用。", input: "输入", cached: "缓存输入", output: "输出", cost: "估算费用", unknown: "费用或用量未知", save: "保存", add: "添加模型", close: "关闭", calls: "调用", invalid: "请检查模型名、重复项和非负数值。", empty: "本月尚无调用" },
+  en: { title: "Usage & budget", month: "Local · Current UTC month", prices: "USD per million tokens", budget: "Monthly USD", tokens: "Monthly tokens", hint: "Zero disables a limit. Limits stop the next request.", input: "Input", cached: "Cached", output: "Output", cost: "Estimated", unknown: "Unpriced or unreported", save: "Save", add: "Add model", close: "Close", calls: "Calls", invalid: "Check for duplicate names and invalid or negative values.", empty: "No usage yet" },
+  ja: { title: "使用量・予算", month: "この端末 · 今月 UTC", prices: "100万トークンあたりの米ドル", budget: "月額上限 USD", tokens: "月間トークン上限", hint: "0は制限なし。上限に達すると次のリクエストを停止します。", input: "入力", cached: "キャッシュ", output: "出力", cost: "推定料金", unknown: "不明な料金または使用量", save: "保存", add: "モデル追加", close: "閉じる", calls: "回数", invalid: "モデル名・重複・数値を確認してください。", empty: "使用履歴なし" },
 };
 const field = "min-w-0 w-full rounded-md border border-[var(--border)] bg-[var(--bg)] p-2";
 type Rate = { model: string; input: string; cached: string; output: string };
@@ -52,7 +52,7 @@ export function ModelUsage({ client, locale, refresh }: {
         if (!/^\d+(\.\d{1,3})?$/.test(x)) throw new Error(t.invalid);
         return value(Math.round(Number(x) * 1000));
       };
-      const next = { ...policy, background: policy.background.trim(), fallback: policy.fallback.trim(),
+      const next = { ...policy,
         monthly_tokens: value(policy.monthly_tokens), monthly_budget_nanos: value(policy.monthly_budget_nanos),
         rates: Object.fromEntries(rates.map(r => {
           const name = r.model.trim();
@@ -92,9 +92,6 @@ export function ModelUsage({ client, locale, refresh }: {
           {t.unknown} · {rows.reduce((n, r) => n + r.unpriced, 0)}
         </p>}
         <div className="grid grid-cols-2 gap-3">
-          {(["background", "fallback"] as const).map(k => <label key={k}>{t[k]}
-            <input className={field} value={policy[k]} onChange={e => setPolicy({ ...policy, [k]: e.target.value })} />
-          </label>)}
           <label>{t.budget}<input type="number" min={0} step="any" className={field}
             value={policy.monthly_budget_nanos / 1e9} onChange={e => setPolicy({ ...policy, monthly_budget_nanos: Math.round(Number(e.target.value) * 1e9) })} /></label>
           <label>{t.tokens}<input type="number" min={0} className={field}

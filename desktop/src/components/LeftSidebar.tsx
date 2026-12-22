@@ -140,6 +140,7 @@ export function Navigation({
   onOpenBackup,
   onSettings,
   onModels,
+  appearance,
   nodeConfig,
 }: Pick<
   AnimusShellProps,
@@ -153,6 +154,7 @@ export function Navigation({
   | "onOpenPlugins"
   | "onOpenBackup"
   | "nodeConfig"
+  | "appearance"
 > & { onSettings: () => void; onModels: () => void }) {
   const pendingExpCount = syncStatus?.pending_experiences.length ?? 0;
   const hasMeteredPrompt = Boolean(syncStatus?.pending_metered_prompt);
@@ -168,8 +170,8 @@ export function Navigation({
         {t.services}
       </button>
       <button className={row} onClick={onModels}>
-        {t.modelLabel}
-        <span className="max-w-[65%] truncate text-[var(--fg-muted)]">{nodeConfig?.llm.default_model}</span>
+        {{ zh: "全局模型", en: "Global model", ja: "既定モデル" }[appearance.locale]}
+        <span className="max-w-[65%] truncate text-[var(--fg-muted)]">{nodeConfig?.llm.connection_id ? nodeConfig.llm.default_model : "＋"}</span>
       </button>
       <button className={row} onClick={onSettings}>
         {t.settings}

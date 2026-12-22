@@ -145,6 +145,10 @@ async fn upsert_character(
         return Err(bad_request(&err));
     }
     let _creation = state.character_creation.lock().await;
+    if let Some(id) = &cfg.connection_id && id != "global" && !state.config.read().unwrap().llm.connections.contains_key(id) {
+        return Err(bad_request("Unknown connection"));
+    }
+    state.config.read().unwrap().llm.resolve(&mut cfg);
     state.recover_pending_locked().await.map_err(internal_err)?;
     let path = CharacterConfig::default_config_path(state.paths.root(), &cfg.character_id);
     if path.try_exists().map_err(|e| internal_err(e.to_string()))? {
@@ -187,6 +191,9 @@ struct CharacterPatch {
     display_name: Option<String>,
     base_instructions: Option<String>,
     model: Option<String>,
+    connection_id: Option<String>,
+    background: Option<String>,
+    fallback: Option<String>,
     max_steps: Option<usize>,
     max_recent_experiences: Option<usize>,
     reasoning_effort: Option<String>,
@@ -200,27 +207,54 @@ async fn patch_character(
     if let Err(err) = CharacterConfig::validate_id(&id) {
         return Err(bad_request(&err));
     }
-    let mut cfg = state.load_character(&id).map_err(not_found)?;
+    let mut node = state.config.write().unwrap();
+    let path = CharacterConfig::default_config_path(state.paths.root(), &id);
+    let mut cfg = CharacterConfig::load_from_file(&path).map_err(|e| not_found(e.to_string()))?;
+    node.llm.resolve(&mut cfg);
     if let Some(v) = patch.display_name {
         cfg.display_name = v;
     }
     if let Some(v) = patch.base_instructions {
         cfg.base_instructions = v;
     }
+    if let Some(id) = patch.connection_id {
+        if id != "global" && patch.model.is_none() { return Err(bad_request("Select a model")); }
+        if node.llm.connection_for(&cfg) != node.llm.connections.get(&id) {
+            cfg.background.clear();
+            cfg.fallback.clear();
+        }
+        cfg.connection_id = Some(id);
+    } else if cfg.connection_id.as_deref() == Some("global") && (patch.model.is_some() ||
+        patch.max_steps.is_some() || patch.max_recent_experiences.is_some() || patch.reasoning_effort.is_some() ||
+        patch.background.is_some() || patch.fallback.is_some()) {
+        cfg.connection_id = node.llm.active_id();
+    }
+    if let Some(v) = patch.background { cfg.background = v; }
+    if let Some(v) = patch.fallback { cfg.fallback = v; }
     if let Some(v) = patch.model {
         cfg.model = v;
     }
     if let Some(v) = patch.max_steps {
-        cfg.max_steps = v;
+        cfg.max_steps = v.max(1);
     }
     if let Some(v) = patch.max_recent_experiences {
-        cfg.max_recent_experiences = v;
+        cfg.max_recent_experiences = v.max(1);
     }
     if let Some(v) = patch.reasoning_effort {
         cfg.reasoning_effort =
             CharacterConfig::normalize_reasoning_effort(&v).map_err(|e| bad_request(&e))?;
     }
+    node.llm.resolve(&mut cfg);
+    if let Some(id) = &cfg.connection_id && id != "global" {
+        let mut next = node.clone();
+        next.llm.remember(id, &cfg.model).map_err(|e| bad_request(&e))?;
+        if *node != next {
+            next.save_atomic(&state.config_file_path()).map_err(internal_err)?;
+            *node = next;
+        }
+    }
     state.save_character(&cfg).map_err(internal_err)?;
+    drop(node);
     state.evict_runtime(&id);
     Ok(Json(cfg))
 }
@@ -1194,10 +1228,10 @@ async fn trigger_dream(
     if let Err(err) = CharacterConfig::validate_id(&id) {
         return Err(bad_request(&err));
     }
-    let char_cfg = state.load_character(&id).map_err(not_found)?;
+    let mut char_cfg = state.load_character(&id).map_err(not_found)?;
     let char_uuid = char_cfg.resolved_uuid();
     let node_cfg = state.config_snapshot();
-    let llm = state.current_llm();
+    let llm = state.character_llm(&mut char_cfg);
 
     // Acquire global exclusive Dreaming lease when cloud sync is configured (AGENTS.md §7).
     let _lease = if let Some(cloud) = state.coordinator.cloud_client() {
