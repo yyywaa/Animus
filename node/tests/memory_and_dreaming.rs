@@ -5,15 +5,16 @@ use std::fs;
 use std::path::PathBuf;
 
 use common::dream_fixture::{
-    DreamCallKind, DreamFixture, layer_no_update, layer_update, semantic_llm, skill_no_update,
+    DreamCallKind, DreamFixture, layer_no_update, layer_update, run_dream_outcome, semantic_llm,
+    skill_no_update,
 };
 use animus_node::core::{
     CharacterPolicy, CompactReference, CompactTrigger, CoreState, EventEnvelope, EventPayload,
     ExperienceKind, InputOrigin, LocalContext, MemorySlot, MemoryUpdateSource,
 };
 use animus_node::runtime::{
-    CharacterConfig, DreamOutcome, DreamingEngine, JsSandbox, PluginRegistry,
-    SandboxConfig, register_memory_tools,
+    CharacterConfig, DreamOutcome, JsSandbox, PluginRegistry, SandboxConfig,
+    register_memory_tools,
 };
 use animus_node::storage::{DataPaths, SqliteStore, StoreHandle};
 use serde_json::{Value, json};
@@ -411,7 +412,7 @@ async fn dreaming_consolidates_incrementally_skips_when_idle_and_catches_late_ev
     });
 
     // Pass 1: digests 1 experience (4 per-slot judgment calls + 1 skill reflection) and updates PrivateRecent & PrivateLongTerm.
-    let res1 = DreamingEngine::run_once("cloudra", "vps", "gpt-5", &store, &llm)
+    let res1 = run_dream_outcome(&store, &llm, char_uuid("cloudra"), "vps", "gpt-5")
         .await
         .expect("first dream pass");
     assert_eq!(
@@ -425,7 +426,7 @@ async fn dreaming_consolidates_incrementally_skips_when_idle_and_catches_late_ev
     assert_eq!(llm_concrete.call_count(), 5);
 
     // Pass 2: no new stream events -> skipped with zero LLM calls.
-    let res2 = DreamingEngine::run_once("cloudra", "vps", "gpt-5", &store, &llm)
+    let res2 = run_dream_outcome(&store, &llm, char_uuid("cloudra"), "vps", "gpt-5")
         .await
         .expect("second dream pass");
     assert_eq!(res2, DreamOutcome::SkippedNoNewEvents);
@@ -448,7 +449,7 @@ async fn dreaming_consolidates_incrementally_skips_when_idle_and_catches_late_ev
         .await
         .unwrap();
 
-    let res3 = DreamingEngine::run_once("cloudra", "vps", "gpt-5", &store, &llm)
+    let res3 = run_dream_outcome(&store, &llm, char_uuid("cloudra"), "vps", "gpt-5")
         .await
         .expect("third dream pass");
     assert_eq!(
@@ -745,7 +746,7 @@ async fn dreaming_processes_multiple_changed_experiences_in_order_and_uses_compa
         }
     });
 
-    let outcome = DreamingEngine::run_once("cloudra", "vps", "gpt-5", &store, &llm)
+    let outcome = run_dream_outcome(&store, &llm, char_uuid("cloudra"), "vps", "gpt-5")
         .await
         .expect("multi-experience dream pass");
     assert_eq!(
@@ -830,15 +831,9 @@ async fn dreaming_fixture_skips_locked_slots_and_only_evaluates_active_group_spe
         other => panic!("unexpected fixture dreaming call: {other:?}"),
     });
 
-    let outcome = DreamingEngine::run_dreaming_for_character(
-        fixture.character_a,
-        "mac",
-        "test-model",
-        &store,
-        &llm,
-    )
-    .await
-    .expect("fixture dream pass");
+    let outcome = run_dream_outcome(&store, &llm, fixture.character_a, "mac", "test-model")
+        .await
+        .expect("fixture dream pass");
     assert!(matches!(outcome, DreamOutcome::Updated { .. }));
 
     let first_calls = llm_concrete.calls();
@@ -919,15 +914,9 @@ async fn dreaming_fixture_skips_locked_slots_and_only_evaluates_active_group_spe
         1_733_600_000_500,
     );
     store.append_local(follow_up).await.unwrap();
-    DreamingEngine::run_dreaming_for_character(
-        fixture.character_a,
-        "mac",
-        "test-model",
-        &store,
-        &llm,
-    )
-    .await
-    .expect("follow-up group dream pass");
+    run_dream_outcome(&store, &llm, fixture.character_a, "mac", "test-model")
+        .await
+        .expect("follow-up group dream pass");
 
     let second_calls = &llm_concrete.calls()[first_calls.len()..];
     let second_slots: Vec<MemorySlot> = second_calls

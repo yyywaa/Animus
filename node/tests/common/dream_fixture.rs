@@ -15,6 +15,8 @@ use animus_node::core::{
     GroupAccessRole, InputOrigin, MemorySlot, ModelOutputItem,
 };
 use animus_node::runtime::{BoxFuture, LlmProvider, ModelRequest};
+use std::future::Future;
+use std::pin::Pin;
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -175,8 +177,11 @@ fn classify_request(
     None
 }
 
-type SemanticHandler =
-    Arc<dyn Fn(&CapturedCall) -> Result<Vec<ModelOutputItem>, String> + Send + Sync>;
+type SemanticHandler = Arc<
+    dyn Fn(CapturedCall) -> Pin<Box<dyn Future<Output = Result<Vec<ModelOutputItem>, String>> + Send>>
+        + Send
+        + Sync,
+>;
 
 pub struct SemanticDreamLlm {
     calls: Mutex<Vec<CapturedCall>>,
@@ -187,6 +192,24 @@ impl SemanticDreamLlm {
     pub fn new<F>(handler: F) -> Self
     where
         F: Fn(&CapturedCall) -> Result<Vec<ModelOutputItem>, String> + Send + Sync + 'static,
+    {
+        Self {
+            calls: Mutex::new(Vec::new()),
+            handler: Arc::new(move |captured| {
+                let result = handler(&captured);
+                Box::pin(async move { result })
+            }),
+        }
+    }
+
+    /// Async handler variant used when a test must block a model call (for
+    /// cancellation/lease-loss tests).
+    pub fn new_async<F>(handler: F) -> Self
+    where
+        F: Fn(CapturedCall) -> BoxFuture<'static, Result<Vec<ModelOutputItem>, String>>
+            + Send
+            + Sync
+            + 'static,
     {
         Self {
             calls: Mutex::new(Vec::new()),
@@ -209,7 +232,11 @@ impl SemanticDreamLlm {
             .collect()
     }
 
-    fn handle(&self, request: ModelRequest<'_>, tools: Vec<Value>) -> Result<Vec<ModelOutputItem>, String> {
+    fn handle(
+        &self,
+        request: ModelRequest<'_>,
+        tools: Vec<Value>,
+    ) -> BoxFuture<'_, Result<Vec<ModelOutputItem>, String>> {
         let Some(kind) = classify_request(request.input, &tools, request.prompt_cache_key.is_some())
         else {
             panic!(
@@ -225,7 +252,7 @@ impl SemanticDreamLlm {
             prompt_cache_key: request.prompt_cache_key.map(str::to_string),
         };
         self.calls.lock().expect("lock captured calls").push(captured.clone());
-        (self.handler)(&captured)
+        (self.handler)(captured)
     }
 }
 
@@ -234,18 +261,17 @@ impl LlmProvider for SemanticDreamLlm {
         &'a self,
         request: ModelRequest<'a>,
     ) -> BoxFuture<'a, Result<Vec<ModelOutputItem>, String>> {
-        let result = self.handle(request, Vec::new());
-        Box::pin(async move { result })
+        self.handle(request, Vec::new())
     }
 
     fn complete_with_usage<'a>(
         &'a self,
         request: ModelRequest<'a>,
     ) -> BoxFuture<'a, Result<animus_node::runtime::ModelCompletion, String>> {
-        let result = self.handle(request, Vec::new()).map(|items| {
-            animus_node::runtime::ModelCompletion { items, usage: None }
-        });
-        Box::pin(async move { result })
+        let fut = self.handle(request, Vec::new());
+        Box::pin(async move {
+            fut.await.map(|items| animus_node::runtime::ModelCompletion { items, usage: None })
+        })
     }
 
     fn complete_with_tools<'a>(
@@ -253,8 +279,7 @@ impl LlmProvider for SemanticDreamLlm {
         request: ModelRequest<'a>,
         tools: &'a [Value],
     ) -> BoxFuture<'a, Result<Vec<ModelOutputItem>, String>> {
-        let result = self.handle(request, tools.to_vec());
-        Box::pin(async move { result })
+        self.handle(request, tools.to_vec())
     }
 }
 
@@ -265,6 +290,58 @@ where
     F: Fn(&CapturedCall) -> Result<Vec<ModelOutputItem>, String> + Send + Sync + 'static,
 {
     let concrete = Arc::new(SemanticDreamLlm::new(handler));
+    let llm: Arc<dyn LlmProvider> = concrete.clone();
+    (concrete, llm)
+}
+
+/// Runs Dreaming through the unified production entrypoint without peer/cloud
+/// handles (used by unit-style integration tests).
+pub async fn run_dream_result(
+    store: &animus_node::storage::StoreHandle,
+    llm: &Arc<dyn LlmProvider>,
+    character_uuid: Uuid,
+    device_id: &str,
+    model: &str,
+) -> Result<animus_node::runtime::DreamRunResult, String> {
+    animus_node::runtime::DreamingEngine::run(
+        animus_node::runtime::DreamRunConfig {
+            character_uuid,
+            base_instructions: "",
+            device_id,
+            model,
+            reasoning_effort: None,
+        },
+        store,
+        llm,
+        None,
+        None,
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    )
+    .await
+}
+
+pub async fn run_dream_outcome(
+    store: &animus_node::storage::StoreHandle,
+    llm: &Arc<dyn LlmProvider>,
+    character_uuid: Uuid,
+    device_id: &str,
+    model: &str,
+) -> Result<animus_node::runtime::DreamOutcome, String> {
+    run_dream_result(store, llm, character_uuid, device_id, model)
+        .await
+        .map(|result| result.outcome)
+}
+
+/// Same as [`semantic_llm`] but with an async handler so tests can block an
+/// in-flight model request and observe cancellation/lease loss.
+pub fn semantic_llm_async<F>(handler: F) -> (Arc<SemanticDreamLlm>, Arc<dyn LlmProvider>)
+where
+    F: Fn(CapturedCall) -> BoxFuture<'static, Result<Vec<ModelOutputItem>, String>>
+        + Send
+        + Sync
+        + 'static,
+{
+    let concrete = Arc::new(SemanticDreamLlm::new_async(handler));
     let llm: Arc<dyn LlmProvider> = concrete.clone();
     (concrete, llm)
 }

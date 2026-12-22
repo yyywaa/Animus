@@ -26,7 +26,9 @@ pub use config::{
     P2pSettingsPatch, PublicCloudSettings, PublicLlmSettings, PublicNodeConfig, SandboxSettings,
     SandboxSettingsPatch,
 };
-pub use dreaming::{DreamOutcome, DreamingEngine};
+pub use dreaming::{
+    DreamOutcome, DreamRunConfig, DreamRunResult, DreamStopReason, DreamingEngine,
+};
 pub use engine::{CharacterRuntime, PendingInput, RuntimeStreamEvent, TurnControl, TurnOutcome};
 pub use fix::{ConflictFixEngine, ConflictFixOutcome};
 pub use llm::{

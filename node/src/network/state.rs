@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -21,7 +22,8 @@ use crate::network::p2p::{
 use crate::runtime::{
     BashCommandGuard, GuardDecision, LlmBashGuard, RiskMatch,
     BackgroundCoordinator, BoxFuture, CharacterConfig, CharacterRuntime, ConflictFixEngine,
-    DreamOutcome, DreamingEngine, JsSandbox, LlmProvider, NodeConfig, OAuthManager,
+    DreamOutcome, DreamRunConfig, DreamStopReason, DreamingEngine, JsSandbox, LlmProvider,
+    NodeConfig, OAuthManager,
     PendingInput, PendingMeteredPrompt, PluginManager, PluginRegistry, ResponsesClient,
     RuntimeStreamEvent, SecurityGuardrails, StreamUploadOutcome, TaskCompletionNotice, TurnControl,
     execute_readonly_poll_command,
@@ -135,6 +137,23 @@ impl BashCommandGuard for ConfigAwareBashGuard {
                 .map(|uuid| uuid.to_string());
             self.inner.review(command, cwd, risks, ledger.as_deref()).await
         })
+    }
+}
+
+/// Unified Dreaming entrypoint result for scheduler, HTTP, and P2P callers.
+pub(crate) enum DreamEntryError {
+    LeaseBusy,
+    Cancelled,
+    Conflict(String),
+    Internal(String),
+}
+
+/// Sets the shared cancellation flag whenever the outer caller future is dropped.
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
     }
 }
 
@@ -620,6 +639,148 @@ impl ApiState {
 
 pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
 
+    /// Sets the shared cancellation flag whenever the outer caller future is
+    /// dropped (HTTP disconnect, task abort). The spawned Dreaming task keeps
+    /// running long enough to observe the flag, persist nothing more, and
+    /// refresh runtime/UI state for units already committed.
+    async fn execute_character_dream_impl(
+        &self,
+        cfg: CharacterConfig,
+    ) -> Result<DreamOutcome, DreamEntryError> {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_on_drop = CancelOnDrop(Arc::clone(&cancel));
+        let state = self.clone();
+        let handle = tokio::spawn(async move {
+            state.run_character_dream_inner(cfg, cancel).await
+        });
+        let result = handle
+            .await
+            .map_err(|e| DreamEntryError::Internal(format!("dreaming task failed: {e}")))?;
+        drop(cancel_on_drop);
+        result
+    }
+
+    /// Unified Dreaming entrypoint shared by the scheduler, HTTP route, and P2P
+    /// action. Acquires the global lease (when configured), hydrates missing
+    /// streams, runs the engine with consistent cancellation, and refreshes
+    /// runtime/UI state whenever at least one unit committed.
+    pub(crate) async fn execute_character_dream(
+        &self,
+        cfg: CharacterConfig,
+    ) -> Result<DreamOutcome, DreamEntryError> {
+        self.execute_character_dream_impl(cfg).await
+    }
+
+    async fn run_character_dream_inner(
+        &self,
+        mut cfg: CharacterConfig,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<DreamOutcome, DreamEntryError> {
+        let uuid = cfg.resolved_uuid();
+        let scope = cfg.scope_key();
+        let device_id = self.config_snapshot().device_id;
+        let llm = self.character_llm(&mut cfg);
+        let peer = self.p2p.clone();
+        let cloud = self.coordinator.cloud_client();
+
+        let mut lease = if let Some(client) = &cloud {
+            let guard = client
+                .acquire_lease_with_watchdog(
+                    uuid,
+                    format!("dream:{uuid}"),
+                    &device_id,
+                    Duration::from_secs(60),
+                    Duration::from_secs(15),
+                )
+                .await
+                .map_err(DreamEntryError::Internal)?;
+            match guard {
+                Some(guard) => Some(guard),
+                None => return Err(DreamEntryError::LeaseBusy),
+            }
+        } else {
+            None
+        };
+
+        if cancel.load(Ordering::SeqCst) {
+            return Err(DreamEntryError::Cancelled);
+        }
+
+        let pipeline = async {
+            let events = self
+                .store
+                .load_events(uuid)
+                .await
+                .map_err(|e| DreamEntryError::Internal(e.to_string()))?;
+            let folded = CoreState::fold(uuid, &events);
+            if cancel.load(Ordering::SeqCst) {
+                return Err(DreamEntryError::Cancelled);
+            }
+            match crate::runtime::dreaming::race_cancel(&cancel, self.hydrate_for_dream(&folded))
+                .await
+            {
+                Some(Ok(())) => {}
+                Some(Err(e)) => return Err(DreamEntryError::Internal(e)),
+                None => return Err(DreamEntryError::Cancelled),
+            }
+            if cancel.load(Ordering::SeqCst) {
+                return Err(DreamEntryError::Cancelled);
+            }
+            let run_config = DreamRunConfig {
+                character_uuid: uuid,
+                base_instructions: &cfg.base_instructions,
+                device_id: &device_id,
+                model: &cfg.model,
+                reasoning_effort: cfg.reasoning_effort.as_deref(),
+            };
+            DreamingEngine::run(
+                run_config,
+                &self.store,
+                &llm,
+                peer,
+                cloud,
+                cancel.clone(),
+            )
+            .await
+            .map_err(DreamEntryError::Internal)
+        };
+
+        tokio::pin!(pipeline);
+        let result = loop {
+            let lost = if let Some(guard) = lease.as_mut() {
+                tokio::select! {
+                    biased;
+                    _ = guard.cancelled() => true,
+                    result = &mut pipeline => break result,
+                }
+            } else {
+                let result = (&mut pipeline).await;
+                break result;
+            };
+            if lost {
+                // Keep awaiting the pinned pipeline so an already-built batch
+                // can still report its partial DreamRunResult.
+                cancel.store(true, Ordering::SeqCst);
+                break (&mut pipeline).await;
+            }
+        };
+
+        let result = result?;
+        if matches!(result.outcome, DreamOutcome::Updated { .. }) {
+            self.evict_runtime(&scope);
+            self.coordinator.notify_priority_change();
+            self.publish_event(ServerPushEvent::StateChanged {
+                character_id: Some(scope),
+            });
+        }
+        match result.stop_reason {
+            DreamStopReason::Completed => Ok(result.outcome),
+            DreamStopReason::Cancelled => Err(DreamEntryError::Cancelled),
+            DreamStopReason::ConflictOrStale(msg) => Err(DreamEntryError::Conflict(msg)),
+            DreamStopReason::Failed(msg) => Err(DreamEntryError::Internal(msg)),
+        }
+    }
+
     /// Called under the Dreaming lease. Only fetch streams with a known gap.
     /// Provisional peer events cannot advance a persistent dream checkpoint.
     pub(super) async fn hydrate_for_dream(&self, state: &CoreState) -> Result<(), String> {
@@ -646,15 +807,13 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
     /// `LeaseGuard` (`dream:<character_uuid>`) so only one online device runs Dreaming.
     pub async fn run_scheduled_dreaming_once(&self) -> Result<usize, String> {
         let characters = self.list_characters()?;
-        let device_id = self.config_snapshot().device_id;
-        let cloud_client = self.coordinator.cloud_client();
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
         let mut updated_characters = 0usize;
 
-        for mut ch in characters {
+        for ch in characters {
             let char_uuid = ch.resolved_uuid();
             // Fast local idle & 24h cooldown check: skip without touching cloud leases.
             let events = self
@@ -682,49 +841,21 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
                 continue;
             }
 
-            let llm = self.character_llm(&mut ch);
-            let dream = async {
-                self.hydrate_for_dream(&folded).await?;
-                DreamingEngine::run_dreaming_for_character(
-                    char_uuid,
-                    &device_id,
-                    &ch.model,
-                    &self.store,
-                    &llm,
-                )
-                .await
-            };
-            let outcome = if let Some(client) = &cloud_client {
-                let lease_key = format!("dream:{char_uuid}");
-                let Some(mut guard) = client
-                    .acquire_lease_with_watchdog(
-                        char_uuid,
-                        lease_key,
-                        &device_id,
-                        Duration::from_secs(60),
-                        Duration::from_secs(15),
-                    )
-                    .await?
-                else {
-                    // Another device (e.g. always-on VPS) holds the lease right now.
-                    continue;
-                };
-
-                tokio::select! {
-                    _ = guard.cancelled() => {
-                        // Watchdog detected lease loss; abort Dreaming cleanly.
-                        continue;
-                    }
-                    res = dream => res?,
+            let outcome = match self.execute_character_dream(ch).await {
+                Ok(outcome) => outcome,
+                // Another device holds the lease or local work was cancelled:
+                // skip this character silently and let the next round retry.
+                Err(DreamEntryError::LeaseBusy) | Err(DreamEntryError::Cancelled) => continue,
+                Err(DreamEntryError::Conflict(msg)) => {
+                    return Err(format!("dreaming conflict for {char_uuid}: {msg}"));
                 }
-            } else {
-                dream.await?
+                Err(DreamEntryError::Internal(msg)) => {
+                    return Err(format!("dreaming failed for {char_uuid}: {msg}"));
+                }
             };
 
             if matches!(outcome, DreamOutcome::Updated { .. }) {
                 updated_characters += 1;
-                self.evict_runtime(&ch.character_id);
-                self.coordinator.notify_priority_change();
             }
         }
 
@@ -2473,45 +2604,18 @@ impl ClientRpcHandler for ApiState {
                     let core = CoreState::fold(uuid, &events);
                     require_owner_full_territory(caller, &core, action)?;
 
-                    let scope = cfg.scope_key();
-                    let device_id = self.config_snapshot().device_id;
-                    let mut cfg = cfg;
-                    let llm = self.character_llm(&mut cfg);
-                    let _lease = if let Some(cloud) = self.coordinator.cloud_client() {
-                        match cloud
-                            .acquire_lease_with_watchdog(
-                                uuid,
-                                format!("dream:{uuid}"),
-                                &device_id,
-                                Duration::from_secs(60),
-                                Duration::from_secs(15),
-                            )
-                            .await?
-                        {
-                            Some(guard) => Some(guard),
-                            None => {
-                                return Err(
-                                    "another device currently holds the Dreaming lease".to_string(),
-                                );
+                    let outcome = self.execute_character_dream(cfg).await.map_err(|err| {
+                        match err {
+                            DreamEntryError::LeaseBusy => {
+                                "another device currently holds the Dreaming lease".to_string()
                             }
+                            DreamEntryError::Cancelled => "dreaming was cancelled".to_string(),
+                            DreamEntryError::Conflict(msg) => {
+                                format!("dreaming conflict: {msg}")
+                            }
+                            DreamEntryError::Internal(msg) => msg,
                         }
-                    } else {
-                        None
-                    };
-                    self.hydrate_for_dream(&core).await?;
-                    let outcome = DreamingEngine::run_dreaming_for_character(
-                        uuid,
-                        &device_id,
-                        &cfg.model,
-                        &self.store,
-                        &llm,
-                    )
-                    .await?;
-                    self.evict_runtime(&scope);
-                    self.coordinator.notify_priority_change();
-                    self.publish_event(ServerPushEvent::StateChanged {
-                        character_id: Some(scope),
-                    });
+                    })?;
                     serde_json::json!({ "outcome": format!("{outcome:?}") })
                 }
                 other => {

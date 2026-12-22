@@ -21,11 +21,11 @@ use crate::core::{
     normalize_experience_summary,
 };
 use crate::runtime::{
-    CharacterConfig, DreamingEngine, ModelRequest, PendingInput, RuntimeStreamEvent,
+    CharacterConfig, ModelRequest, PendingInput, RuntimeStreamEvent,
 };
 
 use super::p2p::{AuthResult, CharacterTarget};
-use super::state::ApiState;
+use super::state::{ApiState, DreamEntryError};
 
 /// Character operations available to authenticated shared-workstation sessions.
 #[cfg(unix)]
@@ -1544,59 +1544,23 @@ async fn trigger_dream(
     if let Err(err) = CharacterConfig::validate_id(&id) {
         return Err(bad_request(&err));
     }
-    let mut char_cfg = state.load_character(&id).map_err(not_found)?;
-    let char_uuid = char_cfg.resolved_uuid();
-    let node_cfg = state.config_snapshot();
-    let llm = state.character_llm(&mut char_cfg);
-
-    // Acquire global exclusive Dreaming lease when cloud sync is configured (AGENTS.md §7).
-    let _lease = if let Some(cloud) = state.coordinator.cloud_client() {
-        match cloud
-            .acquire_lease_with_watchdog(
-                char_uuid,
-                format!("dream:{char_uuid}"),
-                &node_cfg.device_id,
-                std::time::Duration::from_secs(60),
-                std::time::Duration::from_secs(15),
-            )
-            .await
-        {
-            Ok(Some(guard)) => Some(guard),
-            Ok(None) => {
-                return Err((
-                    StatusCode::CONFLICT,
-                    Json(json!({ "error": "another device currently holds the Dreaming lease" })),
-                ));
-            }
-            Err(err) => return Err(internal_err(format!("failed to acquire Dreaming lease: {err}"))),
-        }
-    } else {
-        None
-    };
-
-    if _lease.is_some() {
-        let events = state
-            .store
-            .load_events(char_uuid)
-            .await
-            .map_err(|e| internal_err(e.to_string()))?;
-        state
-            .hydrate_for_dream(&CoreState::fold(char_uuid, &events))
-            .await
-            .map_err(internal_err)?;
+    let char_cfg = state.load_character(&id).map_err(not_found)?;
+    match state.execute_character_dream(char_cfg).await {
+        Ok(outcome) => Ok(Json(json!({ "outcome": format!("{outcome:?}") }))),
+        Err(DreamEntryError::LeaseBusy) => Err((
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "another device currently holds the Dreaming lease" })),
+        )),
+        Err(DreamEntryError::Cancelled) => Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "dreaming was cancelled" })),
+        )),
+        Err(DreamEntryError::Conflict(msg)) => Err((
+            StatusCode::CONFLICT,
+            Json(json!({ "error": msg })),
+        )),
+        Err(DreamEntryError::Internal(msg)) => Err(internal_err(msg)),
     }
-    let outcome = DreamingEngine::run_dreaming_for_character(
-        char_uuid,
-        &node_cfg.device_id,
-        &char_cfg.model,
-        &state.store,
-        &llm,
-    )
-    .await
-    .map_err(internal_err)?;
-    state.evict_runtime(&id);
-    state.coordinator.notify_priority_change();
-    Ok(Json(json!({ "outcome": format!("{outcome:?}") })))
 }
 
 #[derive(Debug, Default, Deserialize)]

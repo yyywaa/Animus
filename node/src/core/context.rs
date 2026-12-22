@@ -101,6 +101,23 @@ pub enum ContextItem {
 /// Default bootstrap text shown under `# Soul` before the character writes its own Soul.
 pub const DEFAULT_SOUL_BOOTSTRAP: &str = "This page is yours. You can leave it blank until you have something of your own to put here.";
 
+/// Pure identity sections shared by the live chat `LocalContext` prefix and
+/// Dreaming: waking-self letter -> base instructions -> current Soul.
+pub fn build_identity_sections(state: &CoreState, base_instructions: &str) -> Vec<String> {
+    let mut sections = vec![include_str!("letter.md").trim().to_owned()];
+    if !base_instructions.trim().is_empty() {
+        sections.push(base_instructions.trim().to_string());
+    }
+    let soul_content = state.soul().content.trim();
+    let soul_section = if soul_content.is_empty() {
+        DEFAULT_SOUL_BOOTSTRAP
+    } else {
+        soul_content
+    };
+    sections.push(format!("# Soul\n{soul_section}"));
+    sections
+}
+
 /// Append-only local working context for a single `(character_uuid, experience_id)` on a device.
 /// Prefix strictly enforces physical privacy isolation by `ExperienceKind`:
 /// - `Direct { peer_user_id }`: Soul -> Relationship(peer) -> Private*(peer)
@@ -146,18 +163,7 @@ impl LocalContext {
         let mut applied_event_ids = BTreeSet::new();
 
         // Stable prefix: letter -> base instructions -> Soul -> tools -> privacy-isolated memory slots.
-        let mut system_sections = vec![include_str!("letter.md").trim().to_owned()];
-        if !base_instructions.trim().is_empty() {
-            system_sections.push(base_instructions.trim().to_string());
-        }
-
-        let soul_content = state.soul().content.trim();
-        let soul_section = if soul_content.is_empty() {
-            DEFAULT_SOUL_BOOTSTRAP
-        } else {
-            soul_content
-        };
-        system_sections.push(format!("# Soul\n{soul_section}"));
+        let mut system_sections = build_identity_sections(state, base_instructions);
 
         if !tools.trim().is_empty() {
             system_sections.push(tools.trim().to_owned());

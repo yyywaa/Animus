@@ -6,16 +6,17 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 
 use common::dream_fixture::{
-    DreamCallKind, layer_no_update, layer_update, semantic_llm, skill_no_update,
+    DreamCallKind, layer_no_update, layer_update, run_dream_outcome, semantic_llm,
+    skill_no_update,
 };
 use animus_node::core::{
     CharacterPolicy, ContextItem, CoreState, EventEnvelope, EventPayload, ExperienceKind,
     GroupAccessRole, InputOrigin, MemorySlot, MemoryUpdateSource, ModelOutputItem,
 };
 use animus_node::runtime::{
-    BoxFuture, CharacterConfig, CharacterRuntime, DreamOutcome, DreamingEngine, JsSandbox,
-    LlmProvider, ModelCompletion, ModelRequest, PluginRegistry, RUN_JS_TOOL_NAME, SandboxConfig,
-    TokenUsage, register_memory_tools_for_uuid,
+    BoxFuture, CharacterConfig, CharacterRuntime, DreamOutcome, JsSandbox, LlmProvider,
+    ModelCompletion, ModelRequest, PluginRegistry, RUN_JS_TOOL_NAME, SandboxConfig, TokenUsage,
+    register_memory_tools_for_uuid,
 };
 use animus_node::storage::{
     KekProvider, LocalVault, SqliteStore, StorageError, StoreHandle, VaultUnlockMode,
@@ -893,15 +894,9 @@ async fn dreaming_splits_direct_vs_group_and_emits_checkpoint_when_no_slot_updat
         }
     });
 
-    let outcome_group = DreamingEngine::run_dreaming_for_character(
-        character_uuid,
-        "mac",
-        "mock-model",
-        &store,
-        &llm_group,
-    )
-    .await
-    .expect("group dreaming");
+    let outcome_group = run_dream_outcome(&store, &llm_group, character_uuid, "mac", "mock-model")
+        .await
+        .expect("group dreaming");
 
     match outcome_group {
         DreamOutcome::Updated { updated_layers, .. } => {
@@ -983,15 +978,10 @@ async fn dreaming_splits_direct_vs_group_and_emits_checkpoint_when_no_slot_updat
         other => panic!("unexpected direct dreaming call: {other:?}"),
     });
 
-    let outcome_direct = DreamingEngine::run_dreaming_for_character(
-        character_uuid,
-        "mac",
-        "mock-model",
-        &store,
-        &llm_direct,
-    )
-    .await
-    .expect("direct dreaming");
+    let outcome_direct =
+        run_dream_outcome(&store, &llm_direct, character_uuid, "mac", "mock-model")
+            .await
+            .expect("direct dreaming");
 
     assert_eq!(
         llm_direct_concrete.call_count(),
@@ -1102,27 +1092,16 @@ async fn dreaming_splits_direct_vs_group_and_emits_checkpoint_when_no_slot_updat
         .await
         .unwrap();
     assert_eq!(
-        DreamingEngine::run_dreaming_for_character(
-            character_uuid,
-            "mac",
-            "mock-model",
-            &store,
-            &llm_noop,
-        )
-        .await
-        .unwrap(),
+        run_dream_outcome(&store, &llm_noop, character_uuid, "mac", "mock-model")
+            .await
+            .unwrap(),
         DreamOutcome::SkippedNoNewEvents
     );
     store.append_local(noop_msg).await.unwrap();
-    let outcome_noop = DreamingEngine::run_dreaming_for_character(
-        character_uuid,
-        "mac",
-        "mock-model",
-        &store,
-        &llm_noop,
-    )
-    .await
-    .expect("noop dreaming");
+    let outcome_noop =
+        run_dream_outcome(&store, &llm_noop, character_uuid, "mac", "mock-model")
+            .await
+            .expect("noop dreaming");
     match outcome_noop {
         DreamOutcome::Updated {
             updated_layers,
@@ -1157,15 +1136,10 @@ async fn dreaming_splits_direct_vs_group_and_emits_checkpoint_when_no_slot_updat
     );
 
     // Running Dreaming again must immediately skip.
-    let second_pass = DreamingEngine::run_dreaming_for_character(
-        character_uuid,
-        "mac",
-        "mock-model",
-        &store,
-        &llm_noop,
-    )
-    .await
-    .expect("second pass");
+    let second_pass =
+        run_dream_outcome(&store, &llm_noop, character_uuid, "mac", "mock-model")
+            .await
+            .expect("second pass");
     assert_eq!(second_pass, DreamOutcome::SkippedNoNewEvents);
 }
 

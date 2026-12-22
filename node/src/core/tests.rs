@@ -1107,3 +1107,47 @@ async fn locked_memory_slot_blocks_automatic_overwrites_and_rejects_stale_commit
 
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn chat_system_message_is_byte_identical_to_legacy_identity_layout() {
+    let character_uuid = Uuid::now_v7();
+    let experience_id = Uuid::now_v7();
+    let state = CoreState::fold(character_uuid, []);
+    let base = "Base instructions.";
+
+    let expected_sections = vec![
+        include_str!("letter.md").trim().to_owned(),
+        base.to_string(),
+        format!("# Soul\n{}", super::DEFAULT_SOUL_BOOTSTRAP),
+    ];
+    assert_eq!(super::build_identity_sections(&state, base), expected_sections);
+    let expected_system = expected_sections.join("\n\n");
+
+    let ctx = LocalContext::build_for_experience(
+        &state,
+        base,
+        experience_id,
+        &CharacterPolicy::new("owner"),
+        10,
+        [],
+    );
+    match &ctx.items()[0] {
+        ContextItem::Message {
+            role: ContextRole::System,
+            content,
+        } => {
+            assert_eq!(content, &expected_system);
+            let legacy_json = serde_json::to_string(&ContextItem::Message {
+                role: ContextRole::System,
+                content: expected_system.clone(),
+            })
+            .unwrap();
+            assert_eq!(
+                serde_json::to_string(&ctx.items()[0]).unwrap(),
+                legacy_json,
+                "chat system message serialization must stay byte-for-byte identical"
+            );
+        }
+        other => panic!("expected system message, got {other:?}"),
+    }
+}

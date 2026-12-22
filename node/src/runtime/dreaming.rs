@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 use uuid::Uuid;
@@ -9,7 +11,8 @@ use crate::core::{
     ContextItem, ContextRole, CoreState, EventEnvelope, EventPayload, ExperienceKind, MemorySlot,
     MemoryUpdateSource, ModelOutputItem, SkillActor, SkillChangeOp, SyncChannel,
 };
-use crate::storage::StoreHandle;
+use crate::network::P2pNode;
+use crate::storage::{CloudSyncClient, StoreHandle};
 
 use super::llm::{LlmProvider, ModelRequest};
 
@@ -51,81 +54,102 @@ struct SkillReflectionDecision {
 /// `DreamCheckpointRecorded` without bumping any memory slot revision.
 pub struct DreamingEngine;
 
+#[derive(Debug, Clone)]
+pub struct DreamRunConfig<'a> {
+    pub character_uuid: Uuid,
+    pub base_instructions: &'a str,
+    pub device_id: &'a str,
+    pub model: &'a str,
+    pub reasoning_effort: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DreamStopReason {
+    Completed,
+    Cancelled,
+    ConflictOrStale(String),
+    Failed(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DreamRunResult {
+    pub outcome: DreamOutcome,
+    pub stop_reason: DreamStopReason,
+}
+
+enum ProcessUnitError {
+    Cancelled,
+    Conflict(String),
+    Failed(String),
+}
+
+fn dream_outcome(
+    digested_count: usize,
+    experiences_processed: usize,
+    updated_layers: Vec<MemorySlot>,
+) -> DreamOutcome {
+    if experiences_processed == 0 {
+        DreamOutcome::SkippedNoNewEvents
+    } else {
+        DreamOutcome::Updated {
+            digested_count,
+            experiences_processed,
+            updated_layers,
+        }
+    }
+}
+
+/// Races an awaitable operation against the cancellation flag. Polling the
+/// `AtomicBool` at a short interval lets a lease loss or caller disconnect
+/// interrupt an in-flight model/tool/hydrate await instead of waiting for the
+/// provider timeout.
+pub(crate) async fn race_cancel<T, F>(cancel: &Arc<AtomicBool>, fut: F) -> Option<T>
+where
+    F: Future<Output = T>,
+{
+    tokio::pin!(fut);
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            return None;
+        }
+        tokio::select! {
+            biased;
+            out = &mut fut => return Some(out),
+            _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+        }
+    }
+}
+
 impl DreamingEngine {
-    pub async fn run_once(
-        character_id: &str,
-        device_id: &str,
-        model: &str,
+    /// Single Dreaming entrypoint for scheduler, HTTP, P2P, and tests.
+    ///
+    /// The returned `DreamRunResult` preserves every already-committed unit
+    /// even when a later unit is cancelled, conflicts, or fails. A fatal error
+    /// before any unit commits is returned as `Err(String)`.
+    pub async fn run(
+        config: DreamRunConfig<'_>,
         store: &StoreHandle,
         llm: &Arc<dyn LlmProvider>,
-    ) -> Result<DreamOutcome, String> {
-        Self::run_dreaming_for_character_with_cancel(
-            crate::legacy_character_uuid(character_id),
-            device_id,
-            model,
-            store,
-            llm,
-            || false,
-        )
-        .await
-    }
-
-    pub async fn run_once_with_cancel<F>(
-        character_id: &str,
-        device_id: &str,
-        model: &str,
-        store: &StoreHandle,
-        llm: &Arc<dyn LlmProvider>,
-        is_cancelled: F,
-    ) -> Result<DreamOutcome, String>
-    where
-        F: Fn() -> bool,
-    {
-        Self::run_dreaming_for_character_with_cancel(
-            crate::legacy_character_uuid(character_id),
-            device_id,
-            model,
-            store,
-            llm,
-            is_cancelled,
-        )
-        .await
-    }
-
-    pub async fn run_dreaming_for_character(
-        character_uuid: Uuid,
-        device_id: &str,
-        model: &str,
-        store: &StoreHandle,
-        llm: &Arc<dyn LlmProvider>,
-    ) -> Result<DreamOutcome, String> {
-        Self::run_dreaming_for_character_with_cancel(
-            character_uuid,
-            device_id,
-            model,
-            store,
-            llm,
-            || false,
-        )
-        .await
-    }
-
-    pub async fn run_dreaming_for_character_with_cancel<F>(
-        character_uuid: Uuid,
-        device_id: &str,
-        model: &str,
-        store: &StoreHandle,
-        llm: &Arc<dyn LlmProvider>,
-        is_cancelled: F,
-    ) -> Result<DreamOutcome, String>
-    where
-        F: Fn() -> bool,
-    {
+        peer: Option<P2pNode>,
+        cloud: Option<CloudSyncClient>,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<DreamRunResult, String> {
+        let _ = (&peer, &cloud);
+        let character_uuid = config.character_uuid;
         let character_key = character_uuid.to_string();
-        let all_events = store
-            .load_events(character_uuid)
-            .await
-            .map_err(|e| format!("dreaming failed to load ledger: {e}"))?;
+        let device_id = config.device_id;
+        let model = config.model;
+
+        let all_events = match race_cancel(&cancel, store.load_events(character_uuid)).await {
+            Some(Ok(events)) => events,
+            Some(Err(e)) => return Err(format!("dreaming failed to load ledger: {e}")),
+            None => {
+                return Ok(DreamRunResult {
+                    outcome: DreamOutcome::SkippedNoNewEvents,
+                    stop_reason: DreamStopReason::Cancelled,
+                });
+            }
+        };
         let mut state = CoreState::fold(character_uuid, &all_events);
 
         let already_digested = state.all_digested_event_ids();
@@ -156,7 +180,10 @@ impl DreamingEngine {
         }
 
         if by_experience.is_empty() && orphan_events.is_empty() {
-            return Ok(DreamOutcome::SkippedNoNewEvents);
+            return Ok(DreamRunResult {
+                outcome: DreamOutcome::SkippedNoNewEvents,
+                stop_reason: DreamStopReason::Completed,
+            });
         }
 
         // Order changed experiences chronologically by last_active_at (tie-break by UUID).
@@ -176,16 +203,40 @@ impl DreamingEngine {
         let mut total_digested = 0usize;
         let mut experiences_processed = 0usize;
         let mut updated_layers_set: Vec<MemorySlot> = Vec::new();
+        let mut stop_reason = DreamStopReason::Completed;
 
         for (_ts, exp_id, undigested_evs) in ordered_experiences {
-            if is_cancelled() {
+            if cancel.load(Ordering::SeqCst) {
+                stop_reason = DreamStopReason::Cancelled;
                 break;
             }
 
-            let full_stream = store
-                .load_experience_stream(&character_key, exp_id)
-                .await
-                .map_err(|e| format!("dreaming failed to load experience stream {exp_id}: {e}"))?;
+            let full_stream = match race_cancel(
+                &cancel,
+                store.load_experience_stream(&character_key, exp_id),
+            )
+            .await
+            {
+                Some(Ok(stream)) => stream,
+                Some(Err(e)) => {
+                    let msg = format!("dreaming failed to load experience stream {exp_id}: {e}");
+                    if experiences_processed > 0 {
+                        return Ok(DreamRunResult {
+                            outcome: dream_outcome(
+                                total_digested,
+                                experiences_processed,
+                                updated_layers_set,
+                            ),
+                            stop_reason: DreamStopReason::Failed(msg),
+                        });
+                    }
+                    return Err(msg);
+                }
+                None => {
+                    stop_reason = DreamStopReason::Cancelled;
+                    break;
+                }
+            };
 
             let undigested_ids: BTreeSet<Uuid> =
                 undigested_evs.iter().map(|e| e.event_id).collect();
@@ -195,7 +246,7 @@ impl DreamingEngine {
 
             let slot_order = select_slots_for_experience(&state, exp_id, &undigested_evs);
 
-            let changed_layers = process_unit(
+            let changed_layers = match process_unit(
                 character_uuid,
                 exp_id,
                 device_id,
@@ -206,8 +257,33 @@ impl DreamingEngine {
                 &digested_vec,
                 store,
                 llm,
+                &cancel,
             )
-            .await?;
+            .await
+            {
+                Ok(layers) => layers,
+                Err(ProcessUnitError::Cancelled) => {
+                    stop_reason = DreamStopReason::Cancelled;
+                    break;
+                }
+                Err(ProcessUnitError::Conflict(msg)) => {
+                    stop_reason = DreamStopReason::ConflictOrStale(msg);
+                    break;
+                }
+                Err(ProcessUnitError::Failed(msg)) => {
+                    if experiences_processed > 0 {
+                        return Ok(DreamRunResult {
+                            outcome: dream_outcome(
+                                total_digested,
+                                experiences_processed,
+                                updated_layers_set,
+                            ),
+                            stop_reason: DreamStopReason::Failed(msg),
+                        });
+                    }
+                    return Err(msg);
+                }
+            };
 
             total_digested += digested_vec.len();
             experiences_processed += 1;
@@ -226,59 +302,95 @@ impl DreamingEngine {
                             || peer_user_id == &state.policy.owner_user_id
                 )
             });
-            if is_owner_direct && !is_cancelled() {
-                let _ = reflect_skills_for_experience(
-                    character_uuid,
-                    device_id,
-                    model,
-                    &mut state,
-                    &context_text,
-                    store,
-                    llm,
+            if is_owner_direct && !cancel.load(Ordering::SeqCst) {
+                match race_cancel(
+                    &cancel,
+                    reflect_skills_for_experience(
+                        character_uuid,
+                        device_id,
+                        model,
+                        &mut state,
+                        &context_text,
+                        store,
+                        llm,
+                    ),
                 )
-                .await;
-            }
-        }
-
-        if !orphan_events.is_empty() && !is_cancelled() {
-            let undigested_ids: BTreeSet<Uuid> =
-                orphan_events.iter().map(|e| e.event_id).collect();
-            let context_text = format_events_section(None, &orphan_events, &undigested_ids);
-            let digested_vec: Vec<Uuid> = orphan_events.iter().map(|e| e.event_id).collect();
-            // Fail-closed for orphan events without an ExperienceKind: Soul only.
-            let slot_order = vec![MemorySlot::Soul];
-
-            let changed_layers = process_unit(
-                character_uuid,
-                Uuid::nil(),
-                device_id,
-                model,
-                &mut state,
-                &slot_order,
-                &context_text,
-                &digested_vec,
-                store,
-                llm,
-            )
-            .await?;
-
-            total_digested += digested_vec.len();
-            experiences_processed += 1;
-            for layer in changed_layers {
-                if !updated_layers_set.contains(&layer) {
-                    updated_layers_set.push(layer);
+                .await
+                {
+                    Some(_) => {}
+                    None => {
+                        stop_reason = DreamStopReason::Cancelled;
+                        break;
+                    }
                 }
             }
         }
 
-        if experiences_processed == 0 {
-            return Ok(DreamOutcome::SkippedNoNewEvents);
+        if !orphan_events.is_empty() && matches!(stop_reason, DreamStopReason::Completed) {
+            if cancel.load(Ordering::SeqCst) {
+                stop_reason = DreamStopReason::Cancelled;
+            } else {
+                let undigested_ids: BTreeSet<Uuid> =
+                    orphan_events.iter().map(|e| e.event_id).collect();
+                let context_text = format_events_section(None, &orphan_events, &undigested_ids);
+                let digested_vec: Vec<Uuid> = orphan_events.iter().map(|e| e.event_id).collect();
+                // Fail-closed for orphan events without an ExperienceKind: Soul only.
+                let slot_order = vec![MemorySlot::Soul];
+
+                match process_unit(
+                    character_uuid,
+                    Uuid::nil(),
+                    device_id,
+                    model,
+                    &mut state,
+                    &slot_order,
+                    &context_text,
+                    &digested_vec,
+                    store,
+                    llm,
+                    &cancel,
+                )
+                .await
+                {
+                    Ok(changed_layers) => {
+                        total_digested += digested_vec.len();
+                        experiences_processed += 1;
+                        for layer in changed_layers {
+                            if !updated_layers_set.contains(&layer) {
+                                updated_layers_set.push(layer);
+                            }
+                        }
+                    }
+                    Err(ProcessUnitError::Cancelled) => {
+                        stop_reason = DreamStopReason::Cancelled;
+                    }
+                    Err(ProcessUnitError::Conflict(msg)) => {
+                        stop_reason = DreamStopReason::ConflictOrStale(msg);
+                    }
+                    Err(ProcessUnitError::Failed(msg)) => {
+                        if experiences_processed > 0 {
+                            return Ok(DreamRunResult {
+                                outcome: dream_outcome(
+                                    total_digested,
+                                    experiences_processed,
+                                    updated_layers_set,
+                                ),
+                                stop_reason: DreamStopReason::Failed(msg),
+                            });
+                        }
+                        return Err(msg);
+                    }
+                }
+            }
         }
 
-        Ok(DreamOutcome::Updated {
-            digested_count: total_digested,
-            experiences_processed,
-            updated_layers: updated_layers_set,
+        if matches!(stop_reason, DreamStopReason::Completed) && cancel.load(Ordering::SeqCst) {
+            stop_reason = DreamStopReason::Cancelled;
+        }
+
+        Ok(DreamRunResult {
+            outcome: dream_outcome(total_digested, experiences_processed, updated_layers_set),
+            stop_reason,
         })
     }
 }
@@ -338,7 +450,8 @@ async fn process_unit(
     digested_ids: &[Uuid],
     store: &StoreHandle,
     llm: &Arc<dyn LlmProvider>,
-) -> Result<Vec<MemorySlot>, String> {
+    cancel: &Arc<AtomicBool>,
+) -> Result<Vec<MemorySlot>, ProcessUnitError> {
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
@@ -348,19 +461,33 @@ async fn process_unit(
     let mut updated_layers = Vec::new();
 
     for slot in slot_order {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(ProcessUnitError::Cancelled);
+        }
         if state.memory(slot).is_some_and(|d| d.locked) {
             continue;
         }
         let current_content = state.memory_content(slot).to_string();
         let prompt_items = build_layer_prompt(slot, &current_content, experience_context);
-        let outputs = llm
-            .complete(ModelRequest {
+        let outputs = match race_cancel(
+            cancel,
+            llm.complete(ModelRequest {
                 model,
                 input: &prompt_items,
                 prompt_cache_key: None,
                 reasoning_effort: None,
-            })
-            .await?;
+            }),
+        )
+        .await
+        {
+            Some(Ok(outputs)) => outputs,
+            Some(Err(e)) => {
+                return Err(ProcessUnitError::Failed(format!(
+                    "dreaming layer {slot:?} failed: {e}"
+                )));
+            }
+            None => return Err(ProcessUnitError::Cancelled),
+        };
 
         let raw_text = outputs
             .into_iter()
@@ -369,9 +496,11 @@ async fn process_unit(
                 ModelOutputItem::Message { text } => Some(text),
                 _ => None,
             })
-            .ok_or_else(|| format!("dreaming model returned no message for {slot:?}"))?;
+            .ok_or_else(|| {
+                ProcessUnitError::Failed(format!("dreaming model returned no message for {slot:?}"))
+            })?;
 
-        let decision = parse_layer_decision(&raw_text)?;
+        let decision = parse_layer_decision(&raw_text).map_err(ProcessUnitError::Failed)?;
         if decision.should_update
             && let Some(new_content) = decision.content
         {
@@ -393,7 +522,9 @@ async fn process_unit(
                         resolves_conflict_id: None,
                     },
                 )
-                .map_err(|e| format!("invalid dreaming {slot:?} event: {e}"))?;
+                .map_err(|e| {
+                    ProcessUnitError::Failed(format!("invalid dreaming {slot:?} event: {e}"))
+                })?;
                 batch.push(ev);
                 updated_layers.push(slot.clone());
             }
@@ -411,16 +542,25 @@ async fn process_unit(
                 digested_event_ids: digested_ids.to_vec(),
             },
         )
-        .map_err(|e| format!("invalid dreaming checkpoint event: {e}"))?;
+        .map_err(|e| {
+            ProcessUnitError::Failed(format!("invalid dreaming checkpoint event: {e}"))
+        })?;
         batch.push(ev);
     }
 
+    if cancel.load(Ordering::SeqCst) {
+        return Err(ProcessUnitError::Cancelled);
+    }
     if !store
         .commit_memory(batch.clone())
         .await
-        .map_err(|e| format!("dreaming failed to persist memory updates: {e}"))?
+        .map_err(|e| {
+            ProcessUnitError::Failed(format!("dreaming failed to persist memory updates: {e}"))
+        })?
     {
-        return Err("Memory changed or was locked during Dreaming, retry with current revisions".into());
+        return Err(ProcessUnitError::Conflict(
+            "Memory changed or was locked during Dreaming, retry with current revisions".into(),
+        ));
     }
 
     for ev in &batch {

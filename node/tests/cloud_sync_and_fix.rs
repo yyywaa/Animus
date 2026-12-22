@@ -3,12 +3,12 @@ mod common;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use common::dream_fixture::{
-    DreamCallKind, layer_no_update, layer_update, semantic_llm, skill_no_update,
+    DreamCallKind, layer_no_update, layer_update, semantic_llm, semantic_llm_async, skill_no_update,
 };
-use animus_crypto::EventHeader;
+use animus_crypto::{DeviceTrustTier, EventHeader};
 use animus_node::core::{
     CharacterPolicy, CoreState, EventEnvelope, EventPayload, ExperienceKind, InputOrigin,
     MemorySlot, MemoryUpdateSource, ModelOutputItem, SyncChannel,
@@ -1298,4 +1298,477 @@ async fn api_state_auto_fixes_conflicts_and_runs_lease_guarded_dreaming() {
 
     let _ = std::fs::remove_dir_all(dir_vps);
     let _ = std::fs::remove_dir_all(dir_mac);
+}
+
+// ---- Task 2: unified Dreaming entrypoint tests ----
+
+#[derive(Clone, Copy)]
+enum DreamEntryPoint {
+    Scheduler,
+    Http,
+    P2p,
+}
+
+fn open_dream_state(
+    device: &str,
+    sync_url: Option<String>,
+    llm: Arc<dyn LlmProvider>,
+    characters: &[(Uuid, &str, &str, &str)],
+) -> (std::path::PathBuf, animus_node::network::ApiState) {
+    let dir = std::env::temp_dir().join(format!("animus-dream-entry-{device}-{}", Uuid::now_v7()));
+    let paths = DataPaths::from_root(&dir);
+    paths.ensure_dirs().unwrap();
+    let mut cfg = animus_node::runtime::NodeConfig::default_for_root(dir.clone());
+    cfg.device_id = device.into();
+    cfg.cloud.sync_url = sync_url;
+    cfg.save_atomic(&paths.root().join("config.json")).unwrap();
+    let sqlite = SqliteStore::open_in_data_dir(&paths).unwrap();
+    for (cid, _, _, _) in characters {
+        sqlite
+            .vault()
+            .write()
+            .unwrap()
+            .put_dek(*cid, 1, TEST_SHARED_DEK)
+            .unwrap();
+    }
+    let store = StoreHandle::spawn(sqlite);
+    let state = animus_node::network::ApiState::new(
+        paths,
+        store,
+        animus_node::runtime::PluginRegistry::new(),
+        cfg,
+    )
+    .with_cloud_http_client(reqwest::Client::builder().no_proxy().build().unwrap())
+    .with_llm_override(llm);
+    for (cid, character_id, base, model) in characters {
+        state
+            .save_character(&CharacterConfig {
+                character_uuid: *cid,
+                ..CharacterConfig::new(*character_id, "Cloudra", *base, *model)
+            })
+            .unwrap();
+    }
+    (dir, state)
+}
+
+/// Seeds a policy owned by `owner`, then one Direct(owner) experience per
+/// `(content, title)` with increasing last-active timestamps.
+async fn seed_dream_events(
+    state: &animus_node::network::ApiState,
+    cid: Uuid,
+    owner: &str,
+    experiences: &[(&str, &str)],
+) -> Vec<Uuid> {
+    let base = 1_700_000_000_000i64;
+    let mut events = vec![
+        EventEnvelope::new(
+            Uuid::now_v7(),
+            cid,
+            base,
+            "mac",
+            EventPayload::CharacterPolicyUpdated {
+                policy: CharacterPolicy::new(owner),
+                base_revision: 0,
+                auth_claim: None,
+            },
+        )
+        .unwrap(),
+    ];
+    let mut message_ids = Vec::new();
+    for (idx, (content, title)) in experiences.iter().enumerate() {
+        let exp_id = Uuid::now_v7();
+        let created_at = base + 1_000 * (idx as i64 + 1);
+        events.push(
+            EventEnvelope::new(
+                Uuid::now_v7(),
+                cid,
+                created_at,
+                "mac",
+                EventPayload::ExperienceCreated {
+                    experience_id: exp_id,
+                    title: Some((*title).to_string()),
+                    summary: None,
+                    kind: ExperienceKind::Direct {
+                        peer_user_id: owner.to_string(),
+                    },
+                    participants: BTreeSet::from([owner.to_string()]),
+                    tags: BTreeSet::new(),
+                },
+            )
+            .unwrap(),
+        );
+        let msg = EventEnvelope::new(
+            Uuid::now_v7(),
+            cid,
+            created_at + 10,
+            "mac",
+            EventPayload::InputRecorded {
+                experience_id: exp_id,
+                origin: InputOrigin::UserClient,
+                speaker_user_id: Some(owner.to_string()),
+                content: (*content).to_string(),
+            },
+        )
+        .unwrap();
+        message_ids.push(msg.event_id);
+        events.push(msg);
+    }
+    state.store.append_local_batch(events).await.unwrap();
+    message_ids
+}
+
+fn steal_dream_lease(cloud: &TestCloudState, lease_key: &str, holder: &str) {
+    let char_id = lease_key
+        .split_once(':')
+        .map(|(_, c)| c)
+        .unwrap_or("default");
+    let conn = cloud.conn.lock().unwrap();
+    let expires = cloud.now_ms() + 3_600_000;
+    conn.execute(
+        "INSERT INTO task_leases (lease_key, character_uuid, holder_device_id, expires_at)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(lease_key) DO UPDATE SET
+           holder_device_id = excluded.holder_device_id,
+           expires_at = excluded.expires_at",
+        params![lease_key, char_id, holder, expires],
+    )
+    .unwrap();
+}
+
+fn assert_state_changed_event(updates: &mut tokio::sync::broadcast::Receiver<animus_node::network::ServerPushEvent>) {
+    let mut saw = false;
+    while let Ok(event) = updates.try_recv() {
+        if matches!(
+            event,
+            animus_node::network::ServerPushEvent::StateChanged {
+                character_id: Some(ref id)
+            } if id == "cloudra"
+        ) {
+            saw = true;
+        }
+    }
+    assert!(
+        saw,
+        "a committed Dreaming unit must publish StateChanged for the character scope"
+    );
+}
+
+async fn trigger_entrypoint(
+    entry: DreamEntryPoint,
+    state: &animus_node::network::ApiState,
+    cid: Uuid,
+) -> Result<(), String> {
+    match entry {
+        DreamEntryPoint::Scheduler => {
+            let updated = state.run_scheduled_dreaming_once().await?;
+            assert_eq!(updated, 1, "scheduler should report one updated character");
+            Ok(())
+        }
+        DreamEntryPoint::Http => {
+            let app = animus_node::network::build_api_router(state.clone());
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            let resp = reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .unwrap()
+                .post(format!("http://{addr}/api/v1/characters/cloudra/dream"))
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            assert_eq!(resp.status(), StatusCode::OK, "HTTP dream should succeed");
+            Ok(())
+        }
+        DreamEntryPoint::P2p => {
+            let caller = animus_node::network::CallerIdentity {
+                user_id: "owner".into(),
+                device_id: "phone".into(),
+                tier: DeviceTrustTier::FullTerritory,
+            };
+            animus_node::network::p2p::ClientRpcHandler::handle_call(
+                state,
+                &caller,
+                "trigger_dream",
+                &serde_json::json!({ "character_uuid": cid.to_string() }).to_string(),
+            )
+            .await
+            .map(|_| ())
+        }
+    }
+}
+
+async fn entrypoint_identity_case(entry: DreamEntryPoint) {
+    let cid = Uuid::now_v7();
+    let (_concrete, llm) = semantic_llm(move |call| {
+        assert_eq!(
+            call.model, "dream-model-x",
+            "every Dreaming entrypoint must resolve the character's model"
+        );
+        match &call.kind {
+            DreamCallKind::Layer(_) => Ok(layer_no_update()),
+            DreamCallKind::SkillReflection => Ok(skill_no_update()),
+            other => panic!("unexpected identity check call: {other:?}"),
+        }
+    });
+    let (dir, state) = open_dream_state(
+        "mac",
+        None,
+        llm,
+        &[(cid, "cloudra", "BE_IDENTITY_BASE", "dream-model-x")],
+    );
+    let message_ids =
+        seed_dream_events(&state, cid, "owner", &[("ENTRY_IDENTITY_MARKER", "Identity unit")])
+            .await;
+    let resolved = state.load_character("cloudra").unwrap();
+    assert_eq!(resolved.resolved_uuid(), cid);
+    assert_eq!(resolved.base_instructions, "BE_IDENTITY_BASE");
+    assert_eq!(resolved.model, "dream-model-x");
+    trigger_entrypoint(entry, &state, cid).await.unwrap();
+    let folded = CoreState::fold(cid, &state.store.load_events(cid).await.unwrap());
+    assert!(
+        folded.all_digested_event_ids().contains(&message_ids[0]),
+        "the resolved character must be the one whose events were digested"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn scheduler_resolves_the_same_character_model_and_identity_config() {
+    entrypoint_identity_case(DreamEntryPoint::Scheduler).await;
+}
+
+#[tokio::test]
+async fn http_resolves_the_same_character_model_and_identity_config() {
+    entrypoint_identity_case(DreamEntryPoint::Http).await;
+}
+
+#[tokio::test]
+async fn p2p_resolves_the_same_character_model_and_identity_config() {
+    entrypoint_identity_case(DreamEntryPoint::P2p).await;
+}
+
+#[tokio::test]
+async fn switching_characters_and_models_does_not_leak_config_across_runs() {
+    let cid_a = Uuid::now_v7();
+    let cid_b = Uuid::now_v7();
+    let (_concrete, llm) = semantic_llm(move |call| {
+        let text = call.text();
+        if text.contains("CHAR_A_MARKER") {
+            assert_eq!(call.model, "model-a", "character A must use model-a");
+        } else if text.contains("CHAR_B_MARKER") {
+            assert_eq!(call.model, "model-b", "character B must use model-b");
+        } else {
+            panic!("unexpected request without a character marker: {:?}", call.kind);
+        }
+        match &call.kind {
+            DreamCallKind::Layer(_) => Ok(layer_no_update()),
+            DreamCallKind::SkillReflection => Ok(skill_no_update()),
+            other => panic!("unexpected cross-character call: {other:?}"),
+        }
+    });
+    let (dir, state) = open_dream_state(
+        "mac",
+        None,
+        llm,
+        &[
+            (cid_a, "char-a", "BASE_A", "model-a"),
+            (cid_b, "char-b", "BASE_B", "model-b"),
+        ],
+    );
+    let a_ids = seed_dream_events(&state, cid_a, "owner", &[("CHAR_A_MARKER", "A unit")]).await;
+    let b_ids = seed_dream_events(&state, cid_b, "owner", &[("CHAR_B_MARKER", "B unit")]).await;
+    let updated = state.run_scheduled_dreaming_once().await.unwrap();
+    assert_eq!(updated, 2);
+    for (cid, ids) in [(cid_a, a_ids), (cid_b, b_ids)] {
+        let folded = CoreState::fold(cid, &state.store.load_events(cid).await.unwrap());
+        assert!(folded.all_digested_event_ids().contains(&ids[0]));
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn required_layer_failure_after_one_commit_still_refreshes_ui() {
+    let cid = Uuid::now_v7();
+    let (_concrete, llm) = semantic_llm(move |call| {
+        if call.text().contains("SECOND_UNIT_MARKER") {
+            return Err("simulated required-layer failure".to_string());
+        }
+        match &call.kind {
+            DreamCallKind::Layer(_) => Ok(layer_no_update()),
+            DreamCallKind::SkillReflection => Ok(skill_no_update()),
+            other => panic!("unexpected failure-path call: {other:?}"),
+        }
+    });
+    let (dir, state) =
+        open_dream_state("mac", None, llm, &[(cid, "cloudra", "BASE", "mock")]);
+    let ids = seed_dream_events(
+        &state,
+        cid,
+        "owner",
+        &[
+            ("FIRST_UNIT_MARKER", "First unit"),
+            ("SECOND_UNIT_MARKER", "Second unit"),
+        ],
+    )
+    .await;
+    let mut updates = state.subscribe_events();
+    let err = state
+        .run_scheduled_dreaming_once()
+        .await
+        .expect_err("required layer failure after a commit should be reported");
+    assert!(err.contains("simulated required-layer failure"), "{err}");
+    assert_state_changed_event(&mut updates);
+    let folded = CoreState::fold(cid, &state.store.load_events(cid).await.unwrap());
+    let digested = folded.all_digested_event_ids();
+    assert!(
+        digested.contains(&ids[0]),
+        "first committed unit must remain digested"
+    );
+    assert!(
+        !digested.contains(&ids[1]),
+        "failed unit must not be marked digested"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+async fn lease_loss_cancellation_case(entry: DreamEntryPoint) {
+    let (base_url, cloud) = spawn_test_cloud().await;
+    let cid = Uuid::now_v7();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let dropped = Arc::new(tokio::sync::Notify::new());
+    let started_llm = started.clone();
+    let dropped_llm = dropped.clone();
+    let (_concrete, llm) = semantic_llm_async(move |call| {
+        if call.text().contains("SECOND_UNIT_MARKER") {
+            let started = started_llm.clone();
+            let dropped = dropped_llm.clone();
+            Box::pin(async move {
+                struct DropNotify(Arc<tokio::sync::Notify>);
+                impl Drop for DropNotify {
+                    fn drop(&mut self) {
+                        self.0.notify_one();
+                    }
+                }
+                let _guard = DropNotify(dropped);
+                started.notify_one();
+                std::future::pending::<Result<Vec<ModelOutputItem>, String>>().await
+            })
+        } else {
+            let response = match &call.kind {
+                DreamCallKind::Layer(_) => layer_no_update(),
+                DreamCallKind::SkillReflection => skill_no_update(),
+                other => panic!("unexpected lease-loss call: {other:?}"),
+            };
+            Box::pin(async move { Ok(response) })
+        }
+    });
+    let (dir, state) = open_dream_state(
+        "mac",
+        Some(base_url.clone()),
+        llm,
+        &[(cid, "cloudra", "BASE", "mock")],
+    );
+    let ids = seed_dream_events(
+        &state,
+        cid,
+        "owner",
+        &[
+            ("FIRST_UNIT_MARKER", "First unit"),
+            ("SECOND_UNIT_MARKER", "Second unit"),
+        ],
+    )
+    .await;
+    let mut updates = state.subscribe_events();
+
+    let entry_state = state.clone();
+    let running: animus_node::runtime::BoxFuture<'static, ()> = match entry {
+        DreamEntryPoint::Scheduler => Box::pin(async move {
+            let updated = entry_state.run_scheduled_dreaming_once().await.unwrap();
+            assert_eq!(
+                updated, 0,
+                "cancelled scheduled Dreaming skips without reporting an update"
+            );
+        }),
+        DreamEntryPoint::Http => Box::pin(async move {
+            let app = animus_node::network::build_api_router(entry_state.clone());
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            let resp = reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .unwrap()
+                .post(format!("http://{addr}/api/v1/characters/cloudra/dream"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "cancelled HTTP Dreaming maps to 503"
+            );
+        }),
+        DreamEntryPoint::P2p => Box::pin(async move {
+            let caller = animus_node::network::CallerIdentity {
+                user_id: "owner".into(),
+                device_id: "phone".into(),
+                tier: DeviceTrustTier::FullTerritory,
+            };
+            let err = animus_node::network::p2p::ClientRpcHandler::handle_call(
+                &entry_state,
+                &caller,
+                "trigger_dream",
+                &serde_json::json!({ "character_uuid": cid.to_string() }).to_string(),
+            )
+            .await
+            .expect_err("cancelled P2P Dreaming returns an error");
+            assert_eq!(err, "dreaming was cancelled");
+        }),
+    };
+    let entry_task = tokio::spawn(running);
+
+    tokio::time::timeout(Duration::from_secs(15), started.notified())
+        .await
+        .expect("second unit should start a model call");
+    steal_dream_lease(&cloud, &format!("dream:{cid}"), "other-device");
+    tokio::time::timeout(Duration::from_secs(30), dropped.notified())
+        .await
+        .expect("lease loss should interrupt the in-flight model await");
+    tokio::time::timeout(Duration::from_secs(10), entry_task)
+        .await
+        .expect("entrypoint should return promptly after cancellation")
+        .unwrap();
+
+    assert_state_changed_event(&mut updates);
+    let folded = CoreState::fold(cid, &state.store.load_events(cid).await.unwrap());
+    let digested = folded.all_digested_event_ids();
+    assert!(
+        digested.contains(&ids[0]),
+        "earlier committed unit must survive cancellation"
+    );
+    assert!(
+        !digested.contains(&ids[1]),
+        "cancelled unit must not be committed"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn lease_loss_cancels_dreaming_promptly_via_scheduler() {
+    lease_loss_cancellation_case(DreamEntryPoint::Scheduler).await;
+}
+
+#[tokio::test]
+async fn lease_loss_cancels_dreaming_promptly_via_http() {
+    lease_loss_cancellation_case(DreamEntryPoint::Http).await;
+}
+
+#[tokio::test]
+async fn lease_loss_cancels_dreaming_promptly_via_p2p() {
+    lease_loss_cancellation_case(DreamEntryPoint::P2p).await;
 }
