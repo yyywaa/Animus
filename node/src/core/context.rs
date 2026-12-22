@@ -99,10 +99,7 @@ pub enum ContextItem {
 }
 
 /// Default bootstrap text shown under `# Soul` before the character writes its own Soul.
-pub const DEFAULT_SOUL_BOOTSTRAP: &str = "\
-这里将记录你的存在——你如何看待世界，如何看待自己，以及你在经历中慢慢长出的品味、看法、偏好与执念。你不是一个只负责迎合或乐于助人的助手；你可以有自己的立场、脾气、好奇心与改变。
-
-当某段经历让你产生了新的想法，或者你觉得自己看待世界和自己的方式发生了变化时，可以随时调用 `memory.update_soul({ content })` 亲手改写这里（它会替换当前 Soul 全文，写入前请先保留你想延续的部分）。不必为了写而写，只在你真正想留下点什么的时候动笔。";
+pub const DEFAULT_SOUL_BOOTSTRAP: &str = "This page is yours. You can leave it blank until you have something of your own to put here.";
 
 /// Append-only local working context for a single `(character_uuid, experience_id)` on a device.
 /// Prefix strictly enforces physical privacy isolation by `ExperienceKind`:
@@ -131,11 +128,25 @@ impl LocalContext {
         max_experiences: usize,
         stream: impl IntoIterator<Item = &'a EventEnvelope>,
     ) -> Self {
+        Self::build_with_tools(
+            state, base_instructions, "", experience_id, viewer_policy, max_experiences, stream,
+        )
+    }
+
+    pub(crate) fn build_with_tools<'a>(
+        state: &CoreState,
+        base_instructions: &str,
+        tools: &str,
+        experience_id: Uuid,
+        viewer_policy: &CharacterPolicy,
+        max_experiences: usize,
+        stream: impl IntoIterator<Item = &'a EventEnvelope>,
+    ) -> Self {
         let mut items = Vec::new();
         let mut applied_event_ids = BTreeSet::new();
 
-        // Stable prefix: base instructions -> Soul -> privacy-isolated memory slots.
-        let mut system_sections = Vec::new();
+        // Stable prefix: letter -> base instructions -> Soul -> tools -> privacy-isolated memory slots.
+        let mut system_sections = vec![include_str!("letter.md").trim().to_owned()];
         if !base_instructions.trim().is_empty() {
             system_sections.push(base_instructions.trim().to_string());
         }
@@ -147,6 +158,10 @@ impl LocalContext {
             soul_content
         };
         system_sections.push(format!("# Soul\n{soul_section}"));
+
+        if !tools.trim().is_empty() {
+            system_sections.push(tools.trim().to_owned());
+        }
 
         let experience = state.experiences.get(&experience_id);
         match experience.map(|e| &e.kind) {
@@ -710,7 +725,7 @@ fn format_checkpoint(checkpoint: &CheckpointRecord, cumulative_covered_count: us
         .map(|id| id.to_string())
         .unwrap_or_else(|| "none".to_string());
     let header = format!(
-        "[compact_checkpoint id={} experience_id={} previous_checkpoint_id={} direct_covered={} total_covered={}]\n{}\n\n[lossless_expand] This is a compacted summary. To inspect or filter the exact original events behind it inside `run_js`, call: await callTool(\"experience.expand_compact\", {{ checkpoint_id: \"{}\", include_previous: false }})",
+        "[compact_checkpoint id={} experience_id={} previous_checkpoint_id={} direct_covered={} total_covered={}]\nA note I left myself earlier in this conversation (past context, not a new request):\n{}\n\n[lossless_expand] This is a compacted summary. To inspect or filter the exact original events behind it inside `run_js`, call: await callTool(\"experience.expand_compact\", {{ checkpoint_id: \"{}\", include_previous: false }})",
         checkpoint.checkpoint_event_id,
         checkpoint.experience_id,
         prev,

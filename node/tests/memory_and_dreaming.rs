@@ -517,6 +517,7 @@ async fn soul_bootstrap_guides_character_and_update_soul_tool_persists_evolution
     );
     match &initial_ctx.items()[0] {
         animus_node::core::ContextItem::Message { content, .. } => {
+            assert!(content.starts_with("# To you, just waking up"));
             let i_base = content.find("You are Endra.").unwrap();
             let i_soul = content.find("# Soul").unwrap();
             assert!(i_base < i_soul);
@@ -568,7 +569,10 @@ async fn soul_bootstrap_guides_character_and_update_soul_tool_persists_evolution
     match &evolved_ctx.items()[0] {
         animus_node::core::ContextItem::Message { content, .. } => {
             assert!(content.contains("前提是他们问得足够具体"));
-            assert!(!content.contains("这里将记录你的存在"));
+            assert!(content.starts_with("# To you, just waking up"));
+            assert_eq!(content.matches("Hello, Animus.").count(), 1);
+            assert!(content.contains("memory.update_soul"));
+            assert!(!content.contains(animus_node::core::DEFAULT_SOUL_BOOTSTRAP));
         }
         other => panic!("expected system message, got {other:?}"),
     }
@@ -599,20 +603,24 @@ async fn dreaming_processes_multiple_changed_experiences_in_order_and_uses_compa
                 let body = match call_idx {
                     // Experience 1 (earlier): PrivateRecent updates; LongTerm, Relationship, Soul, Skill stay untouched.
                     0 => {
-                        assert!(prompt_str.contains("COMPACT_SUMMARY_E1"));
+                        assert!(prompt_str.contains("他跟我说，长沙下了好大的雪。"));
                         assert!(prompt_str.contains("E1_POST_COMPACT_MSG"));
                         assert!(!prompt_str.contains("E1_COVERED_OLD_MSG"));
-                        json!({ "should_update": true, "content": "Recent after E1." })
+                        json!({ "should_update": true, "content": "他跟我说，长沙下了好大的雪。" })
                     }
                     1..=4 => json!({ "should_update": false, "content": null }),
                     // Experience 2 (later): sees updated PrivateRecent from E1!
                     5 => {
-                        assert!(prompt_str.contains("Recent after E1."));
-                        assert!(prompt_str.contains("E2_NEW_MSG"));
-                        json!({ "should_update": true, "content": "Recent after E1 + E2." })
+                        assert!(prompt_str.contains("他跟我说，长沙下了好大的雪。"));
+                        assert!(prompt_str.contains("继续调试同步吧"));
+                        json!({ "should_update": true, "content": "他跟我说，长沙下了好大的雪。后来我和他接着调试同步。" })
                     }
                     // Only E2 triggers a Soul shift (index 8); LongTerm (6), Relationship (7), Skill (9) untouched.
-                    6 | 7 | 9 => json!({ "should_update": false, "content": null }),
+                    6 | 7 | 9 => {
+                        // The earlier private recollection belongs only to the recent page.
+                        assert!(!prompt_str.contains("长沙下了好大的雪"));
+                        json!({ "should_update": false, "content": null })
+                    }
                     8 => json!({ "should_update": true, "content": "Evolved Soul from E2." }),
                     _ => json!({ "should_update": false, "content": null }),
                 };
@@ -680,7 +688,7 @@ async fn dreaming_processes_multiple_changed_experiences_in_order_and_uses_compa
                     trigger: CompactTrigger::ContextLimit,
                     previous_checkpoint_id: None,
                     covered_event_ids: vec![e1_old_id],
-                    summary: "COMPACT_SUMMARY_E1".into(),
+                    summary: "他跟我说，长沙下了好大的雪。".into(),
                     references: vec![],
                     model: "gpt-5".into(),
                 },
@@ -718,7 +726,7 @@ async fn dreaming_processes_multiple_changed_experiences_in_order_and_uses_compa
                     experience_id: e2,
                     origin: InputOrigin::UserClient,
                     speaker_user_id: Some("owner".into()),
-                    content: "E2_NEW_MSG".into(),
+                    content: "继续调试同步吧".into(),
                 },
             ),
         ])
@@ -747,7 +755,7 @@ async fn dreaming_processes_multiple_changed_experiences_in_order_and_uses_compa
     let final_state = CoreState::fold(char_uuid("cloudra"), &final_events);
     assert_eq!(
         final_state.memory(&slot_recent).unwrap().content,
-        "Recent after E1 + E2."
+        "他跟我说，长沙下了好大的雪。后来我和他接着调试同步。"
     );
     assert_eq!(
         final_state.memory(&slot_long).map(|m| m.revision).unwrap_or(0),

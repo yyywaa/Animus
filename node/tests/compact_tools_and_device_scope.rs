@@ -320,6 +320,9 @@ async fn compact_engine_auto_extracts_skill_refs_rebuilds_context_and_stays_loss
 
     // Rebuilt context hides covered raw messages, exposes checkpoint_id, and reminds to re-read skill.
     let rebuilt_json = serde_json::to_string(rt.context().expect("active context").items()).unwrap();
+    assert_eq!(rebuilt_json.matches("Hello, Animus.").count(), 1);
+    assert!(rebuilt_json.find("Hello, Animus.").unwrap() < rebuilt_json.find("Be direct.").unwrap());
+    assert!(rebuilt_json.find("# Soul").unwrap() < rebuilt_json.find("[available_js_tools]").unwrap());
     assert!(!rebuilt_json.contains("ORIGINAL_PRE_COMPACT_USER_MESSAGE"));
     assert!(rebuilt_json.contains(&checkpoint_id.to_string()));
     assert!(rebuilt_json.contains("skills/dft/SKILL.md"));

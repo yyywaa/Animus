@@ -145,7 +145,7 @@ impl CompactEngine {
             let reminder = ContextItem::Message {
                 role: ContextRole::User,
                 content: format!(
-                    "[Retry #{attempt}] Your previous response did not include the compact summary in the assistant message body (empty output or reasoning-only). Do not call tools or stop after reasoning — print the complete compact handoff memo directly in your main response text now."
+                    "[Retry #{attempt}] Your previous response did not include the compact summary in the assistant message body (empty output or reasoning-only). Do not call tools or stop after reasoning — write the complete first-person note to yourself directly in your main response text now."
                 ),
             };
             if attempt > 1 {
@@ -266,11 +266,7 @@ fn build_compact_prompt(
     uncovered: &[&EventEnvelope],
     references: &[CompactReference],
 ) -> Vec<ContextItem> {
-    let system = concat!(
-        "Compact this device's short-term working memory into a concise, accurate handoff memo.\n",
-        "Preserve: goals, hard constraints, key decisions/conclusions, and unfinished open items.\n",
-        "Do NOT invent facts; raw events remain losslessly archived and expandable by checkpoint_id."
-    );
+    let system = include_str!("compact.md").trim();
 
     let prev_section = previous_summary
         .map(|s| format!("# Previous Compact Summary\n{s}\n\n"))
@@ -329,7 +325,10 @@ mod tests {
             assert!(tools.is_empty(), "compact must not expose tools to the model");
             let n = self.calls.fetch_add(1, Ordering::SeqCst);
             let saw_reminder = request.input.iter().any(|item| match item {
-                ContextItem::Message { content, .. } => content.contains("print the complete compact handoff memo directly in your main response text"),
+                ContextItem::Message { content, .. } => {
+                    assert!(!content.contains("handoff memo"));
+                    content.starts_with("[Retry #") && content.contains("first-person")
+                }
                 _ => false,
             });
             Box::pin(async move {

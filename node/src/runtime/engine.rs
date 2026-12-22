@@ -257,7 +257,6 @@ impl CharacterRuntime {
     ) -> Result<Self, String> {
         let device_id = device_id.into();
         let character_uuid = config.resolved_uuid();
-        let scope_key = config.scope_key();
         let events = store
             .load_events(character_uuid)
             .await
@@ -265,50 +264,7 @@ impl CharacterRuntime {
         let state = CoreState::fold(character_uuid, &events);
 
         let resume_exp = state.resolve_active_experience_for_device(&device_id);
-        let mut contexts = BTreeMap::new();
-        if let Some(exp_id) = resume_exp {
-            let mut stream = store
-                .load_experience_stream(&character_uuid.to_string(), exp_id)
-                .await
-                .map_err(|e| format!("failed to load experience stream: {e}"))?;
-            hydrate_local_attachments(
-                &mut stream,
-                &state,
-                exp_id,
-                &device_id,
-                store.media_root.as_deref(),
-            );
-            let include_self_skills = state.experiences.get(&exp_id).is_some_and(|exp| {
-                matches!(
-                    &exp.kind,
-                    ExperienceKind::Direct { peer_user_id }
-                        if state.policy.owner_user_id.is_empty()
-                            || peer_user_id == &state.policy.owner_user_id
-                )
-            });
-            let instructions = format!(
-                "{}\n\n{}\n\n{}",
-                config.base_instructions.trim(),
-                plugins.describe_for_context(Some(&scope_key)),
-                super::tools::describe_skills_for_context(
-                    &state,
-                    &plugins,
-                    &scope_key,
-                    include_self_skills,
-                ),
-            );
-            let ctx = LocalContext::build_for_experience(
-                &state,
-                &instructions,
-                exp_id,
-                &state.policy,
-                config.max_recent_experiences,
-                &stream,
-            );
-            contexts.insert((character_uuid, exp_id), ctx);
-        }
-
-        Ok(Self {
+        let mut runtime = Self {
             config,
             device_id,
             store,
@@ -316,12 +272,16 @@ impl CharacterRuntime {
             plugins,
             sandbox,
             state,
-            contexts,
+            contexts: BTreeMap::new(),
             active_experience_id: resume_exp,
             priority_notifier: None,
             activity_notifier: None,
             turn_control: TurnControl::default(),
-        })
+        };
+        if let Some(exp_id) = resume_exp {
+            runtime.build_and_cache_context(exp_id).await?;
+        }
+        Ok(runtime)
     }
 
     pub(crate) fn with_activity_notifier(
@@ -1471,9 +1431,8 @@ impl CharacterRuntime {
                         || peer_user_id == &self.state.policy.owner_user_id
             )
         });
-        let instructions = format!(
-            "{}\n\n{}\n\n{}",
-            self.config.base_instructions.trim(),
+        let tools = format!(
+            "{}\n\n{}",
             self.plugins.describe_for_context(Some(&scope_key)),
             super::tools::describe_skills_for_context(
                 &self.state,
@@ -1482,9 +1441,10 @@ impl CharacterRuntime {
                 include_self_skills,
             ),
         );
-        let ctx = LocalContext::build_for_experience(
+        let ctx = LocalContext::build_with_tools(
             &self.state,
-            &instructions,
+            &self.config.base_instructions,
+            &tools,
             exp_id,
             &self.state.policy,
             self.config.max_recent_experiences,
