@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::core::{
@@ -13,7 +13,8 @@ use crate::core::{
     ExperienceKind, ExperienceSummary, ExperienceVisibilityScope, MAX_EXPERIENCE_SUMMARY_CHARS,
     MemorySlot, MemoryUpdateSource, ModelOutputItem, SkillActor, SkillChangeOp, SyncChannel,
     ToolCallResult, append_step_outputs_and_results, build_identity_sections,
-    is_habitat_notebook_slug, normalize_experience_summary,
+    is_habitat_notebook_slug, normalize_experience_summary, normalize_skill_slug,
+    parse_skill_frontmatter, validate_skill_path,
 };
 use crate::network::P2pNode;
 use crate::storage::sqlite::ExperienceQuery;
@@ -21,8 +22,8 @@ use crate::storage::{CloudSyncClient, DreamCommitOutcome, DreamCommitRequest, St
 
 use super::llm::{LlmProvider, ModelRequest};
 use super::tools::memory::{
-    dream_read_tool_definitions, read_experience_expand_compact, read_experience_list,
-    read_experience_open, read_experience_search,
+    dream_read_tool_definitions, dream_tool_definitions, read_experience_expand_compact,
+    read_experience_list, read_experience_open, read_experience_search,
 };
 
 /// Privacy boundary for one continuous Dream experience. Every changed
@@ -293,6 +294,365 @@ pub(crate) fn build_scope_manifest(
         );
     }
     lines.join("\n")
+}
+
+fn current_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn required_string(args: &Value, key: &str) -> Result<String, String> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| format!("missing string `{key}`"))
+}
+
+fn optional_user_id(args: &Value) -> Result<Option<String>, String> {
+    match args.get("user_id") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                Err("`user_id` must not be empty".to_string())
+            } else {
+                Ok(Some(trimmed.to_string()))
+            }
+        }
+        Some(_) => Err("`user_id` must be a string".to_string()),
+    }
+}
+
+/// Host-enforced tool boundary for one running Dream experience. Reads reuse
+/// the existing visibility-filtered Experience readers; writes go straight
+/// through `commit_memory` / `append_local`, never through PluginRegistry.
+pub(crate) struct DreamToolHost<'a> {
+    pub state: &'a mut CoreState,
+    pub character_uuid: Uuid,
+    pub device_id: &'a str,
+    pub dream_experience_id: Uuid,
+    pub scope: DreamPrivacyScope,
+    pub active_new_speakers: BTreeSet<String>,
+    pub store: &'a StoreHandle,
+    pub peer: Option<&'a P2pNode>,
+    pub cloud: Option<&'a CloudSyncClient>,
+}
+
+impl<'a> DreamToolHost<'a> {
+    pub(crate) fn definitions(&self) -> Vec<Value> {
+        let is_group = matches!(self.scope, DreamPrivacyScope::Group { .. });
+        let include_skills = matches!(self.scope, DreamPrivacyScope::OwnerDirect { .. });
+        dream_tool_definitions(is_group, include_skills)
+    }
+
+    pub(crate) async fn dispatch(
+        &mut self,
+        tool_name: &str,
+        args: &Value,
+    ) -> Result<Value, String> {
+        match tool_name {
+            "experience_list"
+            | "experience_search"
+            | "experience_open"
+            | "experience_expand_compact" => {
+                dispatch_dream_read_tool(
+                    self.dream_experience_id,
+                    self.character_uuid,
+                    self.store,
+                    self.peer,
+                    self.cloud,
+                    tool_name,
+                    args,
+                )
+                .await
+            }
+            "memory_update_soul" => {
+                let content = required_string(args, "content")?;
+                self.write_memory(MemorySlot::Soul, content).await
+            }
+            "memory_update_relationship" => self.update_relationship(args).await,
+            "memory_update_private" => self.update_private(args).await,
+            "skill_upsert_file" => self.upsert_skill_file(args).await,
+            "skill_delete_file" => self.delete_skill_file(args).await,
+            "skill_delete" => self.delete_skill(args).await,
+            "dream_leave_note" => self.dream_leave_note(args).await,
+            other => Err(format!(
+                "forbidden: tool `{other}` is not available in a Dream experience"
+            )),
+        }
+    }
+
+    async fn write_memory(&mut self, slot: MemorySlot, content: String) -> Result<Value, String> {
+        if self.state.memory(&slot).is_some_and(|doc| doc.locked) {
+            return Err(format!(
+                "forbidden: memory page `{}` is locked by the user",
+                slot.slot_key()
+            ));
+        }
+        let base_revision = self.state.memory_revision(&slot);
+        let envelope = EventEnvelope::new(
+            Uuid::now_v7(),
+            self.character_uuid,
+            current_ms(),
+            self.device_id.to_string(),
+            EventPayload::MemoryUpdated {
+                slot: slot.clone(),
+                source: MemoryUpdateSource::Dreaming,
+                content,
+                base_revision,
+                digested_event_ids: vec![],
+                locked: None,
+                resolves_conflict_id: None,
+            },
+        )
+        .map_err(|e| format!("invalid memory event: {e}"))?;
+        let committed = self
+            .store
+            .commit_memory(vec![envelope.clone()])
+            .await
+            .map_err(|e| format!("failed to commit memory update: {e}"))?;
+        if !committed {
+            return Err(
+                "memory update conflict: the page is locked or changed since it was read; no change was written. Re-read or leave this page unchanged."
+                    .to_string(),
+            );
+        }
+        self.state.apply_in_place(&envelope);
+        Ok(json!({ "slot": slot.slot_key(), "updated": true }))
+    }
+
+    async fn update_relationship(&mut self, args: &Value) -> Result<Value, String> {
+        let target = match &self.scope {
+            DreamPrivacyScope::OwnerDirect { owner_user_id } => {
+                if let Some(requested) = optional_user_id(args)?
+                    && requested != *owner_user_id
+                {
+                    return Err(format!(
+                        "forbidden: relationship target is pinned to `{owner_user_id}` in this dream scope"
+                    ));
+                }
+                owner_user_id.clone()
+            }
+            DreamPrivacyScope::PeerDirect { peer_user_id } => {
+                if let Some(requested) = optional_user_id(args)?
+                    && requested != *peer_user_id
+                {
+                    return Err(format!(
+                        "forbidden: relationship target is pinned to `{peer_user_id}` in this dream scope"
+                    ));
+                }
+                peer_user_id.clone()
+            }
+            DreamPrivacyScope::Group { participants } => {
+                let requested = optional_user_id(args)?.ok_or_else(|| {
+                    "missing string `user_id` for a group relationship update".to_string()
+                })?;
+                if !participants.contains(&requested)
+                    || !self.active_new_speakers.contains(&requested)
+                {
+                    return Err(format!(
+                        "forbidden: `{requested}` did not speak in this group's new events"
+                    ));
+                }
+                requested
+            }
+        };
+        let content = required_string(args, "content")?;
+        self.write_memory(
+            MemorySlot::Relationship { user_id: target },
+            content,
+        )
+        .await
+    }
+
+    async fn update_private(&mut self, args: &Value) -> Result<Value, String> {
+        let peer = match &self.scope {
+            DreamPrivacyScope::OwnerDirect { owner_user_id } => owner_user_id.clone(),
+            DreamPrivacyScope::PeerDirect { peer_user_id } => peer_user_id.clone(),
+            DreamPrivacyScope::Group { .. } => {
+                return Err(
+                    "forbidden: memory_update_private is strictly prohibited in Group dreams"
+                        .to_string(),
+                );
+            }
+        };
+        if let Some(requested) = optional_user_id(args)?
+            && requested != peer
+        {
+            return Err(format!(
+                "forbidden: private memory target is pinned to `{peer}` in this dream scope"
+            ));
+        }
+        let layer = required_string(args, "layer")?;
+        let slot = match layer.as_str() {
+            "recent" => MemorySlot::PrivateRecent { user_id: peer },
+            "long_term" => MemorySlot::PrivateLongTerm { user_id: peer },
+            other => {
+                return Err(format!(
+                    "invalid private memory layer `{other}` (expected 'long_term' or 'recent')"
+                ));
+            }
+        };
+        let content = required_string(args, "content")?;
+        self.write_memory(slot, content).await
+    }
+
+    fn require_owner_skill_scope(&self) -> Result<(), String> {
+        if matches!(self.scope, DreamPrivacyScope::OwnerDirect { .. }) {
+            Ok(())
+        } else {
+            Err("forbidden: skill tools are only available in owner direct dreams".to_string())
+        }
+    }
+
+    fn dream_skill_slug(args: &Value) -> Result<String, String> {
+        let raw = required_string(args, "slug")?;
+        let trimmed = raw.trim();
+        let raw = trimmed.strip_prefix("skill://").unwrap_or(trimmed);
+        let slug = normalize_skill_slug(raw)
+            .ok_or_else(|| format!("invalid skill slug `{raw}`"))?;
+        if is_habitat_notebook_slug(&slug) {
+            return Err(format!(
+                "forbidden: habitat notebook `{slug}` cannot be modified by Dreaming"
+            ));
+        }
+        Ok(slug)
+    }
+
+    fn audit_reason(args: &Value) -> Result<String, String> {
+        let reason = required_string(args, "reason")?;
+        let reason = reason.trim().to_string();
+        if reason.is_empty() {
+            return Err("missing non-empty `reason` for audit log".to_string());
+        }
+        Ok(reason)
+    }
+
+    async fn append_skill_change(
+        &mut self,
+        op: SkillChangeOp,
+        reason: String,
+    ) -> Result<Uuid, String> {
+        let event_id = Uuid::now_v7();
+        let envelope = EventEnvelope::new(
+            event_id,
+            self.character_uuid,
+            current_ms(),
+            self.device_id.to_string(),
+            EventPayload::SkillChanged {
+                op,
+                actor: SkillActor::Agent,
+                reason,
+            },
+        )
+        .map_err(|e| format!("invalid skill change: {e}"))?;
+        self.store
+            .append_local(envelope.clone())
+            .await
+            .map_err(|e| format!("failed to persist skill change: {e}"))?;
+        self.state.apply_in_place(&envelope);
+        Ok(event_id)
+    }
+
+    async fn upsert_skill_file(&mut self, args: &Value) -> Result<Value, String> {
+        self.require_owner_skill_scope()?;
+        let slug = Self::dream_skill_slug(args)?;
+        let raw_path = args.get("path").and_then(Value::as_str).unwrap_or("SKILL.md");
+        let path = validate_skill_path(raw_path, true).map_err(|e| e.to_string())?;
+        let content = required_string(args, "content")?;
+        let (fm_name, fm_desc) = if path == "SKILL.md" {
+            parse_skill_frontmatter(&content)
+        } else {
+            (None, None)
+        };
+        let name = args
+            .get("name")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or(fm_name);
+        let description = args
+            .get("description")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_string())
+            .or(fm_desc);
+        let reason = Self::audit_reason(args)?;
+        let event_id = self
+            .append_skill_change(
+                SkillChangeOp::UpsertFile {
+                    slug: slug.clone(),
+                    path: path.clone(),
+                    name,
+                    description,
+                    content,
+                },
+                reason,
+            )
+            .await?;
+        Ok(json!({
+            "event_id": event_id,
+            "slug": slug,
+            "path": path,
+            "updated": true
+        }))
+    }
+
+    async fn delete_skill_file(&mut self, args: &Value) -> Result<Value, String> {
+        self.require_owner_skill_scope()?;
+        let slug = Self::dream_skill_slug(args)?;
+        let raw_path = required_string(args, "path")?;
+        let path = validate_skill_path(&raw_path, false).map_err(|e| e.to_string())?;
+        let reason = Self::audit_reason(args)?;
+        let event_id = self
+            .append_skill_change(SkillChangeOp::DeleteFile { slug, path }, reason)
+            .await?;
+        Ok(json!({ "event_id": event_id, "deleted": true }))
+    }
+
+    async fn delete_skill(&mut self, args: &Value) -> Result<Value, String> {
+        self.require_owner_skill_scope()?;
+        let slug = Self::dream_skill_slug(args)?;
+        let reason = Self::audit_reason(args)?;
+        let event_id = self
+            .append_skill_change(SkillChangeOp::DeleteSkill { slug }, reason)
+            .await?;
+        Ok(json!({ "event_id": event_id, "deleted": true }))
+    }
+
+    async fn dream_leave_note(&mut self, args: &Value) -> Result<Value, String> {
+        let raw = required_string(args, "summary")?;
+        let clean = normalize_experience_summary(&raw)?;
+        let event_id = Uuid::now_v7();
+        let envelope = EventEnvelope::new(
+            event_id,
+            self.character_uuid,
+            current_ms(),
+            self.device_id.to_string(),
+            EventPayload::ExperienceUpdated {
+                experience_id: self.dream_experience_id,
+                stream_tip: None,
+                source_endpoint: None,
+                title: None,
+                summary: Some(clean.clone()),
+                status: None,
+                participants: None,
+                tags: None,
+            },
+        )
+        .map_err(|e| format!("invalid dream note: {e}"))?;
+        self.store
+            .append_local(envelope.clone())
+            .await
+            .map_err(|e| format!("failed to persist dream note: {e}"))?;
+        self.state.apply_in_place(&envelope);
+        Ok(json!({
+            "experience_id": self.dream_experience_id,
+            "summary": clean,
+            "updated": true
+        }))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

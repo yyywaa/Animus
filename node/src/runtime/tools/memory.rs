@@ -155,6 +155,125 @@ pub(crate) fn dream_read_tool_definitions() -> Vec<Value> {
     ]
 }
 
+/// Explicit provider-safe tool schemas for a Dream experience. The host
+/// enforces the same scope again when dispatching; the schema only keeps
+/// forbidden tools out of the model's view.
+pub(crate) fn dream_tool_definitions(is_group: bool, include_skills: bool) -> Vec<Value> {
+    let mut tools = dream_read_tool_definitions();
+    tools.push(json!({
+        "type": "function",
+        "name": "memory_update_soul",
+        "description": "Rewrite your Soul page in your own voice. Never put another person's private facts or stories here.",
+        "parameters": {
+            "type": "object",
+            "properties": {"content": {"type": "string"}},
+            "required": ["content"],
+            "additionalProperties": false
+        }
+    }));
+    let relationship_parameters = if is_group {
+        json!({
+            "type": "object",
+            "properties": {
+                "user_id": {"type": "string", "description": "A participant who actually spoke in this group's new events."},
+                "content": {"type": "string"}
+            },
+            "required": ["user_id", "content"],
+            "additionalProperties": false
+        })
+    } else {
+        json!({
+            "type": "object",
+            "properties": {"content": {"type": "string"}},
+            "required": ["content"],
+            "additionalProperties": false
+        })
+    };
+    tools.push(json!({
+        "type": "function",
+        "name": "memory_update_relationship",
+        "description": "Update the non-private Relationship page for this dream's direct peer, or for a speaking participant in a group dream. Never include private events or secrets.",
+        "parameters": relationship_parameters
+    }));
+    if !is_group {
+        tools.push(json!({
+            "type": "function",
+            "name": "memory_update_private",
+            "description": "Update the 1:1 private memory page (PrivateRecent or PrivateLongTerm) for this dream's direct peer only.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "layer": {"type": "string", "enum": ["recent", "long_term"]},
+                    "content": {"type": "string"}
+                },
+                "required": ["layer", "content"],
+                "additionalProperties": false
+            }
+        }));
+    }
+    if include_skills {
+        tools.push(json!({
+            "type": "function",
+            "name": "skill_upsert_file",
+            "description": "Create or update SKILL.md or a refs/ file in one of your own skills when this dream found genuinely reusable methodology. Always provide an audit reason.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "slug": {"type": "string"},
+                    "path": {"type": "string", "description": "'SKILL.md' or 'refs/...'"},
+                    "name": {"type": "string"},
+                    "description": {"type": "string"},
+                    "content": {"type": "string"},
+                    "reason": {"type": "string"}
+                },
+                "required": ["slug", "content", "reason"],
+                "additionalProperties": false
+            }
+        }));
+        tools.push(json!({
+            "type": "function",
+            "name": "skill_delete_file",
+            "description": "Delete a refs/ file from one of your own skills with an audit reason.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "slug": {"type": "string"},
+                    "path": {"type": "string"},
+                    "reason": {"type": "string"}
+                },
+                "required": ["slug", "path", "reason"],
+                "additionalProperties": false
+            }
+        }));
+        tools.push(json!({
+            "type": "function",
+            "name": "skill_delete",
+            "description": "Delete an obsolete self-maintained skill with an audit reason.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "slug": {"type": "string"},
+                    "reason": {"type": "string"}
+                },
+                "required": ["slug", "reason"],
+                "additionalProperties": false
+            }
+        }));
+    }
+    tools.push(json!({
+        "type": "function",
+        "name": "dream_leave_note",
+        "description": "Optionally leave a short note for your waking self in this Dream experience's own summary. At most 1000 characters; leave it uncalled if there is nothing to carry.",
+        "parameters": {
+            "type": "object",
+            "properties": {"summary": {"type": "string"}},
+            "required": ["summary"],
+            "additionalProperties": false
+        }
+    }));
+    tools
+}
+
 pub(crate) async fn read_experience_list(
     store: &StoreHandle,
     character_uuid: Uuid,

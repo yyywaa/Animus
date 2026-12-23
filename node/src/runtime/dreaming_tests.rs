@@ -14,8 +14,8 @@
     };
 
     use super::{
-        DreamDraftError, DreamPrivacyScope, DreamRunConfig, DreamUnitDraft, DreamUnitInput,
-        build_scope_manifest, draft_unit, scan_dream_scopes,
+        DreamDraftError, DreamPrivacyScope, DreamRunConfig, DreamToolHost, DreamUnitDraft,
+        DreamUnitInput, build_scope_manifest, draft_unit, scan_dream_scopes,
     };
     use crate::core::{
         CharacterPolicy, CoreState, EventEnvelope, EventPayload, ExperienceCategory,
@@ -1222,4 +1222,490 @@ async fn required_layer_provider_errors_do_not_echo_model_content() {
         assert!(manifest.contains("experience_search"));
         assert!(!manifest.contains("INLINE_MARKER_0"));
         assert!(!manifest.contains("INLINE_MARKER_20"));
+    }
+
+    fn tool_names(tools: &[serde_json::Value]) -> BTreeSet<String> {
+        tools
+            .iter()
+            .filter_map(|tool| tool.get("name").and_then(|name| name.as_str()))
+            .map(str::to_string)
+            .collect()
+    }
+
+    async fn open_scope_host_fixture(
+        scope: DreamPrivacyScope,
+        extra: Vec<EventEnvelope>,
+    ) -> (PathBuf, StoreHandle, Uuid, Uuid, BTreeSet<String>) {
+        let fixture = DreamFixture::new();
+        let (dir, store) = open_store(fixture.character_a);
+        let dream_experience_id = Uuid::now_v7();
+        let (kind, participants) = match &scope {
+            DreamPrivacyScope::OwnerDirect { owner_user_id } => (
+                ExperienceKind::Direct {
+                    peer_user_id: owner_user_id.clone(),
+                },
+                BTreeSet::from([owner_user_id.clone()]),
+            ),
+            DreamPrivacyScope::PeerDirect { peer_user_id } => (
+                ExperienceKind::Direct {
+                    peer_user_id: peer_user_id.clone(),
+                },
+                BTreeSet::from([peer_user_id.clone()]),
+            ),
+            DreamPrivacyScope::Group { participants } => {
+                (ExperienceKind::Group, participants.clone())
+            }
+        };
+        let mut events = fixture.events_a.clone();
+        events.push(scope_event(
+            fixture.character_a,
+            1_733_600_002_000,
+            EventPayload::ExperienceCreated {
+                experience_id: dream_experience_id,
+                title: Some("Dream".into()),
+                summary: None,
+                kind,
+                participants: participants.clone(),
+                tags: BTreeSet::from(["dream".to_string()]),
+                category: ExperienceCategory::Dream,
+            },
+        ));
+        events.extend(extra);
+        store.append_local_batch(events).await.unwrap();
+        (
+            dir,
+            store,
+            fixture.character_a,
+            dream_experience_id,
+            participants,
+        )
+    }
+
+    #[tokio::test]
+    async fn dream_tool_schema_is_restricted_per_privacy_scope() {
+        let owner_scope = DreamPrivacyScope::OwnerDirect {
+            owner_user_id: "usr_owner".into(),
+        };
+        let (dir, store, cid, dream_id, speakers) =
+            open_scope_host_fixture(owner_scope.clone(), vec![]).await;
+        let mut state = store.load_core_state(cid).await.unwrap();
+        let host = DreamToolHost {
+            state: &mut state,
+            character_uuid: cid,
+            device_id: "test-device",
+            dream_experience_id: dream_id,
+            scope: owner_scope,
+            active_new_speakers: speakers,
+            store: &store,
+            peer: None,
+            cloud: None,
+        };
+        let owner_tools = tool_names(&host.definitions());
+        for required in [
+            "experience_list",
+            "experience_search",
+            "experience_open",
+            "experience_expand_compact",
+            "memory_update_soul",
+            "memory_update_relationship",
+            "memory_update_private",
+            "skill_upsert_file",
+            "skill_delete_file",
+            "skill_delete",
+            "dream_leave_note",
+        ] {
+            assert!(owner_tools.contains(required), "owner tool missing {required}");
+        }
+        for forbidden in ["run_js", "bash", "memory_read", "wake_rule_upsert"] {
+            assert!(!owner_tools.contains(forbidden));
+        }
+        drop(host);
+        let _ = std::fs::remove_dir_all(dir);
+
+        let peer_scope = DreamPrivacyScope::PeerDirect {
+            peer_user_id: "usr_friend".into(),
+        };
+        let (dir, store, cid, dream_id, speakers) =
+            open_scope_host_fixture(peer_scope.clone(), vec![]).await;
+        let mut state = store.load_core_state(cid).await.unwrap();
+        let host = DreamToolHost {
+            state: &mut state,
+            character_uuid: cid,
+            device_id: "test-device",
+            dream_experience_id: dream_id,
+            scope: peer_scope,
+            active_new_speakers: speakers,
+            store: &store,
+            peer: None,
+            cloud: None,
+        };
+        let peer_tools = tool_names(&host.definitions());
+        assert!(peer_tools.contains("memory_update_private"));
+        assert!(!peer_tools.contains("skill_upsert_file"));
+        assert!(!peer_tools.contains("skill_delete"));
+        drop(host);
+        let _ = std::fs::remove_dir_all(dir);
+
+        let group_scope = DreamPrivacyScope::Group {
+            participants: BTreeSet::from(["usr_owner".to_string(), "usr_friend".to_string()]),
+        };
+        let (dir, store, cid, dream_id, speakers) =
+            open_scope_host_fixture(group_scope.clone(), vec![]).await;
+        let mut state = store.load_core_state(cid).await.unwrap();
+        let host = DreamToolHost {
+            state: &mut state,
+            character_uuid: cid,
+            device_id: "test-device",
+            dream_experience_id: dream_id,
+            scope: group_scope,
+            active_new_speakers: speakers,
+            store: &store,
+            peer: None,
+            cloud: None,
+        };
+        let group_tools = tool_names(&host.definitions());
+        assert!(!group_tools.contains("memory_update_private"));
+        assert!(!group_tools.contains("skill_upsert_file"));
+        assert!(!group_tools.contains("skill_delete_file"));
+        assert!(!group_tools.contains("skill_delete"));
+        assert!(group_tools.contains("memory_update_relationship"));
+        assert!(group_tools.contains("dream_leave_note"));
+        drop(host);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn dream_dispatch_enforces_scope_pinning_and_live_state_sync() {
+        let owner_scope = DreamPrivacyScope::OwnerDirect {
+            owner_user_id: "usr_owner".into(),
+        };
+        let (dir, store, cid, dream_id, speakers) =
+            open_scope_host_fixture(owner_scope.clone(), vec![]).await;
+        let mut state = store.load_core_state(cid).await.unwrap();
+        let mut host = DreamToolHost {
+            state: &mut state,
+            character_uuid: cid,
+            device_id: "test-device",
+            dream_experience_id: dream_id,
+            scope: owner_scope,
+            active_new_speakers: speakers,
+            store: &store,
+            peer: None,
+            cloud: None,
+        };
+        assert!(
+            host.dispatch("memory_update_relationship", &serde_json::json!({"user_id": "usr_other", "content": "x"}))
+                .await
+                .unwrap_err()
+                .contains("forbidden")
+        );
+        host.dispatch(
+            "memory_update_soul",
+            &serde_json::json!({"content": "DREAM_SOUL_V2"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            host.state.memory_content(&MemorySlot::Soul),
+            "DREAM_SOUL_V2"
+        );
+        assert_eq!(host.state.memory_revision(&MemorySlot::Soul), 1);
+        // The in-memory state advanced, so a second live write uses revision 1.
+        host.dispatch(
+            "memory_update_soul",
+            &serde_json::json!({"content": "DREAM_SOUL_V3"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            host.state.memory_content(&MemorySlot::Soul),
+            "DREAM_SOUL_V3"
+        );
+        assert_eq!(host.state.memory_revision(&MemorySlot::Soul), 2);
+        assert!(
+            host.dispatch("run_js", &serde_json::json!({"code": "return 1"}))
+                .await
+                .is_err()
+        );
+        drop(host);
+        let _ = std::fs::remove_dir_all(dir);
+
+        let peer_scope = DreamPrivacyScope::PeerDirect {
+            peer_user_id: "usr_friend".into(),
+        };
+        let (dir, store, cid, dream_id, speakers) =
+            open_scope_host_fixture(peer_scope.clone(), vec![]).await;
+        let mut state = store.load_core_state(cid).await.unwrap();
+        let mut host = DreamToolHost {
+            state: &mut state,
+            character_uuid: cid,
+            device_id: "test-device",
+            dream_experience_id: dream_id,
+            scope: peer_scope,
+            active_new_speakers: speakers,
+            store: &store,
+            peer: None,
+            cloud: None,
+        };
+        assert!(
+            host.dispatch("skill_upsert_file", &serde_json::json!({"slug": "x", "content": "x", "reason": "x"}))
+                .await
+                .unwrap_err()
+                .contains("forbidden")
+        );
+        assert!(
+            host.dispatch("memory_update_private", &serde_json::json!({"user_id": "usr_owner", "layer": "recent", "content": "x"}))
+                .await
+                .unwrap_err()
+                .contains("forbidden")
+        );
+        host.dispatch(
+            "memory_update_private",
+            &serde_json::json!({"layer": "recent", "content": "FRIEND_RECENT"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            host.state
+                .memory_content(&MemorySlot::PrivateRecent {
+                    user_id: "usr_friend".into()
+                }),
+            "FRIEND_RECENT"
+        );
+        drop(host);
+        let _ = std::fs::remove_dir_all(dir);
+
+        let group_scope = DreamPrivacyScope::Group {
+            participants: BTreeSet::from(["usr_owner".to_string(), "usr_friend".to_string()]),
+        };
+        let (dir, store, cid, dream_id, _speakers) =
+            open_scope_host_fixture(group_scope.clone(), vec![]).await;
+        let mut state = store.load_core_state(cid).await.unwrap();
+        let mut host = DreamToolHost {
+            state: &mut state,
+            character_uuid: cid,
+            device_id: "test-device",
+            dream_experience_id: dream_id,
+            scope: group_scope,
+            active_new_speakers: BTreeSet::from(["usr_owner".to_string()]),
+            store: &store,
+            peer: None,
+            cloud: None,
+        };
+        assert!(
+            host.dispatch("memory_update_private", &serde_json::json!({"layer": "recent", "content": "x"}))
+                .await
+                .unwrap_err()
+                .contains("forbidden")
+        );
+        assert!(
+            host.dispatch("memory_update_relationship", &serde_json::json!({"user_id": "usr_friend", "content": "x"}))
+                .await
+                .unwrap_err()
+                .contains("forbidden")
+        );
+        host.dispatch(
+            "memory_update_relationship",
+            &serde_json::json!({"user_id": "usr_owner", "content": "GROUP_OWNER_REL"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            host.state.memory_content(&MemorySlot::Relationship {
+                user_id: "usr_owner".into()
+            }),
+            "GROUP_OWNER_REL"
+        );
+        drop(host);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn locked_memory_pages_reject_dream_writes() {
+        let fixture = DreamFixture::new();
+        let owner_scope = DreamPrivacyScope::OwnerDirect {
+            owner_user_id: fixture.owner.clone(),
+        };
+        let extra = vec![
+            scope_event(
+                fixture.character_a,
+                1_733_600_001_000,
+                EventPayload::MemoryUpdated {
+                    slot: MemorySlot::Soul,
+                    source: MemoryUpdateSource::Manual,
+                    content: "LOCKED_SOUL".into(),
+                    base_revision: 0,
+                    digested_event_ids: vec![],
+                    locked: Some(true),
+                    resolves_conflict_id: None,
+                },
+            ),
+            scope_event(
+                fixture.character_a,
+                1_733_600_001_001,
+                EventPayload::MemoryUpdated {
+                    slot: MemorySlot::PrivateRecent {
+                        user_id: fixture.owner.clone(),
+                    },
+                    source: MemoryUpdateSource::Manual,
+                    content: "LOCKED_RECENT".into(),
+                    base_revision: 0,
+                    digested_event_ids: vec![],
+                    locked: Some(true),
+                    resolves_conflict_id: None,
+                },
+            ),
+        ];
+        let (dir, store, cid, dream_id, speakers) =
+            open_scope_host_fixture(owner_scope.clone(), extra).await;
+        let mut state = store.load_core_state(cid).await.unwrap();
+        let mut host = DreamToolHost {
+            state: &mut state,
+            character_uuid: cid,
+            device_id: "test-device",
+            dream_experience_id: dream_id,
+            scope: owner_scope,
+            active_new_speakers: speakers,
+            store: &store,
+            peer: None,
+            cloud: None,
+        };
+        assert!(
+            host.dispatch("memory_update_soul", &serde_json::json!({"content": "NEW"}))
+                .await
+                .unwrap_err()
+                .contains("locked")
+        );
+        assert!(
+            host.dispatch("memory_update_private", &serde_json::json!({"layer": "recent", "content": "NEW"}))
+                .await
+                .unwrap_err()
+                .contains("locked")
+        );
+        drop(host);
+        let events = store.load_events(cid).await.unwrap();
+        assert!(
+            events.iter().all(|event| !matches!(
+                &event.payload,
+                EventPayload::MemoryUpdated { source: MemoryUpdateSource::Dreaming, .. }
+            )),
+            "locked slots must not receive Dreaming writes"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn habitat_notebook_slug_bypasses_are_rejected_in_owner_dreams() {
+        let owner_scope = DreamPrivacyScope::OwnerDirect {
+            owner_user_id: "usr_owner".into(),
+        };
+        let (dir, store, cid, dream_id, speakers) =
+            open_scope_host_fixture(owner_scope.clone(), vec![]).await;
+        let mut state = store.load_core_state(cid).await.unwrap();
+        let mut host = DreamToolHost {
+            state: &mut state,
+            character_uuid: cid,
+            device_id: "test-device",
+            dream_experience_id: dream_id,
+            scope: owner_scope,
+            active_new_speakers: speakers,
+            store: &store,
+            peer: None,
+            cloud: None,
+        };
+        let habitat = "nest-0123456789abcdef0123456789abcdef";
+        for (name, args) in [
+            (
+                "skill_upsert_file",
+                serde_json::json!({
+                    "slug": format!("skill://{}", habitat.to_uppercase()),
+                    "content": "x",
+                    "reason": "bypass"
+                }),
+            ),
+            (
+                "skill_delete_file",
+                serde_json::json!({
+                    "slug": format!("  {}  ", habitat.to_uppercase()),
+                    "path": "refs/a.md",
+                    "reason": "bypass"
+                }),
+            ),
+            (
+                "skill_delete",
+                serde_json::json!({"slug": habitat.to_uppercase(), "reason": "bypass"}),
+            ),
+        ] {
+            let error = host.dispatch(name, &args).await.unwrap_err();
+            assert!(
+                error.contains("forbidden") || error.contains("habitat"),
+                "{name} should reject habitat notebook, got {error}"
+            );
+        }
+        drop(host);
+        let events = store.load_events(cid).await.unwrap();
+        assert!(
+            events
+                .iter()
+                .all(|event| !matches!(event.payload, EventPayload::SkillChanged { .. })),
+            "rejected habitat attempts must not append SkillChanged"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn dream_leave_note_returns_length_error_and_recovers() {
+        let owner_scope = DreamPrivacyScope::OwnerDirect {
+            owner_user_id: "usr_owner".into(),
+        };
+        let (dir, store, cid, dream_id, speakers) =
+            open_scope_host_fixture(owner_scope.clone(), vec![]).await;
+        let mut state = store.load_core_state(cid).await.unwrap();
+        let mut host = DreamToolHost {
+            state: &mut state,
+            character_uuid: cid,
+            device_id: "test-device",
+            dream_experience_id: dream_id,
+            scope: owner_scope,
+            active_new_speakers: speakers,
+            store: &store,
+            peer: None,
+            cloud: None,
+        };
+        let too_long = "x".repeat(1001);
+        let error = host
+            .dispatch("dream_leave_note", &serde_json::json!({"summary": too_long}))
+            .await
+            .unwrap_err();
+        assert!(error.contains("1000") || error.contains("too long"), "{error}");
+        assert_eq!(
+            host.state
+                .experiences
+                .get(&dream_id)
+                .and_then(|exp| exp.summary.as_deref()),
+            None
+        );
+        host.dispatch(
+            "dream_leave_note",
+            &serde_json::json!({"summary": "A short note to my waking self."}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            host.state
+                .experiences
+                .get(&dream_id)
+                .and_then(|exp| exp.summary.as_deref()),
+            Some("A short note to my waking self.")
+        );
+        drop(host);
+        let reloaded = store.load_core_state(cid).await.unwrap();
+        assert_eq!(
+            reloaded
+                .experiences
+                .get(&dream_id)
+                .and_then(|exp| exp.summary.as_deref()),
+            Some("A short note to my waking self.")
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
