@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use animus_crypto::{
-    DEFAULT_AUTH_CLAIM_TTL_MS, DeviceDelegation, DeviceTrustTier, HybridVerifyKey, XWingPublicKey,
+    DeviceDelegation, DeviceTrustTier, HybridVerifyKey, XWingPublicKey,
 };
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -132,14 +132,16 @@ async fn delegate_device_offline(
         )
     })?;
     let now_ms = now_unix_ms();
-    let ttl = body.ttl_ms.unwrap_or(DEFAULT_AUTH_CLAIM_TTL_MS);
-    if ttl <= 0 {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "ttl_ms must be positive" })),
-        ));
-    }
-    let expires_at = Some(now_ms.saturating_add(ttl));
+    let expires_at = match body.ttl_ms {
+        Some(ttl) if ttl <= 0 => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "ttl_ms must be positive" })),
+            ));
+        }
+        Some(ttl) => Some(now_ms.saturating_add(ttl)),
+        None => None,
+    };
     let delegation = {
         let guard = vault.read().unwrap();
         let sk = guard.user_signing_key().ok_or_else(|| {
@@ -468,6 +470,10 @@ struct InvitationRequest {
     token: uuid::Uuid,
     #[serde(default)]
     accept: Option<String>,
+    /// Optional TTL in milliseconds for the issued `DeviceDelegation`.
+    /// Omitted (`None`) issues a non-expiring pairing delegation.
+    #[serde(default)]
+    ttl_ms: Option<i64>,
 }
 
 async fn invite_candidate(
@@ -495,7 +501,16 @@ async fn confirm_invite(
         )
     })?;
     let now_ms = now_unix_ms();
-    let expires_at = Some(now_ms.saturating_add(DEFAULT_AUTH_CLAIM_TTL_MS));
+    let expires_at = match body.ttl_ms {
+        Some(ttl) if ttl <= 0 => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "ttl_ms must be positive" })),
+            ));
+        }
+        Some(ttl) => Some(now_ms.saturating_add(ttl)),
+        None => None,
+    };
     let accepted = state
         .territory
         .finish_invite(body.token, body.accept.as_deref(), |candidate| {

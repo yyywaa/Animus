@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use animus_crypto::{CharacterAuthClaim, DEFAULT_AUTH_CLAIM_TTL_MS, PeerScope};
+use animus_crypto::{CharacterAuthClaim, PeerScope};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -317,6 +317,10 @@ struct PutPolicyBody {
     territory_grants: BTreeMap<String, BTreeSet<PeerScope>>,
     #[serde(default)]
     revoked_device_ids: BTreeSet<String>,
+    /// Optional TTL in milliseconds for the signed `CharacterAuthClaim`.
+    /// Omitted (`None`) issues a non-expiring claim revoked via `policy_revision`.
+    #[serde(default)]
+    auth_claim_ttl_ms: Option<i64>,
 }
 
 async fn put_policy(
@@ -370,6 +374,7 @@ pub(super) async fn grant_host(
         sync_device_ids: policy.sync_device_ids,
         territory_grants: policy.territory_grants,
         revoked_device_ids: policy.revoked_device_ids,
+        auth_claim_ttl_ms: None,
     };
     write_policy(state, &config.character_id, cid, core.policy_revision, body).await
         .map(|_| ()).map_err(|(_, Json(e))| e.to_string())
@@ -384,6 +389,11 @@ async fn write_policy(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let new_revision = base_revision.saturating_add(1);
     let now_ms = now_unix_ms();
+    let expires_at = match body.auth_claim_ttl_ms {
+        Some(ttl) if ttl <= 0 => return Err(bad_request("auth_claim_ttl_ms must be positive")),
+        Some(ttl) => Some(now_ms.saturating_add(ttl)),
+        None => None,
+    };
     let device_id = state.config_snapshot().device_id;
 
     let vault = state
@@ -411,7 +421,7 @@ async fn write_policy(
             body.sync_device_ids.clone(),
             body.territory_grants.clone(),
             now_ms,
-            Some(now_ms.saturating_add(DEFAULT_AUTH_CLAIM_TTL_MS)),
+            expires_at,
         )
         .map_err(|e| bad_request(e.to_string()))?;
         (owner_uid, dek_ver, claim)

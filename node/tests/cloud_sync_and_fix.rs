@@ -1859,7 +1859,7 @@ async fn renew_expiring_auth_claims_renews_expired_claim_and_prioritizes_policy_
     let folded = CoreState::fold(cid, &state.store.load_events(cid).await.unwrap());
     assert_eq!(folded.policy_revision, 2);
     let renewed = folded.latest_auth_claim.expect("renewed auth claim");
-    assert!(renewed.expires_at.unwrap() > now_ms + 6 * 24 * 60 * 60 * 1000);
+    assert_eq!(renewed.expires_at, None);
 
     // Policy updates must sort ahead of backlog priority events even under a tight page limit.
     let pending_head = state

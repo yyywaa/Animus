@@ -620,7 +620,7 @@ impl ApiState {
             }
             let base_revision = core.policy_revision;
             let new_revision = base_revision.saturating_add(1);
-            let fresh_claim = CharacterAuthClaim::sign_with_default_expiry(
+            let fresh_claim = CharacterAuthClaim::sign(
                 &owner_sk,
                 char_uuid,
                 new_revision,
@@ -628,6 +628,7 @@ impl ApiState {
                 core.policy.sync_device_ids.clone(),
                 core.policy.territory_grants.clone(),
                 now_ms,
+                None,
             )
             .map_err(|e| format!("renew CharacterAuthClaim for {char_uuid}: {e}"))?;
             let env = EventEnvelope::new(
@@ -1655,7 +1656,7 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
-        let auth_claim = CharacterAuthClaim::sign_with_default_expiry(
+        let auth_claim = CharacterAuthClaim::sign(
             &owner_sk,
             char_uuid,
             1,
@@ -1663,6 +1664,7 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
             sync_device_ids,
             BTreeMap::new(),
             now_ms,
+            None,
         )
         .map_err(|e| format!("sign initial CharacterAuthClaim: {e}"))?;
 
