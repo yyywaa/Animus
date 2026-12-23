@@ -1,3 +1,5 @@
+mod common;
+
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -8,7 +10,6 @@ use animus_node::network::{ApiState, build_api_router};
 use animus_node::runtime::{
     BoxFuture, CharacterConfig, LlmProvider, ModelRequest, NodeConfig, PluginRegistry,
     RUN_JS_TOOL_NAME, ResponsesClient, RuntimeStreamEvent, StreamDelta, StreamDeltaField,
-    register_coding_tools,
 };
 use animus_node::storage::{DataPaths, SqliteStore, StoreHandle};
 use axum::http::header;
@@ -123,7 +124,7 @@ async fn api_config_characters_memory_and_field_tagged_sse_stream_work_end_to_en
         .expect("init config");
     let store = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths).unwrap());
     let plugins = PluginRegistry::new();
-    register_coding_tools(&plugins, workspace, paths.blobs_dir.clone(), None).unwrap();
+    common::register_coding_tools_for_test(&plugins, workspace, paths.blobs_dir.clone(), None).unwrap();
 
     let state = ApiState::new(paths.clone(), store, plugins, config).with_llm_override(Arc::new(
         StreamingMockLlm {
@@ -389,7 +390,7 @@ async fn cached_runtime_eviction_and_background_bash_proactive_wakeup_stream() {
     plugins.register_tool_docs_capability().unwrap();
 
     let (completion_tx, completion_rx) = mpsc::channel(32);
-    register_coding_tools(
+    common::register_coding_tools_for_test(
         &plugins,
         workspace,
         paths.blobs_dir.clone(),
@@ -1220,7 +1221,7 @@ async fn mid_turn_message_is_injected_before_next_step_and_broadcast_live() {
         .expect("init config");
     let store = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths).unwrap());
     let plugins = PluginRegistry::new();
-    register_coding_tools(&plugins, workspace, paths.blobs_dir.clone(), None).unwrap();
+    common::register_coding_tools_for_test(&plugins, workspace, paths.blobs_dir.clone(), None).unwrap();
 
     let step0_started = Arc::new(tokio::sync::Notify::new());
     let allow_step0_finish = Arc::new(tokio::sync::Notify::new());

@@ -1,10 +1,11 @@
+mod common;
+
 use std::fs;
 use std::path::PathBuf;
 
 use animus_node::network::{ApiState, build_api_router, register_plugin_discover_tool};
 use animus_node::runtime::{
     NodeConfig, PluginManager, PluginPatch, PluginRegistry, PluginStatus, SecurityGuardrails,
-    register_coding_tools,
 };
 use animus_node::storage::{DataPaths, SqliteStore, StoreHandle};
 use reqwest::StatusCode;
@@ -42,9 +43,14 @@ async fn js_command_and_mcp_plugins_load_isolate_prefix_and_support_discover() {
     let plugins = PluginRegistry::new();
     plugins.register_tool_docs_capability().unwrap();
     register_plugin_discover_tool(&plugins, "mac").unwrap();
-    register_coding_tools(&plugins, ws.clone(), paths.blobs_dir.clone(), None).unwrap();
+    common::register_coding_tools_for_test(&plugins, ws.clone(), paths.blobs_dir.clone(), None).unwrap();
 
-    let guardrails = SecurityGuardrails::default_for_data_dir(Some(paths.root()), &[], None, true);
+    let guardrails = SecurityGuardrails::default_for_data_dir(
+        Some(paths.root()),
+        &[],
+        None,
+        common::bash_sandbox_available(),
+    );
     let manager = PluginManager::new(paths.root(), plugins.clone(), guardrails);
 
     // 1. Global pure JS plugin (composes `callTool("read", ...)` inside QuickJS).
@@ -274,7 +280,7 @@ async fn plugins_http_api_lists_global_and_nodes_imports_patches_and_protects_bu
     let plugins = PluginRegistry::new();
     plugins.register_tool_docs_capability().unwrap();
     register_plugin_discover_tool(&plugins, &cfg.device_id).unwrap();
-    register_coding_tools(&plugins, ws.clone(), paths.blobs_dir.clone(), None).unwrap();
+    common::register_coding_tools_for_test(&plugins, ws.clone(), paths.blobs_dir.clone(), None).unwrap();
 
     let state = ApiState::new(paths.clone(), store, plugins, cfg);
     state.save_character(&char_cfg).unwrap();
