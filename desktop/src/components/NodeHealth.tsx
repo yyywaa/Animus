@@ -74,7 +74,9 @@ export function NodeHealth({ client, locale, online }: { client: AnimusClient; l
         </ul>}
         <dl className="grid grid-cols-3 gap-3 rounded-lg p-3 bg-[var(--surface-muted)]">
           {[[t.calls,report.calls],[t.errors,report.errors],[t.rate,report.per_minute],
-            [t.active,report.active],[t.longest,report.longest + " s"],[t.pending,report.storage.pending]].map(([label, val]) =>
+            [t.active,report.active],[t.longest,report.longest + " s"],[t.pending,report.storage.pending],
+            ["SQLite",report.storage.ledger_bytes == null ? "—" : (report.storage.ledger_bytes/1e6).toFixed(1)+" MB"],
+            ["D1",report.storage.d1_bytes ? (report.storage.d1_bytes/1e6).toFixed(1)+" MB" : "—"]].map(([label, val]) =>
               <div key={String(label)}><dt className="text-[var(--fg-muted)]">{label}</dt><dd className="text-base">{val}</dd></div>)}
         </dl>
         {usage && <p>{t.month} · {usage.tokens} tokens · {usage.unknown ? "—" : "$" + (usage.cost_nanos / 1e9).toFixed(4)}</p>}

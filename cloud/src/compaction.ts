@@ -49,7 +49,7 @@ export async function ledgerObjects(db:D1Database, bucket:R2Bucket, auth:AuthCon
   if (request.method === "GET" && url.pathname.endsWith("/snapshot")) {
     if (!current) return reject(404);
     const part = url.searchParams.get("part");
-    if (part === null) return Response.json({manifest:JSON.parse(current.manifest_json), owner_sig:JSON.parse(current.owner_sig)});
+    if (part === null) return Response.json({manifest:JSON.parse(current.manifest_json), owner_sig:JSON.parse(current.owner_sig),owner_pk:JSON.parse(auth.ownerPublicKeyJson)});
     if (part !== "snapshot" && part !== "archive") return reject(400);
     const obj = await bucket.get(part === "snapshot" ? current.r2_key : current.archive_r2_key);
     return obj ? new Response(obj.body) : reject(404);
@@ -60,11 +60,13 @@ export async function ledgerObjects(db:D1Database, bucket:R2Bucket, auth:AuthCon
   await verifier.verifyHybridSignature(auth.ownerPublicKeyJson, transcript(m), JSON.stringify(sig));
   const cut = m.cutoff_cloud_seq;
   const prev = current?.cutoff_cloud_seq ?? 0;
-  if (cut <= prev) return reject();
+  const deleting = url.searchParams.get("part") === "delete";
+  if (deleting ? (cut !== prev || !current || current.owner_sig !== JSON.stringify(sig)) : cut <= prev) return reject();
+  if (m.prefix_event_count > 10000) return reject(400);
   const snapshot = hex(m.snapshot_sha256), archive = hex(m.archive_sha256);
   const key = (hash:string) => `ledger/${cid}/${cut}/${hash}`;
   const part = url.searchParams.get("part");
-  if (part !== null) {
+  if (part !== null && !deleting) {
     if (part !== "snapshot" && part !== "archive") return reject(400);
     const hash = part === "snapshot" ? snapshot : archive;
     const data = Uint8Array.from(atob(JSON.parse(new TextDecoder().decode(body)).data), c => c.charCodeAt(0));
@@ -78,6 +80,26 @@ export async function ledgerObjects(db:D1Database, bucket:R2Bucket, auth:AuthCon
     const obj = await bucket.get(key(hash));
     if (!obj || hex([...new Uint8Array(await crypto.subtle.digest("SHA-256",await obj.arrayBuffer()))]) !== hash) return reject();
   }
+  if (deleting) {
+    // Two 5k batches per UTC day across all characters. Reserve room for
+    // tombstones, secondary indexes, normal sync and directory writes.
+    const token = crypto.randomUUID();
+    const day = new Date().toISOString().slice(0,10);
+    const remaining = async () => !!await db.prepare("SELECT 1 FROM cloud_events WHERE character_uuid=? AND cloud_seq<=? LIMIT 1").bind(cid,cut).first();
+    if (!await remaining()) return Response.json({deleted:0,more:false});
+    const batch = await db.batch([
+      db.prepare(`INSERT INTO compaction_budget VALUES(?,1,?)
+        ON CONFLICT(utc_day) DO UPDATE SET batches=batches+1,reservation=excluded.reservation
+        WHERE batches<2`).bind(day,token),
+      db.prepare(`DELETE FROM cloud_events WHERE cloud_seq IN (
+        SELECT cloud_seq FROM cloud_events WHERE character_uuid=?1 AND cloud_seq<=?2
+        AND EXISTS(SELECT 1 FROM compaction_budget WHERE utc_day=?3 AND reservation=?4)
+        AND EXISTS(SELECT 1 FROM character_snapshots WHERE character_uuid=?1 AND cutoff_cloud_seq=?2 AND archive_sha256=?5)
+        ORDER BY cloud_seq LIMIT 5000)`).bind(cid,cut,day,token,archive)
+    ]);
+    return Response.json({deleted:batch[1]?.meta.changes ?? 0,more:await remaining(),size_after:batch[1]?.meta.size_after});
+  }
+  if (prev && await db.prepare("SELECT 1 FROM cloud_events WHERE character_uuid=? AND cloud_seq<=? LIMIT 1").bind(cid,prev).first()) return reject();
   // cloud_seq is immutable. Page the fixed interval and CAS the previous cutoff.
   const ids = new Uint8Array(16*m.prefix_event_count);
   let last = prev, count = 0;

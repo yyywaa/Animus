@@ -701,20 +701,9 @@ pub(super) fn cold_pack(
     records: &[u8],
 ) -> io::Result<Vec<u8>> {
     let scratch = Scratch::new(root)?;
-    let run = |name: &str, args: &[&str]| -> io::Result<Vec<u8>> {
-        let result = std::process::Command::new(name)
-            .current_dir(&scratch.0)
-            .env_remove("TAR_OPTIONS")
-            .args(args)
-            .output()?;
-        if !result.status.success() {
-            return Err(invalid("Cold archive codec failed"));
-        }
-        Ok(result.stdout)
-    };
     fs::write(scratch.0.join("ledger.json"), records)?;
-    run("tar", &["-cf", "archive.tar", "ledger.json"])?;
-    let compressed = run("zstd", &["-q", "-c", "archive.tar"])?;
+    run_codec(&scratch, "tar", &["-cf", "archive.tar", "ledger.json"])?;
+    let compressed = run_codec(&scratch, "zstd", &["-q", "-c", "archive.tar"])?;
     let mut nonce = [0; 24];
     getrandom::fill(&mut nonce).map_err(|_| invalid("RNG unavailable"))?;
     let cipher = XChaCha20Poly1305::new(key.into());
@@ -727,21 +716,46 @@ pub(super) fn cold_pack(
             },
         )
         .map_err(|_| invalid("Archive encryption failed"))?;
-    let decoded = cipher
-        .decrypt(
-            (&nonce).into(),
-            Payload {
-                msg: &sealed,
-                aad: binding,
-            },
-        )
-        .map_err(|_| invalid("Archive authentication failed"))?;
-    fs::write(scratch.0.join("verify.zst"), decoded)?;
-    run("zstd", &["-q", "-d", "verify.zst", "-o", "verify.tar"])?;
-    if run("tar", &["-xOf", "verify.tar", "ledger.json"])? != records {
+    let bytes = [nonce.as_slice(), &sealed].concat();
+    if cold_unpack(root, key, binding, &bytes)? != records {
         return Err(invalid("Cold copy mismatch"));
     }
-    Ok([nonce.as_slice(), &sealed].concat())
+    Ok(bytes)
+}
+
+fn run_codec(scratch: &Scratch, name: &str, args: &[&str]) -> io::Result<Vec<u8>> {
+    let result = std::process::Command::new(name)
+        .current_dir(&scratch.0)
+        .env_remove("TAR_OPTIONS")
+        .args(args)
+        .output()?;
+    if !result.status.success() {
+        return Err(invalid("Cold archive codec failed"));
+    }
+    Ok(result.stdout)
+}
+
+pub(super) fn cold_unpack(
+    root: &Path,
+    key: &[u8; 32],
+    binding: &[u8],
+    bytes: &[u8],
+) -> io::Result<Vec<u8>> {
+    let scratch = Scratch::new(root)?;
+    let (nonce, msg) = bytes
+        .split_at_checked(24)
+        .ok_or_else(|| invalid("Truncated cold archive"))?;
+    let nonce: [u8; 24] = nonce.try_into().unwrap();
+    let decoded = XChaCha20Poly1305::new(key.into())
+        .decrypt((&nonce).into(), Payload { msg, aad: binding })
+        .map_err(|_| invalid("Archive authentication failed"))?;
+    fs::write(scratch.0.join("verify.zst"), decoded)?;
+    run_codec(
+        &scratch,
+        "zstd",
+        &["-q", "-d", "verify.zst", "-o", "verify.tar"],
+    )?;
+    run_codec(&scratch, "tar", &["-xOf", "verify.tar", "ledger.json"])
 }
 
 pub(super) fn persist_cold(root: &Path, cid: Uuid, name: &str, data: &[u8]) -> io::Result<()> {

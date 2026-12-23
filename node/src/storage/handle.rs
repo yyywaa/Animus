@@ -19,6 +19,7 @@ use super::vault::LocalVault;
 const CHANNEL_CAPACITY: usize = 256;
 
 enum DbCommand {
+    LedgerSizes { reply: oneshot::Sender<Result<Vec<(Uuid,i64)>,StorageError>> },
     AdoptLedger { package:Package,local:bool,reply:oneshot::Sender<Result<(),StorageError>> },
     PrepareLedger { request:Prepare,reply:oneshot::Sender<Result<Preview,StorageError>> },
     LedgerCutoff { cid:Uuid,reply:oneshot::Sender<Result<u64,StorageError>> },
@@ -185,6 +186,7 @@ impl Drop for WorkerGuard {
 /// All operations flow FIFO through an `mpsc` queue with zero locks.
 #[derive(Clone)]
 pub struct StoreHandle {
+    pub(crate) d1_bytes: Arc<std::sync::atomic::AtomicU64>,
     pub(crate) media_root: Option<PathBuf>,
     pub(crate) db_key: Arc<Zeroizing<[u8; 32]>>,
     tx: mpsc::Sender<DbCommand>,
@@ -192,6 +194,10 @@ pub struct StoreHandle {
 }
 
 impl StoreHandle {
+    pub(crate) async fn ledger_sizes(&self)->Result<Vec<(Uuid,i64)>,StorageError>{
+        let (reply,rx)=oneshot::channel();
+        self.send(DbCommand::LedgerSizes{reply},rx).await
+    }
     pub(crate) async fn adopt_ledger(&self,package:Package,local:bool)->Result<(),StorageError>{
         let (reply,rx)=oneshot::channel();
         self.send(DbCommand::AdoptLedger{package,local,reply},rx).await
@@ -214,6 +220,7 @@ impl StoreHandle {
             .spawn(move || {
                 while let Some(cmd) = rx.blocking_recv() {
                     match cmd {
+                        DbCommand::LedgerSizes {reply} => {let _=reply.send(store.ledger_sizes());}
                         DbCommand::AdoptLedger{package,local,reply}=>{let _=reply.send(store.adopt_ledger(package,local));}
                         DbCommand::PrepareLedger{request,reply}=>{let _=reply.send(store.prepare_ledger(request));}
                         DbCommand::LedgerCutoff{cid,reply}=>{let _=reply.send(store.ledger_cutoff(cid));}
@@ -381,6 +388,7 @@ impl StoreHandle {
             .expect("failed to spawn animus-sqlite worker thread");
 
         Self {
+            d1_bytes: Arc::default(),
             media_root,
             db_key,
             tx,

@@ -37,6 +37,7 @@ export class SqliteD1Harness {
     this.raw.exec(MIGRATION_0002_SQL);
     this.raw.exec(MIGRATION_0003_SQL);
     this.raw.exec(fs.readFileSync(path.resolve(__dirname, "../../migrations/0004_snapshots_and_compaction.sql"), "utf8"));
+    this.raw.exec(fs.readFileSync(path.resolve(__dirname, "../../migrations/0005_compaction_budget.sql"), "utf8"));
   }
 
   asD1(): D1Database {

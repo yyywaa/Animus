@@ -52,6 +52,7 @@ export const BackupModal: React.FC<BackupModalProps> = ({
 
         <div className="p-4 space-y-3 max-h-[80vh] overflow-y-auto">
           <Recovery client={client} locale={locale} />
+          <LedgerMaintenance client={client} locale={locale} />
           {/* Metered network confirmation banner if pending */}
           {prompt && (
             <div className="p-3 rounded border border-[var(--warning)] bg-[var(--surface-muted)] space-y-2">
@@ -194,3 +195,71 @@ export const BackupModal: React.FC<BackupModalProps> = ({
     </div>
   );
 };
+
+const ledgerLabels = {
+  zh: {
+    title: "归档历史", preview: "预览可归档记录", stale: "包含超过以下天数未活动的进行中经历",
+    local: "单机模式。归档只有本机一份，请另存独立备份。",
+    warning: "确认后将从热库永久移除下列原始记录。聊天工具只能查看目录和新增消息，旧内容需从冷归档恢复。",
+    commit: "确认归档并移除", cancel: "取消", done: "已归档", rows: "条", waiting: "云端将分批清理", empty: "没有可归档记录",
+  },
+  en: {
+    title: "Archive history", preview: "Preview eligible records", stale: "Include active experiences idle for at least this many days",
+    local: "Standalone mode keeps one local archive. Make an independent backup.",
+    warning: "This permanently removes the listed records from hot storage. Only directory entries and new messages remain available in chat. Older messages require recovery from cold storage.",
+    commit: "Archive and remove", cancel: "Cancel", done: "Archived", rows: "records", waiting: "Cloud cleanup pending", empty: "No eligible records",
+  },
+  ja: {
+    title: "履歴の保管", preview: "対象を確認", stale: "次の日数以上更新がない進行中の履歴も含める",
+    local: "単独モードではこの端末にのみ保存されます。別の場所にもバックアップしてください。",
+    warning: "以下の原本を通常の台帳から完全に削除します。チャットで表示できるのは目録と新規メッセージのみです。過去の履歴にはアーカイブからの復元が必要です。",
+    commit: "保管して削除", cancel: "キャンセル", done: "保管済み", rows: "件", waiting: "クラウドの削除待ち", empty: "対象なし",
+  },
+};
+
+function LedgerMaintenance({client, locale}: Pick<BackupModalProps, "client" | "locale">) {
+  const t = ledgerLabels[locale];
+  const [stale, setStale] = useState(false);
+  const [days, setDays] = useState(180);
+  const [busy, setBusy] = useState(false);
+  const [preview, setPreview] = useState<Awaited<ReturnType<AnimusClient["compactLedger"]>>>();
+  const [message, setMessage] = useState("");
+  async function run(confirm: boolean) {
+    setBusy(true);
+    setMessage("");
+    try {
+      const result = await client.compactLedger({
+        dry_run: !confirm, confirm,
+        force_include_stale_active_days: stale ? days : undefined,
+        expected_cutoffs: confirm && preview ? Object.fromEntries(preview.characters.map(c => [c.character_uuid, c.cutoff ?? 0])) : undefined,
+      });
+      const count = result.characters.reduce((n,c) => n + (c.rows ?? 0), 0);
+      const skipped = result.characters.filter(c => c.blocked).map(c => c.blocked).join(" · ");
+      if (!confirm && count) setPreview(result);
+      else {
+        setPreview(undefined);
+        setMessage([count ? `${t.done} · ${count} ${t.rows}` : t.empty, skipped,
+          result.characters.some(c => c.delete_pending) ? t.waiting : ""].filter(Boolean).join(" · "));
+      }
+    } catch (e) { setPreview(undefined); setMessage(String(e)); }
+    finally { setBusy(false); }
+  }
+  return <section className="space-y-2 border-t border-[var(--border)] pt-3">
+    <h3 className="font-semibold">{t.title}</h3>
+    <fieldset disabled={busy || !!preview} className="flex gap-2 items-center">
+      <label><input type="checkbox" checked={stale} onChange={e => setStale(e.target.checked)} /> {t.stale}</label>
+      {stale && <input type="number" min={1} aria-label={t.stale} value={days} className="w-16 bg-[var(--bg)] p-1" onChange={e => setDays(e.target.valueAsNumber)} />}
+    </fieldset>
+    {!preview && <button disabled={busy || (stale && (!Number.isInteger(days) || days < 1))} className="underline" onClick={() => run(false)}>{t.preview}</button>}
+    {preview && <div role="alertdialog" aria-label={t.title} className="rounded border border-[var(--warning)] p-3 space-y-2">
+      <p>{t.warning}</p>
+      {preview.local_only && <strong>{t.local}</strong>}
+      {preview.characters.map(c => <div key={c.character_uuid}>{c.character_uuid.slice(0,8)} · {c.blocked ?? `${c.rows} ${t.rows}`}</div>)}
+      <div className="flex justify-end gap-4">
+        <button disabled={busy} onClick={() => setPreview(undefined)}>{t.cancel}</button>
+        <button disabled={busy} className="font-semibold text-[var(--warning)]" onClick={() => run(true)}>{t.commit}</button>
+      </div>
+    </div>}
+    <p role="status" className="break-words">{message}</p>
+  </section>;
+}

@@ -159,6 +159,16 @@ async fn worker_sqlcipher_offline_round_trip() {
     use serde_json::json;
     use std::process::{Command, Stdio};
     let mut f = Fixture::new();
+    // Cross the real 5,000-row Worker transaction boundary.
+    let tail: Vec<_> = (0..4996)
+        .map(|_| {
+            let mut e = f.events[4].clone();
+            e.event_id = Uuid::now_v7();
+            e
+        })
+        .collect();
+    f.db.append_local_batch(&tail).unwrap();
+    f.events.extend(tail);
     let mut records = vec![];
     for event in &f.events {
         let row=f.db.conn.query_row("SELECT local_seq,event_id,character_uuid,channel,event_type,experience_id,slot_key,base_revision,resolves_conflict_id,occurred_at,source_device_id,dek_version,payload_enc,cloud_seq,sync_state FROM events WHERE event_id=?",[event.event_id.to_string()],read_raw_event_row).unwrap();
@@ -168,6 +178,10 @@ async fn worker_sqlcipher_offline_round_trip() {
     }
     f.sync();
     let p = f.prepare(false, false).package.unwrap();
+    f.db.conn
+        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+        .unwrap();
+    let before = f.paths.ledger_db.metadata().unwrap().len();
     let now = p.signed.manifest.issued_at;
     let input = {
         let v = f.db.vault.read().unwrap();
@@ -218,6 +232,31 @@ async fn worker_sqlcipher_offline_round_trip() {
         archive: B64.decode(response["archive"].as_str().unwrap()).unwrap(),
         snapshot: B64.decode(response["snapshot"].as_str().unwrap()).unwrap(),
     };
+    f.db.adopt_ledger(package.clone(), false).unwrap();
+    assert_eq!(
+        f.db.conn
+            .query_row("SELECT count(*) FROM events", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    f.db.conn
+        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+        .unwrap();
+    let after = f.paths.ledger_db.metadata().unwrap().len();
+    eprintln!("ledger.db {before} -> {after}");
+    assert!(after < before);
+    assert_eq!(
+        f.db.search_experiences(
+            f.cid,
+            ExperienceQuery {
+                query: "长沙".into(),
+                ..Default::default()
+            }
+        )
+        .unwrap()
+        .len(),
+        1
+    );
     store.adopt_ledger(package, false).await.unwrap();
     let opened = crate::runtime::tools::memory::read_experience_open(
         &store,
@@ -232,4 +271,143 @@ async fn worker_sqlcipher_offline_round_trip() {
     .unwrap();
     assert_eq!(opened["archived"], true);
     assert_eq!(opened["events"], json!([]));
+}
+
+#[test]
+fn standalone_atomic_truncation_and_first_cloud_bootstrap() {
+    let mut f = Fixture::new();
+    let raw = f.db.load_events(f.cid).unwrap();
+    let p = f.prepare(true, false).package.unwrap();
+    let count = |db: &SqliteStore| {
+        db.conn
+            .query_row("SELECT count(*) FROM events", [], |r| r.get::<_, i64>(0))
+            .unwrap()
+    };
+    f.db.conn.execute_batch("CREATE TRIGGER interrupt BEFORE DELETE ON events WHEN OLD.local_seq=3 BEGIN SELECT RAISE(ABORT,'power loss'); END;").unwrap();
+    assert!(f.db.adopt_ledger(p.clone(), true).is_err());
+    assert_eq!(count(&f.db), 5);
+    assert_eq!(f.db.load_events(f.cid).unwrap(), raw);
+    f.db.conn.execute_batch("DROP TRIGGER interrupt").unwrap();
+    f.db.adopt_ledger(p, true).unwrap();
+    assert_eq!(count(&f.db), 0);
+    assert_eq!(
+        f.db.load_core_state(f.cid).unwrap().experiences[&f.exp].status,
+        ExperienceStatus::Completed
+    );
+    assert_eq!(f.db.ledger_cutoff(f.cid).unwrap(), 0);
+    assert_eq!(f.db.load_events(f.cid).unwrap(), raw);
+    assert_eq!(count(&f.db), 5);
+}
+
+#[test]
+fn pending_completion_never_authorizes_synced_stream_truncation() {
+    let mut f = Fixture::new();
+    f.events.truncate(3);
+    f.sync();
+    let preview = f.prepare(false, false);
+    assert!(preview.rows <= 1);
+    if let Some(p) = preview.package {
+        f.db.adopt_ledger(p, false).unwrap();
+    }
+    assert_eq!(
+        f.db.load_experience_stream(&f.cid.to_string(), f.exp)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        f.db.list_pending(SyncChannel::Priority, 100).unwrap().len(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn http_preview_confirmation_restart_and_portable_recovery() {
+    use crate::network::{ApiState, build_api_router};
+    use crate::runtime::{CharacterConfig, NodeConfig, PluginRegistry};
+    use crate::storage::StoreHandle;
+    use serde_json::{Value, json};
+    use tower::ServiceExt;
+    let f = Fixture::new();
+    let key = f.db.db_key();
+    let vault = f.db.vault();
+    let store = StoreHandle::spawn(
+        SqliteStore::open_encrypted(&f.paths.ledger_db, key, vault.clone()).unwrap(),
+    );
+    let state = ApiState::new(
+        f.paths.clone(),
+        store.clone(),
+        PluginRegistry::new(),
+        NodeConfig::default_for_root(f.paths.root.clone()),
+    );
+    state
+        .save_character(&CharacterConfig::new_with_uuid(
+            f.cid, "Test", "hello", "mock",
+        ))
+        .unwrap();
+    let router = build_api_router(state.clone());
+    let request = |payload: Value| {
+        let app = router.clone();
+        async move {
+            let r = app
+                .oneshot(
+                    axum::http::Request::post("/api/v1/storage/compact-ledger")
+                        .header("host", "localhost")
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(payload.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = r.status().as_u16();
+            let bytes = axum::body::to_bytes(r.into_body(), 65536).await.unwrap();
+            (
+                status,
+                serde_json::from_slice::<Value>(&bytes).unwrap_or_default(),
+            )
+        }
+    };
+    assert_eq!(request(json!({})).await.0, 400);
+    assert_eq!(
+        request(json!({"confirm":true,"force_include_stale_active_days":0}))
+            .await
+            .0,
+        400
+    );
+    let (status, preview) = request(json!({"dry_run":true})).await;
+    assert_eq!(status, 200, "{preview}");
+    assert_eq!(preview["characters"][0]["rows"], 5, "{preview}");
+    assert_eq!(preview["local_only"], true);
+    assert_eq!(
+        request(json!({"confirm":true,"expected_cutoffs":{f.cid.to_string():4}}))
+            .await
+            .0,
+        409
+    );
+    assert_eq!(store.load_events(f.cid).await.unwrap().len(), 5);
+    assert!(!f.paths.root.join("archives").exists());
+    let (status, committed) =
+        request(json!({"confirm":true,"expected_cutoffs":{f.cid.to_string():5}})).await;
+    assert_eq!(status, 200, "{committed}");
+    assert!(store.load_events(f.cid).await.unwrap().is_empty());
+    let reopened = SqliteStore::open_encrypted(&f.paths.ledger_db, key, vault.clone()).unwrap();
+    let state = reopened.load_core_state(f.cid).unwrap();
+    assert!(state.experiences[&f.exp].stream_archived);
+    let password = Some("portable-ledger-test".to_owned());
+    let backup = archive::create(f.paths.clone(), store.clone(), password.clone())
+        .await
+        .unwrap();
+    let report = archive::restore(
+        &f.paths,
+        Some(&key),
+        backup.file_name().unwrap().to_str().unwrap(),
+        password,
+        false,
+    )
+    .unwrap();
+    let root = report.directory.unwrap();
+    let mut restored = SqliteStore::open_encrypted(&root.join("ledger.db"), key, vault).unwrap();
+    assert_eq!(restored.load_core_state(f.cid).unwrap(), state);
+    restored.ledger_cutoff(f.cid).unwrap();
+    assert_eq!(restored.load_events(f.cid).unwrap(), f.events);
 }

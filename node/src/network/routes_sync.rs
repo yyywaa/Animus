@@ -1,3 +1,5 @@
+mod ledger;
+pub(super) use ledger::maintain_ledger;
 use std::convert::Infallible;
 
 use axum::extract::State;
@@ -17,6 +19,7 @@ use super::state::{ApiState, ServerPushEvent};
 
 pub fn router() -> Router<ApiState> {
     Router::new()
+        .route("/api/v1/storage/compact-ledger",post(ledger::compact))
         .route("/api/v1/events/stream", get(stream_server_events))
         .route("/api/v1/sync/status", get(get_sync_status))
         .route("/api/v1/sync/priority", post(trigger_priority_sync))
