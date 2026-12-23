@@ -1332,3 +1332,46 @@ fn snapshot_replays_every_split_and_rejects_foreign_character() {
         );
     }
 }
+
+#[test]
+fn live_dream_memory_write_without_digestion_does_not_advance_daily_cooldown() {
+    let char_uuid = Uuid::now_v7();
+    let live = make_event(
+        char_uuid,
+        1000,
+        "mac",
+        EventPayload::MemoryUpdated {
+            slot: MemorySlot::Soul,
+            source: MemoryUpdateSource::Dreaming,
+            content: "Live dream update".into(),
+            base_revision: 0,
+            digested_event_ids: vec![],
+            locked: None,
+            resolves_conflict_id: None,
+        },
+    );
+    let state = CoreState::fold(char_uuid, &[live.clone()]);
+    assert_eq!(state.memory_content(&MemorySlot::Soul), "Live dream update");
+    assert_eq!(
+        state.last_dreamed_at, None,
+        "an in-progress Dream tool write must not start the 24h cooldown"
+    );
+
+    let digested = Uuid::now_v7();
+    let legacy = make_event(
+        char_uuid,
+        2000,
+        "vps",
+        EventPayload::MemoryUpdated {
+            slot: MemorySlot::Soul,
+            source: MemoryUpdateSource::Dreaming,
+            content: "Legacy dream update".into(),
+            base_revision: 1,
+            digested_event_ids: vec![digested],
+            locked: None,
+            resolves_conflict_id: None,
+        },
+    );
+    let state = CoreState::fold(char_uuid, &[live, legacy]);
+    assert_eq!(state.last_dreamed_at, Some(2000));
+}

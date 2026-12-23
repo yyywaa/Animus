@@ -349,7 +349,10 @@ impl CoreState {
                     doc.revision = base_revision + 1;
                     doc.digested_event_ids
                         .extend(digested_event_ids.iter().copied());
-                    if *source == MemoryUpdateSource::Dreaming {
+                    // Legacy Dreaming batches carried the digested source IDs with the page.
+                    // Live tool writes during an in-progress Dream have no digested IDs yet;
+                    // only a completed Dream checkpoint should advance the daily cooldown.
+                    if *source == MemoryUpdateSource::Dreaming && !digested_event_ids.is_empty() {
                         self.last_dreamed_at = Some(
                             self.last_dreamed_at
                                 .map_or(event.occurred_at, |prev| prev.max(event.occurred_at)),

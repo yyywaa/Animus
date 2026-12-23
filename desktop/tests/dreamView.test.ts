@@ -1,8 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { ExperienceSummary } from "@animus/client";
+import type { ExperienceSummary, RuntimeStreamEvent } from "@animus/client";
 import type { TimelineEvent } from "../src/timeline.ts";
-import { dreamScopeLabel, parseDreamSteps, selectDreamExperiences } from "../src/dreamView.ts";
+import {
+  dreamLiveBase,
+  dreamLiveForSelected,
+  dreamScopeLabel,
+  parseDreamSteps,
+  selectDreamExperiences,
+} from "../src/dreamView.ts";
 
 function makeExp(
   id: string,
@@ -85,4 +91,32 @@ test("dreamScopeLabel describes direct and group scopes", () => {
     ),
     "群聊 · 2 人",
   );
+});
+
+
+test("dreamLiveBase resets previous live steps when a new dream turn starts", () => {
+  const previous = {
+    active: false,
+    pendingUsers: [],
+    steps: [{ step: 0, text: "old dream step", reasoning: "", tools: [] }],
+  };
+  const started: RuntimeStreamEvent = {
+    type: "turn_started",
+    character_id: "char-1",
+    experience_id: "dream-new",
+  };
+  assert.equal(dreamLiveBase(previous, started), undefined);
+  const delta: RuntimeStreamEvent = {
+    type: "delta",
+    step: 0,
+    field: "message",
+    delta: "new text",
+  };
+  assert.equal(dreamLiveBase(previous, delta), previous);
+});
+
+test("dreamLiveForSelected only exposes live state for the latest dream", () => {
+  const live = { active: true, pendingUsers: [], steps: [] };
+  assert.equal(dreamLiveForSelected(live, "dream-old", "dream-new"), null);
+  assert.equal(dreamLiveForSelected(live, "dream-new", "dream-new"), live);
 });

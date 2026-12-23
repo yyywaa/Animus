@@ -40,7 +40,7 @@ import { NodeHealth } from "./components/NodeHealth";
 import { SkillStudio } from "./components/SkillStudio";
 import { RightInspector } from "./components/RightInspector";
 import { MESSAGES } from "./i18n";
-import { selectDreamExperiences } from "./dreamView";
+import { dreamLiveBase, selectDreamExperiences } from "./dreamView";
 import { applyActivePluginStyle, mergeUiPlugins } from "./plugins/registry";
 import type {
   InspectorSectionsState,
@@ -743,7 +743,7 @@ export const App: React.FC = () => {
       if (dreamStreamTargetRef.current[cid]) {
         setDreamLiveByChar((prev) => ({
           ...prev,
-          [cid]: applyRuntimeEventToLiveTurn(prev[cid], ev),
+          [cid]: applyRuntimeEventToLiveTurn(dreamLiveBase(prev[cid], ev), ev),
         }));
         if (ev.type === "turn_completed" || ev.type === "turn_cancelled" || ev.type === "error") {
           delete dreamStreamTargetRef.current[cid];
@@ -1569,6 +1569,7 @@ export const App: React.FC = () => {
       )}
       {dreamModalOpen && selectedCharId && (
         <DreamViewModal
+          key={selectedCharId}
           client={client}
           characterId={selectedCharId}
           characterName={selectedChar?.display_name ?? selectedCharId}

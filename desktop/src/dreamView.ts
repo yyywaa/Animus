@@ -1,4 +1,4 @@
-import type { ExperienceSummary } from "@animus/client";
+import type { ExperienceSummary, RuntimeStreamEvent } from "@animus/client";
 import type { TimelineEvent } from "./timeline";
 
 export interface DreamToolStep {
@@ -15,6 +15,21 @@ export interface DreamStep {
   reasoning: string;
   message: string;
   tools: DreamToolStep[];
+}
+
+export function dreamLiveBase<T>(
+  previous: T | undefined,
+  event: RuntimeStreamEvent,
+): T | undefined {
+  return event.type === "turn_started" ? undefined : previous;
+}
+
+export function dreamLiveForSelected<T>(
+  live: T | null | undefined,
+  selectedId: string | null,
+  latestDreamId: string | null,
+): T | null {
+  return live && selectedId && latestDreamId && selectedId === latestDreamId ? live : null;
 }
 
 export function selectDreamExperiences(experiences: ExperienceSummary[]): ExperienceSummary[] {

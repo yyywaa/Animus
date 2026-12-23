@@ -3,6 +3,7 @@ import type { AnimusClient, ExperienceSummary } from "@animus/client";
 import type { Locale } from "../i18n";
 import type { TimelineEvent } from "../timeline";
 import {
+  dreamLiveForSelected,
   dreamScopeLabel,
   parseDreamSteps,
   selectDreamExperiences,
@@ -299,6 +300,7 @@ export function DreamViewModal({
     () => dreams.find((dream) => dream.experience_id === selectedId) ?? null,
     [dreams, selectedId],
   );
+  const selectedLiveState = dreamLiveForSelected(liveState, selectedId, latestDreamId);
   const committedSteps = useMemo(() => parseDreamSteps(events), [events]);
   const committedStepIds = useMemo(
     () => new Set(committedSteps.map((step) => step.eventId)),
@@ -306,7 +308,7 @@ export function DreamViewModal({
   );
   const liveSteps = useMemo(
     () =>
-      (liveState?.steps ?? [])
+      (selectedLiveState?.steps ?? [])
         .filter((step) => !step.eventId || !committedStepIds.has(step.eventId))
         .map(
           (step): DreamStep => ({
@@ -323,7 +325,7 @@ export function DreamViewModal({
             })),
           }),
         ),
-    [liveState?.steps, committedStepIds],
+    [selectedLiveState?.steps, committedStepIds],
   );
   const cleanable = dreams.filter((dream) => dream.status === "completed" && !dream.stream_archived);
   const previewRows = preview?.characters.reduce((sum, item) => sum + (item.rows ?? 0), 0) ?? 0;
@@ -412,7 +414,11 @@ export function DreamViewModal({
               {t.title} · {characterName}
             </strong>
             <span className="text-[11px] text-[var(--fg-muted)]">
-              {dreaming ? t.live : selectedDream ? formatTime(selectedDream.last_active_at, locale) : ""}
+              {selectedLiveState?.active
+                ? t.live
+                : selectedDream
+                  ? formatTime(selectedDream.last_active_at, locale)
+                  : ""}
             </span>
           </div>
           <button
@@ -431,9 +437,9 @@ export function DreamViewModal({
             </p>
           )}
 
-          {liveState?.error && (
+          {selectedLiveState?.error && (
             <p role="alert" className="rounded-md border border-[var(--border)] p-2 text-[var(--danger)]">
-              {liveState.error}
+              {selectedLiveState.error}
             </p>
           )}
 
@@ -494,7 +500,7 @@ export function DreamViewModal({
                   <div className="space-y-2">
                     <div className="flex items-center justify-between">
                       <span className="text-[11px] font-medium">{t.steps}</span>
-                      {liveState?.active && (
+                      {selectedLiveState?.active && (
                         <span className="flex items-center gap-1.5 text-[10px] text-[var(--accent)]">
                           <span className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--accent)]" />
                           {t.live}

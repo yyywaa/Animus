@@ -1314,7 +1314,11 @@ async fn snow_in_compact_expands_into_note_memory_and_waking_letter_across_resta
         .await
         .expect("list dreams");
     let items = listed["experiences"].as_array().unwrap();
-    assert_eq!(items.len(), 3);
+    assert_eq!(
+        items.len(),
+        1,
+        "by default only Dream experiences with a summary are listed"
+    );
     assert!(items
         .iter()
         .any(|item| item["summary"] == note));

@@ -11,9 +11,9 @@ use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc, watch};
 use uuid::Uuid;
 
 use crate::core::{
-    CharacterPolicy, CompactTrigger, CoreState, EventEnvelope, EventPayload, ExperienceKind,
-    GroupAccessRole, InputOrigin, MemorySlot, MemoryUpdateSource, ModelOutputItem, SyncChannel,
-    WakeTriggerKind,
+    CharacterPolicy, CompactTrigger, CoreState, EventEnvelope, EventPayload, ExperienceCategory,
+    ExperienceKind, GroupAccessRole, InputOrigin, MemorySlot, MemoryUpdateSource, ModelOutputItem,
+    SyncChannel, WakeTriggerKind,
 };
 use crate::network::p2p::{
     AuthResult, CallerIdentity, ClientRpcHandler, P2pNode, PeerScope, TerritoryPolicyStore,
@@ -164,6 +164,21 @@ impl Drop for CancelOnDrop {
     fn drop(&mut self) {
         self.0.store(true, Ordering::SeqCst);
     }
+}
+
+fn has_undigested_dream_scope_work(state: &CoreState, events: &[EventEnvelope]) -> bool {
+    let digested = state.all_digested_event_ids();
+    events.iter().any(|event| {
+        event.payload.sync_channel() == SyncChannel::Stream
+            && !digested.contains(&event.event_id)
+            && !state.revoked_event_ids.contains(&event.event_id)
+            && event.payload.experience_id().is_none_or(|experience_id| {
+                state
+                    .experiences
+                    .get(&experience_id)
+                    .is_none_or(|experience| experience.category != ExperienceCategory::Dream)
+            })
+    })
 }
 
 impl ApiState {
@@ -971,12 +986,7 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
             {
                 continue;
             }
-            let digested = folded.all_digested_event_ids();
-            let has_undigested = events.iter().any(|ev| {
-                ev.payload.sync_channel() == SyncChannel::Stream
-                    && !digested.contains(&ev.event_id)
-                    && !folded.revoked_event_ids.contains(&ev.event_id)
-            });
+            let has_undigested = has_undigested_dream_scope_work(&folded, &events);
             let remote_gap = folded.experiences.values().any(|exp| {
                 exp.stream_tip
                     .is_some_and(|id| !folded.seen_event_ids.contains(&id))
@@ -2918,5 +2928,101 @@ impl ClientRpcHandler for ApiState {
             });
             res
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::{
+        CharacterPolicy, ExperienceCategory, InputOrigin, ModelOutputItem,
+    };
+    use std::collections::BTreeSet;
+
+    fn make(cid: Uuid, ts: i64, payload: EventPayload) -> EventEnvelope {
+        EventEnvelope::new(Uuid::now_v7(), cid, ts, "mac", payload).unwrap()
+    }
+
+    #[test]
+    fn dream_step_stream_events_do_not_keep_scheduler_awake() {
+        let cid = Uuid::now_v7();
+        let dream = Uuid::now_v7();
+        let events = vec![
+            make(
+                cid,
+                1,
+                EventPayload::CharacterPolicyUpdated {
+                    policy: CharacterPolicy::new("owner"),
+                    base_revision: 0,
+                    auth_claim: None,
+                },
+            ),
+            make(
+                cid,
+                2,
+                EventPayload::ExperienceCreated {
+                    experience_id: dream,
+                    title: Some("Dream".into()),
+                    summary: None,
+                    kind: ExperienceKind::Direct {
+                        peer_user_id: "owner".into(),
+                    },
+                    participants: BTreeSet::from(["owner".to_string()]),
+                    tags: BTreeSet::new(),
+                    category: ExperienceCategory::Dream,
+                },
+            ),
+            make(
+                cid,
+                3,
+                EventPayload::agent_step_completed(
+                    dream,
+                    "mock",
+                    vec![ModelOutputItem::Message {
+                        text: "dream trace".into(),
+                    }],
+                    vec![],
+                )
+                .unwrap(),
+            ),
+        ];
+        let state = CoreState::fold(cid, &events);
+        assert!(
+            !has_undigested_dream_scope_work(&state, &events),
+            "Dream-internal stream events must never schedule another Dreaming pass"
+        );
+
+        let chat = Uuid::now_v7();
+        let mut with_chat = events;
+        with_chat.push(make(
+            cid,
+            4,
+            EventPayload::ExperienceCreated {
+                experience_id: chat,
+                title: Some("Chat".into()),
+                summary: None,
+                kind: ExperienceKind::Direct {
+                    peer_user_id: "owner".into(),
+                },
+                participants: BTreeSet::from(["owner".to_string()]),
+                tags: BTreeSet::new(),
+                category: ExperienceCategory::Conversation,
+            },
+        ));
+        with_chat.push(make(
+            cid,
+            5,
+            EventPayload::InputRecorded {
+                experience_id: chat,
+                origin: InputOrigin::UserClient,
+                speaker_user_id: Some("owner".into()),
+                content: "new conversation message".into(),
+            },
+        ));
+        let state = CoreState::fold(cid, &with_chat);
+        assert!(
+            has_undigested_dream_scope_work(&state, &with_chat),
+            "new Conversation stream events must still schedule Dreaming"
+        );
     }
 }

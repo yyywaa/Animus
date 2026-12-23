@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::core::{
-    CoreState, EventEnvelope, EventPayload, ExperienceKind, ExperienceStatus,
+    CoreState, EventEnvelope, EventPayload, ExperienceCategory, ExperienceKind, ExperienceStatus,
     ExperienceVisibilityScope, MemorySlot, MemoryUpdateSource, is_experience_visible,
     normalize_experience_summary, normalize_experience_tag, normalize_experience_tags,
 };
@@ -98,6 +98,7 @@ pub(crate) fn dream_read_tool_definitions() -> Vec<Value> {
                     "since": {"type": "integer"},
                     "until": {"type": "integer"},
                     "status": {"type": "string", "enum": ["active", "completed"]},
+                    "category": {"type": "string", "enum": ["conversation", "dream"]},
                     "tags": {"type": "array", "items": {"type": "string"}},
                     "limit": {"type": "integer"}
                 },
@@ -112,6 +113,7 @@ pub(crate) fn dream_read_tool_definitions() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string"},
+                    "category": {"type": "string", "enum": ["conversation", "dream"]},
                     "tags": {"type": "array", "items": {"type": "string"}},
                     "source_device_id": {"type": "string"},
                     "since": {"type": "integer"},
@@ -289,6 +291,15 @@ pub(crate) async fn read_experience_list(
         Some("completed") => Some(ExperienceStatus::Completed),
         Some(other) => return Err(format!("invalid status `{other}`")),
     };
+    let category_filter = match args.get("category") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(category)) => match category.as_str() {
+            "conversation" => Some(ExperienceCategory::Conversation),
+            "dream" => Some(ExperienceCategory::Dream),
+            other => return Err(format!("invalid category `{other}`")),
+        },
+        Some(_) => return Err("`category` must be a string".to_string()),
+    };
     let limit = args
         .get("limit")
         .and_then(Value::as_u64)
@@ -336,6 +347,19 @@ pub(crate) async fn read_experience_list(
             {
                 return false;
             }
+            let category_matches = match category_filter {
+                Some(category) => exp.category == category,
+                None => {
+                    exp.category == ExperienceCategory::Conversation
+                        || exp
+                            .summary
+                            .as_deref()
+                            .is_some_and(|summary| !summary.trim().is_empty())
+                }
+            };
+            if !category_matches {
+                return false;
+            }
             if !tag_filters.is_empty() && !tag_filters.iter().all(|t| exp.tags.contains(t)) {
                 return false;
             }
@@ -358,6 +382,7 @@ pub(crate) async fn read_experience_list(
                 "title": exp.title,
                 "summary": exp.summary,
                 "tags": exp.tags,
+                "category": exp.category,
                 "status": exp.status,
                 "source_device_id": exp.source_device_id,
                 "created_at": exp.created_at,
@@ -392,6 +417,16 @@ pub(crate) async fn read_experience_search(
         .experiences
         .values()
         .filter(|exp| is_experience_visible(exp, active_exp, &state.policy, scope))
+        .filter(|exp| match query.category {
+            Some(category) => exp.category == category,
+            None => {
+                exp.category == ExperienceCategory::Conversation
+                    || exp
+                        .summary
+                        .as_deref()
+                        .is_some_and(|summary| !summary.trim().is_empty())
+            }
+        })
         .map(|exp| exp.experience_id)
         .collect();
 
@@ -702,8 +737,8 @@ impl HostCapability for ExperienceListTool {
     fn spec(&self) -> CapabilitySpec {
         CapabilitySpec {
             name: "experience.list".into(),
-            signature: "{ since?: number, until?: number, status?: 'active'|'completed', tags?: string[], limit?: number } -> { experiences }".into(),
-            description: "List visible Experience directory within an optional time range (Unix ms) and optional tag filters.".into(),
+            signature: "{ since?: number, until?: number, status?: 'active'|'completed', category?: 'conversation'|'dream', tags?: string[], limit?: number } -> { experiences }".into(),
+            description: "List visible Experience directory within an optional time range (Unix ms), category, and tag filters. Without a category, returns daytime conversations plus Dream experiences that have a summary.".into(),
         }
     }
 
@@ -737,8 +772,8 @@ impl HostCapability for ExperienceSearchTool {
     fn spec(&self) -> CapabilitySpec {
         CapabilitySpec {
             name: "experience.search".into(),
-            signature: "{ query?: string, tags?: string[], source_device_id?: string, since?: number, until?: number, limit?: number } -> { hits }".into(),
-            description: "Full-text and tag search in this character's locally available visible experience titles, summaries, tags, and messages, newest first. Times in Unix ms. Use experience.open for context.".into(),
+            signature: "{ query?: string, category?: 'conversation'|'dream', tags?: string[], source_device_id?: string, since?: number, until?: number, limit?: number } -> { hits }".into(),
+            description: "Full-text and tag search in this character's locally available visible experience titles, summaries, tags, and messages, newest first. Without a category, searches daytime conversations plus Dream summaries. Times in Unix ms. Use experience.open for context.".into(),
         }
     }
 
@@ -2165,4 +2200,214 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(dir);
     }
+    #[tokio::test]
+    async fn experience_list_and_search_support_category_and_hide_blank_dreams_by_default() {
+        use crate::core::ExperienceCategory;
+        use crate::core::ExperienceKind as Kind;
+
+        let character = Uuid::now_v7();
+        let dir = std::env::temp_dir().join(format!("animus-category-filter-{}", Uuid::now_v7()));
+        let paths = DataPaths::from_root(&dir);
+        paths.ensure_dirs().unwrap();
+        let mut sqlite = SqliteStore::open_in_data_dir(&paths).unwrap();
+        sqlite
+            .vault()
+            .write()
+            .unwrap()
+            .ensure_character_dek(character)
+            .unwrap();
+        let owner = "usr_owner".to_string();
+        let active = Uuid::now_v7();
+        let dream_summary = Uuid::now_v7();
+        let dream_blank = Uuid::now_v7();
+        let created = |experience_id, title: &str, summary: Option<&str>, category| {
+            EventPayload::ExperienceCreated {
+                experience_id,
+                title: Some(title.into()),
+                summary: summary.map(str::to_string),
+                kind: Kind::Direct {
+                    peer_user_id: owner.clone(),
+                },
+                participants: BTreeSet::from([owner.clone()]),
+                tags: BTreeSet::new(),
+                category,
+            }
+        };
+        sqlite
+            .append_local_batch(&vec![
+                env(
+                    character,
+                    1,
+                    EventPayload::CharacterPolicyUpdated {
+                        policy: CharacterPolicy::new(&owner),
+                        base_revision: 0,
+                        auth_claim: None,
+                    },
+                ),
+                env(
+                    character,
+                    2,
+                    created(
+                        active,
+                        "Daytime chat",
+                        None,
+                        ExperienceCategory::Conversation,
+                    ),
+                ),
+                env(
+                    character,
+                    3,
+                    created(
+                        dream_summary,
+                        "Dream with note",
+                        Some("DREAM_SUMMARY_SENTENCE"),
+                        ExperienceCategory::Dream,
+                    ),
+                ),
+                env(
+                    character,
+                    4,
+                    created(
+                        dream_blank,
+                        "Dream without note",
+                        None,
+                        ExperienceCategory::Dream,
+                    ),
+                ),
+                env(
+                    character,
+                    5,
+                    EventPayload::InputRecorded {
+                        experience_id: active,
+                        origin: InputOrigin::UserClient,
+                        speaker_user_id: Some(owner.clone()),
+                        content: "CONVERSATION_MARKER".into(),
+                    },
+                ),
+                env(
+                    character,
+                    6,
+                    EventPayload::InputRecorded {
+                        experience_id: dream_summary,
+                        origin: InputOrigin::UserClient,
+                        speaker_user_id: Some(owner.clone()),
+                        content: "DREAM_SUMMARY_MARKER".into(),
+                    },
+                ),
+                env(
+                    character,
+                    7,
+                    EventPayload::InputRecorded {
+                        experience_id: dream_blank,
+                        origin: InputOrigin::UserClient,
+                        speaker_user_id: Some(owner.clone()),
+                        content: "DREAM_BLANK_MARKER".into(),
+                    },
+                ),
+            ])
+            .unwrap();
+        let store = StoreHandle::spawn(sqlite);
+
+        let all = ids_from_list(
+            &read_experience_list(
+                &store,
+                character,
+                Some(active),
+                ExperienceVisibilityScope::Chat,
+                &json!({}),
+            )
+            .await
+            .unwrap(),
+        );
+        assert!(all.contains(&active));
+        assert!(all.contains(&dream_summary));
+        assert!(
+            !all.contains(&dream_blank),
+            "the default directory returns only Dream summaries"
+        );
+
+        let dreams = ids_from_list(
+            &read_experience_list(
+                &store,
+                character,
+                Some(active),
+                ExperienceVisibilityScope::Chat,
+                &json!({"category": "dream"}),
+            )
+            .await
+            .unwrap(),
+        );
+        assert!(dreams.contains(&dream_summary));
+        assert!(dreams.contains(&dream_blank));
+        assert!(!dreams.contains(&active));
+
+        let conversations = ids_from_list(
+            &read_experience_list(
+                &store,
+                character,
+                Some(active),
+                ExperienceVisibilityScope::Chat,
+                &json!({"category": "conversation"}),
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(conversations, vec![active]);
+
+        let default_hits = ids_from_hits(
+            &read_experience_search(
+                &store,
+                character,
+                Some(active),
+                ExperienceVisibilityScope::Chat,
+                ExperienceQuery {
+                    query: "DREAM_BLANK_MARKER".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        assert!(
+            !default_hits.contains(&dream_blank),
+            "blank Dream experiences stay out of the default search scope"
+        );
+        let dream_hits = ids_from_hits(
+            &read_experience_search(
+                &store,
+                character,
+                Some(active),
+                ExperienceVisibilityScope::Chat,
+                ExperienceQuery {
+                    query: "DREAM_BLANK_MARKER".into(),
+                    category: Some(ExperienceCategory::Dream),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        assert!(dream_hits.contains(&dream_blank));
+
+        let storage_hits = store
+            .search_experiences(
+                character,
+                ExperienceQuery {
+                    query: "MARKER".into(),
+                    category: Some(ExperienceCategory::Dream),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!storage_hits
+            .iter()
+            .any(|hit| hit.experience_id == active.to_string()));
+        assert!(storage_hits
+            .iter()
+            .any(|hit| hit.experience_id == dream_blank.to_string()));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
 }

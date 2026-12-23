@@ -3,7 +3,9 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{SqliteStore, StorageError, read_raw_event_row};
-use crate::core::{EventPayload, InputOrigin, ModelOutputItem, normalize_experience_tag};
+use crate::core::{
+    EventPayload, ExperienceCategory, InputOrigin, ModelOutputItem, normalize_experience_tag,
+};
 
 #[derive(Default, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -12,6 +14,8 @@ pub struct ExperienceQuery {
     pub tags: Vec<String>,
     pub source_device_id: Option<String>,
     pub experience_id: Option<Uuid>,
+    #[serde(default)]
+    pub category: Option<ExperienceCategory>,
     pub since: Option<i64>,
     pub until: Option<i64>,
     pub before: Option<(i64, i64)>,
@@ -228,10 +232,26 @@ impl SqliteStore {
     pub fn search_experiences(
         &mut self,
         character_uuid: Uuid,
-        query: ExperienceQuery,
+        mut query: ExperienceQuery,
     ) -> Result<Vec<SearchHit>, StorageError> {
         self.refresh_search()?;
         self.refresh_directory(character_uuid)?;
+        if let Some(category) = query.category {
+            let state = self.load_core_state(character_uuid)?;
+            let category_ids: Vec<Uuid> = state
+                .experiences
+                .values()
+                .filter(|experience| experience.category == category)
+                .map(|experience| experience.experience_id)
+                .collect();
+            query.allowed_experience_ids = Some(match query.allowed_experience_ids {
+                Some(ids) => ids
+                    .into_iter()
+                    .filter(|id| category_ids.contains(id))
+                    .collect(),
+                None => category_ids,
+            });
+        }
         if matches!(&query.allowed_experience_ids, Some(ids) if ids.is_empty()) {
             return Ok(Vec::new());
         }
