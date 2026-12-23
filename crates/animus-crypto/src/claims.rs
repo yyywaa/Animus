@@ -416,3 +416,39 @@ fn encode_character_auth_claim_body(
     canonical::push_opt_i64(&mut buf, expires_at);
     Ok(buf)
 }
+
+/// Owner attestation over the exact prefix and both immutable object digests.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CompactionManifest {
+    pub character_uuid: Uuid,
+    pub cutoff_cloud_seq: u64,
+    pub prefix_event_count: u64,
+    pub prefix_digest: [u8; 32],
+    pub snapshot_sha256: [u8; 32],
+    pub archive_sha256: [u8; 32],
+    pub issued_at: i64,
+    pub dek_version: u32,
+}
+
+impl CompactionManifest {
+    pub fn signing_bytes(&self) -> Vec<u8> {
+        let mut bytes = b"animus-ledger-compaction-v1:".to_vec();
+        bytes.extend(self.character_uuid.as_bytes());
+        bytes.extend(self.cutoff_cloud_seq.to_be_bytes());
+        bytes.extend(self.prefix_event_count.to_be_bytes());
+        bytes.extend(self.prefix_digest);
+        bytes.extend(self.snapshot_sha256);
+        bytes.extend(self.archive_sha256);
+        bytes.extend(self.issued_at.to_be_bytes());
+        bytes.extend(self.dek_version.to_be_bytes());
+        bytes
+    }
+
+    pub fn sign(&self, owner: &HybridSigningKey) -> HybridSignature {
+        owner.sign(&self.signing_bytes())
+    }
+
+    pub fn verify(&self, owner: &HybridVerifyKey, sig: &HybridSignature) -> Result<(), CryptoError> {
+        owner.verify(&self.signing_bytes(), sig)
+    }
+}

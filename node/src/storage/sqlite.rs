@@ -574,13 +574,15 @@ impl SqliteStore {
                    AND channel = 'priority'
                    AND sync_state != 'rejected'
                    AND event_type = 'memory_updated'
+                   AND local_seq>coalesce((SELECT local_cutoff_seq FROM committed_snapshots WHERE character_uuid=?1),0)
+                   AND (sync_state!='synced' OR cloud_seq>coalesce((SELECT cutoff_cloud_seq FROM committed_snapshots WHERE character_uuid=?1),0))
                  ORDER BY (sync_state != 'synced'), cloud_seq, local_seq",
             )?;
             for row in stmt.query_map(params![char_uuid.to_string()], read_raw_event_row)? {
                 raw_rows.push(row?);
             }
         }
-        let mut state = crate::core::CoreState::new(char_uuid);
+        let mut state = fold::committed(&tx,&vault,char_uuid)?.map(|s|s.state).unwrap_or_else(||crate::core::CoreState::new(char_uuid));
         for raw in raw_rows {
             if let Ok(stored) = decrypt_raw_row_with_vault(&vault, raw) {
                 state.apply_in_place(&stored.envelope);
@@ -647,13 +649,15 @@ impl SqliteStore {
                  WHERE character_uuid = ?1
                    AND sync_state != 'rejected'
                    AND (channel = 'priority' OR event_type = 'event_revoked')
+                   AND local_seq>coalesce((SELECT local_cutoff_seq FROM committed_snapshots WHERE character_uuid=?1),0)
+                   AND (sync_state!='synced' OR cloud_seq>coalesce((SELECT cutoff_cloud_seq FROM committed_snapshots WHERE character_uuid=?1),0))
                  ORDER BY (sync_state != 'synced'), cloud_seq, local_seq",
             )?;
             for row in stmt.query_map(params![character_key], read_raw_event_row)? {
                 raw_rows.push(row?);
             }
         }
-        let mut state = CoreState::new(req.character_uuid);
+        let mut state = fold::committed(&tx,&vault,req.character_uuid)?.map(|s|s.state).unwrap_or_else(||CoreState::new(req.character_uuid));
         for raw in raw_rows {
             if let Ok(stored) = decrypt_raw_row_with_vault(&vault, raw) {
                 state.apply_in_place(&stored.envelope);
@@ -1084,7 +1088,9 @@ impl SqliteStore {
                     occurred_at, source_device_id, dek_version, payload_enc,
                     cloud_seq, sync_state
              FROM events
-             WHERE character_uuid = ?1 AND ((sync_state='synced' AND cloud_seq>?2 AND cloud_seq<=coalesce(?3,9223372036854775807)) OR (?3 IS NULL AND sync_state='pending'))
+             WHERE character_uuid = ?1
+               AND local_seq>coalesce((SELECT local_cutoff_seq FROM committed_snapshots WHERE character_uuid=?1),0)
+               AND ((sync_state='synced' AND cloud_seq>max(?2,coalesce((SELECT cutoff_cloud_seq FROM committed_snapshots WHERE character_uuid=?1),0)) AND cloud_seq<=coalesce(?3,9223372036854775807)) OR (?3 IS NULL AND sync_state='pending'))
              ORDER BY
                  CASE WHEN sync_state = 'synced' THEN 0 ELSE 1 END ASC,
                  cloud_seq ASC,
@@ -1119,6 +1125,8 @@ impl SqliteStore {
              WHERE character_uuid = ?1
                AND sync_state != 'rejected'
                AND channel = 'stream'
+               AND local_seq>coalesce((SELECT local_cutoff_seq FROM committed_snapshots WHERE character_uuid=?1),0)
+               AND (sync_state!='synced' OR cloud_seq>coalesce((SELECT cutoff_cloud_seq FROM committed_snapshots WHERE character_uuid=?1),0))
                AND experience_id = ?2
              ORDER BY
                  CASE WHEN sync_state = 'synced' THEN 0 ELSE 1 END ASC,
@@ -1217,6 +1225,10 @@ impl SqliteStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         fold::invalidate_fold_cache(&tx,character_uuid)?;
+        if let Some(snapshot)=fold::committed(&tx,&self.vault,character_uuid)? {
+            let data=fold::seal_snapshot(&snapshot,new_dek_version,&new_dek,true)?;
+            tx.execute("UPDATE committed_snapshots SET dek_version=?,state_enc=? WHERE character_uuid=?",params![new_dek_version,data,character_uuid.to_string()])?;
+        }
         let pending_rows: Vec<RawEventRow> = {
             let mut stmt = tx.prepare(
                 "SELECT local_seq, event_id, character_uuid, channel, event_type,
@@ -1924,6 +1936,38 @@ mod dream_commit_tests {
             ])
             .unwrap();
         (dir, store, character_uuid, exp_id, msg_id)
+    }
+
+    #[test]
+    fn committed_prefix_survives_rotation_and_cache_corruption() {
+        let (dir,mut db,cid,exp,msg)=seed_source("snapshot");
+        let events=db.load_events(cid).unwrap();
+        db.conn.execute_batch("UPDATE events SET sync_state='synced',cloud_seq=local_seq").unwrap();
+        for ch in ["priority","stream"] {
+            db.conn.execute("INSERT INTO sync_cursors VALUES(?,?,3)",params![cid.to_string(),ch]).unwrap();
+        }
+        let mut state=db.load_core_state(cid).unwrap();
+        for mutation in ["state_enc=x'ff'","schema_version=99"] {
+            assert_eq!(db.conn.execute(&format!("UPDATE fold_cache SET {mutation}"),[]).unwrap(),1);
+            assert_eq!(db.load_core_state(cid).unwrap(),state);
+        }
+        state.revoked_event_ids.insert(msg);
+        state.compact_for_cutoff(&events);
+        assert!(state.experiences[&exp].stream_archived);
+        let snap=crate::core::CoreStateSnapshot{schema_version:1,character_uuid:cid,cutoff_cloud_seq:3,local_cutoff_seq:None,state};
+        let (v,key)=db.vault.read().unwrap().active_dek(cid).unwrap();
+        let data=fold::seal_snapshot(&snap,v,&key,true).unwrap();
+        db.conn.execute("INSERT INTO committed_snapshots VALUES(?,1,3,?,?,NULL)",params![cid.to_string(),v,data]).unwrap();
+        fold::invalidate_fold_cache(&db.conn,cid).unwrap();
+        assert_eq!(db.load_state_and_events(cid).unwrap(),(snap.state.clone(),vec![]));
+        let (new_v,_)=db.vault.write().unwrap().rotate_dek(cid).unwrap();
+        db.reencrypt_pending_after_dek_rotation(cid,new_v).unwrap();
+        assert_eq!(db.conn.query_row("SELECT dek_version FROM committed_snapshots",[],|r|r.get::<_,u32>(0)).unwrap(),new_v);
+        assert_eq!(db.load_core_state(cid).unwrap(),snap.state);
+        db.conn.execute("UPDATE committed_snapshots SET state_enc=x'ff'",[]).unwrap();
+        assert!(db.load_core_state(cid).is_err());
+        drop(db);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     fn pure_letter_request(

@@ -110,6 +110,11 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(), StorageError> {
         );
         CREATE INDEX IF NOT EXISTS model_usage_month ON model_usage(month, model);
 
+        CREATE TABLE IF NOT EXISTS committed_snapshots (
+            character_uuid TEXT PRIMARY KEY, schema_version INTEGER NOT NULL,
+            cutoff_cloud_seq INTEGER NOT NULL, dek_version INTEGER NOT NULL,
+            state_enc BLOB NOT NULL, local_cutoff_seq INTEGER
+        );
         CREATE TABLE IF NOT EXISTS fold_cache (
             character_uuid TEXT PRIMARY KEY, schema_version INTEGER NOT NULL,
             cutoff_cloud_seq INTEGER NOT NULL, dek_version INTEGER NOT NULL,
