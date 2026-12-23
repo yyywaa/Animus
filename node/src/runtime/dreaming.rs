@@ -9,11 +9,11 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::core::{
-    ContextItem, ContextRole, CoreState, EventEnvelope, EventPayload, ExperienceKind,
-    ExperienceSummary, ExperienceVisibilityScope, MAX_EXPERIENCE_SUMMARY_CHARS, MemorySlot,
-    MemoryUpdateSource, ModelOutputItem, SkillActor, SkillChangeOp, SyncChannel, ToolCallResult,
-    append_step_outputs_and_results, build_identity_sections, is_habitat_notebook_slug,
-    normalize_experience_summary,
+    ContextItem, ContextRole, CoreState, EventEnvelope, EventPayload, ExperienceCategory,
+    ExperienceKind, ExperienceSummary, ExperienceVisibilityScope, MAX_EXPERIENCE_SUMMARY_CHARS,
+    MemorySlot, MemoryUpdateSource, ModelOutputItem, SkillActor, SkillChangeOp, SyncChannel,
+    ToolCallResult, append_step_outputs_and_results, build_identity_sections,
+    is_habitat_notebook_slug, normalize_experience_summary,
 };
 use crate::network::P2pNode;
 use crate::storage::sqlite::ExperienceQuery;
@@ -24,6 +24,276 @@ use super::tools::memory::{
     dream_read_tool_definitions, read_experience_expand_compact, read_experience_list,
     read_experience_open, read_experience_search,
 };
+
+/// Privacy boundary for one continuous Dream experience. Every changed
+/// Conversation experience is grouped into exactly one of these scopes; a
+/// Dream never mixes different private audiences in one context.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum DreamPrivacyScope {
+    OwnerDirect { owner_user_id: String },
+    PeerDirect { peer_user_id: String },
+    Group { participants: BTreeSet<String> },
+}
+
+impl DreamPrivacyScope {
+    fn from_experience(state: &CoreState, exp: &ExperienceSummary) -> Option<Self> {
+        if !exp.kind_established {
+            return None;
+        }
+        match &exp.kind {
+            ExperienceKind::Direct { peer_user_id } if state.policy.is_owner(peer_user_id) => {
+                Some(Self::OwnerDirect {
+                    owner_user_id: peer_user_id.clone(),
+                })
+            }
+            ExperienceKind::Direct { peer_user_id } => Some(Self::PeerDirect {
+                peer_user_id: peer_user_id.clone(),
+            }),
+            ExperienceKind::Group => Some(Self::Group {
+                participants: exp.participants.clone(),
+            }),
+        }
+    }
+
+    pub(crate) fn label(&self) -> &'static str {
+        match self {
+            Self::OwnerDirect { .. } => "owner_direct",
+            Self::PeerDirect { .. } => "peer_direct",
+            Self::Group { .. } => "group",
+        }
+    }
+
+    pub(crate) fn peer_user_id(&self) -> Option<&str> {
+        match self {
+            Self::OwnerDirect { owner_user_id } => Some(owner_user_id),
+            Self::PeerDirect { peer_user_id } => Some(peer_user_id),
+            Self::Group { .. } => None,
+        }
+    }
+}
+
+/// One Dream unit: all changed Conversation experiences sharing a privacy
+/// scope, in chronological order.
+#[derive(Debug, Clone)]
+pub(crate) struct DreamScopeUnit {
+    pub scope: DreamPrivacyScope,
+    pub experience_ids: Vec<Uuid>,
+    pub new_events: Vec<EventEnvelope>,
+    pub active_new_speakers: BTreeSet<String>,
+}
+
+impl DreamScopeUnit {
+    pub(crate) fn digested_event_ids(&self) -> Vec<Uuid> {
+        self.new_events.iter().map(|event| event.event_id).collect()
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct DreamScopeScan {
+    pub units: Vec<DreamScopeUnit>,
+    /// Stream events that cannot be attributed to an established Conversation
+    /// experience. Callers must fail closed: no exploration, no private scope.
+    pub orphan_events: Vec<EventEnvelope>,
+}
+
+impl DreamScopeScan {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.units.is_empty() && self.orphan_events.is_empty()
+    }
+}
+
+fn scope_time_range(events: impl Iterator<Item = i64>) -> Option<(i64, i64)> {
+    events.fold(None, |range, ts| {
+        Some(match range {
+            None => (ts, ts),
+            Some((min, max)) => (min.min(ts), max.max(ts)),
+        })
+    })
+}
+
+fn active_speakers(events: &[EventEnvelope]) -> BTreeSet<String> {
+    events
+        .iter()
+        .filter_map(|event| match &event.payload {
+            EventPayload::InputRecorded {
+                speaker_user_id: Some(user_id),
+                ..
+            } if !user_id.trim().is_empty() => Some(user_id.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Groups all undigested, non-revoked Conversation stream events by their
+/// privacy scope. Dream experiences are skipped by category so a Dream can
+/// never enqueue itself for the next Dreaming pass.
+pub(crate) fn scan_dream_scopes(
+    state: &CoreState,
+    all_events: &[EventEnvelope],
+) -> DreamScopeScan {
+    let already_digested = state.all_digested_event_ids();
+    let mut by_experience: BTreeMap<Uuid, Vec<EventEnvelope>> = BTreeMap::new();
+    let mut orphan_events = Vec::new();
+
+    for event in all_events {
+        if event.character_uuid != state.character_uuid
+            || event.payload.sync_channel() != SyncChannel::Stream
+            || already_digested.contains(&event.event_id)
+            || state.revoked_event_ids.contains(&event.event_id)
+        {
+            continue;
+        }
+        let Some(experience_id) = event.payload.experience_id() else {
+            orphan_events.push(event.clone());
+            continue;
+        };
+        let Some(experience) = state.experiences.get(&experience_id) else {
+            orphan_events.push(event.clone());
+            continue;
+        };
+        if experience.category == ExperienceCategory::Dream {
+            continue;
+        }
+        if !experience.kind_established {
+            orphan_events.push(event.clone());
+            continue;
+        }
+        // The directory can arrive before the corresponding stream page.
+        if experience
+            .stream_tip
+            .is_some_and(|tip| !state.seen_event_ids.contains(&tip))
+        {
+            continue;
+        }
+        by_experience
+            .entry(experience_id)
+            .or_default()
+            .push(event.clone());
+    }
+
+    let mut scoped: BTreeMap<DreamPrivacyScope, Vec<(i64, Uuid, Vec<EventEnvelope>)>> =
+        BTreeMap::new();
+    for (experience_id, events) in by_experience {
+        let Some(experience) = state.experiences.get(&experience_id) else {
+            continue;
+        };
+        let Some(scope) = DreamPrivacyScope::from_experience(state, experience) else {
+            orphan_events.extend(events);
+            continue;
+        };
+        let ts = scope_time_range(events.iter().map(|event| event.occurred_at))
+            .map(|(_, max)| max)
+            .unwrap_or(experience.last_active_at)
+            .max(experience.last_active_at);
+        scoped
+            .entry(scope)
+            .or_default()
+            .push((ts, experience_id, events));
+    }
+
+    let mut units = Vec::new();
+    for (scope, mut experiences) in scoped {
+        experiences.sort_by_key(|(ts, experience_id, _)| (*ts, *experience_id));
+        let mut experience_ids = Vec::with_capacity(experiences.len());
+        let mut new_events = Vec::new();
+        for (_, experience_id, events) in experiences {
+            experience_ids.push(experience_id);
+            new_events.extend(events);
+        }
+        let active_new_speakers = active_speakers(&new_events);
+        units.push(DreamScopeUnit {
+            scope,
+            experience_ids,
+            new_events,
+            active_new_speakers,
+        });
+    }
+    units.sort_by(|a, b| {
+        let a_ts = scope_time_range(a.new_events.iter().map(|event| event.occurred_at))
+            .map(|(min, _)| min)
+            .unwrap_or(i64::MAX);
+        let b_ts = scope_time_range(b.new_events.iter().map(|event| event.occurred_at))
+            .map(|(min, _)| min)
+            .unwrap_or(i64::MAX);
+        a_ts.cmp(&b_ts).then_with(|| a.scope.cmp(&b.scope))
+    });
+
+    DreamScopeScan {
+        units,
+        orphan_events,
+    }
+}
+
+/// Builds the compact changed-experiences manifest. Up to 20 new events are
+/// inlined so small dream scopes avoid an extra tool round-trip; larger
+/// scopes receive only the directory-level manifest.
+pub(crate) fn build_scope_manifest(
+    state: &CoreState,
+    unit: &DreamScopeUnit,
+    streams: &BTreeMap<Uuid, Vec<EventEnvelope>>,
+) -> String {
+    let mut lines = vec![
+        format!("## Changed Experiences ({})", unit.scope.label()),
+        "Each line lists one changed conversation in this privacy scope.".to_string(),
+    ];
+    for experience_id in &unit.experience_ids {
+        let experience = state.experiences.get(experience_id);
+        let events: Vec<&EventEnvelope> = unit
+            .new_events
+            .iter()
+            .filter(|event| event.payload.experience_id() == Some(*experience_id))
+            .collect();
+        let title = experience
+            .and_then(|exp| exp.title.as_deref())
+            .unwrap_or("(untitled)");
+        let range = scope_time_range(events.iter().map(|event| event.occurred_at))
+            .map(|(min, max)| format!("{min}..{max}"))
+            .unwrap_or_else(|| "none".to_string());
+        let checkpoint_id = experience.and_then(|exp| exp.latest_checkpoint_id);
+        let mut line = format!(
+            "- experience_id={experience_id} | title={title} | time_range={range} | new_count={} | latest_checkpoint_id={}",
+            events.len(),
+            checkpoint_id
+                .map(|id| id.to_string())
+                .unwrap_or_else(|| "none".to_string())
+        );
+        if let Some(checkpoint_id) = checkpoint_id
+            && let Some(stream) = streams.get(experience_id)
+        {
+            let covered = state.cumulative_covered_event_ids(checkpoint_id);
+            let covered_range = scope_time_range(
+                stream
+                    .iter()
+                    .filter(|event| covered.contains(&event.event_id))
+                    .map(|event| event.occurred_at),
+            );
+            if let Some((min, max)) = covered_range {
+                line.push_str(&format!(" | covered_time_range={min}..{max}"));
+            }
+        }
+        lines.push(line);
+    }
+
+    let total_new_events = unit.new_events.len();
+    if total_new_events <= 20 {
+        lines.push(format!(
+            "## New events (inline; {total_new_events} total)"
+        ));
+        for event in &unit.new_events {
+            let rendered = serde_json::to_string(event).unwrap_or_else(|_| "{}".to_string());
+            lines.push(format!("[NEW] {rendered}"));
+        }
+    } else {
+        lines.push(format!(
+            "## New events ({total_new_events} total; manifest only)"
+        ));
+        lines.push(
+            "This scope has more than 20 new events. Inspect details with experience_open, experience_expand_compact, or experience_search before deciding what to update."
+                .to_string(),
+        );
+    }
+    lines.join("\n")
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DreamOutcome {

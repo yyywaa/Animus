@@ -1,4 +1,4 @@
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,11 +14,13 @@
     };
 
     use super::{
-        DreamDraftError, DreamRunConfig, DreamUnitDraft, DreamUnitInput, draft_unit,
+        DreamDraftError, DreamPrivacyScope, DreamRunConfig, DreamUnitDraft, DreamUnitInput,
+        build_scope_manifest, draft_unit, scan_dream_scopes,
     };
     use crate::core::{
-        CoreState, EventEnvelope, EventPayload, MemorySlot, MemoryUpdateSource, SkillActor,
-        SkillChangeOp, SyncChannel,
+        CharacterPolicy, CoreState, EventEnvelope, EventPayload, ExperienceCategory,
+        ExperienceKind, InputOrigin, MemorySlot, MemoryUpdateSource, SkillActor, SkillChangeOp,
+        SyncChannel,
     };
     use crate::runtime::LlmProvider;
     use crate::storage::{DataPaths, SqliteStore, StoreHandle};
@@ -991,3 +993,233 @@ async fn required_layer_provider_errors_do_not_echo_model_content() {
     }
     let _ = std::fs::remove_dir_all(dir);
 }
+
+    fn scope_event(
+        character_uuid: Uuid,
+        occurred_at: i64,
+        payload: EventPayload,
+    ) -> EventEnvelope {
+        EventEnvelope::new(
+            Uuid::now_v7(),
+            character_uuid,
+            occurred_at,
+            "test-device",
+            payload,
+        )
+        .expect("valid event")
+    }
+
+    fn conversation_created(
+        experience_id: Uuid,
+        title: &str,
+        kind: ExperienceKind,
+        participants: BTreeSet<String>,
+    ) -> EventPayload {
+        EventPayload::ExperienceCreated {
+            experience_id,
+            title: Some(title.into()),
+            summary: None,
+            kind,
+            participants,
+            tags: BTreeSet::new(),
+            category: ExperienceCategory::Conversation,
+        }
+    }
+
+    #[test]
+    fn scope_scan_groups_owner_directs_and_splits_peer_and_group() {
+        let fixture = DreamFixture::new();
+        let mut events = fixture.events_a.clone();
+        let third_owner = Uuid::now_v7();
+        events.push(scope_event(
+            fixture.character_a,
+            1_733_600_000_900,
+            conversation_created(
+                third_owner,
+                "Third owner chat",
+                ExperienceKind::Direct {
+                    peer_user_id: fixture.owner.clone(),
+                },
+                BTreeSet::from([fixture.owner.clone()]),
+            ),
+        ));
+        events.push(scope_event(
+            fixture.character_a,
+            1_733_600_000_910,
+            EventPayload::InputRecorded {
+                experience_id: third_owner,
+                origin: InputOrigin::UserClient,
+                speaker_user_id: Some(fixture.owner.clone()),
+                content: "THIRD_OWNER_MSG".into(),
+            },
+        ));
+        let state = CoreState::fold(fixture.character_a, &events);
+        let scan = scan_dream_scopes(&state, &events);
+
+        assert_eq!(scan.units.len(), 3, "one unit per privacy scope");
+        let owner = scan
+            .units
+            .iter()
+            .find(|unit| matches!(unit.scope, DreamPrivacyScope::OwnerDirect { .. }))
+            .expect("owner direct scope");
+        let mut owner_ids = owner.experience_ids.clone();
+        owner_ids.sort();
+        let mut expected = vec![fixture.exp_owner_1, fixture.exp_owner_2, third_owner];
+        expected.sort();
+        assert_eq!(owner_ids, expected);
+        assert_eq!(
+            owner
+                .new_events
+                .iter()
+                .filter(|event| {
+                    event.payload.experience_id() == Some(third_owner)
+                })
+                .count(),
+            1
+        );
+        assert!(owner.active_new_speakers.contains(&fixture.owner));
+
+        let peer = scan
+            .units
+            .iter()
+            .find(|unit| matches!(unit.scope, DreamPrivacyScope::PeerDirect { .. }))
+            .expect("peer direct scope");
+        assert_eq!(peer.experience_ids, vec![fixture.exp_friend]);
+        let group = scan
+            .units
+            .iter()
+            .find(|unit| matches!(unit.scope, DreamPrivacyScope::Group { .. }))
+            .expect("group scope");
+        assert_eq!(group.experience_ids, vec![fixture.exp_group]);
+        assert!(group.active_new_speakers.contains(&fixture.owner));
+        assert!(group.active_new_speakers.contains(&fixture.friend));
+
+        let mut streams: BTreeMap<Uuid, Vec<EventEnvelope>> = BTreeMap::new();
+        for event in &events {
+            if let Some(experience_id) = event.payload.experience_id() {
+                streams
+                    .entry(experience_id)
+                    .or_default()
+                    .push(event.clone());
+            }
+        }
+        let manifest = build_scope_manifest(&state, owner, &streams);
+        assert!(manifest.contains(&fixture.checkpoint_event_id.to_string()));
+        assert!(manifest.contains("covered_time_range="));
+        assert!(manifest.contains("new_count="));
+    }
+
+    #[test]
+    fn scope_scan_never_requeues_dream_experiences() {
+        let fixture = DreamFixture::new();
+        let mut events = fixture.events_a.clone();
+        let dream_experience = Uuid::now_v7();
+        events.push(scope_event(
+            fixture.character_a,
+            1_733_600_001_000,
+            EventPayload::ExperienceCreated {
+                experience_id: dream_experience,
+                title: Some("Dream".into()),
+                summary: Some("A dream note".into()),
+                kind: ExperienceKind::Direct {
+                    peer_user_id: fixture.owner.clone(),
+                },
+                participants: BTreeSet::from([fixture.owner.clone()]),
+                tags: BTreeSet::new(),
+                category: ExperienceCategory::Dream,
+            },
+        ));
+        events.push(scope_event(
+            fixture.character_a,
+            1_733_600_001_010,
+            EventPayload::InputRecorded {
+                experience_id: dream_experience,
+                origin: InputOrigin::UserClient,
+                speaker_user_id: Some(fixture.owner.clone()),
+                content: "DREAM_SELF_CONTENT".into(),
+            },
+        ));
+        let state = CoreState::fold(fixture.character_a, &events);
+        let scan = scan_dream_scopes(&state, &events);
+
+        assert!(
+            scan.units
+                .iter()
+                .all(|unit| !unit.experience_ids.contains(&dream_experience)),
+            "Dream experiences must never be scanned for recursion"
+        );
+        assert!(
+            scan.orphan_events.iter().all(|event| {
+                event.payload.experience_id() != Some(dream_experience)
+            }),
+            "Dream events must not escape into fail-closed orphan processing"
+        );
+    }
+
+    fn manifest_fixture(count: usize) -> (CoreState, super::DreamScopeUnit) {
+        let character_uuid = Uuid::now_v7();
+        let experience_id = Uuid::now_v7();
+        let owner = "owner".to_string();
+        let mut events = vec![scope_event(
+            character_uuid,
+            1,
+            EventPayload::CharacterPolicyUpdated {
+                policy: CharacterPolicy::new(owner.clone()),
+                base_revision: 0,
+                auth_claim: None,
+            },
+        )];
+        events.push(scope_event(
+            character_uuid,
+            2,
+            conversation_created(
+                experience_id,
+                "Manifest chat",
+                ExperienceKind::Direct {
+                    peer_user_id: owner.clone(),
+                },
+                BTreeSet::from([owner.clone()]),
+            ),
+        ));
+        for index in 0..count {
+            events.push(scope_event(
+                character_uuid,
+                100 + index as i64,
+                EventPayload::InputRecorded {
+                    experience_id,
+                    origin: InputOrigin::UserClient,
+                    speaker_user_id: Some(owner.clone()),
+                    content: format!("INLINE_MARKER_{index}"),
+                },
+            ));
+        }
+        let state = CoreState::fold(character_uuid, &events);
+        let scan = scan_dream_scopes(&state, &events);
+        assert_eq!(scan.units.len(), 1);
+        let unit = scan.units.into_iter().next().unwrap();
+        (state, unit)
+    }
+
+    #[test]
+    fn scope_manifest_inlines_at_most_20_new_events() {
+        let (state, unit) = manifest_fixture(20);
+        let manifest = build_scope_manifest(&state, &unit, &BTreeMap::new());
+        assert!(manifest.contains("new_count=20"));
+        assert!(manifest.contains("inline; 20 total"));
+        assert!(manifest.contains("[NEW]"));
+        assert!(manifest.contains("INLINE_MARKER_0"));
+        assert!(manifest.contains("INLINE_MARKER_19"));
+    }
+
+    #[test]
+    fn scope_manifest_above_20_events_is_directory_only() {
+        let (state, unit) = manifest_fixture(21);
+        let manifest = build_scope_manifest(&state, &unit, &BTreeMap::new());
+        assert!(manifest.contains("new_count=21"));
+        assert!(manifest.contains("21 total; manifest only"));
+        assert!(manifest.contains("experience_open"));
+        assert!(manifest.contains("experience_expand_compact"));
+        assert!(manifest.contains("experience_search"));
+        assert!(!manifest.contains("INLINE_MARKER_0"));
+        assert!(!manifest.contains("INLINE_MARKER_20"));
+    }
