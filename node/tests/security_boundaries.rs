@@ -1,3 +1,5 @@
+mod common;
+
 use std::fs;
 use std::path::PathBuf;
 
@@ -47,7 +49,7 @@ async fn local_api_enforces_bearer_token_host_guard_and_character_id_validation(
         Some(paths.root()),
         &[],
         Some(addr.port()),
-        true,
+        common::bash_sandbox_available(),
     );
     register_coding_tools_with_guardrails(
         &plugins,
@@ -152,7 +154,7 @@ async fn local_api_enforces_bearer_token_host_guard_and_character_id_validation(
     // 7. OS-level `bash` sandbox blocks reading protected Animus secrets and
     //    prevents reaching the local Animus HTTP API port (macOS sandbox-exec).
     #[cfg(target_os = "macos")]
-    {
+    if common::bash_sandbox_available() {
         let bash_secret = plugins
             .invoke(
                 "bash",
@@ -281,7 +283,6 @@ async fn bash_llm_guard_enforces_clean_context_approve_tool_and_fail_closed() {
     };
     use animus_node::runtime::{
         APPROVE_TOOL_NAME, BoxFuture, DENY_TOOL_NAME, LlmBashGuard, LlmProvider, ModelRequest,
-        register_coding_tools,
     };
 
     #[derive(Clone)]
@@ -425,7 +426,9 @@ async fn bash_llm_guard_enforces_clean_context_approve_tool_and_fail_closed() {
         .unwrap();
 
     let plugins = PluginRegistry::new();
-    let manager = register_coding_tools(&plugins, ws.clone(), paths.blobs_dir.clone(), None).unwrap();
+    let manager =
+        common::register_coding_tools_for_test(&plugins, ws.clone(), paths.blobs_dir.clone(), None)
+            .unwrap();
 
     let mock_llm = Arc::new(MockGuardLlm {
         behavior: Mutex::new(MockBehavior::TextOnly),

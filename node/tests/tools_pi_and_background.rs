@@ -1,3 +1,5 @@
+mod common;
+
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -6,7 +8,7 @@ use std::time::Duration;
 use animus_node::core::{ContextItem, ModelOutputItem};
 use animus_node::runtime::{
     BoxFuture, CharacterConfig, CharacterRuntime, JsSandbox, LlmProvider, ModelRequest,
-    PluginRegistry, SandboxConfig, TaskCompletionNotice, register_coding_tools,
+    PluginRegistry, SandboxConfig, TaskCompletionNotice,
 };
 use animus_node::storage::{DataPaths, SqliteStore, StoreHandle};
 use serde_json::Value;
@@ -39,7 +41,7 @@ async fn pi_file_tools_work_via_quickjs_with_pagination_and_unique_edit() {
     fs::create_dir_all(&workspace).unwrap();
 
     let plugins = PluginRegistry::new();
-    register_coding_tools(&plugins, workspace.clone(), blobs, None).unwrap();
+    common::register_coding_tools_for_test(&plugins, workspace.clone(), blobs, None).unwrap();
     let sandbox = JsSandbox::new(SandboxConfig::default());
 
     let out = sandbox
@@ -145,7 +147,9 @@ async fn slow_bash_transitions_to_background_and_injects_completion_event() {
 
     let (tx, mut rx) = mpsc::channel::<TaskCompletionNotice>(16);
     let plugins = PluginRegistry::new();
-    let manager = register_coding_tools(&plugins, workspace, paths.blobs_dir.clone(), Some(tx)).unwrap();
+    let manager =
+        common::register_coding_tools_for_test(&plugins, workspace, paths.blobs_dir.clone(), Some(tx))
+            .unwrap();
     let journal = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths).unwrap());
     manager.attach_journal(journal);
     let sandbox = JsSandbox::new(SandboxConfig::default());
