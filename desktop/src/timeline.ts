@@ -23,6 +23,10 @@ export function selectDirectTimelineExperiences(
 ): ExperienceSummary[] {
   const normalizedOwner = ownerUserId?.trim() || "";
   const filtered = experiences.filter((exp) => {
+    // Dreams are a separate first-class category and never enter the daytime chat timeline.
+    if (exp.category === "dream") {
+      return false;
+    }
     if (activeExperienceId && exp.experience_id === activeExperienceId) {
       return true;
     }

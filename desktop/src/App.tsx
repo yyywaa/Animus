@@ -27,6 +27,7 @@ import { ActivitySpaceModal } from "./components/ActivitySpaceModal";
 import { BackupModal } from "./components/BackupModal";
 import { PluginManagerModal } from "./components/PluginManagerModal";
 import { ExperienceSearch } from "./components/ExperienceSearch";
+import { DreamViewModal } from "./components/DreamViewModal";
 import { ChatPane, type ChatTurnItem } from "./components/ChatPane";
 import { Boards } from "./components/Boards";
 import { Models } from "./components/Models";
@@ -39,6 +40,7 @@ import { NodeHealth } from "./components/NodeHealth";
 import { SkillStudio } from "./components/SkillStudio";
 import { RightInspector } from "./components/RightInspector";
 import { MESSAGES } from "./i18n";
+import { selectDreamExperiences } from "./dreamView";
 import { applyActivePluginStyle, mergeUiPlugins } from "./plugins/registry";
 import type {
   InspectorSectionsState,
@@ -301,6 +303,21 @@ export const App: React.FC = () => {
   const [dreamingByChar, setDreamingByChar] = useState<Record<string, boolean>>({});
   const dreamingRef = useRef<Record<string, boolean>>({});
   dreamingRef.current = dreamingByChar;
+  const [latestDreamIdByChar, setLatestDreamIdByChar] = useState<Record<string, string | null>>({});
+  const latestDreamIdRef = useRef<Record<string, string | null>>({});
+  latestDreamIdRef.current = latestDreamIdByChar;
+  const updateLatestDream = useCallback((cid: string, dreamId: string | null, key?: string) => {
+    const next = {
+      ...latestDreamIdRef.current,
+      [cid]: dreamId,
+      ...(key ? { [key]: dreamId } : {}),
+    };
+    latestDreamIdRef.current = next;
+    setLatestDreamIdByChar(next);
+  }, []);
+  const [dreamLiveByChar, setDreamLiveByChar] = useState<Record<string, LiveTurnState>>({});
+  const dreamStreamTargetRef = useRef<Record<string, string>>({});
+  const [dreamModalOpen, setDreamModalOpen] = useState(false);
   const [dreamFeedback, setDreamFeedback] = useState<{
     charId: string;
     tone: "info" | "ok" | "error";
@@ -525,14 +542,20 @@ export const App: React.FC = () => {
       if (!key || selectedCharRef.current !== cid) return;
       const seq = ++viewReqSeqRef.current;
       try {
-        const [memResult, streamResult, expsResult, jobsResult] = await Promise.allSettled([
-          client.getMemory(cid),
-          client.getActiveStream(cid),
-          client.listExperiences(cid),
-          client.listJobs(cid),
-        ]);
+        const [memResult, streamResult, expsResult, jobsResult, dreamsResult] =
+          await Promise.allSettled([
+            client.getMemory(cid),
+            client.getActiveStream(cid),
+            client.listExperiences(cid),
+            client.listJobs(cid),
+            client.listExperiences(cid, { category: "dream" }),
+          ]);
         if (viewReqSeqRef.current !== seq || characterKeyRef.current !== key) {
           return;
+        }
+        if (dreamsResult.status === "fulfilled") {
+          const latestDream = selectDreamExperiences(dreamsResult.value)[0] ?? null;
+          updateLatestDream(cid, latestDream?.experience_id ?? null, key);
         }
         const failures = [memResult, streamResult].flatMap((r) =>
           r.status === "rejected" ? [String(r.reason)] : [],
@@ -554,7 +577,9 @@ export const App: React.FC = () => {
                 .filter((eid): eid is string => Boolean(eid))
             : [],
         );
-        const rawExps = expsResult.status === "fulfilled" ? expsResult.value : [];
+        const rawExps = (expsResult.status === "fulfilled" ? expsResult.value : []).filter(
+          (exp) => exp.category !== "dream",
+        );
         const orderedExps = selectDirectTimelineExperiences(
           rawExps,
           jobExpIds,
@@ -681,7 +706,7 @@ export const App: React.FC = () => {
         }
       }
     },
-    [client],
+    [client, updateLatestDream],
   );
 
   useEffect(() => {
@@ -707,6 +732,24 @@ export const App: React.FC = () => {
 
   const handleRuntimeEvent = useCallback(
     (cid: string, ev: RuntimeStreamEvent) => {
+      const latestDreamId = latestDreamIdRef.current[cid];
+      if (ev.type === "turn_started") {
+        if (latestDreamId && ev.experience_id === latestDreamId) {
+          dreamStreamTargetRef.current[cid] = latestDreamId;
+        } else if (dreamStreamTargetRef.current[cid]) {
+          delete dreamStreamTargetRef.current[cid];
+        }
+      }
+      if (dreamStreamTargetRef.current[cid]) {
+        setDreamLiveByChar((prev) => ({
+          ...prev,
+          [cid]: applyRuntimeEventToLiveTurn(prev[cid], ev),
+        }));
+        if (ev.type === "turn_completed" || ev.type === "turn_cancelled" || ev.type === "error") {
+          delete dreamStreamTargetRef.current[cid];
+        }
+        return;
+      }
       if (ev.type === "turn_started" && cid === selectedCharRef.current) {
         ++viewReqSeqRef.current;
       }
@@ -748,6 +791,9 @@ export const App: React.FC = () => {
               }
             } else if (ev.type === "dreaming_state_changed") {
               setDreamingByChar((prev) => ({ ...prev, [ev.character_id]: ev.running }));
+              if (ev.dream_experience_id) {
+                updateLatestDream(ev.character_id, ev.dream_experience_id);
+              }
               if (!ev.running) {
                 const activeId = selectedCharRef.current;
                 if (activeId && activeId === ev.character_id) {
@@ -756,7 +802,13 @@ export const App: React.FC = () => {
               }
             } else if (ev.type === "character_stream") {
               // Skip duplicate delivery when this tab already holds the direct primary SSE stream.
-              if (localPrimaryStreamRef.current[ev.character_id]) {
+              // Dream streams are still routed so live dream viewers keep updating.
+              const dreamId = latestDreamIdRef.current[ev.character_id];
+              const isDreamStream =
+                ev.event.type === "turn_started"
+                  ? Boolean(dreamId && ev.event.experience_id === dreamId)
+                  : Boolean(dreamStreamTargetRef.current[ev.character_id]);
+              if (localPrimaryStreamRef.current[ev.character_id] && !isDreamStream) {
                 continue;
               }
               handleRuntimeEvent(ev.character_id, ev.event);
@@ -770,7 +822,7 @@ export const App: React.FC = () => {
       }
     })();
     return () => controller.abort();
-  }, [client, refreshGlobal, refreshCharacterView, handleRuntimeEvent]);
+  }, [client, refreshGlobal, refreshCharacterView, handleRuntimeEvent, updateLatestDream]);
 
   async function runWithErrorSurface(fn: () => Promise<void>) {
     setErrorBanner(null);
@@ -1221,7 +1273,7 @@ export const App: React.FC = () => {
 
   const navigation = <Navigation {...shellProps} onModels={() => setModelScope("global")} onSettings={() => setSettingsOpen(true)} />;
   const inspector = sections.rightOpen && (
-    <RightInspector onModels={openCharacterModels} key={characterKey} {...shellProps} activePlugin={activePlugin} pluginCtx={pluginCtx}
+    <RightInspector onModels={openCharacterModels} key={characterKey} {...shellProps} onOpenDreams={() => setDreamModalOpen(true)} activePlugin={activePlugin} pluginCtx={pluginCtx}
       assignments={selectedChar && (
         <Assignments client={client} locale={appearance.locale} title={t.assignments}
           character={selectedChar.character_id} name={selectedChar.display_name} />
@@ -1239,7 +1291,13 @@ export const App: React.FC = () => {
           role="status"
           className="relative px-10 py-1.5 text-xs border-b border-[var(--border)] bg-[var(--surface)] flex items-center justify-center gap-2 shrink-0"
         >
-          <div className="flex items-center justify-center gap-2 min-w-0">
+          <button
+            type="button"
+            disabled={!selectedCharId}
+            onClick={() => setDreamModalOpen(true)}
+            aria-label={{ zh: "打开最近做梦", en: "Open recent dreams", ja: "最近の夢を開く" }[appearance.locale]}
+            className="flex items-center justify-center gap-2 min-w-0 cursor-pointer disabled:cursor-default"
+          >
             {isCurrentDreaming && (
               <span className="inline-block w-2 h-2 rounded-full bg-[var(--accent)] animate-pulse shrink-0" />
             )}
@@ -1259,7 +1317,7 @@ export const App: React.FC = () => {
                   ja: `${selectedChar?.display_name ?? ""} の記憶を整理中…`,
                 }[appearance.locale]}
             </span>
-          </div>
+          </button>
           {!isCurrentDreaming && currentDreamFeedback && (
             <button
               type="button"
@@ -1507,6 +1565,21 @@ export const App: React.FC = () => {
               setPluginsError(err instanceof Error ? err.message : String(err));
             }
           }}
+        />
+      )}
+      {dreamModalOpen && selectedCharId && (
+        <DreamViewModal
+          client={client}
+          characterId={selectedCharId}
+          characterName={selectedChar?.display_name ?? selectedCharId}
+          locale={appearance.locale}
+          latestDreamId={
+            latestDreamIdByChar[selectedCharId] ??
+            (characterKey ? latestDreamIdByChar[characterKey] ?? null : null)
+          }
+          dreaming={isCurrentDreaming}
+          liveState={dreamLiveByChar[selectedCharId] ?? null}
+          onClose={() => setDreamModalOpen(false)}
         />
       )}
     </div>

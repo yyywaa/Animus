@@ -282,6 +282,8 @@ export function ExperienceSearch({
     const sinceMs = start ? new Date(start + "T00:00:00").getTime() : null;
     const untilMs = end ? new Date(end + "T23:59:59.999").getTime() : null;
     return experiences.filter((exp) => {
+      // The daytime directory intentionally keeps Dream experiences out; use "最近做梦".
+      if (exp.category === "dream") return false;
       if (dev && exp.source_device_id !== dev) return false;
       if (sinceMs !== null && exp.last_active_at < sinceMs) return false;
       if (untilMs !== null && exp.created_at > untilMs) return false;
@@ -302,11 +304,13 @@ export function ExperienceSearch({
       if (list) list.push(row);
       else groups.set(row.experience_id, [row]);
     }
-    return Array.from(groups.entries()).map(([experience_id, rows]) => ({
-      experience_id,
-      experience: expById.get(experience_id),
-      rows,
-    }));
+    return Array.from(groups.entries())
+      .filter(([experience_id]) => expById.get(experience_id)?.category !== "dream")
+      .map(([experience_id, rows]) => ({
+        experience_id,
+        experience: expById.get(experience_id),
+        rows,
+      }));
   }, [trimmedQuery, hits, expById]);
 
   const activeDetail = detailId ? expById.get(detailId) : undefined;

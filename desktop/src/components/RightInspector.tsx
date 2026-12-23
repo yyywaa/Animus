@@ -22,6 +22,7 @@ type Props = Pick<
   | "search"
 > & {
   onModels: () => void;
+  onOpenDreams: () => void;
   activePlugin: UiPluginDefinition | null;
   pluginCtx: UiPluginContext;
   assignments: React.ReactNode;
@@ -33,6 +34,7 @@ export function RightInspector({
   selectedChar: character,
   nodeConfig,
   onModels,
+  onOpenDreams,
   sections: { instructionsOpen },
   onChangeSections,
   onSaveCharacter,
@@ -158,7 +160,7 @@ export function RightInspector({
           <details className="border-t border-[var(--border)] pt-3">
             <summary className="cursor-pointer text-[var(--fg-muted)]">{t.maintenance}</summary>
             <div className="mt-3 space-y-3">
-              <div className="grid grid-cols-2 gap-1.5">
+              <div className="grid grid-cols-3 gap-1.5">
                 <button
                   type="button"
                   onClick={() => void onTriggerCompact()}
@@ -180,6 +182,13 @@ export function RightInspector({
                       ? { zh: "整理记忆中…", en: "Dreaming…", ja: "記憶を整理中…" }[appearance.locale]
                       : t.dreamAction}
                   </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={onOpenDreams}
+                  className="py-1 text-[11px] rounded border border-[var(--border)] bg-[var(--surface)] hover:border-[var(--accent)] cursor-pointer"
+                >
+                  {{ zh: "最近做梦", en: "Recent dreams", ja: "最近の夢" }[appearance.locale]}
                 </button>
               </div>
               {dreamFeedback && (

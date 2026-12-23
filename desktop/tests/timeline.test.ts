@@ -239,3 +239,14 @@ test("sliceTimelineWindow returns trailing items, reports hasHidden, and strips 
   assert.equal(winAll.items.length, 5);
   assert.equal(winAll.hasHidden, false);
 });
+
+test("selectDirectTimelineExperiences excludes Dream experiences even when marked active", () => {
+  const list: ExperienceSummary[] = [
+    makeExp("exp-dream", 1000, 3000, { category: "dream" as never }),
+    makeExp("exp-chat", 900, 2000, { category: "conversation" as never }),
+  ];
+
+  const selected = selectDirectTimelineExperiences(list, new Set(), "user-owner", "exp-dream");
+
+  assert.deepEqual(selected.map((e) => e.experience_id), ["exp-chat"]);
+});
