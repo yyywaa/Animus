@@ -320,3 +320,94 @@ fn pending_completion_never_authorizes_synced_stream_truncation() {
         2
     );
 }
+
+#[tokio::test]
+async fn http_preview_confirmation_restart_and_portable_recovery() {
+    use crate::network::{ApiState, build_api_router};
+    use crate::runtime::{CharacterConfig, NodeConfig, PluginRegistry};
+    use crate::storage::StoreHandle;
+    use serde_json::{Value, json};
+    use tower::ServiceExt;
+    let f = Fixture::new();
+    let key = f.db.db_key();
+    let vault = f.db.vault();
+    let store = StoreHandle::spawn(
+        SqliteStore::open_encrypted(&f.paths.ledger_db, key, vault.clone()).unwrap(),
+    );
+    let state = ApiState::new(
+        f.paths.clone(),
+        store.clone(),
+        PluginRegistry::new(),
+        NodeConfig::default_for_root(f.paths.root.clone()),
+    );
+    state
+        .save_character(&CharacterConfig::new_with_uuid(
+            f.cid, "Test", "hello", "mock",
+        ))
+        .unwrap();
+    let router = build_api_router(state.clone());
+    let request = |payload: Value| {
+        let app = router.clone();
+        async move {
+            let r = app
+                .oneshot(
+                    axum::http::Request::post("/api/v1/storage/compact-ledger")
+                        .header("host", "localhost")
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(payload.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = r.status().as_u16();
+            let bytes = axum::body::to_bytes(r.into_body(), 65536).await.unwrap();
+            (
+                status,
+                serde_json::from_slice::<Value>(&bytes).unwrap_or_default(),
+            )
+        }
+    };
+    assert_eq!(request(json!({})).await.0, 400);
+    assert_eq!(
+        request(json!({"confirm":true,"force_include_stale_active_days":0}))
+            .await
+            .0,
+        400
+    );
+    let (status, preview) = request(json!({"dry_run":true})).await;
+    assert_eq!(status, 200, "{preview}");
+    assert_eq!(preview["characters"][0]["rows"], 5, "{preview}");
+    assert_eq!(preview["local_only"], true);
+    assert_eq!(
+        request(json!({"confirm":true,"expected_cutoffs":{f.cid.to_string():4}}))
+            .await
+            .0,
+        409
+    );
+    assert_eq!(store.load_events(f.cid).await.unwrap().len(), 5);
+    assert!(!f.paths.root.join("archives").exists());
+    let (status, committed) =
+        request(json!({"confirm":true,"expected_cutoffs":{f.cid.to_string():5}})).await;
+    assert_eq!(status, 200, "{committed}");
+    assert!(store.load_events(f.cid).await.unwrap().is_empty());
+    let reopened = SqliteStore::open_encrypted(&f.paths.ledger_db, key, vault.clone()).unwrap();
+    let state = reopened.load_core_state(f.cid).unwrap();
+    assert!(state.experiences[&f.exp].stream_archived);
+    let password = Some("portable-ledger-test".to_owned());
+    let backup = archive::create(f.paths.clone(), store.clone(), password.clone())
+        .await
+        .unwrap();
+    let report = archive::restore(
+        &f.paths,
+        Some(&key),
+        backup.file_name().unwrap().to_str().unwrap(),
+        password,
+        false,
+    )
+    .unwrap();
+    let root = report.directory.unwrap();
+    let mut restored = SqliteStore::open_encrypted(&root.join("ledger.db"), key, vault).unwrap();
+    assert_eq!(restored.load_core_state(f.cid).unwrap(), state);
+    restored.ledger_cutoff(f.cid).unwrap();
+    assert_eq!(restored.load_events(f.cid).unwrap(), f.events);
+}

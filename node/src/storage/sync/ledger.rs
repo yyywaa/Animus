@@ -45,7 +45,11 @@ impl CloudSyncClient {
         Ok(())
     }
 
-    pub(crate) async fn drain_ledger(&self, signed: &Signed) -> Result<bool, String> {
+    pub(crate) async fn drain_ledger(
+        &self,
+        store: &StoreHandle,
+        signed: &Signed,
+    ) -> Result<bool, String> {
         let cid = signed.manifest.character_uuid;
         for _ in 0..3 {
             let result: serde_json::Value = self
@@ -58,6 +62,11 @@ impl CloudSyncClient {
                 .json()
                 .await
                 .map_err(|e| e.to_string())?;
+            if let Some(size) = result["size_after"].as_u64() {
+                store
+                    .d1_bytes
+                    .store(size, std::sync::atomic::Ordering::Relaxed);
+            }
             if result["more"] == false {
                 return Ok(true);
             }
@@ -95,7 +104,7 @@ impl CloudSyncClient {
                 .verify(k.verify_key(), &signed.owner_sig)
                 .map_err(|e| e.to_string())?;
         }
-        self.drain_ledger(&signed).await
+        self.drain_ledger(store, &signed).await
     }
     pub(super) async fn fetch_ledger(
         &self,

@@ -38,6 +38,21 @@ fn hash(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
 impl SqliteStore {
+    pub(crate) fn ledger_sizes(&self) -> Result<Vec<(Uuid, i64)>, StorageError> {
+        let mut stmt=self.conn.prepare("SELECT character_uuid,sum(bytes) FROM (
+            SELECT character_uuid,length(payload_enc) AS bytes FROM events WHERE sync_state!='rejected'
+            UNION ALL SELECT character_uuid,0 FROM committed_snapshots
+        ) GROUP BY character_uuid ORDER BY sum(bytes) DESC")?;
+        stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+            .map(|r| {
+                let (id, n) = r?;
+                Ok((
+                    Uuid::parse_str(&id).map_err(|_| invalid("invalid role id"))?,
+                    n,
+                ))
+            })
+            .collect()
+    }
     pub(crate) fn ledger_cutoff(&mut self, cid: Uuid) -> Result<u64, StorageError> {
         let row=self.conn.query_row("SELECT cutoff_cloud_seq,local_cutoff_seq FROM committed_snapshots WHERE character_uuid=?",[cid.to_string()],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,Option<i64>>(1)?))).optional()?;
         match row {
@@ -463,9 +478,9 @@ impl SqliteStore {
         // SQLite emits one result row per reclaimed page. Stepping just once
         // leaves almost all empty pages in the main SQLCipher file.
         {
-            let mut stmt=self.conn.prepare("PRAGMA incremental_vacuum")?;
-            let mut rows=stmt.query([])?;
-            while rows.next()?.is_some(){}
+            let mut stmt = self.conn.prepare("PRAGMA incremental_vacuum")?;
+            let mut rows = stmt.query([])?;
+            while rows.next()?.is_some() {}
         }
         self.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);")?;
         Ok(())

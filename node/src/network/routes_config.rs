@@ -38,11 +38,13 @@ async fn diagnostics(
     let settings = serde_json::to_value(state.config_snapshot().to_public())
         .map_err(|e| internal_err(e.to_string()))?;
     let policy = &settings["llm"]["policy"];
-    let db = state
+    let mut db = state
         .store
         .diagnostics(policy["rates"].to_string())
         .await
         .map_err(|e| internal_err(e.to_string()))?;
+    db["ledger_bytes"]=serde_json::json!(state.paths.ledger_db.metadata().ok().map(|m|m.len()));
+    db["d1_bytes"]=serde_json::json!(state.store.d1_bytes.load(std::sync::atomic::Ordering::Relaxed));
     Ok(Json(state.health.report(
         db,
         policy,

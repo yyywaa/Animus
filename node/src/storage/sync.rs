@@ -130,6 +130,8 @@ struct SyncConflictWire {
 #[derive(Debug, Deserialize)]
 struct SyncResponseWire {
     #[serde(default)]
+    size_after: Option<u64>,
+    #[serde(default)]
     latest_cutoff_cloud_seq:u64,
     #[serde(default)]
     conflicts: Vec<SyncConflictWire>,
@@ -510,6 +512,9 @@ impl CloudSyncClient {
             .await
             .map_err(|e| format!("invalid cloud sync response JSON: {e}"))?;
 
+        if let Some(size)=wire.size_after {
+            store.d1_bytes.store(size,std::sync::atomic::Ordering::Relaxed);
+        }
         if wire.latest_cutoff_cloud_seq<local_cutoff{return Err("cloud snapshot rollback".into())}
         if wire.latest_cutoff_cloud_seq>local_cutoff{
             self.fetch_ledger(store,cid,wire.latest_cutoff_cloud_seq).await?;

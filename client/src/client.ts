@@ -92,6 +92,8 @@ export class AnimusClient {
       tasks: [string, number, number][];
       history: Array<{ kind: string; time: number }>;
       storage: {
+        ledger_bytes?: number;
+        d1_bytes?: number;
         pending: number;
         usage: null | { calls: number; tokens: number; cost_nanos: number; unknown: number };
       };
@@ -984,6 +986,20 @@ export class AnimusClient {
       "/api/v1/backup/restore",
       { name, password, verify_only: verifyOnly },
     );
+  }
+
+  async compactLedger(options: {
+    dry_run: boolean;
+    confirm?: boolean;
+    force_include_stale_active_days?: number;
+    expected_cutoffs?: Record<string, number>;
+  }) {
+    return this.jsonRequest<{
+      local_only: boolean;
+      ledger_bytes: number;
+      d1_bytes: number;
+      characters: Array<{ character_uuid: string; rows?: number; cutoff?: number; blocked?: string; delete_pending?: boolean }>;
+    }>("POST", "/api/v1/storage/compact-ledger", options);
   }
 
   async triggerFullBackup(options?: {

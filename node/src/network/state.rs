@@ -1072,6 +1072,11 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
                 } else {
                     let result = bk_state.coordinator.run_full_backup(false, false).await;
                     bk_state.health.service("backup", result.is_ok());
+                    if let Ok(out)=&result
+                        && matches!(out.stream_upload, StreamUploadOutcome::Uploaded{..}|StreamUploadOutcome::SkippedCloudNotConfigured)
+                        && let Err(e)=super::routes_sync::maintain_ledger(&bk_state).await {
+                        eprintln!("ledger maintenance stopped: {e}");
+                    }
                     if let Ok(out) = &result {
                         if let StreamUploadOutcome::Failed { error } = &out.stream_upload {
                             eprintln!("backup saved, stream upload failed: {error}");
