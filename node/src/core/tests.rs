@@ -270,7 +270,10 @@ fn experience_visibility_and_reject_direct_to_group_transition() {
             peer_user_id: alice.clone()
         }
     );
-    assert_eq!(exp_after_recreate.participants, BTreeSet::from([alice.clone()]));
+    assert_eq!(
+        exp_after_recreate.participants,
+        BTreeSet::from([alice.clone()])
+    );
 
     let attempt_add_bob = make_event(
         char_uuid,
@@ -299,7 +302,10 @@ fn experience_visibility_and_reject_direct_to_group_transition() {
             peer_user_id: alice.clone()
         }
     );
-    assert_eq!(exp_after_update.participants, BTreeSet::from([alice.clone()]));
+    assert_eq!(
+        exp_after_update.participants,
+        BTreeSet::from([alice.clone()])
+    );
 }
 
 fn build_multi_user_fixture(
@@ -784,7 +790,10 @@ fn owner_key_rotated_updates_owner_user_id_clears_auth_claim_and_verifies_signat
             auth_claim: Some(bad_claim),
         },
     );
-    assert!(matches!(bad_policy_event, Err(CoreError::InvalidAuthClaim(_))));
+    assert!(matches!(
+        bad_policy_event,
+        Err(CoreError::InvalidAuthClaim(_))
+    ));
 
     let transcript_1 = owner_key_rotation_signing_bytes(
         char_uuid,
@@ -905,7 +914,10 @@ fn input_recorded_requires_non_empty_speaker_for_new_user_client_but_allows_lega
             speaker_user_id: None,
         },
     );
-    assert_eq!(missing_speaker, Err(CoreError::EmptyField("speaker_user_id")));
+    assert_eq!(
+        missing_speaker,
+        Err(CoreError::EmptyField("speaker_user_id"))
+    );
 
     // Deserializing legacy JSON without speaker_user_id succeeds with None and validates.
     let legacy_json = serde_json::json!({
@@ -991,8 +1003,9 @@ async fn locked_memory_slot_blocks_automatic_overwrites_and_rejects_stale_commit
     let dir = std::env::temp_dir().join(format!("animus-memlock-test-{}", Uuid::new_v4()));
     let paths = crate::storage::DataPaths::from_root(&dir);
     paths.ensure_dirs().unwrap();
-    let store =
-        crate::storage::StoreHandle::spawn(crate::storage::SqliteStore::open_in_data_dir(&paths).unwrap());
+    let store = crate::storage::StoreHandle::spawn(
+        crate::storage::SqliteStore::open_in_data_dir(&paths).unwrap(),
+    );
     let char_uuid = Uuid::now_v7();
     store
         .vault()
@@ -1120,7 +1133,10 @@ fn chat_system_message_is_byte_identical_to_legacy_identity_layout() {
         base.to_string(),
         format!("# Soul\n{}", super::DEFAULT_SOUL_BOOTSTRAP),
     ];
-    assert_eq!(super::build_identity_sections(&state, base), expected_sections);
+    assert_eq!(
+        super::build_identity_sections(&state, base),
+        expected_sections
+    );
     let expected_system = expected_sections.join("\n\n");
 
     let ctx = LocalContext::build_for_experience(
@@ -1155,8 +1171,8 @@ fn chat_system_message_is_byte_identical_to_legacy_identity_layout() {
 #[test]
 fn append_step_outputs_and_results_pairs_multiple_calls_and_multimodal_attachments() {
     use super::{
-        FunctionCallOutputContent, InputContentPart, MediaAttachment, MediaKind,
-        ModelOutputItem, ToolCallResult, append_step_outputs_and_results,
+        FunctionCallOutputContent, InputContentPart, MediaAttachment, MediaKind, ModelOutputItem,
+        ToolCallResult, append_step_outputs_and_results,
     };
 
     let outputs = vec![
@@ -1211,7 +1227,9 @@ fn append_step_outputs_and_results_pairs_multiple_calls_and_multimodal_attachmen
     append_step_outputs_and_results(&mut items, &outputs, &results);
     assert_eq!(items.len(), outputs.len() + 2);
     assert!(matches!(&items[0], ContextItem::Reasoning { .. }));
-    assert!(matches!(&items[1], ContextItem::Message { content, .. } if content == "calling two tools"));
+    assert!(
+        matches!(&items[1], ContextItem::Message { content, .. } if content == "calling two tools")
+    );
     assert!(matches!(&items[2], ContextItem::FunctionCall { call_id, .. } if call_id == "call_a"));
     assert!(matches!(&items[3], ContextItem::FunctionCall { call_id, .. } if call_id == "call_b"));
     match &items[4] {
@@ -1219,8 +1237,12 @@ fn append_step_outputs_and_results_pairs_multiple_calls_and_multimodal_attachmen
             assert_eq!(call_id, "call_a");
             match output {
                 FunctionCallOutputContent::Parts(parts) => {
-                    assert!(matches!(&parts[0], InputContentPart::InputText { text } if text == r#"{"attached":true}"#));
-                    assert!(matches!(&parts[1], InputContentPart::InputImage { image_url } if image_url == "data:image/png;base64,AA=="));
+                    assert!(
+                        matches!(&parts[0], InputContentPart::InputText { text } if text == r#"{"attached":true}"#)
+                    );
+                    assert!(
+                        matches!(&parts[1], InputContentPart::InputImage { image_url } if image_url == "data:image/png;base64,AA==")
+                    );
                 }
                 other => panic!("expected multimodal parts, got {other:?}"),
             }
@@ -1260,4 +1282,44 @@ fn append_step_outputs_and_results_pairs_multiple_calls_and_multimodal_attachmen
         .filter(|item| matches!(item, ContextItem::FunctionCallOutput { .. }))
         .count();
     assert_eq!(output_count, 2, "each requested call gets one error output");
+}
+
+#[test]
+fn snapshot_replays_every_split_and_rejects_foreign_character() {
+    let cid = Uuid::now_v7();
+    let mut events: Vec<_> = (1..10)
+        .map(|i| {
+            make_event(
+                cid,
+                i,
+                "mac",
+                EventPayload::DreamCheckpointRecorded {
+                    experience_id: Uuid::now_v7(),
+                    digested_event_ids: vec![Uuid::now_v7()],
+                },
+            )
+        })
+        .collect();
+    events.push(events[0].clone());
+    let mut base = CoreState::new(cid);
+    base.memories.insert(
+        MemorySlot::PrivateRecent { user_id:"alice".into() },
+        Default::default(),
+    );
+    for i in 0..=events.len() {
+        let snap = super::CoreStateSnapshot {
+            schema_version: super::CORE_STATE_SNAPSHOT_VERSION,
+            character_uuid: cid,
+            cutoff_cloud_seq: i as u64,
+            local_cutoff_seq: None,
+            state: CoreState::fold_from(base.clone(), &events[..i]),
+        };
+        let decoded: super::CoreStateSnapshot =
+            serde_json::from_slice(&serde_json::to_vec(&snap).unwrap()).unwrap();
+        assert!(!decoded.matches(Uuid::now_v7(), i as u64));
+        assert_eq!(
+            CoreState::fold_from(decoded.state, &events[i..]),
+            CoreState::fold_from(base.clone(), &events)
+        );
+    }
 }

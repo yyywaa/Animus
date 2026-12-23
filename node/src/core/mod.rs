@@ -31,6 +31,6 @@ pub use skills::{
     validate_skill_path,
 };
 pub use state::{
-    CheckpointRecord, CoreState, ExperienceSummary, ExperienceVisibilityScope, MemoryDoc,
+    CheckpointRecord, CoreState, CoreStateSnapshot, CORE_STATE_SNAPSHOT_VERSION, ExperienceSummary, ExperienceVisibilityScope, MemoryDoc,
     OpenConflict, is_experience_visible,
 };
