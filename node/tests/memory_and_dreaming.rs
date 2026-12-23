@@ -1331,3 +1331,318 @@ async fn snow_in_compact_expands_into_note_memory_and_waking_letter_across_resta
     ));
     assert_eq!(llm_concrete.call_count(), calls_after_first);
 }
+
+#[tokio::test]
+async fn dream_lifecycle_e2e_scope_isolation_restart_and_selective_cleanup() {
+    use std::sync::atomic::AtomicBool;
+
+    use animus_node::network::{ApiState, build_api_router};
+    use animus_node::runtime::{DreamRunConfig, DreamStopReason, DreamingEngine, NodeConfig};
+    use animus_node::storage::sqlite::ExperienceQuery;
+    use tower::ServiceExt;
+
+    let fixture = DreamFixture::new();
+    let dir = TempDir::new("dream-e2e-acceptance");
+    let paths = DataPaths::from_root(dir.path.clone());
+    paths.ensure_dirs().unwrap();
+    let mut cfg = NodeConfig::default_for_root(dir.path.clone());
+    cfg.device_id = "mac".into();
+
+    let checkpoint_id = fixture.checkpoint_event_id;
+    let note = "NOTE: 我还惦记着那场雪。";
+    let recent_update = "调同步调到一半，usr_owner 跟我说，长沙下了好大的雪。";
+    let owner_calls = Arc::new(AtomicUsize::new(0));
+    let owner_counter = owner_calls.clone();
+    let (llm_concrete, llm) = semantic_llm(move |call| {
+        let is_owner_scope = call.tools.iter().any(|tool| {
+            tool.get("name").and_then(|name| name.as_str()) == Some("skill_upsert_file")
+        });
+        if !is_owner_scope {
+            return Ok(vec![message("scope done")]);
+        }
+        match owner_counter.fetch_add(1, Ordering::SeqCst) {
+            0 => {
+                let text = call.text();
+                assert!(text.contains(&format!("latest_checkpoint_id={checkpoint_id}")));
+                assert!(text.contains("covered_time_range="));
+                assert!(text.contains("E1_POST_COMPACT_SYNC_MSG"));
+                assert!(text.contains("E2_SYNC_DEBUG_MSG"));
+                assert!(!text.contains("E1_COVERED_OLD_MSG"));
+                Ok(vec![ModelOutputItem::ToolCall {
+                    call_id: "expand_snow".into(),
+                    tool_name: "experience_expand_compact".into(),
+                    arguments_json: json!({
+                        "checkpoint_id": checkpoint_id.to_string(),
+                        "include_previous": false
+                    })
+                    .to_string(),
+                }])
+            }
+            1 => {
+                assert!(call.text().contains("长沙下了好大的雪"));
+                Ok(vec![
+                    ModelOutputItem::ToolCall {
+                        call_id: "update_recent".into(),
+                        tool_name: "memory_update_private".into(),
+                        arguments_json: json!({
+                            "layer": "recent",
+                            "content": recent_update
+                        })
+                        .to_string(),
+                    },
+                    ModelOutputItem::ToolCall {
+                        call_id: "leave_note".into(),
+                        tool_name: "dream_leave_note".into(),
+                        arguments_json: json!({"summary": note}).to_string(),
+                    },
+                ])
+            }
+            _ => Ok(vec![message("owner dream done")]),
+        }
+    });
+
+    let sqlite = SqliteStore::open_in_data_dir(&paths).unwrap();
+    sqlite
+        .vault()
+        .write()
+        .unwrap()
+        .ensure_character_dek(fixture.character_a)
+        .unwrap();
+    let store = StoreHandle::spawn(sqlite);
+    let state = ApiState::new(paths.clone(), store, PluginRegistry::new(), cfg.clone())
+        .with_llm_override(llm.clone());
+    state
+        .save_character(&CharacterConfig::new_with_uuid(
+            fixture.character_a,
+            "Cloudra",
+            "BE_BASE",
+            "mock-model",
+        ))
+        .unwrap();
+    fixture.seed_a(&state.store).await;
+
+    let updated = state.run_scheduled_dreaming_once().await.unwrap();
+    assert_eq!(updated, 1, "scheduled dreaming should process the fixture");
+
+    let (core, _events) = state
+        .store
+        .load_state_and_events(fixture.character_a)
+        .await
+        .unwrap();
+    let dreams: Vec<_> = core
+        .experiences
+        .values()
+        .filter(|exp| exp.category == ExperienceCategory::Dream)
+        .collect();
+    assert_eq!(dreams.len(), 3, "one Dream experience per privacy scope");
+    let owner_dream = dreams
+        .iter()
+        .find(|exp| matches!(
+            exp.kind,
+            ExperienceKind::Direct { ref peer_user_id } if peer_user_id == &fixture.owner
+        ))
+        .expect("owner Direct dream");
+    let peer_dream = dreams
+        .iter()
+        .find(|exp| matches!(
+            exp.kind,
+            ExperienceKind::Direct { ref peer_user_id } if peer_user_id == &fixture.friend
+        ))
+        .expect("peer Direct dream");
+    let group_dream = dreams
+        .iter()
+        .find(|exp| matches!(exp.kind, ExperienceKind::Group))
+        .expect("group dream");
+    assert_eq!(owner_dream.summary.as_deref(), Some(note));
+    assert_eq!(owner_dream.status, ExperienceStatus::Completed);
+    assert_eq!(peer_dream.status, ExperienceStatus::Completed);
+    assert_eq!(group_dream.status, ExperienceStatus::Completed);
+    assert_eq!(
+        core.memory_content(&MemorySlot::PrivateRecent {
+            user_id: fixture.owner.clone()
+        }),
+        recent_update
+    );
+
+    let calls = llm_concrete.calls();
+    let owner_calls = calls
+        .iter()
+        .filter(|call| call.text().contains("Changed Experiences (owner_direct)"))
+        .count();
+    let peer_calls = calls
+        .iter()
+        .filter(|call| call.text().contains("Changed Experiences (peer_direct)"))
+        .count();
+    let group_calls = calls
+        .iter()
+        .filter(|call| call.text().contains("Changed Experiences (group)"))
+        .collect::<Vec<_>>();
+    assert_eq!(owner_calls, 3, "owner scope expands compact, updates, and finishes");
+    assert_eq!(peer_calls, 1);
+    assert_eq!(group_calls.len(), 1);
+    let group_call = group_calls[0];
+    assert!(
+        !group_call.tools.iter().any(|tool| {
+            matches!(
+                tool.get("name").and_then(|name| name.as_str()),
+                Some("memory_update_private" | "skill_upsert_file" | "skill_delete")
+            )
+        }),
+        "Group dream tools must not expose private or skill writes"
+    );
+    let group_text = group_call.text();
+    assert!(!group_text.contains("FRIEND_ONLY_SECRET_TOKEN"));
+    assert!(!group_text.contains("E1_POST_COMPACT_SYNC_MSG"));
+    assert!(!group_text.contains("PrivateRecent"));
+    assert!(!group_text.contains("PrivateLongTerm"));
+
+    // Restart / reload from SQLite.
+    drop(state);
+    let reopened = SqliteStore::open_in_data_dir(&paths).unwrap();
+    let store = StoreHandle::spawn(reopened);
+    let state = ApiState::new(paths.clone(), store, PluginRegistry::new(), cfg)
+        .with_llm_override(llm.clone());
+    let (core, events) = state
+        .store
+        .load_state_and_events(fixture.character_a)
+        .await
+        .unwrap();
+    assert_eq!(
+        core.resolve_active_experience_for_device("mac"),
+        Some(fixture.exp_owner_1),
+        "Dream experiences must never hijack the active daytime chat"
+    );
+    let owner_ctx = LocalContext::build_for_experience(
+        &core,
+        "Base",
+        fixture.exp_owner_1,
+        &core.policy,
+        20,
+        &events,
+    );
+    let owner_ctx_json = serde_json::to_string(owner_ctx.items()).unwrap();
+    let conversation_pos = owner_ctx_json.find("[experience_directory]").unwrap();
+    let dream_pos = owner_ctx_json.find("[recent_dreams]").unwrap();
+    let note_pos = owner_ctx_json.find(note).unwrap();
+    assert!(
+        conversation_pos < dream_pos && dream_pos < note_pos,
+        "dream summaries must be exposed in a separate directory section"
+    );
+
+    let calls_before_rerun = llm_concrete.call_count();
+    let second = DreamingEngine::run(
+        DreamRunConfig {
+            character_uuid: fixture.character_a,
+            character_id: "cloudra",
+            base_instructions: "BE_BASE",
+            device_id: "mac",
+            model: "mock-model",
+            reasoning_effort: None,
+            emit_stream: None,
+            emit_state: None,
+        },
+        &state.store,
+        &llm,
+        None,
+        None,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(second.stop_reason, DreamStopReason::Completed);
+    assert!(matches!(second.outcome, DreamOutcome::SkippedNoNewEvents));
+    assert_eq!(
+        llm_concrete.call_count(),
+        calls_before_rerun,
+        "the Dream experiences themselves must never be re-queued"
+    );
+
+    // Selective cleanup through the public compact-ledger API.
+    let app = build_api_router(state.clone());
+    let request = |payload: Value| {
+        let app = app.clone();
+        async move {
+            let response = app
+                .oneshot(
+                    axum::http::Request::post("/api/v1/storage/compact-ledger")
+                        .header("host", "localhost")
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(payload.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status().as_u16();
+            let bytes = axum::body::to_bytes(response.into_body(), 65536).await.unwrap();
+            (
+                status,
+                serde_json::from_slice::<Value>(&bytes).unwrap_or_default(),
+            )
+        }
+    };
+    let owner_dream_id = owner_dream.experience_id;
+    let (status, preview) = request(json!({
+        "dry_run": true,
+        "experience_ids": [owner_dream_id.to_string()]
+    }))
+    .await;
+    assert_eq!(status, 200, "{preview}");
+    assert_eq!(preview["selective"], true);
+    assert!(preview["characters"][0]["rows"].as_u64().unwrap() >= 1);
+    assert!(
+        !state
+            .store
+            .load_experience_stream(&fixture.character_a.to_string(), owner_dream_id)
+            .await
+            .unwrap()
+            .is_empty(),
+        "dry-run must keep the hot Dream stream"
+    );
+
+    let (status, confirmed) = request(json!({
+        "dry_run": false,
+        "confirm": true,
+        "experience_ids": [owner_dream_id.to_string()]
+    }))
+    .await;
+    assert_eq!(status, 200, "{confirmed}");
+    let cleaned = state.store.load_core_state(fixture.character_a).await.unwrap();
+    assert!(cleaned.experiences[&owner_dream_id].stream_archived);
+    assert_eq!(
+        cleaned.experiences[&owner_dream_id].summary.as_deref(),
+        Some(note)
+    );
+    assert!(
+        state
+            .store
+            .load_experience_stream(&fixture.character_a.to_string(), owner_dream_id)
+            .await
+            .unwrap()
+            .is_empty(),
+        "selected Dream stream must be evicted"
+    );
+    assert!(
+        !state
+            .store
+            .load_experience_stream(&fixture.character_a.to_string(), fixture.exp_owner_1)
+            .await
+            .unwrap()
+            .is_empty(),
+        "daytime conversation streams must remain hot"
+    );
+    let hits = state
+        .store
+        .search_experiences(
+            fixture.character_a,
+            ExperienceQuery {
+                query: "NOTE".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        hits.iter().any(|hit| hit.experience_id == owner_dream_id.to_string()),
+        "archived Dream summary must remain searchable"
+    );
+}
