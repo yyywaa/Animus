@@ -1237,14 +1237,14 @@ export const App: React.FC = () => {
       {(isCurrentDreaming || currentDreamFeedback) && (
         <div
           role="status"
-          className="px-4 py-1.5 text-xs border-b border-[var(--border)] bg-[var(--surface)] flex items-center justify-between gap-3 shrink-0"
+          className="relative px-10 py-1.5 text-xs border-b border-[var(--border)] bg-[var(--surface)] flex items-center justify-center gap-2 shrink-0"
         >
-          <div className="flex items-center gap-2 min-w-0">
+          <div className="flex items-center justify-center gap-2 min-w-0">
             {isCurrentDreaming && (
               <span className="inline-block w-2 h-2 rounded-full bg-[var(--accent)] animate-pulse shrink-0" />
             )}
             <span
-              className={`truncate ${
+              className={`truncate text-center ${
                 currentDreamFeedback?.tone === "error"
                   ? "text-[var(--danger)]"
                   : currentDreamFeedback?.tone === "ok"
@@ -1264,7 +1264,7 @@ export const App: React.FC = () => {
             <button
               type="button"
               onClick={() => setDreamFeedback(null)}
-              className="text-[11px] text-[var(--fg-muted)] hover:text-[var(--fg)] cursor-pointer shrink-0"
+              className="absolute right-3 text-[11px] text-[var(--fg-muted)] hover:text-[var(--fg)] cursor-pointer"
             >
               ×
             </button>
