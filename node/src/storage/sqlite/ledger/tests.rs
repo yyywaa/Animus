@@ -1,0 +1,235 @@
+use super::*;
+use crate::core::{CharacterPolicy, InputOrigin};
+use crate::storage::{DataPaths, SyncedAck};
+use std::collections::BTreeSet;
+
+struct Fixture {
+    paths: DataPaths,
+    db: SqliteStore,
+    cid: Uuid,
+    exp: Uuid,
+    events: Vec<EventEnvelope>,
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.paths.root);
+    }
+}
+impl Fixture {
+    fn new() -> Self {
+        let paths = DataPaths::from_root(
+            std::env::temp_dir().join(format!("ledger-test-{}", Uuid::new_v4())),
+        );
+        let mut db = SqliteStore::open_in_data_dir(&paths).unwrap();
+        let cid = Uuid::now_v7();
+        let exp = Uuid::now_v7();
+        db.vault.write().unwrap().ensure_character_dek(cid).unwrap();
+        let owner = db.vault.read().unwrap().user_id().unwrap();
+        let event = |payload| {
+            EventEnvelope::new(Uuid::now_v7(), cid, 1700000000000, "mac", payload).unwrap()
+        };
+        let message = event(EventPayload::InputRecorded {
+            experience_id: exp,
+            origin: InputOrigin::UserClient,
+            speaker_user_id: Some(owner.clone()),
+            content: "cold stream private marker".into(),
+        });
+        let id = message.event_id;
+        let events = vec![
+            event(EventPayload::CharacterPolicyUpdated {
+                policy: CharacterPolicy::new(&owner),
+                base_revision: 0,
+                auth_claim: None,
+            }),
+            event(EventPayload::ExperienceCreated {
+                experience_id: exp,
+                title: Some("冬日初雪".into()),
+                summary: Some("长沙".into()),
+                kind: ExperienceKind::Direct {
+                    peer_user_id: owner.clone(),
+                },
+                participants: BTreeSet::from([owner]),
+                tags: BTreeSet::from(["winter".into()]),
+            }),
+            message,
+            event(EventPayload::ExperienceUpdated {
+                experience_id: exp,
+                title: None,
+                summary: None,
+                status: Some(ExperienceStatus::Completed),
+                participants: None,
+                tags: None,
+                stream_tip: Some(id),
+                source_endpoint: None,
+            }),
+            event(EventPayload::DreamCheckpointRecorded {
+                experience_id: exp,
+                digested_event_ids: vec![id],
+            }),
+        ];
+        db.append_local_batch(&events).unwrap();
+        Self {
+            paths,
+            db,
+            cid,
+            exp,
+            events,
+        }
+    }
+    fn sync(&mut self) {
+        for channel in [SyncChannel::Priority, SyncChannel::Stream] {
+            let acked = self
+                .events
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.payload.sync_channel() == channel)
+                .map(|(i, e)| SyncedAck {
+                    event_id: e.event_id,
+                    cloud_seq: i as u64 + 1,
+                })
+                .collect();
+            self.db
+                .apply_sync_batch(&SyncBatch {
+                    channel,
+                    acked,
+                    rejected_event_ids: vec![],
+                    remote_events: vec![],
+                    conflicts: Default::default(),
+                    new_cursor: Some((self.cid, self.events.len() as u64)),
+                })
+                .unwrap();
+        }
+    }
+    fn prepare(&self, local: bool, dry_run: bool) -> Preview {
+        self.db
+            .prepare_ledger(Prepare {
+                cid: self.cid,
+                local,
+                stale_before: None,
+                dry_run,
+            })
+            .unwrap()
+    }
+}
+
+#[test]
+fn offline_adoption_rejects_forgery_preserves_pending_and_directory() {
+    let mut f = Fixture::new();
+    f.sync();
+    assert_eq!(f.prepare(false, true).rows, 5);
+    assert!(!f.paths.root.join("archives").exists());
+    let p = f.prepare(false, false).package.unwrap();
+    let peer_paths = DataPaths::from_root(f.paths.root.join("peer"));
+    let mut peer =
+        SqliteStore::open_encrypted(&peer_paths.ledger_db, [7; 32], f.db.vault()).unwrap();
+    let mut pending = f.events[2].clone();
+    pending.event_id = Uuid::now_v7();
+    peer.append_local(&pending).unwrap();
+    let mut forged = p.clone();
+    forged.signed.manifest.cutoff_cloud_seq += 1;
+    assert!(peer.adopt_ledger(forged, false).is_err());
+    let mut corrupt = p.clone();
+    corrupt.archive[0] ^= 1;
+    assert!(peer.adopt_ledger(corrupt, false).is_err());
+    assert_eq!(peer.get_cursor(f.cid, SyncChannel::Stream).unwrap(), 0);
+    peer.adopt_ledger(p.clone(), false).unwrap();
+    peer.adopt_ledger(p, false).unwrap();
+    assert_eq!(peer.load_events(f.cid).unwrap(), vec![pending]);
+    assert_eq!(peer.get_cursor(f.cid, SyncChannel::Priority).unwrap(), 5);
+    assert!(peer.load_core_state(f.cid).unwrap().experiences[&f.exp].stream_archived);
+    for query in ["冬日初雪", "长沙", "winter"] {
+        let hits = peer
+            .search_experiences(
+                f.cid,
+                ExperienceQuery {
+                    query: query.into(),
+                    tags: vec!["winter".into()],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn worker_sqlcipher_offline_round_trip() {
+    use animus_crypto::{CharacterAuthClaim, DeviceDelegation, DeviceTrustTier};
+    use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+    use serde_json::json;
+    use std::process::{Command, Stdio};
+    let mut f = Fixture::new();
+    let mut records = vec![];
+    for event in &f.events {
+        let row=f.db.conn.query_row("SELECT local_seq,event_id,character_uuid,channel,event_type,experience_id,slot_key,base_revision,resolves_conflict_id,occurred_at,source_device_id,dek_version,payload_enc,cloud_seq,sync_state FROM events WHERE event_id=?",[event.event_id.to_string()],read_raw_event_row).unwrap();
+        records.push(EncryptedEventWire::from_stored(
+            &f.db.decrypt_raw_row(row).unwrap(),
+        ));
+    }
+    f.sync();
+    let p = f.prepare(false, false).package.unwrap();
+    let now = p.signed.manifest.issued_at;
+    let input = {
+        let v = f.db.vault.read().unwrap();
+        let owner = v.user_signing_key().unwrap();
+        let device = v.device_sig_key();
+        let delegation = DeviceDelegation::sign(
+            owner,
+            "mac",
+            device.verify_key().clone(),
+            v.device_kem_key().public_key(),
+            DeviceTrustTier::FullTerritory,
+            now - 1,
+            None,
+        )
+        .unwrap();
+        let claim = CharacterAuthClaim::sign(
+            owner,
+            f.cid,
+            1,
+            1,
+            BTreeSet::from(["mac".into()]),
+            Default::default(),
+            now - 1,
+            None,
+        )
+        .unwrap();
+        json!({"events":records,"now":now,"claim":claim,"pk":owner.verify_key(),"device":B64.encode(&*device.to_bytes()),"delegation":delegation,"signed":p.signed,"snapshot":B64.encode(&p.snapshot),"archive":B64.encode(&p.archive),"exp":f.exp})
+    };
+    let mut child = Command::new("node")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../cloud/tests/helpers/ledger_roundtrip.ts"
+        ))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    serde_json::to_writer(child.stdin.take().unwrap(), &input).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let response: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let peer =
+        SqliteStore::open_encrypted(&f.paths.root.join("peer/ledger.db"), [8; 32], f.db.vault())
+            .unwrap();
+    let store = crate::storage::StoreHandle::spawn(peer);
+    let package = Package {
+        signed: serde_json::from_value(response["signed"].clone()).unwrap(),
+        archive: B64.decode(response["archive"].as_str().unwrap()).unwrap(),
+        snapshot: B64.decode(response["snapshot"].as_str().unwrap()).unwrap(),
+    };
+    store.adopt_ledger(package, false).await.unwrap();
+    let opened = crate::runtime::tools::memory::read_experience_open(
+        &store,
+        None,
+        None,
+        f.cid,
+        Some(f.exp),
+        crate::core::ExperienceVisibilityScope::Chat,
+        &json!({"experience_id":f.exp}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(opened["archived"], true);
+    assert_eq!(opened["events"], json!([]));
+}

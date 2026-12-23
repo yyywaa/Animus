@@ -8,7 +8,7 @@ pub mod hybrid_sig;
 pub mod xwing_wrap;
 
 pub use claims::{
-    CHARACTER_AUTH_CLAIM_VERSION, CharacterAuthClaim, DEFAULT_AUTH_CLAIM_TTL_MS,
+    CHARACTER_AUTH_CLAIM_VERSION, CharacterAuthClaim, CompactionManifest, DEFAULT_AUTH_CLAIM_TTL_MS,
     DEVICE_DELEGATION_VERSION, DeviceDelegation, DeviceTrustTier, PeerScope,
 };
 #[cfg(feature = "rng")]

@@ -1,3 +1,4 @@
+use super::sqlite::ledger::{Package,Prepare,Preview};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::thread;
@@ -18,6 +19,9 @@ use super::vault::LocalVault;
 const CHANNEL_CAPACITY: usize = 256;
 
 enum DbCommand {
+    AdoptLedger { package:Package,local:bool,reply:oneshot::Sender<Result<(),StorageError>> },
+    PrepareLedger { request:Prepare,reply:oneshot::Sender<Result<Preview,StorageError>> },
+    LedgerCutoff { cid:Uuid,reply:oneshot::Sender<Result<u64,StorageError>> },
     AppendLocal {
         event: EventEnvelope,
         reply: oneshot::Sender<Result<AppendOutcome, StorageError>>,
@@ -188,6 +192,18 @@ pub struct StoreHandle {
 }
 
 impl StoreHandle {
+    pub(crate) async fn adopt_ledger(&self,package:Package,local:bool)->Result<(),StorageError>{
+        let (reply,rx)=oneshot::channel();
+        self.send(DbCommand::AdoptLedger{package,local,reply},rx).await
+    }
+    pub(crate) async fn prepare_ledger(&self,request:Prepare)->Result<Preview,StorageError>{
+        let (reply,rx)=oneshot::channel();
+        self.send(DbCommand::PrepareLedger{request,reply},rx).await
+    }
+    pub(crate) async fn ledger_cutoff(&self,cid:Uuid)->Result<u64,StorageError>{
+        let (reply,rx)=oneshot::channel();
+        self.send(DbCommand::LedgerCutoff{cid,reply},rx).await
+    }
     pub fn spawn(mut store: SqliteStore) -> Self {
         let media_root = store.media_root();
         let db_key = Arc::new(Zeroizing::new(store.db_key()));
@@ -198,6 +214,9 @@ impl StoreHandle {
             .spawn(move || {
                 while let Some(cmd) = rx.blocking_recv() {
                     match cmd {
+                        DbCommand::AdoptLedger{package,local,reply}=>{let _=reply.send(store.adopt_ledger(package,local));}
+                        DbCommand::PrepareLedger{request,reply}=>{let _=reply.send(store.prepare_ledger(request));}
+                        DbCommand::LedgerCutoff{cid,reply}=>{let _=reply.send(store.ledger_cutoff(cid));}
                         DbCommand::AppendLocal { event, reply } => {
                             let _ = reply.send(store.append_local(&event));
                         }

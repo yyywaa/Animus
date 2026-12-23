@@ -187,6 +187,10 @@ impl Entry {
                 "" => matches!(self.name.as_str(), "ledger.db" | "config.json"),
                 "characters" => self.name.ends_with(".json"),
                 "media" | "blobs" => true,
+                folder if folder.starts_with("archives/") => {
+                    let id = &folder[9..];
+                    Uuid::parse_str(id).is_ok_and(|value| value.to_string() == id)
+                }
                 _ => false,
             }
         {
@@ -305,7 +309,9 @@ fn pack(
     if cfg_path.is_file() {
         let mut cfg: NodeConfig = serde_json::from_slice(&fs::read(cfg_path)?)?;
         collect_media(paths, &cfg, media_candidates, scratch)?;
-        for connection in cfg.llm.connections.values_mut() { connection.api_key.clear(); }
+        for connection in cfg.llm.connections.values_mut() {
+            connection.api_key.clear();
+        }
         cfg.cloud.sync_token = None;
         cfg.cloud.sync_url = None;
         let redacted = scratch.join("config.json");
@@ -334,6 +340,25 @@ fn pack(
                 continue;
             }
             add(&mut records, &mut out, &file.path(), sub)?;
+        }
+    }
+    let cold = paths.root.join("archives");
+    if cold.try_exists()? {
+        if !cold.symlink_metadata()?.is_dir() {
+            return Err(invalid("Invalid cold archive root"));
+        }
+        for dir in fs::read_dir(cold)? {
+            let dir = dir?;
+            if !dir.file_type()?.is_dir() {
+                return Err(invalid("Invalid cold archive directory"));
+            }
+            let folder = format!("archives/{}", dir.file_name().to_string_lossy());
+            for entry in fs::read_dir(dir.path())? {
+                let file = entry?;
+                if file.file_name().to_string_lossy().starts_with("compact-") {
+                    add(&mut records, &mut out, &file.path(), &folder)?;
+                }
+            }
         }
     }
     // Authenticated empty descriptor seals the final entry. EOF alone is never accepted.
@@ -368,7 +393,9 @@ fn check_ledger(path: &Path, db_key: Option<&[u8; 32]>, require_unlock: bool) ->
                 return Err(invalid("Missing SQLCipher database key"));
             }
             if meta.len() < 4096 || meta.len() % 4096 != 0 {
-                return Err(invalid("Encrypted SQLCipher ledger has invalid page alignment"));
+                return Err(invalid(
+                    "Encrypted SQLCipher ledger has invalid page alignment",
+                ));
             }
             return Ok(());
         };
@@ -380,7 +407,9 @@ fn check_ledger(path: &Path, db_key: Option<&[u8; 32]>, require_unlock: bool) ->
             // SQLCipher db_key. Outer Argon2id + XChaCha20-Poly1305 AEAD already
             // authenticated the file bytes; verify page alignment here.
             if meta.len() < 4096 || meta.len() % 4096 != 0 {
-                return Err(invalid("Encrypted SQLCipher ledger has invalid page alignment"));
+                return Err(invalid(
+                    "Encrypted SQLCipher ledger has invalid page alignment",
+                ));
             }
             return Ok(());
         }
@@ -473,7 +502,10 @@ pub fn restore(
     let secret = if is_auto {
         local_key(&paths.root, false)?
     } else if name.ends_with(".animus") {
-        Zeroizing::new(pass.ok_or_else(|| invalid("Password required"))?.into_bytes())
+        Zeroizing::new(
+            pass.ok_or_else(|| invalid("Password required"))?
+                .into_bytes(),
+        )
     } else {
         return Err(invalid("Unknown backup type"));
     };
@@ -566,6 +598,11 @@ mod tests {
         let (_dir, paths, store) = test_paths_and_store();
         let db_key = store.db_key.clone();
 
+        let cold = PathBuf::from("archives")
+            .join(Uuid::new_v4().to_string())
+            .join("compact-12.tar.zst.enc");
+        fs::create_dir_all(paths.root.join(&cold).parent().unwrap()).unwrap();
+        fs::write(paths.root.join(&cold), b"ciphertext").unwrap();
         // Short passphrase rejected.
         assert!(
             create(paths.clone(), store.clone(), Some("short".into()))
@@ -618,6 +655,7 @@ mod tests {
         .expect("restore portable archive");
         let target = restored.directory.expect("restored directory");
         assert!(target.join("ledger.db").is_file());
+        assert_eq!(fs::read(target.join(cold)).unwrap(), b"ciphertext");
 
         // Truncation (missing end sentinel) is rejected.
         let mut raw = fs::read(&archive).unwrap();
@@ -652,4 +690,80 @@ mod tests {
         assert!(report.files >= 1);
         assert!(report.directory.is_none());
     }
+}
+
+// Only encrypted event records and the sealed snapshot enter the scratch directory.
+// Require both codecs and verify the complete round trip before publishing a cutoff.
+pub(super) fn cold_pack(
+    root: &Path,
+    key: &[u8; 32],
+    binding: &[u8],
+    records: &[u8],
+) -> io::Result<Vec<u8>> {
+    let scratch = Scratch::new(root)?;
+    let run = |name: &str, args: &[&str]| -> io::Result<Vec<u8>> {
+        let result = std::process::Command::new(name)
+            .current_dir(&scratch.0)
+            .env_remove("TAR_OPTIONS")
+            .args(args)
+            .output()?;
+        if !result.status.success() {
+            return Err(invalid("Cold archive codec failed"));
+        }
+        Ok(result.stdout)
+    };
+    fs::write(scratch.0.join("ledger.json"), records)?;
+    run("tar", &["-cf", "archive.tar", "ledger.json"])?;
+    let compressed = run("zstd", &["-q", "-c", "archive.tar"])?;
+    let mut nonce = [0; 24];
+    getrandom::fill(&mut nonce).map_err(|_| invalid("RNG unavailable"))?;
+    let cipher = XChaCha20Poly1305::new(key.into());
+    let sealed = cipher
+        .encrypt(
+            (&nonce).into(),
+            Payload {
+                msg: &compressed,
+                aad: binding,
+            },
+        )
+        .map_err(|_| invalid("Archive encryption failed"))?;
+    let decoded = cipher
+        .decrypt(
+            (&nonce).into(),
+            Payload {
+                msg: &sealed,
+                aad: binding,
+            },
+        )
+        .map_err(|_| invalid("Archive authentication failed"))?;
+    fs::write(scratch.0.join("verify.zst"), decoded)?;
+    run("zstd", &["-q", "-d", "verify.zst", "-o", "verify.tar"])?;
+    if run("tar", &["-xOf", "verify.tar", "ledger.json"])? != records {
+        return Err(invalid("Cold copy mismatch"));
+    }
+    Ok([nonce.as_slice(), &sealed].concat())
+}
+
+pub(super) fn persist_cold(root: &Path, cid: Uuid, name: &str, data: &[u8]) -> io::Result<()> {
+    let dir = root.join("archives").join(cid.to_string());
+    fs::create_dir_all(&dir)?;
+    if !dir.symlink_metadata()?.is_dir() || !root.join("archives").symlink_metadata()?.is_dir() {
+        return Err(invalid("Linked archive directory"));
+    }
+    let target = dir.join(name);
+    if !target.try_exists()? {
+        let tmp = dir.join(format!(".writing-{}", Uuid::new_v4()));
+        let mut out = exclusive(&tmp)?;
+        out.write_all(data)?;
+        out.sync_all()?;
+        drop(out);
+        fs::hard_link(&tmp, &target)?;
+        fs::remove_file(tmp)?;
+        #[cfg(unix)]
+        File::open(&dir)?.sync_all()?;
+    }
+    if !target.symlink_metadata()?.is_file() || fs::read(target)? != data {
+        return Err(invalid("Archive readback mismatch"));
+    }
+    Ok(())
 }

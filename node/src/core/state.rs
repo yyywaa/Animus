@@ -55,6 +55,10 @@ pub struct ExperienceSummary {
     pub created_at: i64,
     pub last_active_at: i64,
     pub latest_checkpoint_id: Option<Uuid>,
+    #[serde(default)]
+    pub stream_archived: bool,
+    #[serde(default)]
+    pub directory_event_id: Option<Uuid>,
     pub stream_tip: Option<Uuid>,
     pub source_endpoint: Option<String>,
     pub(crate) kind_established: bool,
@@ -208,6 +212,34 @@ impl CoreState {
             state.apply_in_place(event);
         }
         state
+    }
+
+    /// Only call on a prefix state. Never trim IDs from the live tail.
+    pub fn compact_for_cutoff(&mut self, prefix: &[EventEnvelope]) {
+        for event in prefix {
+            if event.payload.sync_channel() != super::SyncChannel::Stream {
+                continue;
+            }
+            let Some(exp) = event
+                .payload
+                .experience_id()
+                .and_then(|id| self.experiences.get_mut(&id))
+            else {
+                continue;
+            };
+            exp.stream_archived = true;
+            if exp.stream_tip == Some(event.event_id) {
+                exp.stream_tip = None;
+            }
+            if exp.status == ExperienceStatus::Completed
+                && self.dream_digested_event_ids.remove(&event.event_id)
+            {
+                self.seen_event_ids.remove(&event.event_id);
+                for doc in self.memories.values_mut() {
+                    doc.digested_event_ids.remove(&event.event_id);
+                }
+            }
+        }
     }
 
     pub fn apply(&self, event: &EventEnvelope) -> Self {
@@ -391,6 +423,7 @@ impl CoreState {
                             exp.participants = normalized_participants.clone();
                             exp.kind_established = true;
                         }
+                        exp.directory_event_id = Some(event.event_id);
                         exp.source_device_id = event.source_device_id.clone();
                         exp.created_at = exp.created_at.min(event.occurred_at);
                         if exp.title.is_none() {
@@ -409,6 +442,7 @@ impl CoreState {
                     })
                     .or_insert_with(|| ExperienceSummary {
                         experience_id: *experience_id,
+                        directory_event_id: Some(event.event_id),
                         title: title.clone(),
                         summary: normalized_summary,
                         kind: kind.clone(),
@@ -420,6 +454,8 @@ impl CoreState {
                         created_at: event.occurred_at,
                         last_active_at: event.occurred_at,
                         latest_checkpoint_id: None,
+                        stream_archived: false,
+
                         stream_tip: None,
                         source_endpoint: None,
                         kind_established: true,
@@ -437,6 +473,7 @@ impl CoreState {
                 tags,
             } => {
                 let exp = self.ensure_experience_entry(*experience_id, event);
+                exp.directory_event_id = Some(event.event_id);
                 if let Some(tip) = stream_tip {
                     exp.stream_tip = Some(*tip);
                     exp.source_endpoint = source_endpoint.clone();
@@ -649,6 +686,8 @@ impl CoreState {
                 created_at: event.occurred_at,
                 last_active_at: event.occurred_at,
                 latest_checkpoint_id: None,
+                stream_archived: false,
+                directory_event_id: None,
                 stream_tip: None,
                 source_endpoint: None,
                 kind_established: false,
