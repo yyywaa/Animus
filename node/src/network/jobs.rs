@@ -360,7 +360,7 @@ impl ApiState {
                 .await
                 .map_err(|e| e.to_string())?;
         }
-        let core = crate::core::CoreState::fold(cid, &stream);
+        let core = self.store.load_core_state(cid).await.map_err(|e| e.to_string())?;
         core.retain_visible_stream(&mut stream);
         stream
             .iter()

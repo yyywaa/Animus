@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::core::{
-    CoreState, DEFAULT_WAKE_COOLDOWN_SECS, EventEnvelope, EventPayload,
+    DEFAULT_WAKE_COOLDOWN_SECS, EventEnvelope, EventPayload,
     MAX_WAKE_RULES_PER_CHARACTER, WakeRule, WakeTriggerKind,
 };
 use crate::runtime::MAX_WAKE_STDOUT_BYTES;
@@ -755,10 +755,9 @@ async fn execute_plugin_webhook(
         {
             continue;
         }
-        let Ok(events_stream) = state.store.load_events(ch.resolved_uuid()).await else {
+        let Ok(core) = state.store.load_core_state(ch.resolved_uuid()).await else {
             continue;
         };
-        let core = CoreState::fold(ch.resolved_uuid(), &events_stream);
         for rule in core.wake_rules.values() {
             if let Some(target) = &rule.target_device
                 && target != &this_device
@@ -897,12 +896,11 @@ async fn list_plugin_webhook_rules(
         {
             continue;
         }
-        let events = state
+        let core = state
             .store
-            .load_events(ch.resolved_uuid())
+            .load_core_state(ch.resolved_uuid())
             .await
             .map_err(|e| internal_err(e.to_string()))?;
-        let core = CoreState::fold(ch.resolved_uuid(), &events);
         for rule in core.wake_rules.values() {
             if let WakeTriggerKind::PluginEvent {
                 plugin_id: ref pid, ..
@@ -966,12 +964,11 @@ async fn create_plugin_webhook_rule(
     }
 
     let char_uuid = ch.resolved_uuid();
-    let events = state
+    let core = state
         .store
-        .load_events(char_uuid)
+        .load_core_state(char_uuid)
         .await
         .map_err(|e| internal_err(e.to_string()))?;
-    let core = CoreState::fold(char_uuid, &events);
     if core.wake_rules.len() >= MAX_WAKE_RULES_PER_CHARACTER {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -1063,12 +1060,11 @@ async fn patch_plugin_webhook_rule(
         .load_character(&character_id)
         .map_err(|e| (StatusCode::NOT_FOUND, Json(json!({ "error": e }))))?;
     let char_uuid = ch.resolved_uuid();
-    let events = state
+    let core = state
         .store
-        .load_events(char_uuid)
+        .load_core_state(char_uuid)
         .await
         .map_err(|e| internal_err(e.to_string()))?;
-    let core = CoreState::fold(char_uuid, &events);
     let mut rule = core
         .wake_rules
         .get(&rule_id)
@@ -1152,12 +1148,11 @@ async fn delete_plugin_webhook_rule(
         .load_character(&character_id)
         .map_err(|e| (StatusCode::NOT_FOUND, Json(json!({ "error": e }))))?;
     let char_uuid = ch.resolved_uuid();
-    let events = state
+    let core = state
         .store
-        .load_events(char_uuid)
+        .load_core_state(char_uuid)
         .await
         .map_err(|e| internal_err(e.to_string()))?;
-    let core = CoreState::fold(char_uuid, &events);
     let Some(rule) = core.wake_rules.get(&rule_id) else {
         return Err((StatusCode::NOT_FOUND, Json(json!({ "error": "rule not found" }))));
     };

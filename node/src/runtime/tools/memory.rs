@@ -510,11 +510,11 @@ pub(crate) async fn read_experience_expand_compact(
 }
 
 async fn load_read_state(store: &StoreHandle, character_uuid: Uuid) -> Result<CoreState, String> {
-    let events = store
-        .load_events(character_uuid)
+    let state = store
+        .load_core_state(character_uuid)
         .await
         .map_err(|e| format!("failed to load events: {e}"))?;
-    Ok(CoreState::fold(character_uuid, &events))
+    Ok(state)
 }
 
 fn check_experience_visibility(
@@ -549,12 +549,12 @@ struct MemoryToolContext {
 
 impl MemoryToolContext {
     async fn load_state(&self) -> Result<CoreState, String> {
-        let events = self
+        let state = self
             .store
-            .load_events(self.character_uuid)
+            .load_core_state(self.character_uuid)
             .await
             .map_err(|e| format!("failed to load events: {e}"))?;
-        Ok(CoreState::fold(self.character_uuid, &events))
+        Ok(state)
     }
 
     fn make_envelope(&self, payload: EventPayload) -> Result<EventEnvelope, String> {

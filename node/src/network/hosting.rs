@@ -86,12 +86,11 @@ async fn send(state: &ApiState, id: &str, device: &str, authorize: bool) -> Resu
         }
         super::routes_characters::grant_host(state, &config, device, device_id).await?;
     }
-    let events = state
+    let core = state
         .store
-        .load_events(cid)
+        .load_core_state(cid)
         .await
         .map_err(|e| e.to_string())?;
-    let core = crate::core::CoreState::fold(cid, &events);
     if core.policy.revoked_device_ids.contains(device)
         || !core.policy.sync_device_ids.contains(device)
     {
@@ -234,8 +233,7 @@ pub(super) async fn install(
     drop(_creation);
     state.coordinator.notify_priority_change();
     state.publish_event(ServerPushEvent::StateChanged { character_id: None });
-    let events = state.store.load_events(cid).await.map_err(|e| e.to_string())?;
-    let core = crate::core::CoreState::fold(cid, &events);
+    let core = state.store.load_core_state(cid).await.map_err(|e| e.to_string())?;
     let cloud = state.config_snapshot().cloud;
     Ok(json!({
         "installed": cid,

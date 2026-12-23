@@ -288,13 +288,11 @@ async fn get_policy(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let char_uuid = resolve_character_uuid(&state, &id);
-    let store_key = char_uuid.to_string();
-    let events = state
+    let core = state
         .store
-        .load_for_fold(&store_key)
+        .load_core_state(char_uuid)
         .await
         .map_err(|e| internal_err(e.to_string()))?;
-    let core = CoreState::fold(char_uuid, &events);
     Ok(Json(json!({
         "character_uuid": char_uuid,
         "policy_revision": core.policy_revision,
@@ -330,13 +328,11 @@ async fn put_policy(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let _creation = state.character_creation.lock().await;
     let char_uuid = resolve_character_uuid(&state, &id);
-    let store_key = char_uuid.to_string();
-    let events = state
+    let core = state
         .store
-        .load_for_fold(&store_key)
+        .load_core_state(char_uuid)
         .await
         .map_err(|e| internal_err(e.to_string()))?;
-    let core = CoreState::fold(char_uuid, &events);
     write_policy(&state, &id, char_uuid, core.policy_revision, body).await
 }
 
@@ -348,8 +344,7 @@ pub(super) async fn grant_host(
 ) -> Result<(), String> {
     let _creation = state.character_creation.lock().await;
     let cid = config.resolved_uuid();
-    let events = state.store.load_events(cid).await.map_err(|e| e.to_string())?;
-    let core = CoreState::fold(cid, &events);
+    let core = state.store.load_core_state(cid).await.map_err(|e| e.to_string())?;
     let mut policy = core.policy;
     let node = state.p2p.as_ref().ok_or("P2P unavailable")?;
     let owner = state.store.vault().await.map_err(|e| e.to_string())?
@@ -472,13 +467,11 @@ async fn get_device_grants(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let char_uuid = resolve_character_uuid(&state, &id);
-    let store_key = char_uuid.to_string();
-    let events = state
+    let core = state
         .store
-        .load_for_fold(&store_key)
+        .load_core_state(char_uuid)
         .await
         .map_err(|e| internal_err(e.to_string()))?;
-    let core = CoreState::fold(char_uuid, &events);
     let owner_uid = resolve_owner_user_id(&state, &core).await;
 
     let mut device_ids: BTreeSet<String> = core.policy.territory_grants.keys().cloned().collect();
@@ -559,13 +552,11 @@ async fn get_memory(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let char_uuid = resolve_character_uuid(&state, &id);
-    let store_key = char_uuid.to_string();
-    let events = state
+    let core = state
         .store
-        .load_for_fold(&store_key)
+        .load_core_state(char_uuid)
         .await
         .map_err(|e| internal_err(e.to_string()))?;
-    let core = CoreState::fold(char_uuid, &events);
     let owner_uid = resolve_owner_user_id(&state, &core).await;
     let lt_slot = MemorySlot::PrivateLongTerm {
         user_id: owner_uid.clone(),
@@ -616,10 +607,9 @@ async fn memory_history(
     use std::collections::HashMap;
 
     let char_uuid = resolve_character_uuid(&state, &id);
-    let store_key = char_uuid.to_string();
     let events = state
         .store
-        .load_for_fold(&store_key)
+        .load_events(char_uuid)
         .await
         .map_err(|e| internal_err(e.to_string()))?;
     let mut core = CoreState::new(char_uuid);
@@ -754,13 +744,11 @@ async fn put_memory_slot(
             .ensure_character_dek(char_uuid)
             .map_err(|e| internal_err(e.to_string()))?;
     }
-    let store_key = char_uuid.to_string();
-    let events = state
+    let core = state
         .store
-        .load_for_fold(&store_key)
+        .load_core_state(char_uuid)
         .await
         .map_err(|e| internal_err(e.to_string()))?;
-    let core = CoreState::fold(char_uuid, &events);
     let base_revision = core.memory_revision(&body.slot);
     if let Some(expected) = body.expected_revision
         && expected != base_revision
@@ -836,13 +824,11 @@ async fn put_memory_layer(
             .ensure_character_dek(char_uuid)
             .map_err(|e| internal_err(e.to_string()))?;
     }
-    let store_key = char_uuid.to_string();
-    let events = state
+    let core = state
         .store
-        .load_for_fold(&store_key)
+        .load_core_state(char_uuid)
         .await
         .map_err(|e| internal_err(e.to_string()))?;
-    let core = CoreState::fold(char_uuid, &events);
     let owner_uid = resolve_owner_user_id(&state, &core).await;
     let slot = match layer_str.as_str() {
         "soul" => MemorySlot::Soul,
@@ -906,13 +892,11 @@ async fn list_experiences(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let char_uuid = resolve_character_uuid(&state, &id);
-    let store_key = char_uuid.to_string();
-    let events = state
+    let core = state
         .store
-        .load_for_fold(&store_key)
+        .load_core_state(char_uuid)
         .await
         .map_err(|e| internal_err(e.to_string()))?;
-    let core = CoreState::fold(char_uuid, &events);
     let mut list: Vec<_> = core.experiences.values().collect();
     list.sort_by(|a, b| b.last_active_at.cmp(&a.last_active_at));
 
@@ -1024,13 +1008,11 @@ async fn update_experience_participants(
     Json(body): Json<UpdateParticipantsBody>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let char_uuid = resolve_character_uuid(&state, &id);
-    let store_key = char_uuid.to_string();
-    let events = state
+    let core = state
         .store
-        .load_for_fold(&store_key)
+        .load_core_state(char_uuid)
         .await
         .map_err(|e| internal_err(e.to_string()))?;
-    let core = CoreState::fold(char_uuid, &events);
     let exp = core
         .experiences
         .get(&exp_id)
@@ -1089,13 +1071,11 @@ async fn update_experience_tags(
     Json(body): Json<UpdateTagsBody>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let char_uuid = resolve_character_uuid(&state, &id);
-    let store_key = char_uuid.to_string();
-    let events = state
+    let core = state
         .store
-        .load_for_fold(&store_key)
+        .load_core_state(char_uuid)
         .await
         .map_err(|e| internal_err(e.to_string()))?;
-    let core = CoreState::fold(char_uuid, &events);
     if !core.experiences.contains_key(&exp_id) {
         return Err(not_found(format!("experience `{exp_id}` not found")));
     }
@@ -1156,13 +1136,11 @@ async fn update_experience(
     Json(body): Json<UpdateExperienceBody>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let char_uuid = resolve_character_uuid(&state, &id);
-    let store_key = char_uuid.to_string();
-    let events = state
+    let core = state
         .store
-        .load_for_fold(&store_key)
+        .load_core_state(char_uuid)
         .await
         .map_err(|e| internal_err(e.to_string()))?;
-    let core = CoreState::fold(char_uuid, &events);
     let Some(existing) = core.experiences.get(&exp_id) else {
         return Err(not_found(format!("experience `{exp_id}` not found")));
     };
@@ -1244,12 +1222,11 @@ async fn summarize_experience(
     let char_uuid = char_cfg.resolved_uuid();
     let store_key = char_uuid.to_string();
 
-    let events = state
+    let core = state
         .store
-        .load_for_fold(&store_key)
+        .load_core_state(char_uuid)
         .await
         .map_err(|e| internal_err(e.to_string()))?;
-    let core = CoreState::fold(char_uuid, &events);
     let Some(exp) = core.experiences.get(&exp_id) else {
         return Err(not_found(format!("experience `{exp_id}` not found")));
     };
@@ -1467,12 +1444,11 @@ async fn get_active_stream(
     let device_id = state.config_snapshot().device_id;
     let char_uuid = resolve_character_uuid(&state, &id);
     let store_key = char_uuid.to_string();
-    let all = state
+    let core = state
         .store
-        .load_for_fold(&store_key)
+        .load_core_state(char_uuid)
         .await
         .map_err(|e| internal_err(e.to_string()))?;
-    let core = CoreState::fold(char_uuid, &all);
     let exp_id = core.resolve_active_experience_for_device(&device_id);
     let events = match exp_id {
         Some(eid) => state
@@ -1532,8 +1508,7 @@ async fn revoke_events(
         .await
         .map_err(|e| internal_err(e.to_string()))?;
     state.evict_runtime(&id);
-    if let Ok(events) = state.store.load_for_fold(char_uuid.to_string()).await {
-        let core = CoreState::fold(char_uuid, &events);
+    if let Ok(core) = state.store.load_core_state(char_uuid).await {
         state.activity_notifier()(&core, body.experience_id, event_id, now_ms);
     }
     state.publish_event(super::ServerPushEvent::StateChanged {

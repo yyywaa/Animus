@@ -113,12 +113,12 @@ struct SkillToolContext {
 
 impl SkillToolContext {
     async fn load_state(&self) -> Result<CoreState, String> {
-        let events = self
+        let state = self
             .store
-            .load_events(self.character_uuid)
+            .load_core_state(self.character_uuid)
             .await
             .map_err(|e| format!("failed to load events: {e}"))?;
-        Ok(CoreState::fold(self.character_uuid, &events))
+        Ok(state)
     }
 
     fn is_owner_direct_context(state: &CoreState, active_experience_id: Option<Uuid>) -> bool {

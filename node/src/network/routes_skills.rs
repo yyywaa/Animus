@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::core::{
-    CoreState, EventEnvelope, EventPayload, SkillActor, SkillChangeOp, normalize_skill_slug,
+    EventEnvelope, EventPayload, SkillActor, SkillChangeOp, normalize_skill_slug,
     parse_skill_frontmatter, validate_skill_path,
 };
 
@@ -38,12 +38,11 @@ async fn list_skills(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
     let (char_uuid, scope_key) = resolve_char(&state, &id)?;
-    let events = state
+    let core = state
         .store
-        .load_events(char_uuid)
+        .load_core_state(char_uuid)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let core = CoreState::fold(char_uuid, &events);
 
     let mut skills = Vec::new();
     for ps in state.plugins.list_plugin_skills(Some(&scope_key)) {

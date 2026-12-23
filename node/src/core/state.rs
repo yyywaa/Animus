@@ -9,7 +9,7 @@ use super::event::{
     owner_key_rotation_signing_bytes,
 };
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct MemoryDoc {
     pub content: String,
     pub revision: u64,
@@ -17,7 +17,7 @@ pub struct MemoryDoc {
     pub digested_event_ids: BTreeSet<Uuid>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct OpenConflict {
     pub conflict_event_id: Uuid,
     pub slot: MemorySlot,
@@ -30,7 +30,7 @@ pub struct OpenConflict {
 }
 
 /// Lossless checkpoint index entry keyed by the `CompactCheckpoint` event's own `event_id`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct CheckpointRecord {
     pub checkpoint_event_id: Uuid,
     pub experience_id: Uuid,
@@ -41,7 +41,7 @@ pub struct CheckpointRecord {
     pub occurred_at: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct ExperienceSummary {
     pub experience_id: Uuid,
     pub title: Option<String>,
@@ -98,7 +98,7 @@ impl ExperienceSummary {
 /// Direct sees everything). `Dream` additionally intersects with the active
 /// experience's own kind: an owner Direct dream can only read the same owner
 /// Direct experience, and a Group dream can only read jointly visible groups.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExperienceVisibilityScope {
     Chat,
     Dream,
@@ -144,13 +144,14 @@ pub fn is_experience_visible(
 
 /// Deterministic state for a single character derived solely by folding
 /// that character's immutable events.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct CoreState {
     pub character_uuid: Uuid,
     pub policy: CharacterPolicy,
     pub policy_revision: u64,
     pub owner_public_key: Option<HybridVerifyKey>,
     pub latest_auth_claim: Option<CharacterAuthClaim>,
+    #[serde(with = "memory_entries")]
     pub memories: BTreeMap<MemorySlot, MemoryDoc>,
     pub open_conflicts: BTreeMap<Uuid, OpenConflict>,
     pub experiences: BTreeMap<Uuid, ExperienceSummary>,
@@ -196,7 +197,13 @@ impl CoreState {
         character_uuid: Uuid,
         events: impl IntoIterator<Item = &'a EventEnvelope>,
     ) -> Self {
-        let mut state = Self::new(character_uuid);
+        Self::fold_from(Self::new(character_uuid), events)
+    }
+
+    pub fn fold_from<'a>(
+        mut state: Self,
+        events: impl IntoIterator<Item = &'a EventEnvelope>,
+    ) -> Self {
         for event in events {
             state.apply_in_place(event);
         }
@@ -813,5 +820,40 @@ impl CoreState {
             })
             .max_by_key(|exp| (exp.last_active_at, exp.experience_id))
             .map(|exp| exp.experience_id)
+    }
+}
+
+pub const CORE_STATE_SNAPSHOT_VERSION: u32 = 1;
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub struct CoreStateSnapshot {
+    pub schema_version: u32,
+    pub character_uuid: Uuid,
+    pub cutoff_cloud_seq: u64,
+    pub local_cutoff_seq: Option<i64>,
+    pub state: CoreState,
+}
+impl CoreStateSnapshot {
+    pub fn matches(&self, cid: Uuid, cutoff: u64) -> bool {
+        self.schema_version == CORE_STATE_SNAPSHOT_VERSION
+            && self.character_uuid == cid
+            && self.state.character_uuid == cid
+            && self.cutoff_cloud_seq == cutoff
+    }
+}
+mod memory_entries {
+    use super::*;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    pub fn serialize<S: Serializer>(
+        docs: &BTreeMap<MemorySlot, MemoryDoc>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        docs.iter().collect::<Vec<_>>().serialize(s)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<BTreeMap<MemorySlot, MemoryDoc>, D::Error> {
+        Ok(Vec::<(MemorySlot, MemoryDoc)>::deserialize(d)?
+            .into_iter()
+            .collect())
     }
 }

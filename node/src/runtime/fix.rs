@@ -4,7 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 use crate::core::{
-    ContextItem, ContextRole, CoreState, EventEnvelope, EventPayload, MemorySlot,
+    ContextItem, ContextRole, EventEnvelope, EventPayload, MemorySlot,
     MemoryUpdateSource, ModelOutputItem, OpenConflict,
 };
 use crate::storage::StoreHandle;
@@ -49,11 +49,10 @@ impl ConflictFixEngine {
         store: &StoreHandle,
         llm: &Arc<dyn LlmProvider>,
     ) -> Result<ConflictFixOutcome, String> {
-        let events = store
-            .load_events(character_uuid)
+        let mut working_state = store
+            .load_core_state(character_uuid)
             .await
             .map_err(|e| format!("fix engine failed to load ledger: {e}"))?;
-        let mut working_state = CoreState::fold(character_uuid, &events);
 
         if working_state.open_conflicts.is_empty() {
             return Ok(ConflictFixOutcome {

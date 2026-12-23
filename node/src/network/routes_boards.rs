@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use crate::core::boards::{self, Action, Board, LEDGER, Response, ledger_uuid};
 use crate::core::{
-    ContextItem, ContextRole, CoreState, EventEnvelope, EventPayload, FunctionCallOutputContent,
+    ContextItem, ContextRole, EventEnvelope, EventPayload, FunctionCallOutputContent,
     MemorySlot, ModelOutputItem,
 };
 use crate::runtime::ModelRequest;
@@ -219,12 +219,11 @@ fn action(name: &str, description: &str, text: bool) -> Value {
 async fn respond(state: &ApiState, id: Uuid, prompt: Uuid, actor: &str) -> Result<Response, String> {
     let mut cfg = state.load_character(actor)?;
     let char_uuid = cfg.character_uuid;
-    let own = state
+    let core = state
         .store
-        .load_for_fold(&char_uuid.to_string())
+        .load_core_state(char_uuid)
         .await
         .map_err(|e| e.to_string())?;
-    let core = CoreState::fold(char_uuid, &own);
     let soul_content = core
         .memory(&MemorySlot::Soul)
         .map(|d| d.content.as_str())

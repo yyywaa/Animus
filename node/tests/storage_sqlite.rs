@@ -338,6 +338,7 @@ fn sync_batch_is_atomic_separates_channel_cursors_and_orders_synced_before_pendi
     };
     store.apply_sync_batch(&good_batch).unwrap();
 
+    assert_eq!(store.load_core_state(char_uuid("cloudra")).unwrap(),CoreState::fold(char_uuid("cloudra"),&store.load_events(char_uuid("cloudra")).unwrap()));
     // Priority cursor advanced; Stream cursor untouched.
     assert_eq!(store.get_cursor(char_uuid("cloudra"), SyncChannel::Priority).unwrap(), 11);
     assert_eq!(store.get_cursor(char_uuid("cloudra"), SyncChannel::Stream).unwrap(), 0);
@@ -360,6 +361,17 @@ fn sync_batch_is_atomic_separates_channel_cursors_and_orders_synced_before_pendi
         state.memory(&slot_long).unwrap().content,
         "local pending long term"
     );
+    let cid=char_uuid("cloudra");
+    let mut batch=SyncBatch{channel:SyncChannel::Stream,acked:vec![],conflicts:Default::default(),rejected_event_ids:vec![],remote_events:vec![],new_cursor:Some((cid,11))};
+    store.apply_sync_batch(&batch).unwrap();
+    assert_eq!(store.load_core_state(cid).unwrap(),state);
+    assert_eq!(store.load_core_state(cid).unwrap(),state);
+    let mut late=loaded[0].clone();
+    late.event_id=Uuid::now_v7();
+    batch.channel=SyncChannel::Priority;
+    batch.remote_events.push((9,seal_remote(&store,&late)));
+    store.apply_sync_batch(&batch).unwrap();
+    assert_eq!(store.load_core_state(cid).unwrap(),CoreState::fold(cid,&store.load_events(cid).unwrap()));
 }
 
 #[test]
@@ -925,4 +937,35 @@ async fn commit_dream_unit_rejects_missing_rejected_or_foreign_source_events() {
         handle.commit_dream_unit(valid).await.unwrap(),
         DreamCommitOutcome::Committed(_)
     ));
+}
+
+#[test]
+#[ignore = "wall-time benchmark with 10,000 encrypted events"]
+fn benchmark_synced_fold() {
+    let dir = TempDir::new("fold-bench");
+    let mut store = SqliteStore::open_in_data_dir(&DataPaths::from_root(&dir.path)).unwrap();
+    let cid = char_uuid("cloudra");
+    store.vault().write().unwrap().ensure_character_dek(cid).unwrap();
+    let events: Vec<_> = (1..=10000).map(|n| env(n, "mac", EventPayload::DreamCheckpointRecorded {
+        experience_id: Uuid::now_v7(), digested_event_ids: vec![Uuid::now_v7()],
+    })).collect();
+    store.append_local_batch(&events).unwrap();
+    let mut batch = SyncBatch {
+        channel: SyncChannel::Priority,
+        acked: events.iter().enumerate().map(|(i,e)| SyncedAck { event_id:e.event_id, cloud_seq:i as u64+1 }).collect(),
+        conflicts: Default::default(), rejected_event_ids: vec![], remote_events: vec![],
+        new_cursor: Some((cid,10000)),
+    };
+    store.apply_sync_batch(&batch).unwrap();
+    batch.acked.clear();
+    batch.channel = SyncChannel::Stream;
+    store.apply_sync_batch(&batch).unwrap();
+    let start = std::time::Instant::now();
+    let first = store.load_core_state(cid).unwrap();
+    let cold = start.elapsed();
+    let start = std::time::Instant::now();
+    let second = store.load_core_state(cid).unwrap();
+    eprintln!("cold {cold:?}, cached {:?}",start.elapsed());
+    assert_eq!(first,second);
+    assert_eq!(first,CoreState::fold(cid,&events));
 }

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::core::{
-    CompactReference, CompactTrigger, ContextItem, ContextRole, CoreState, EventEnvelope,
+    CompactReference, CompactTrigger, ContextItem, ContextRole, EventEnvelope,
     EventPayload, ModelOutputItem,
 };
 use crate::storage::StoreHandle;
@@ -71,11 +71,10 @@ impl CompactEngine {
         llm: &Arc<dyn LlmProvider>,
     ) -> Result<CompactOutcome, String> {
         let character_key = character_uuid.to_string();
-        let all_events = store
-            .load_events(character_uuid)
+        let state = store
+            .load_core_state(character_uuid)
             .await
             .map_err(|e| format!("compact failed to load ledger: {e}"))?;
-        let state = CoreState::fold(character_uuid, &all_events);
 
         let stream = store
             .load_experience_stream(&character_key, experience_id)
