@@ -549,6 +549,11 @@ impl ApiState {
     pub(super) async fn sync_and_refresh(
         &self,
     ) -> Result<Option<(crate::storage::SyncRoundReport, usize)>, String> {
+        if self.coordinator.cloud_client().is_some()
+            && let Err(err) = self.renew_expiring_auth_claims().await
+        {
+            eprintln!("warning: automatic auth claim renewal failed: {err}");
+        }
         let Some(report) = self.coordinator.priority_report().await? else {
             return Ok(None);
         };
@@ -562,6 +567,88 @@ impl ApiState {
             return Err(report.failures.join("; "));
         }
         Ok(Some((report, resolved)))
+    }
+
+    /// Renews any owner-controlled character's `CharacterAuthClaim` when it has
+    /// expired or is within 2 days of expiry, appending a fresh owner-signed
+    /// `CharacterPolicyUpdated` event so the next priority sync pushes it as
+    /// `pending_events[0]` and keeps `/sync`, `/stream`, and `/lease` valid.
+    pub async fn renew_expiring_auth_claims(&self) -> Result<usize, String> {
+        const RENEW_BEFORE_EXPIRY_MS: i64 = 2 * 24 * 60 * 60 * 1000;
+        let vault = self.store.vault().await.map_err(|e| e.to_string())?;
+        let owner_sk = {
+            let guard = vault.read().unwrap();
+            match guard.user_signing_key() {
+                Some(sk) => sk.clone(),
+                None => return Ok(0),
+            }
+        };
+        let owner_uid = owner_sk.user_id();
+        let characters = self.list_characters()?;
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let node_device_id = self.config_snapshot().device_id;
+        let env_device_id = self
+            .p2p
+            .as_ref()
+            .map(|p| p.endpoint_id())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(node_device_id);
+
+        let mut renewed = 0usize;
+        for ch in characters {
+            let char_uuid = ch.resolved_uuid();
+            let events = self
+                .store
+                .load_events(char_uuid)
+                .await
+                .map_err(|e| format!("load events for claim renewal: {e}"))?;
+            let core = CoreState::fold(char_uuid, &events);
+            if core.policy.owner_user_id != owner_uid {
+                continue;
+            }
+            let Some(claim) = &core.latest_auth_claim else {
+                continue;
+            };
+            let Some(expires_at) = claim.expires_at else {
+                continue;
+            };
+            if expires_at > now_ms.saturating_add(RENEW_BEFORE_EXPIRY_MS) {
+                continue;
+            }
+            let base_revision = core.policy_revision;
+            let new_revision = base_revision.saturating_add(1);
+            let fresh_claim = CharacterAuthClaim::sign_with_default_expiry(
+                &owner_sk,
+                char_uuid,
+                new_revision,
+                core.policy.active_dek_version,
+                core.policy.sync_device_ids.clone(),
+                core.policy.territory_grants.clone(),
+                now_ms,
+            )
+            .map_err(|e| format!("renew CharacterAuthClaim for {char_uuid}: {e}"))?;
+            let env = EventEnvelope::new(
+                Uuid::now_v7(),
+                char_uuid,
+                now_ms,
+                env_device_id.clone(),
+                EventPayload::CharacterPolicyUpdated {
+                    policy: core.policy.clone(),
+                    base_revision,
+                    auth_claim: Some(fresh_claim),
+                },
+            )
+            .map_err(|e| format!("build renewal policy event for {char_uuid}: {e}"))?;
+            self.store
+                .append_local(env)
+                .await
+                .map_err(|e| format!("append renewal policy event for {char_uuid}: {e}"))?;
+            renewed += 1;
+        }
+        Ok(renewed)
     }
 
     pub async fn run_post_sync_fix_and_refresh(&self, pulled: usize) -> Result<usize, String> {
@@ -981,6 +1068,9 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
                     break;
                 }
                 let result = dream_state.run_scheduled_dreaming_once().await;
+                if let Err(err) = &result {
+                    eprintln!("warning: scheduled dreaming failed: {err}");
+                }
                 dream_state.health.service("dreaming", result.is_ok());
             }
         });

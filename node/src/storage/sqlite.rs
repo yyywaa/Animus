@@ -1182,7 +1182,7 @@ impl SqliteStore {
              WHERE sync_state = 'pending' AND channel = ?1
                {scope}
                AND (?4 IS NULL OR experience_id IN (SELECT value FROM json_each(?4)))
-             ORDER BY local_seq ASC
+             ORDER BY (event_type != 'character_policy_updated') ASC, local_seq ASC
              LIMIT ?2",
         ))?;
         let rows = stmt.query_map(

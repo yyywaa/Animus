@@ -1782,3 +1782,96 @@ async fn lease_loss_cancels_dreaming_promptly_via_http() {
 async fn lease_loss_cancels_dreaming_promptly_via_p2p() {
     lease_loss_cancellation_case(DreamEntryPoint::P2p).await;
 }
+
+#[tokio::test]
+async fn renew_expiring_auth_claims_renews_expired_claim_and_prioritizes_policy_head() {
+    let cid = Uuid::now_v7();
+    let (_concrete, llm) = semantic_llm(|call| panic!("unexpected llm call: {:?}", call.kind));
+    let (dir, state) = open_dream_state("mac", None, llm, &[(cid, "endra", "BASE", "mock")]);
+
+    let (owner_sk, owner_uid, dek_ver) = {
+        let vault = state.store.vault().await.unwrap();
+        let mut guard = vault.write().unwrap();
+        let sk = guard.user_signing_key().expect("vault has user signing key").clone();
+        let uid = sk.user_id();
+        let dek = guard.ensure_character_dek(cid).unwrap().0;
+        (sk, uid, dek)
+    };
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let expired_claim = animus_crypto::CharacterAuthClaim::sign(
+        &owner_sk,
+        cid,
+        1,
+        dek_ver,
+        BTreeSet::from(["mac".to_string()]),
+        std::collections::BTreeMap::new(),
+        now_ms - 8 * 24 * 60 * 60 * 1000,
+        Some(now_ms - 1_000),
+    )
+    .unwrap();
+    let mut policy = animus_node::core::CharacterPolicy::new(owner_uid.clone());
+    policy.sync_device_ids = BTreeSet::from(["mac".to_string()]);
+    policy.active_dek_version = dek_ver;
+    let initial_policy = EventEnvelope::new(
+        Uuid::now_v7(),
+        cid,
+        now_ms - 8 * 24 * 60 * 60 * 1000,
+        "mac",
+        EventPayload::CharacterPolicyUpdated {
+            policy,
+            base_revision: 0,
+            auth_claim: Some(expired_claim),
+        },
+    )
+    .unwrap();
+    state.store.append_local(initial_policy).await.unwrap();
+
+    // Seed several ordinary priority events before the renewal so the renewal has a larger local_seq.
+    for idx in 0..4 {
+        let exp = EventEnvelope::new(
+            Uuid::now_v7(),
+            cid,
+            now_ms - 100 + idx,
+            "mac",
+            EventPayload::ExperienceCreated {
+                experience_id: Uuid::now_v7(),
+                title: Some(format!("backlog-{idx}")),
+                summary: None,
+                kind: ExperienceKind::Direct {
+                    peer_user_id: owner_uid.clone(),
+                },
+                participants: BTreeSet::from([owner_uid.clone()]),
+                tags: BTreeSet::new(),
+            },
+        )
+        .unwrap();
+        state.store.append_local(exp).await.unwrap();
+    }
+
+    assert_eq!(state.renew_expiring_auth_claims().await.unwrap(), 1);
+    // Second pass must be a no-op because the freshly signed claim is valid for 7 days.
+    assert_eq!(state.renew_expiring_auth_claims().await.unwrap(), 0);
+
+    let folded = CoreState::fold(cid, &state.store.load_events(cid).await.unwrap());
+    assert_eq!(folded.policy_revision, 2);
+    let renewed = folded.latest_auth_claim.expect("renewed auth claim");
+    assert!(renewed.expires_at.unwrap() > now_ms + 6 * 24 * 60 * 60 * 1000);
+
+    // Policy updates must sort ahead of backlog priority events even under a tight page limit.
+    let pending_head = state
+        .store
+        .list_pending(SyncChannel::Priority, 2)
+        .await
+        .unwrap();
+    assert_eq!(pending_head.len(), 2);
+    assert!(pending_head.iter().all(|ev| matches!(
+        ev.envelope.payload,
+        EventPayload::CharacterPolicyUpdated { .. }
+    )));
+
+    let _ = std::fs::remove_dir_all(dir);
+}
