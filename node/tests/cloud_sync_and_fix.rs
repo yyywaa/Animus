@@ -1,18 +1,17 @@
 mod common;
 
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use common::dream_fixture::{
-    DreamCallKind, layer_no_update, layer_update, message, semantic_llm, semantic_llm_async,
-    skill_no_update,
+    DreamCallKind, layer_no_update, message, semantic_llm, semantic_llm_async, skill_no_update,
 };
 use animus_crypto::{DeviceTrustTier, EventHeader};
 use animus_node::core::{
-    CharacterPolicy, CoreState, EventEnvelope, EventPayload, ExperienceKind, InputOrigin,
-    MemorySlot, MemoryUpdateSource, ModelOutputItem, SyncChannel,
+    CharacterPolicy, CoreState, EventEnvelope, EventPayload, ExperienceCategory, ExperienceKind,
+    ExperienceStatus, InputOrigin, MemorySlot, MemoryUpdateSource, ModelOutputItem, SyncChannel,
 };
 use animus_node::runtime::{
     BoxFuture, CharacterConfig, ConflictFixEngine, LlmProvider, ModelRequest,
@@ -1168,9 +1167,20 @@ async fn api_state_auto_fixes_conflicts_and_runs_lease_guarded_dreaming() {
         DreamCallKind::Fix => Ok(vec![ModelOutputItem::Message {
             text: "Merged summary from VPS and Mac".to_string(),
         }]),
-        DreamCallKind::Explore => Ok(vec![message("")]),
-        DreamCallKind::Layer(MemorySlot::PrivateRecent { user_id }) if user_id == "owner" => {
-            Ok(layer_update("Dreamed summary from VPS"))
+        DreamCallKind::Explore => {
+            if call.text().contains("\"updated\":true") {
+                Ok(vec![message("")])
+            } else {
+                Ok(vec![ModelOutputItem::ToolCall {
+                    call_id: "dream_private".into(),
+                    tool_name: "memory_update_private".into(),
+                    arguments_json: serde_json::json!({
+                        "layer": "recent",
+                        "content": "Dreamed summary from VPS"
+                    })
+                    .to_string(),
+                }])
+            }
         }
         DreamCallKind::Layer(_) => Ok(layer_no_update()),
         DreamCallKind::SkillReflection => Ok(skill_no_update()),
@@ -1608,44 +1618,93 @@ async fn switching_characters_and_models_does_not_leak_config_across_runs() {
 #[tokio::test]
 async fn required_layer_failure_after_one_commit_still_refreshes_ui() {
     let cid = Uuid::now_v7();
-    let (_concrete, llm) = semantic_llm(move |call| match &call.kind {
-        DreamCallKind::Explore => Ok(vec![message("")]),
-        DreamCallKind::Layer(_) if call.text().contains("SECOND_UNIT_MARKER") => {
-            Err("simulated required-layer failure".to_string())
+    let (_concrete, llm) = semantic_llm(move |call| {
+        let is_owner_scope = call.tools.iter().any(|tool| {
+            tool.get("name").and_then(|name| name.as_str()) == Some("skill_upsert_file")
+        });
+        if is_owner_scope {
+            Ok(vec![message("owner scope done")])
+        } else {
+            Err("simulated dream failure".to_string())
         }
-        DreamCallKind::Layer(_) => Ok(layer_no_update()),
-        DreamCallKind::SkillReflection => Ok(skill_no_update()),
-        other => panic!("unexpected failure-path call: {other:?}"),
     });
     let (dir, state) =
         open_dream_state("mac", None, llm, &[(cid, "cloudra", "BASE", "mock")]);
-    let ids = seed_dream_events(
+    let owner_ids = seed_dream_events(
         &state,
         cid,
         "owner",
-        &[
-            ("FIRST_UNIT_MARKER", "First unit"),
-            ("SECOND_UNIT_MARKER", "Second unit"),
-        ],
+        &[("FIRST_UNIT_MARKER", "First owner unit")],
     )
     .await;
+
+    // A different privacy scope (friend Direct) sorts after the owner scope and
+    // fails at its first model step, after the owner scope has already committed.
+    let friend_exp = Uuid::now_v7();
+    let friend_msg = EventEnvelope::new(
+        Uuid::now_v7(),
+        cid,
+        1_700_000_050_000,
+        "mac",
+        EventPayload::InputRecorded {
+            experience_id: friend_exp,
+            origin: InputOrigin::UserClient,
+            speaker_user_id: Some("friend".into()),
+            content: "SECOND_UNIT_MARKER".into(),
+        },
+    )
+    .unwrap();
+    let friend_id = friend_msg.event_id;
+    let friend_created = EventEnvelope::new(
+        Uuid::now_v7(),
+        cid,
+        1_700_000_049_000,
+        "mac",
+        EventPayload::ExperienceCreated {
+            category: ExperienceCategory::Conversation,
+            experience_id: friend_exp,
+            title: Some("Friend unit".into()),
+            summary: None,
+            kind: ExperienceKind::Direct {
+                peer_user_id: "friend".into(),
+            },
+            participants: BTreeSet::from(["friend".to_string()]),
+            tags: BTreeSet::new(),
+        },
+    )
+    .unwrap();
+    state
+        .store
+        .append_local_batch(vec![friend_created, friend_msg])
+        .await
+        .unwrap();
+
     let mut updates = state.subscribe_events();
     let err = state
         .run_scheduled_dreaming_once()
         .await
-        .expect_err("required layer failure after a commit should be reported");
-    assert!(err.contains("dreaming reflection failed"), "{err}");
+        .expect_err("scope failure after a committed scope should be reported");
+    assert!(err.contains("simulated dream failure"), "{err}");
     assert_state_changed_event(&mut updates);
     let folded = CoreState::fold(cid, &state.store.load_events(cid).await.unwrap());
     let digested = folded.all_digested_event_ids();
     assert!(
-        digested.contains(&ids[0]),
-        "first committed unit must remain digested"
+        digested.contains(&owner_ids[0]),
+        "first committed scope must remain digested"
     );
     assert!(
-        !digested.contains(&ids[1]),
-        "failed unit must not be marked digested"
+        !digested.contains(&friend_id),
+        "failed scope must not be marked digested"
     );
+    let dreams: Vec<_> = folded
+        .experiences
+        .values()
+        .filter(|exp| exp.category == ExperienceCategory::Dream)
+        .collect();
+    assert_eq!(dreams.len(), 2);
+    assert!(dreams
+        .iter()
+        .all(|dream| dream.status == ExperienceStatus::Completed));
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -1656,30 +1715,34 @@ async fn lease_loss_cancellation_case(entry: DreamEntryPoint) {
     let dropped = Arc::new(tokio::sync::Notify::new());
     let started_llm = started.clone();
     let dropped_llm = dropped.clone();
-    let (_concrete, llm) = semantic_llm_async(move |call| {
-        if call.text().contains("SECOND_UNIT_MARKER") {
-            let started = started_llm.clone();
-            let dropped = dropped_llm.clone();
-            Box::pin(async move {
-                struct DropNotify(Arc<tokio::sync::Notify>);
-                impl Drop for DropNotify {
-                    fn drop(&mut self) {
-                        self.0.notify_one();
-                    }
-                }
-                let _guard = DropNotify(dropped);
-                started.notify_one();
-                std::future::pending::<Result<Vec<ModelOutputItem>, String>>().await
-            })
-        } else {
-            let response = match &call.kind {
-                DreamCallKind::Explore => vec![message("")],
-                DreamCallKind::Layer(_) => layer_no_update(),
-                DreamCallKind::SkillReflection => skill_no_update(),
-                other => panic!("unexpected lease-loss call: {other:?}"),
-            };
-            Box::pin(async move { Ok(response) })
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_llm = calls.clone();
+    let (_concrete, llm) = semantic_llm_async(move |_call| {
+        if calls_llm.fetch_add(1, Ordering::SeqCst) == 0 {
+            let response = vec![ModelOutputItem::ToolCall {
+                call_id: "lease_memory".into(),
+                tool_name: "memory_update_private".into(),
+                arguments_json: serde_json::json!({
+                    "layer": "recent",
+                    "content": "LEASE_LOSS_SURVIVES"
+                })
+                .to_string(),
+            }];
+            return Box::pin(async move { Ok(response) });
         }
+        let started = started_llm.clone();
+        let dropped = dropped_llm.clone();
+        Box::pin(async move {
+            struct DropNotify(Arc<tokio::sync::Notify>);
+            impl Drop for DropNotify {
+                fn drop(&mut self) {
+                    self.0.notify_one();
+                }
+            }
+            let _guard = DropNotify(dropped);
+            started.notify_one();
+            std::future::pending::<Result<Vec<ModelOutputItem>, String>>().await
+        })
     });
     let (dir, state) = open_dream_state(
         "mac",
@@ -1697,7 +1760,8 @@ async fn lease_loss_cancellation_case(entry: DreamEntryPoint) {
         ],
     )
     .await;
-    let mut updates = state.subscribe_events();
+    let mut _updates = state.subscribe_events();
+    let state_for_assert = state.clone();
 
     let entry_state = state.clone();
     let running: animus_node::runtime::BoxFuture<'static, ()> = match entry {
@@ -1750,7 +1814,7 @@ async fn lease_loss_cancellation_case(entry: DreamEntryPoint) {
 
     tokio::time::timeout(Duration::from_secs(15), started.notified())
         .await
-        .expect("second unit should start a model call");
+        .expect("second model call should start after the live memory write");
     steal_dream_lease(&cloud, &format!("dream:{cid}"), "other-device");
     tokio::time::timeout(Duration::from_secs(30), dropped.notified())
         .await
@@ -1760,17 +1824,34 @@ async fn lease_loss_cancellation_case(entry: DreamEntryPoint) {
         .expect("entrypoint should return promptly after cancellation")
         .unwrap();
 
-    assert_state_changed_event(&mut updates);
-    let folded = CoreState::fold(cid, &state.store.load_events(cid).await.unwrap());
+    let events = state_for_assert.store.load_events(cid).await.unwrap();
+    let folded = CoreState::fold(cid, &events);
+    assert_eq!(
+        folded.memory_content(&MemorySlot::PrivateRecent {
+            user_id: "owner".into()
+        }),
+        "LEASE_LOSS_SURVIVES",
+        "already-committed live memory update must survive cancellation"
+    );
     let digested = folded.all_digested_event_ids();
+    for id in &ids {
+        assert!(
+            !digested.contains(id),
+            "a cancelled dream must not mark its source events digested"
+        );
+    }
     assert!(
-        digested.contains(&ids[0]),
-        "earlier committed unit must survive cancellation"
+        !events
+            .iter()
+            .any(|event| matches!(event.payload, EventPayload::DreamCheckpointRecorded { .. })),
+        "a cancelled dream must not write DreamCheckpointRecorded"
     );
-    assert!(
-        !digested.contains(&ids[1]),
-        "cancelled unit must not be committed"
-    );
+    let dream = folded
+        .experiences
+        .values()
+        .find(|exp| exp.category == ExperienceCategory::Dream)
+        .expect("dream should be recorded");
+    assert_eq!(dream.status, ExperienceStatus::Completed);
     let _ = std::fs::remove_dir_all(dir);
 }
 

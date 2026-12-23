@@ -479,6 +479,7 @@ export type ServerPushEvent =
       type: "dreaming_state_changed";
       character_id: string;
       running: boolean;
+      dream_experience_id?: string | null;
     };
 
 export type PluginKind = "builtin" | "js" | "command" | "mcp" | "skill" | "bundle";

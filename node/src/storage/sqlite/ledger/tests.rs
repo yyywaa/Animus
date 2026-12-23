@@ -1,5 +1,5 @@
 use super::*;
-use crate::core::{CharacterPolicy, InputOrigin};
+use crate::core::{CharacterPolicy, ExperienceKind, InputOrigin};
 use crate::storage::{DataPaths, SyncedAck};
 use std::collections::BTreeSet;
 

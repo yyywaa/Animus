@@ -5,10 +5,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 
-use common::dream_fixture::{
-    DreamCallKind, layer_no_update, layer_update, message, run_dream_outcome, semantic_llm,
-    skill_no_update,
-};
+use common::dream_fixture::{message, run_dream_outcome, semantic_llm};
 use animus_node::core::{
     CharacterPolicy, ContextItem, CoreState, EventEnvelope, EventPayload, ExperienceKind,
     GroupAccessRole, InputOrigin, MemorySlot, MemoryUpdateSource, ModelOutputItem,
@@ -21,6 +18,7 @@ use animus_node::runtime::{
 use animus_node::storage::{
     KekProvider, LocalVault, SqliteStore, StorageError, StoreHandle, VaultUnlockMode,
 };
+use animus_node::core::ModelOutputItem::ToolCall;
 use serde_json::json;
 use uuid::Uuid;
 
@@ -880,31 +878,48 @@ async fn dreaming_splits_direct_vs_group_and_emits_checkpoint_when_no_slot_updat
         .await
         .expect("seed group");
 
-    let (llm_group_concrete, llm_group) = semantic_llm(|call| {
+    let alice_for_llm = alice_uid.to_string();
+    let bob_for_llm = bob_uid.to_string();
+    let (llm_group_concrete, llm_group) = semantic_llm(move |call| {
         let text = call.text();
         assert!(
             !text.contains("PrivateRecent") && !text.contains("PrivateLongTerm"),
-            "Group dreaming must NEVER invoke Private* slots: {text}"
+            "Group dreaming must NEVER load or mention Private* pages: {text}"
         );
-        match &call.kind {
-            DreamCallKind::Explore => Ok(vec![message("")]),
-            DreamCallKind::Layer(MemorySlot::Relationship { user_id }) if user_id == "u1:alice" => {
-                Ok(layer_update("Alice owns Rust backend."))
-            }
-            DreamCallKind::Layer(MemorySlot::Relationship { user_id }) if user_id == "u1:bob" => {
-                Ok(layer_update("Bob handles UI styling."))
-            }
-            DreamCallKind::Layer(MemorySlot::Soul) => Ok(layer_no_update()),
-            DreamCallKind::Letter => panic!("Group dreaming must never request a Letter"),
-            DreamCallKind::SkillReflection => panic!("Group dreaming must not run Skill Reflection"),
-            other => panic!("unexpected group dreaming call: {other:?}"),
+        assert!(
+            !call.tools.iter().any(|tool| {
+                tool.get("name").and_then(|name| name.as_str()) == Some("memory_update_private")
+            }),
+            "Group dreaming tool schema must not expose private writes"
+        );
+        if text.contains("\"updated\":true") {
+            return Ok(vec![message("done")]);
         }
+        Ok(vec![
+            ToolCall {
+                call_id: "alice_rel".into(),
+                tool_name: "memory_update_relationship".into(),
+                arguments_json: json!({
+                    "user_id": alice_for_llm,
+                    "content": "Alice owns Rust backend."
+                })
+                .to_string(),
+            },
+            ToolCall {
+                call_id: "bob_rel".into(),
+                tool_name: "memory_update_relationship".into(),
+                arguments_json: json!({
+                    "user_id": bob_for_llm,
+                    "content": "Bob handles UI styling."
+                })
+                .to_string(),
+            },
+        ])
     });
 
     let outcome_group = run_dream_outcome(&store, &llm_group, character_uuid, "mac", "mock-model")
         .await
         .expect("group dreaming");
-
     match outcome_group {
         DreamOutcome::Updated { updated_layers, .. } => {
             assert!(updated_layers.contains(&MemorySlot::Relationship {
@@ -917,23 +932,7 @@ async fn dreaming_splits_direct_vs_group_and_emits_checkpoint_when_no_slot_updat
         }
         other => panic!("expected Updated for group dreaming, got {other:?}"),
     }
-
-    let group_calls = llm_group_concrete.calls();
-    assert_eq!(
-        group_calls
-            .iter()
-            .filter(|call| matches!(call.kind, DreamCallKind::Layer(_)))
-            .count(),
-        3,
-        "Group dreaming should inspect exactly Relationship(alice), Relationship(bob), Soul"
-    );
-    for call in &group_calls {
-        let p = call.text();
-        assert!(
-            !p.contains("PrivateRecent") && !p.contains("PrivateLongTerm"),
-            "Group dreaming must NEVER invoke Private* slots: {p}"
-        );
-    }
+    assert_eq!(llm_group_concrete.call_count(), 2);
 
     // Part B: Direct(Alice) experience updates all 4 slots independently.
     let exp_direct = Uuid::now_v7();
@@ -970,58 +969,63 @@ async fn dreaming_splits_direct_vs_group_and_emits_checkpoint_when_no_slot_updat
         .await
         .expect("seed direct");
 
-    let (llm_direct_concrete, llm_direct) = semantic_llm(|call| match &call.kind {
-        DreamCallKind::Explore => Ok(vec![message("")]),
-        DreamCallKind::Layer(MemorySlot::PrivateRecent { user_id }) if user_id == "u1:alice" => {
-            Ok(layer_update("Alice is practicing piano this month."))
+    let (llm_direct_concrete, llm_direct) = semantic_llm(|call| {
+        assert!(
+            !call.tools.iter().any(|tool| {
+                tool.get("name").and_then(|name| name.as_str()) == Some("skill_upsert_file")
+            }),
+            "peer Direct dream must not expose skill tools"
+        );
+        if call.text().contains("\"updated\":true") {
+            return Ok(vec![message("done")]);
         }
-        DreamCallKind::Layer(MemorySlot::PrivateLongTerm { user_id }) if user_id == "u1:alice" => {
-            Ok(layer_update("Alice loves classical music privately."))
-        }
-        DreamCallKind::Layer(MemorySlot::Relationship { user_id }) if user_id == "u1:alice" => {
-            Ok(layer_update(
-                "Alice owns Rust backend and communicates clearly.",
-            ))
-        }
-        DreamCallKind::Layer(MemorySlot::Soul) => {
-            Ok(layer_update("I enjoy quiet artistic discipline."))
-        }
-        DreamCallKind::Letter => panic!("non-owner Direct must not request a Letter"),
-        DreamCallKind::SkillReflection => panic!("non-owner Direct must not run Skill Reflection"),
-        other => panic!("unexpected direct dreaming call: {other:?}"),
+        Ok(vec![
+            ToolCall {
+                call_id: "private_recent".into(),
+                tool_name: "memory_update_private".into(),
+                arguments_json: json!({
+                    "layer": "recent",
+                    "content": "Alice is practicing piano this month."
+                })
+                .to_string(),
+            },
+            ToolCall {
+                call_id: "private_long".into(),
+                tool_name: "memory_update_private".into(),
+                arguments_json: json!({
+                    "layer": "long_term",
+                    "content": "Alice loves classical music privately."
+                })
+                .to_string(),
+            },
+            ToolCall {
+                call_id: "alice_rel".into(),
+                tool_name: "memory_update_relationship".into(),
+                arguments_json: json!({
+                    "content": "Alice owns Rust backend and communicates clearly."
+                })
+                .to_string(),
+            },
+            ToolCall {
+                call_id: "soul".into(),
+                tool_name: "memory_update_soul".into(),
+                arguments_json: json!({"content": "I enjoy quiet artistic discipline."})
+                    .to_string(),
+            },
+        ])
     });
 
     let outcome_direct =
         run_dream_outcome(&store, &llm_direct, character_uuid, "mac", "mock-model")
             .await
             .expect("direct dreaming");
-
-    let direct_calls = llm_direct_concrete.calls();
-    assert_eq!(
-        direct_calls
-            .iter()
-            .filter(|call| matches!(call.kind, DreamCallKind::Layer(_)))
-            .count(),
-        4,
-        "Direct dreaming should evaluate PrivateRecent, PrivateLongTerm, Relationship, Soul"
-    );
-    assert_eq!(
-        direct_calls
-            .iter()
-            .filter(|call| matches!(
-                call.kind,
-                DreamCallKind::Letter | DreamCallKind::SkillReflection
-            ))
-            .count(),
-        0,
-        "non-owner Direct must neither write a letter nor run Skill Reflection"
-    );
     match outcome_direct {
         DreamOutcome::Updated { updated_layers, .. } => {
             assert_eq!(updated_layers.len(), 4);
         }
         other => panic!("expected Updated for direct dreaming, got {other:?}"),
     }
+    assert_eq!(llm_direct_concrete.call_count(), 2);
 
     let events_after_direct = store.load_events(character_uuid).await.expect("load");
     let state_after_direct = CoreState::fold(character_uuid, &events_after_direct);
@@ -1038,11 +1042,17 @@ async fn dreaming_splits_direct_vs_group_and_emits_checkpoint_when_no_slot_updat
         "Alice loves classical music privately."
     );
     assert_eq!(
+        state_after_direct.memory_content(&MemorySlot::Relationship {
+            user_id: alice_uid.to_string(),
+        }),
+        "Alice owns Rust backend and communicates clearly."
+    );
+    assert_eq!(
         state_after_direct.memory_content(&MemorySlot::Soul),
         "I enjoy quiet artistic discipline."
     );
 
-    // Part C: When all slots return should_update: false, emit DreamCheckpointRecorded without bumping revisions.
+    // Part C: no-op dream still advances digestion without bumping revisions.
     let revs_before: BTreeMap<MemorySlot, u64> = state_after_direct
         .memories
         .iter()
@@ -1099,12 +1109,7 @@ async fn dreaming_splits_direct_vs_group_and_emits_checkpoint_when_no_slot_updat
         .await
         .expect("seed noop exp");
 
-    let (_llm_noop_concrete, llm_noop) = semantic_llm(|call| match &call.kind {
-        DreamCallKind::Explore => Ok(vec![message("")]),
-        DreamCallKind::Layer(_) => Ok(layer_no_update()),
-        DreamCallKind::SkillReflection => Ok(skill_no_update()),
-        other => panic!("unexpected noop dreaming call: {other:?}"),
-    });
+    let (_llm_noop_concrete, llm_noop) = semantic_llm(|_call| Ok(vec![message("done")]));
 
     // Directory and a partial stream arrive first. No checkpoint until the tip arrives.
     store
@@ -1153,16 +1158,24 @@ async fn dreaming_splits_direct_vs_group_and_emits_checkpoint_when_no_slot_updat
         .collect();
     assert_eq!(
         revs_before, revs_after,
-        "No memory slot revision should bump when all slots return should_update: false"
+        "No memory slot revision should bump when the dream changes nothing"
     );
-
-    assert!(
-        events_after_noop.iter().any(|ev| matches!(
-            &ev.payload,
-            EventPayload::DreamCheckpointRecorded { experience_id, digested_event_ids }
-                if *experience_id == exp_noop && digested_event_ids.contains(&noop_msg_id)
-        )),
-        "expected DreamCheckpointRecorded with exact experience_id and digested_event_ids"
+    let checkpoint_experience = events_after_noop
+        .iter()
+        .find_map(|ev| match &ev.payload {
+            EventPayload::DreamCheckpointRecorded {
+                experience_id,
+                digested_event_ids,
+            } if digested_event_ids.contains(&noop_msg_id) => Some(*experience_id),
+            _ => None,
+        })
+        .expect("expected DreamCheckpointRecorded covering the noop event");
+    assert_eq!(
+        state_after_noop
+            .experiences
+            .get(&checkpoint_experience)
+            .map(|exp| exp.category),
+        Some(animus_node::core::ExperienceCategory::Dream)
     );
 
     // Running Dreaming again must immediately skip.

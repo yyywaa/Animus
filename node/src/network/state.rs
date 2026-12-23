@@ -71,6 +71,8 @@ pub enum ServerPushEvent {
     DreamingStateChanged {
         character_id: String,
         running: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        dream_experience_id: Option<Uuid>,
     },
 }
 
@@ -789,12 +791,14 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
                 self.state.publish_event(ServerPushEvent::DreamingStateChanged {
                     character_id: self.scope.clone(),
                     running: false,
+                    dream_experience_id: None,
                 });
             }
         }
         self.publish_event(ServerPushEvent::DreamingStateChanged {
             character_id: scope.clone(),
             running: true,
+            dream_experience_id: None,
         });
         let _active_guard = DreamActiveGuard {
             state: self.clone(),
@@ -849,12 +853,30 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
             if cancel.load(Ordering::SeqCst) {
                 return Err(DreamEntryError::Cancelled);
             }
+            let stream_state = self.clone();
+            let stream_scope = scope.clone();
+            let state_state = self.clone();
+            let state_scope = scope.clone();
             let run_config = DreamRunConfig {
                 character_uuid: uuid,
+                character_id: &scope,
                 base_instructions: &cfg.base_instructions,
                 device_id: &device_id,
                 model: &cfg.model,
                 reasoning_effort: cfg.reasoning_effort.as_deref(),
+                emit_stream: Some(Arc::new(move |event: RuntimeStreamEvent| {
+                    stream_state.publish_event(ServerPushEvent::CharacterStream {
+                        character_id: stream_scope.clone(),
+                        event,
+                    });
+                })),
+                emit_state: Some(Arc::new(move |running, dream_experience_id| {
+                    state_state.publish_event(ServerPushEvent::DreamingStateChanged {
+                        character_id: state_scope.clone(),
+                        running,
+                        dream_experience_id,
+                    });
+                })),
             };
             DreamingEngine::run(
                 run_config,
@@ -893,7 +915,7 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
             self.evict_runtime(&scope);
             self.coordinator.notify_priority_change();
             self.publish_event(ServerPushEvent::StateChanged {
-                character_id: Some(scope),
+                character_id: Some(scope.clone()),
             });
         }
         match result.stop_reason {

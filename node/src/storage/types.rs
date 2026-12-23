@@ -1,7 +1,5 @@
 use std::fmt;
 use std::io;
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 use animus_crypto::{CryptoError, EventHeader};
 use serde::{Deserialize, Serialize};
@@ -176,25 +174,4 @@ impl From<CryptoError> for StorageError {
     fn from(value: CryptoError) -> Self {
         Self::Crypto(value)
     }
-}
-
-/// One atomic Dreaming commit: memory updates (or a digestion checkpoint)
-/// plus an optional waking-self letter pair, validated and written together.
-#[derive(Debug, Clone)]
-pub struct DreamCommitRequest {
-    pub character_uuid: Uuid,
-    pub source_experience_id: Option<Uuid>,
-    pub device_id: String,
-    pub digested_event_ids: Vec<Uuid>,
-    pub memory_events: Vec<EventEnvelope>,
-    pub letter_summary: Option<String>,
-    pub cancel: Arc<AtomicBool>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DreamCommitOutcome {
-    Committed(Vec<EventEnvelope>),
-    AlreadyDigested,
-    ConflictOrStale(String),
-    Cancelled,
 }

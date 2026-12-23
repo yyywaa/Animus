@@ -306,10 +306,13 @@ pub async fn run_dream_result(
     animus_node::runtime::DreamingEngine::run(
         animus_node::runtime::DreamRunConfig {
             character_uuid,
+            character_id: "test-character",
             base_instructions: "",
             device_id,
             model,
             reasoning_effort: None,
+            emit_stream: None,
+            emit_state: None,
         },
         store,
         llm,

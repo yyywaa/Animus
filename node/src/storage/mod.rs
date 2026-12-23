@@ -18,9 +18,8 @@ pub use sync::{
     CloudSyncClient, EncryptedEventWire, LeaseGuard, LeaseStatus, SyncRoundReport,
 };
 pub use types::{
-    AppendOutcome, DreamCommitOutcome, DreamCommitRequest, EncryptedEventRecord,
-    PendingExperienceSummary, ReencryptReport, StorageError, StoredEvent, SyncBatch, SyncState,
-    SyncedAck,
+    AppendOutcome, EncryptedEventRecord, PendingExperienceSummary, ReencryptReport, StorageError,
+    StoredEvent, SyncBatch, SyncState, SyncedAck,
 };
 pub use vault::{
     BundledCharacterDek, ENV_VAULT_KEY_FILE, ENV_VAULT_KEY_HEX, ImportedBundleSummary,
