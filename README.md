@@ -79,16 +79,7 @@ cargo run --release --locked --manifest-path node/Cargo.toml --target-dir node/t
 
 ---
 
-## 2. 核心机制：记忆、经历、做梦与巢穴
-
-- **四层隐私正交 Memory（不使用 RAG）**：每个角色按 `character_id` 独立维护 `Soul`（纯粹自我，全场合加载）、`Relationship`（公开社交印象，私聊与群聊均可安全加载）、以及 `PrivateLongTerm` / `PrivateRecent`（强隐私记忆，物理上仅限 1:1 独处私聊加载，绝不进入群聊）。
-- **Experience 连续时间线与经历目录**：无需手动新建或切换 Session。桌面端将私聊经历拼接为连续时间线（支持窗口懒加载与滚动锚定），并提供「经历目录」面板，支持 FTS5 全文与标签检索、编辑标题/状态/标签/摘要，以及按需调用当前角色模型生成摘要。
-- **Dreaming（后台做梦沉淀）**：按角色与有新内容的经历逐段运行。角色带着自身身份（`letter.md`、基础设定与 `Soul`）先在严格受限的只读范围内自主查阅旧经历或展开 Compact 摘要，再逐页独立判断记忆更新（公开页不接触私密记忆与私聊探索笔记），主人私聊中还可在目录里留下一条状态为 `Completed` 的「给醒来的自己」短信，最后独立执行可复用技能整理。
-- **巢穴笔记与自建插件（Habitat）**：内置 `animus-habitat` 指南，角色在主人私聊中可维护按设备隔离的私密巢穴工作笔记，按需编写并热重载本地插件。
-
----
-
-## 3. 多设备互联与权限隔离
+## 2. 多设备互联与权限隔离
 
 Animus 内嵌 Iroh P2P 网络，设备配对后即可通过 QUIC 加密直连（支持局域网、ZeroTier 或自托管 Relay）。
 
@@ -127,7 +118,7 @@ Animus 内嵌 Iroh P2P 网络，设备配对后即可通过 QUIC 加密直连（
 
 ---
 
-## 4. 安卓客户端（内嵌 Iroh P2P 节点）
+## 3. 安卓客户端（内嵌 Iroh P2P 节点）
 
 安卓端位于 `android/`，使用原生 Kotlin + Jetpack Compose 编写，内嵌交叉编译的 Rust Iroh 动态库（`libanimus_iroh.so`）。手机安装 APK 后即拥有独立持久身份，直接通过 P2P 连接你的主节点。
 
@@ -177,7 +168,7 @@ Animus 内嵌 Iroh P2P 网络，设备配对后即可通过 QUIC 加密直连（
 
 ---
 
-## 5. 云端同步与备份（可选）
+## 4. 云端同步与备份（可选）
 
 如果你有多台自有电脑（如 Mac + PC + VPS），希望跨设备共享长期 Memory 与过往经历，可以部署 `cloud/` 目录下的 Cloudflare Worker + D1 账本：
 
