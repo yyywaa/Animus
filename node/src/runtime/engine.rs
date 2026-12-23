@@ -257,11 +257,10 @@ impl CharacterRuntime {
     ) -> Result<Self, String> {
         let device_id = device_id.into();
         let character_uuid = config.resolved_uuid();
-        let events = store
-            .load_events(character_uuid)
+        let state = store
+            .load_core_state(character_uuid)
             .await
             .map_err(|e| format!("failed to load ledger for fold: {e}"))?;
-        let state = CoreState::fold(character_uuid, &events);
 
         let resume_exp = state.resolve_active_experience_for_device(&device_id);
         let mut runtime = Self {
@@ -345,12 +344,11 @@ impl CharacterRuntime {
     /// while keeping the Prefix Cache intact (AGENTS.md §6.3).
     pub async fn refresh_from_ledger(&mut self) -> Result<bool, String> {
         let character_uuid = self.character_uuid();
-        let events = self
+        let new_state = self
             .store
-            .load_events(character_uuid)
+            .load_core_state(character_uuid)
             .await
             .map_err(|e| format!("failed to reload ledger: {e}"))?;
-        let new_state = CoreState::fold(character_uuid, &events);
 
         let memory_or_policy_changed = self.state.memories != new_state.memories
             || self.state.policy != new_state.policy
@@ -475,12 +473,11 @@ impl CharacterRuntime {
         .await?;
 
         if matches!(outcome, CompactOutcome::Compacted { .. }) {
-            let events = self
+            self.state = self
                 .store
-                .load_events(character_uuid)
+                .load_core_state(character_uuid)
                 .await
                 .map_err(|e| format!("reload ledger after compact: {e}"))?;
-            self.state = CoreState::fold(character_uuid, &events);
             self.build_and_cache_context(exp_id).await?;
         }
 
@@ -1501,10 +1498,9 @@ impl CharacterRuntime {
 
     async fn sync_tool_mutations(&mut self, active_exp_id: Uuid) {
         let character_uuid = self.character_uuid();
-        let Ok(events) = self.store.load_events(character_uuid).await else {
+        let Ok(new_state) = self.store.load_core_state(character_uuid).await else {
             return;
         };
-        let new_state = CoreState::fold(character_uuid, &events);
         let memories_or_policy_mutated =
             new_state.memories != self.state.memories || new_state.policy != self.state.policy;
         let experiences_mutated = new_state.experiences != self.state.experiences;

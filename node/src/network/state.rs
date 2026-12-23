@@ -269,8 +269,7 @@ impl ApiState {
         let mut allowed_uuids = HashSet::new();
         for ch in self.list_characters()? {
             let uuid = ch.resolved_uuid();
-            let events = self.store.load_events(uuid).await.map_err(|e| e.to_string())?;
-            let core = CoreState::fold(uuid, &events);
+            let core = self.store.load_core_state(uuid).await.map_err(|e| e.to_string())?;
             if !core.policy.is_owner(&caller.user_id) {
                 continue;
             }
@@ -608,12 +607,11 @@ impl ApiState {
         let mut renewed = 0usize;
         for ch in characters {
             let char_uuid = ch.resolved_uuid();
-            let events = self
+            let core = self
                 .store
-                .load_events(char_uuid)
+                .load_core_state(char_uuid)
                 .await
                 .map_err(|e| format!("load events for claim renewal: {e}"))?;
-            let core = CoreState::fold(char_uuid, &events);
             if core.policy.owner_user_id != owner_uid {
                 continue;
             }
@@ -833,12 +831,11 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
         }
 
         let pipeline = async {
-            let events = self
+            let folded = self
                 .store
-                .load_events(uuid)
+                .load_core_state(uuid)
                 .await
                 .map_err(|e| DreamEntryError::Internal(e.to_string()))?;
-            let folded = CoreState::fold(uuid, &events);
             if cancel.load(Ordering::SeqCst) {
                 return Err(DreamEntryError::Cancelled);
             }
@@ -942,12 +939,11 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
         for ch in characters {
             let char_uuid = ch.resolved_uuid();
             // Fast local idle & 24h cooldown check: skip without touching cloud leases.
-            let events = self
+            let (folded, events) = self
                 .store
-                .load_events(char_uuid)
+                .load_state_and_events(char_uuid)
                 .await
                 .map_err(|e| format!("dream pre-check load failed: {e}"))?;
-            let folded = CoreState::fold(char_uuid, &events);
             if let Some(last_dreamed_at) = folded.last_dreamed_at
                 && now_ms.saturating_sub(last_dreamed_at) < Self::DREAMING_INTERVAL_MS
             {
@@ -1316,10 +1312,9 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
 
         for ch in characters {
             let char_uuid = ch.resolved_uuid();
-            let Ok(events) = self.store.load_events(char_uuid).await else {
+            let Ok(core) = self.store.load_core_state(char_uuid).await else {
                 continue;
             };
-            let core = CoreState::fold(char_uuid, &events);
             for rule in core.wake_rules.values() {
                 if !rule.enabled {
                     continue;
@@ -1626,12 +1621,11 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
     ) -> Result<(), String> {
         CharacterConfig::validate_id(&cfg.character_id)?;
         let char_uuid = cfg.resolved_uuid();
-        let existing_events = self
+        let folded = self
             .store
-            .load_events(char_uuid)
+            .load_core_state(char_uuid)
             .await
             .map_err(|e| e.to_string())?;
-        let folded = CoreState::fold(char_uuid, &existing_events);
         if folded.policy_revision > 0 {
             if caller.is_none() {
                 return self.save_character(cfg);
@@ -2036,8 +2030,7 @@ impl ClientRpcHandler for ApiState {
                     let mut items = Vec::with_capacity(chars.len());
                     for ch in chars {
                         let uuid = ch.resolved_uuid();
-                        let events = self.store.load_events(uuid).await.map_err(|e| e.to_string())?;
-                        let core = CoreState::fold(uuid, &events);
+                        let core = self.store.load_core_state(uuid).await.map_err(|e| e.to_string())?;
                         if !core.policy.is_visible_user(&caller.user_id) {
                             continue;
                         }
@@ -2144,8 +2137,7 @@ impl ClientRpcHandler for ApiState {
                     require_full_territory(caller, action)?;
                     let mut cfg = self.resolve_character_from_payload(&payload)?;
                     let uuid = cfg.resolved_uuid();
-                    let events = self.store.load_events(uuid).await.map_err(|e| e.to_string())?;
-                    let core = CoreState::fold(uuid, &events);
+                    let core = self.store.load_core_state(uuid).await.map_err(|e| e.to_string())?;
                     require_owner_full_territory(caller, &core, action)?;
 
                     if let Some(name) = payload.get("display_name").and_then(|v| v.as_str())
@@ -2186,8 +2178,7 @@ impl ClientRpcHandler for ApiState {
                     require_full_territory(caller, action)?;
                     let cfg = self.resolve_character_from_payload(&payload)?;
                     let uuid = cfg.resolved_uuid();
-                    let events = self.store.load_events(uuid).await.map_err(|e| e.to_string())?;
-                    let core = CoreState::fold(uuid, &events);
+                    let core = self.store.load_core_state(uuid).await.map_err(|e| e.to_string())?;
                     require_owner_full_territory(caller, &core, action)?;
 
                     let scope = cfg.scope_key();
@@ -2199,8 +2190,7 @@ impl ClientRpcHandler for ApiState {
                 "get_memory" => {
                     let cfg = self.resolve_character_from_payload(&payload)?;
                     let uuid = cfg.resolved_uuid();
-                    let events = self.store.load_events(uuid).await.map_err(|e| e.to_string())?;
-                    let core = CoreState::fold(uuid, &events);
+                    let core = self.store.load_core_state(uuid).await.map_err(|e| e.to_string())?;
                     if !core.policy.is_owner(&caller.user_id) {
                         return Err(format!(
                             "forbidden: caller `{}` is not the owner of character `{uuid}`",
@@ -2242,8 +2232,7 @@ impl ClientRpcHandler for ApiState {
                         .and_then(|v| v.as_str())
                         .ok_or_else(|| "missing content".to_string())?
                         .to_string();
-                    let events = self.store.load_events(uuid).await.map_err(|e| e.to_string())?;
-                    let core = CoreState::fold(uuid, &events);
+                    let core = self.store.load_core_state(uuid).await.map_err(|e| e.to_string())?;
                     require_owner_full_territory(caller, &core, action)?;
 
                     let owner_uid = core.policy.owner_user_id.clone();
@@ -2290,8 +2279,7 @@ impl ClientRpcHandler for ApiState {
                     require_full_territory(caller, action)?;
                     let cfg = self.resolve_character_from_payload(&payload)?;
                     let uuid = cfg.resolved_uuid();
-                    let events = self.store.load_events(uuid).await.map_err(|e| e.to_string())?;
-                    let core = CoreState::fold(uuid, &events);
+                    let core = self.store.load_core_state(uuid).await.map_err(|e| e.to_string())?;
                     require_owner_full_territory(caller, &core, action)?;
 
                     let policy: CharacterPolicy = serde_json::from_value(
@@ -2388,8 +2376,7 @@ impl ClientRpcHandler for ApiState {
                     require_full_territory(caller, action)?;
                     let cfg = self.resolve_character_from_payload(&payload)?;
                     let uuid = cfg.resolved_uuid();
-                    let events = self.store.load_events(uuid).await.map_err(|e| e.to_string())?;
-                    let core = CoreState::fold(uuid, &events);
+                    let (core, events) = self.store.load_state_and_events(uuid).await.map_err(|e| e.to_string())?;
                     require_owner_full_territory(caller, &core, action)?;
 
                     let experience_id: Uuid = serde_json::from_value(
@@ -2542,8 +2529,7 @@ impl ClientRpcHandler for ApiState {
                 "get_active_stream" | "get_experience_stream" => {
                     let cfg = self.resolve_character_from_payload(&payload)?;
                     let uuid = cfg.resolved_uuid();
-                    let events = self.store.load_events(uuid).await.map_err(|e| e.to_string())?;
-                    let core = CoreState::fold(uuid, &events);
+                    let core = self.store.load_core_state(uuid).await.map_err(|e| e.to_string())?;
                     if !core.policy.is_visible_user(&caller.user_id) {
                         return Err(format!(
                             "forbidden: character `{uuid}` is not visible to `{}`",
@@ -2713,8 +2699,7 @@ impl ClientRpcHandler for ApiState {
                     require_full_territory(caller, action)?;
                     let cfg = self.resolve_character_from_payload(&payload)?;
                     let uuid = cfg.resolved_uuid();
-                    let events = self.store.load_events(uuid).await.map_err(|e| e.to_string())?;
-                    let core = CoreState::fold(uuid, &events);
+                    let core = self.store.load_core_state(uuid).await.map_err(|e| e.to_string())?;
                     require_owner_full_territory(caller, &core, action)?;
 
                     let scope = cfg.scope_key();
@@ -2730,8 +2715,7 @@ impl ClientRpcHandler for ApiState {
                     require_full_territory(caller, action)?;
                     let cfg = self.resolve_character_from_payload(&payload)?;
                     let uuid = cfg.resolved_uuid();
-                    let events = self.store.load_events(uuid).await.map_err(|e| e.to_string())?;
-                    let core = CoreState::fold(uuid, &events);
+                    let core = self.store.load_core_state(uuid).await.map_err(|e| e.to_string())?;
                     require_owner_full_territory(caller, &core, action)?;
 
                     let outcome = self.execute_character_dream(cfg).await.map_err(|err| {
@@ -2770,12 +2754,11 @@ impl ClientRpcHandler for ApiState {
         Box::pin(async move {
             let cfg = self.resolve_character_by_uuid(character_uuid)?;
             let scope_key = cfg.scope_key();
-            let events = self
+            let core = self
                 .store
-                .load_events(character_uuid)
+                .load_core_state(character_uuid)
                 .await
                 .map_err(|e| e.to_string())?;
-            let core = CoreState::fold(character_uuid, &events);
 
             if core.policy.owner_user_id.is_empty() {
                 return Err(format!(

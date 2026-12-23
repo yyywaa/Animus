@@ -384,11 +384,10 @@ impl P2pNode {
                     .to_string(),
             );
         };
-        let events = store
-            .load_events(character_uuid)
+        let core = store
+            .load_core_state(character_uuid)
             .await
             .map_err(|e| format!("load character ledger for auth claim: {e}"))?;
-        let core = CoreState::fold(character_uuid, &events);
         let Some(claim) = core.latest_auth_claim else {
             return Err(format!(
                 "forbidden: character `{character_uuid}` has no owner-signed CharacterAuthClaim"
@@ -1152,7 +1151,7 @@ async fn dispatch_request(
                 };
             };
 
-            let events = match store.load_events(character_uuid).await {
+            let core = match store.load_core_state(character_uuid).await {
                 Ok(evs) => evs,
                 Err(e) => {
                     return RpcResponse::Error {
@@ -1161,7 +1160,6 @@ async fn dispatch_request(
                     };
                 }
             };
-            let core = CoreState::fold(character_uuid, &events);
             let owner_uid = (!core.policy.owner_user_id.is_empty())
                 .then_some(core.policy.owner_user_id.as_str());
             if ctx.territory.check_character_scope(
@@ -1229,9 +1227,8 @@ async fn dispatch_request(
             let mut owner_uid: Option<String> = None;
             let mut visible_to_caller = true;
             if let Some(store) = &ctx.store
-                && let Ok(events) = store.load_events(character_uuid).await
+                && let Ok(core) = store.load_core_state(character_uuid).await
             {
-                let core = CoreState::fold(character_uuid, &events);
                 if !core.policy.owner_user_id.is_empty() {
                     owner_uid = Some(core.policy.owner_user_id.clone());
                     visible_to_caller = core.policy.is_visible_user(&caller.user_id);
@@ -1412,8 +1409,8 @@ async fn dispatch_invoke_tool(
                 // A different trusted user may also sign a claim for this UUID.
                 // Only the locally hosted character's owner can use its grant.
                 let owner_matches = match &ctx.store {
-                    Some(store) => store.load_events(character_uuid).await.is_ok_and(|events| {
-                        CoreState::fold(character_uuid, &events).policy.owner_user_id == caller.user_id
+                    Some(store) => store.load_core_state(character_uuid).await.is_ok_and(|core| {
+                        core.policy.owner_user_id == caller.user_id
                     }),
                     None => false,
                 };
@@ -1671,8 +1668,7 @@ async fn resolve_character_owner(
     character_uuid: Uuid,
 ) -> Option<String> {
     let store = store?;
-    let events = store.load_events(character_uuid).await.ok()?;
-    let core = CoreState::fold(character_uuid, &events);
+    let core = store.load_core_state(character_uuid).await.ok()?;
     (!core.policy.owner_user_id.is_empty()).then_some(core.policy.owner_user_id)
 }
 

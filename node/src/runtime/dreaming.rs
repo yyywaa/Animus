@@ -142,7 +142,7 @@ impl DreamingEngine {
         let character_uuid = config.character_uuid;
         let character_key = character_uuid.to_string();
 
-        let all_events = match race_cancel(&cancel, store.load_events(character_uuid)).await {
+        let (mut state, all_events) = match race_cancel(&cancel, store.load_state_and_events(character_uuid)).await {
             Some(Ok(events)) => events,
             Some(Err(e)) => return Err(format!("dreaming failed to load ledger: {e}")),
             None => {
@@ -152,7 +152,6 @@ impl DreamingEngine {
                 });
             }
         };
-        let mut state = CoreState::fold(character_uuid, &all_events);
 
         let already_digested = state.all_digested_event_ids();
         let mut by_experience: BTreeMap<Uuid, Vec<EventEnvelope>> = BTreeMap::new();
