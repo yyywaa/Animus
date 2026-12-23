@@ -3,6 +3,8 @@ import { registerCapture } from "./capture";
 import { ChildProcess, spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
+import https from "node:https";
 import os from "node:os";
 import path from "node:path";
 
@@ -255,22 +257,55 @@ function registerApiProxyIpc(): void {
       req: { path: string; method?: string; headers?: Record<string, string>; body?: string },
     ) => {
       const apiPath = assertAllowedApiPath(req.path);
-      const resp = await fetch(`${DEFAULT_API_URL}${apiPath}`, {
-        method: req.method || "GET",
-        headers: buildProxyHeaders(req.headers),
-        body: req.body,
+      const targetUrl = new URL(`${DEFAULT_API_URL}${apiPath}`);
+      const isHttps = targetUrl.protocol === "https:";
+      const reqHeaders = buildProxyHeaders(req.headers);
+      if (req.body !== undefined) {
+        reqHeaders["content-length"] = String(Buffer.byteLength(req.body, "utf8"));
+      }
+      return await new Promise<{
+        status: number;
+        statusText: string;
+        headers: Record<string, string>;
+        bodyText: string;
+      }>((resolve, reject) => {
+        const transport = isHttps ? https : http;
+        const clientReq = transport.request(
+          targetUrl,
+          {
+            method: req.method || "GET",
+            headers: reqHeaders,
+            // Long-running local actions (e.g. multi-experience Dreaming) can exceed
+            // undici's default 5-minute headersTimeout; disable socket timeout here.
+            timeout: 0,
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on("data", (chunk: Buffer | string) => {
+              chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+            });
+            res.on("end", () => {
+              const headers: Record<string, string> = {};
+              for (const [k, v] of Object.entries(res.headers)) {
+                if (Array.isArray(v)) headers[k] = v.join(", ");
+                else if (v !== undefined) headers[k] = v;
+              }
+              resolve({
+                status: res.statusCode ?? 0,
+                statusText: res.statusMessage ?? "",
+                headers,
+                bodyText: Buffer.concat(chunks).toString("utf8"),
+              });
+            });
+            res.on("error", reject);
+          },
+        );
+        clientReq.on("error", reject);
+        if (req.body !== undefined) {
+          clientReq.write(req.body);
+        }
+        clientReq.end();
       });
-      const bodyText = await resp.text();
-      const headers: Record<string, string> = {};
-      resp.headers.forEach((v, k) => {
-        headers[k] = v;
-      });
-      return {
-        status: resp.status,
-        statusText: resp.statusText,
-        headers,
-        bodyText,
-      };
     },
   );
 
