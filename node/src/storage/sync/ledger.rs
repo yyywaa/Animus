@@ -45,13 +45,78 @@ impl CloudSyncClient {
         Ok(())
     }
 
-    pub(super) async fn fetch_ledger(&self, store: &StoreHandle, cid: Uuid, cut: u64) -> Result<(), String> {
+    pub(crate) async fn drain_ledger(&self, signed: &Signed) -> Result<bool, String> {
+        let cid = signed.manifest.character_uuid;
+        for _ in 0..3 {
+            let result: serde_json::Value = self
+                .ledger_request(
+                    cid,
+                    "/api/v1/ledger/compact?part=delete",
+                    Some(serde_json::to_vec(signed).map_err(|e| e.to_string())?),
+                )
+                .await?
+                .json()
+                .await
+                .map_err(|e| e.to_string())?;
+            if result["more"] == false {
+                return Ok(true);
+            }
+            if result["deleted"] == 0 {
+                return Ok(false);
+            }
+        }
+        Ok(false)
+    }
+
+    pub(crate) async fn resume_ledger(
+        &self,
+        store: &StoreHandle,
+        cid: Uuid,
+    ) -> Result<bool, String> {
+        let cut = store.ledger_cutoff(cid).await.map_err(|e| e.to_string())?;
+        if cut == 0 {
+            return Ok(true);
+        }
         let signed: Signed = self
             .ledger_request(cid, "/api/v1/ledger/snapshot", None)
             .await?
             .json()
             .await
             .map_err(|e| e.to_string())?;
+        if signed.manifest.character_uuid != cid || signed.manifest.cutoff_cloud_seq != cut {
+            return Err("sync the latest ledger before compacting".into());
+        }
+        let vault = store.vault().await.map_err(|e| e.to_string())?;
+        {
+            let v = vault.read().map_err(|_| "vault lock")?;
+            let k = v.user_signing_key().ok_or("owner required")?;
+            signed
+                .manifest
+                .verify(k.verify_key(), &signed.owner_sig)
+                .map_err(|e| e.to_string())?;
+        }
+        self.drain_ledger(&signed).await
+    }
+    pub(super) async fn fetch_ledger(
+        &self,
+        store: &StoreHandle,
+        cid: Uuid,
+        cut: u64,
+    ) -> Result<(), String> {
+        let signed: Signed = self
+            .ledger_request(cid, "/api/v1/ledger/snapshot", None)
+            .await?
+            .json()
+            .await
+            .map_err(|e| e.to_string())?;
+        let user = animus_crypto::compute_user_id(&signed.owner_pk);
+        if self
+            .pqc_auth
+            .as_ref()
+            .is_none_or(|auth| auth.delegation.user_id != user)
+        {
+            return Err("snapshot owner is not the delegated user".into());
+        }
         if signed.manifest.character_uuid != cid || signed.manifest.cutoff_cloud_seq != cut {
             return Err("snapshot changed during sync".into());
         }

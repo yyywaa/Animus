@@ -19,7 +19,8 @@ pub(crate) fn apply_sqlcipher_key(
 
 pub(crate) fn configure_connection(conn: &Connection) -> Result<(), StorageError> {
     conn.execute_batch(
-        "PRAGMA journal_mode = WAL;
+        "PRAGMA auto_vacuum = INCREMENTAL;
+         PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
          PRAGMA foreign_keys = ON;
          PRAGMA busy_timeout = 5000;",
@@ -110,6 +111,13 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(), StorageError> {
         );
         CREATE INDEX IF NOT EXISTS model_usage_month ON model_usage(month, model);
 
+        CREATE TABLE IF NOT EXISTS local_archives(
+           character_uuid TEXT NOT NULL, cutoff INTEGER NOT NULL, signed BLOB NOT NULL,
+           PRIMARY KEY(character_uuid,cutoff)
+        );
+        CREATE TABLE IF NOT EXISTS archived_ids(
+           event_id TEXT PRIMARY KEY,character_uuid TEXT NOT NULL,experience_id TEXT
+        ) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS directory_ready(character_uuid TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS committed_snapshots (
             character_uuid TEXT PRIMARY KEY, schema_version INTEGER NOT NULL,

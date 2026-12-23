@@ -933,6 +933,10 @@ impl SqliteStore {
             )
             .optional()?;
 
+        if let Some(exp)=tx.query_row("SELECT experience_id FROM archived_ids WHERE event_id=? AND character_uuid=?",
+            params![input.event_id.to_string(),input.character_uuid.to_string()],|r|r.get::<_,String>(0)).optional()? {
+            return Uuid::parse_str(&exp).map(Some).map_err(|_|StorageError::CorruptData("invalid archive ID".into()));
+        }
         if let Some(raw_row) = prior {
             let stored = decrypt_raw_row_with_vault(&self.vault, raw_row)?;
             if let (
@@ -1162,7 +1166,8 @@ impl SqliteStore {
         let mut stmt = self.conn.prepare(
             "SELECT DISTINCT character_uuid FROM events
              WHERE sync_state = 'pending' AND channel = ?1
-               AND (?2 IS NULL OR experience_id IN (SELECT value FROM json_each(?2)))",
+               AND (?2 IS NULL OR experience_id IN (SELECT value FROM json_each(?2)))
+             UNION SELECT character_uuid FROM local_archives WHERE ?2 IS NULL",
         )?;
         let ids = experiences.map(serde_json::to_string).transpose()?;
         let rows = stmt.query_map(params![channel_as_str(channel), ids], |r| {
@@ -1722,6 +1727,9 @@ fn insert_encrypted_row(
     header: &EventHeader,
     payload_enc: &[u8],
 ) -> Result<AppendOutcome, StorageError> {
+    if tx.query_row("SELECT EXISTS(SELECT 1 FROM archived_ids WHERE event_id=?)",[header.event_id.to_string()],|r|r.get::<_,bool>(0))? {
+        return Ok(AppendOutcome::AlreadyExists)
+    }
     let base_rev = header.base_revision.map(to_sqlite_seq).transpose()?;
     let inserted = tx.execute(
         "INSERT OR IGNORE INTO events (

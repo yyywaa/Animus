@@ -159,6 +159,16 @@ async fn worker_sqlcipher_offline_round_trip() {
     use serde_json::json;
     use std::process::{Command, Stdio};
     let mut f = Fixture::new();
+    // Cross the real 5,000-row Worker transaction boundary.
+    let tail: Vec<_> = (0..4996)
+        .map(|_| {
+            let mut e = f.events[4].clone();
+            e.event_id = Uuid::now_v7();
+            e
+        })
+        .collect();
+    f.db.append_local_batch(&tail).unwrap();
+    f.events.extend(tail);
     let mut records = vec![];
     for event in &f.events {
         let row=f.db.conn.query_row("SELECT local_seq,event_id,character_uuid,channel,event_type,experience_id,slot_key,base_revision,resolves_conflict_id,occurred_at,source_device_id,dek_version,payload_enc,cloud_seq,sync_state FROM events WHERE event_id=?",[event.event_id.to_string()],read_raw_event_row).unwrap();
@@ -168,6 +178,10 @@ async fn worker_sqlcipher_offline_round_trip() {
     }
     f.sync();
     let p = f.prepare(false, false).package.unwrap();
+    f.db.conn
+        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+        .unwrap();
+    let before = f.paths.ledger_db.metadata().unwrap().len();
     let now = p.signed.manifest.issued_at;
     let input = {
         let v = f.db.vault.read().unwrap();
@@ -218,6 +232,31 @@ async fn worker_sqlcipher_offline_round_trip() {
         archive: B64.decode(response["archive"].as_str().unwrap()).unwrap(),
         snapshot: B64.decode(response["snapshot"].as_str().unwrap()).unwrap(),
     };
+    f.db.adopt_ledger(package.clone(), false).unwrap();
+    assert_eq!(
+        f.db.conn
+            .query_row("SELECT count(*) FROM events", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    f.db.conn
+        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+        .unwrap();
+    let after = f.paths.ledger_db.metadata().unwrap().len();
+    eprintln!("ledger.db {before} -> {after}");
+    assert!(after < before);
+    assert_eq!(
+        f.db.search_experiences(
+            f.cid,
+            ExperienceQuery {
+                query: "长沙".into(),
+                ..Default::default()
+            }
+        )
+        .unwrap()
+        .len(),
+        1
+    );
     store.adopt_ledger(package, false).await.unwrap();
     let opened = crate::runtime::tools::memory::read_experience_open(
         &store,
@@ -232,4 +271,52 @@ async fn worker_sqlcipher_offline_round_trip() {
     .unwrap();
     assert_eq!(opened["archived"], true);
     assert_eq!(opened["events"], json!([]));
+}
+
+#[test]
+fn standalone_atomic_truncation_and_first_cloud_bootstrap() {
+    let mut f = Fixture::new();
+    let raw = f.db.load_events(f.cid).unwrap();
+    let p = f.prepare(true, false).package.unwrap();
+    let count = |db: &SqliteStore| {
+        db.conn
+            .query_row("SELECT count(*) FROM events", [], |r| r.get::<_, i64>(0))
+            .unwrap()
+    };
+    f.db.conn.execute_batch("CREATE TRIGGER interrupt BEFORE DELETE ON events WHEN OLD.local_seq=3 BEGIN SELECT RAISE(ABORT,'power loss'); END;").unwrap();
+    assert!(f.db.adopt_ledger(p.clone(), true).is_err());
+    assert_eq!(count(&f.db), 5);
+    assert_eq!(f.db.load_events(f.cid).unwrap(), raw);
+    f.db.conn.execute_batch("DROP TRIGGER interrupt").unwrap();
+    f.db.adopt_ledger(p, true).unwrap();
+    assert_eq!(count(&f.db), 0);
+    assert_eq!(
+        f.db.load_core_state(f.cid).unwrap().experiences[&f.exp].status,
+        ExperienceStatus::Completed
+    );
+    assert_eq!(f.db.ledger_cutoff(f.cid).unwrap(), 0);
+    assert_eq!(f.db.load_events(f.cid).unwrap(), raw);
+    assert_eq!(count(&f.db), 5);
+}
+
+#[test]
+fn pending_completion_never_authorizes_synced_stream_truncation() {
+    let mut f = Fixture::new();
+    f.events.truncate(3);
+    f.sync();
+    let preview = f.prepare(false, false);
+    assert!(preview.rows <= 1);
+    if let Some(p) = preview.package {
+        f.db.adopt_ledger(p, false).unwrap();
+    }
+    assert_eq!(
+        f.db.load_experience_stream(&f.cid.to_string(), f.exp)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        f.db.list_pending(SyncChannel::Priority, 100).unwrap().len(),
+        2
+    );
 }
