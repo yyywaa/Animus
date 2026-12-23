@@ -2670,8 +2670,13 @@ async fn create_character_bootstraps_dek_and_policy_and_resolves_custom_slug_wit
     assert!(vault_pc.read().unwrap().active_dek(slug_uuid).unwrap()
         == vault_host.read().unwrap().active_dek(slug_uuid).unwrap());
     let mut local = pc.load_character(slug_id).unwrap();
+    assert_eq!(local.connection_id.as_deref(), Some("global"));
+    // Following the global connection resolves the model on every read.
+    // Pin a destination-specific connection before testing reinstall behavior.
+    local.connection_id = Some("vps-local".into());
     local.model = "vps-local-model".into();
     pc.save_character(&local).unwrap();
+    assert_eq!(pc.load_character(slug_id).unwrap().model, local.model);
     let retry = || async {
         let response = router.clone().oneshot(install()).await.unwrap();
         let status = response.status();
@@ -2683,6 +2688,7 @@ async fn create_character_bootstraps_dek_and_policy_and_resolves_custom_slug_wit
     assert_eq!(before["installed"], slug_uuid.to_string());
     assert_eq!(before["policy_ready"], false);
     assert_eq!(before["cloud_configured"], false);
+    assert_eq!(pc.load_character(slug_id).unwrap().connection_id, local.connection_id);
     assert_eq!(pc.load_character(slug_id).unwrap().model, local.model);
 
     // A name collision must not silently bind the other ledger to this UUID.
