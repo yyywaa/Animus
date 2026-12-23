@@ -298,6 +298,14 @@ export const App: React.FC = () => {
   const [liveTurns, setLiveTurns] = useState<Record<string, LiveTurnState>>({});
   const liveTurnsRef = useRef<Record<string, LiveTurnState>>({});
   liveTurnsRef.current = liveTurns;
+  const [dreamingByChar, setDreamingByChar] = useState<Record<string, boolean>>({});
+  const dreamingRef = useRef<Record<string, boolean>>({});
+  dreamingRef.current = dreamingByChar;
+  const [dreamFeedback, setDreamFeedback] = useState<{
+    charId: string;
+    tone: "info" | "ok" | "error";
+    text: string;
+  } | null>(null);
   const localPrimaryStreamRef = useRef<Record<string, number>>({});
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [drafts, setDrafts] = useState<Record<string, { text: string; files: string[] }>>({});
@@ -738,6 +746,14 @@ export const App: React.FC = () => {
               if (activeId && (!ev.character_id || ev.character_id === activeId)) {
                 void refreshCharacterView(activeId);
               }
+            } else if (ev.type === "dreaming_state_changed") {
+              setDreamingByChar((prev) => ({ ...prev, [ev.character_id]: ev.running }));
+              if (!ev.running) {
+                const activeId = selectedCharRef.current;
+                if (activeId && activeId === ev.character_id) {
+                  void refreshCharacterView(activeId);
+                }
+              }
             } else if (ev.type === "character_stream") {
               // Skip duplicate delivery when this tab already holds the direct primary SSE stream.
               if (localPrimaryStreamRef.current[ev.character_id]) {
@@ -1099,12 +1115,79 @@ export const App: React.FC = () => {
         await refreshCharacterView(selectedCharId);
       });
     },
+    dreaming: Boolean(
+      (selectedCharId && dreamingByChar[selectedCharId]) ||
+        (characterKey && dreamingByChar[characterKey]),
+    ),
+    dreamFeedback:
+      dreamFeedback &&
+      (dreamFeedback.charId === selectedCharId || dreamFeedback.charId === characterKey)
+        ? { tone: dreamFeedback.tone, text: dreamFeedback.text }
+        : null,
     onTriggerDream: async () => {
       if (!selectedCharId) return;
-      await runWithErrorSurface(async () => {
-        await client.triggerDream(selectedCharId);
-        await refreshCharacterView(selectedCharId);
+      const charId = selectedCharId;
+      const charKey = characterKey || charId;
+      const loc = appearance.locale;
+      if (dreamingRef.current[charId] || dreamingRef.current[charKey]) {
+        setDreamFeedback({
+          charId,
+          tone: "info",
+          text:
+            loc === "zh"
+              ? "正在整理记忆中，请稍候…"
+              : loc === "ja"
+                ? "記憶を整理中です。しばらくお待ちください…"
+                : "Dreaming is already in progress…",
+        });
+        return;
+      }
+      dreamingRef.current = { ...dreamingRef.current, [charId]: true, [charKey]: true };
+      setDreamingByChar((prev) => ({ ...prev, [charId]: true, [charKey]: true }));
+      setDreamFeedback({
+        charId,
+        tone: "info",
+        text:
+          loc === "zh"
+            ? "正在整理记忆中…"
+            : loc === "ja"
+              ? "記憶を整理しています…"
+              : "Dreaming in progress…",
       });
+      try {
+        const res = await client.triggerDream(charId);
+        await refreshCharacterView(charId);
+        const updatedLayers = res.updated_layers?.length ?? 0;
+        const exps = res.experiences_processed ?? 0;
+        const text =
+          res.status === "skipped" || res.outcome === "SkippedNoNewEvents"
+            ? loc === "zh"
+              ? "没有新的对话内容需要整理。"
+              : loc === "ja"
+                ? "整理する新しい会話はありません。"
+                : "No new events to consolidate."
+            : loc === "zh"
+              ? `记忆整理完成（处理 ${exps} 段经历，更新 ${updatedLayers} 页记忆）。`
+              : loc === "ja"
+                ? `記憶の整理が完了しました（${exps} 件の経験、${updatedLayers} ページ更新）。`
+                : `Dreaming complete (${exps} experiences, ${updatedLayers} memory pages updated).`;
+        setDreamFeedback({ charId, tone: "ok", text });
+      } catch (err) {
+        const raw = err instanceof Error ? err.message : String(err);
+        const busy = raw.includes("(409)");
+        const text = busy
+          ? loc === "zh"
+            ? "正在整理记忆中，请勿重复点击。"
+            : loc === "ja"
+              ? "記憶の整理が実行中です。"
+              : "Dreaming is already running."
+          : raw;
+        setDreamFeedback({ charId, tone: busy ? "info" : "error", text });
+        if (!busy) setErrorBanner(raw);
+      } finally {
+        dreamingRef.current = { ...dreamingRef.current, [charId]: false, [charKey]: false };
+        setDreamingByChar((prev) => ({ ...prev, [charId]: false, [charKey]: false }));
+      }
     },
     onOpenActivitySpace: () => setActivityModalOpen(true),
     taskCenter: <TaskCenter client={client} locale={appearance.locale} />,
@@ -1146,8 +1229,48 @@ export const App: React.FC = () => {
     />
   );
 
+  const isCurrentDreaming = shellProps.dreaming;
+  const currentDreamFeedback = shellProps.dreamFeedback;
+
   return (
     <div className="h-full w-full flex flex-col overflow-hidden bg-[var(--bg)] text-[var(--fg)]">
+      {(isCurrentDreaming || currentDreamFeedback) && (
+        <div
+          role="status"
+          className="px-4 py-1.5 text-xs border-b border-[var(--border)] bg-[var(--surface)] flex items-center justify-between gap-3 shrink-0"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            {isCurrentDreaming && (
+              <span className="inline-block w-2 h-2 rounded-full bg-[var(--accent)] animate-pulse shrink-0" />
+            )}
+            <span
+              className={`truncate ${
+                currentDreamFeedback?.tone === "error"
+                  ? "text-[var(--danger)]"
+                  : currentDreamFeedback?.tone === "ok"
+                    ? "text-[var(--accent)]"
+                    : "text-[var(--fg)]"
+              }`}
+            >
+              {currentDreamFeedback?.text ||
+                {
+                  zh: `${selectedChar?.display_name ?? ""} 正在整理记忆中…`,
+                  en: `${selectedChar?.display_name ?? ""} is dreaming…`,
+                  ja: `${selectedChar?.display_name ?? ""} の記憶を整理中…`,
+                }[appearance.locale]}
+            </span>
+          </div>
+          {!isCurrentDreaming && currentDreamFeedback && (
+            <button
+              type="button"
+              onClick={() => setDreamFeedback(null)}
+              className="text-[11px] text-[var(--fg-muted)] hover:text-[var(--fg)] cursor-pointer shrink-0"
+            >
+              ×
+            </button>
+          )}
+        </div>
+      )}
       <div className="flex min-h-0 flex-1 overflow-hidden">
         {ActiveShell ? (
           <ActiveShell {...shellProps} navigation={navigation} inspector={inspector} />

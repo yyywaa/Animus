@@ -1355,6 +1355,42 @@ fn format_events_section(
     sections.join("\n\n")
 }
 
+/// Escapes raw control characters (`\n`, `\r`, `\t`) that models occasionally emit
+/// unescaped inside JSON string literals when returning multi-line memory pages.
+fn escape_control_chars_in_json_strings(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 16);
+    let mut in_string = false;
+    let mut escaped = false;
+    for ch in input.chars() {
+        if in_string {
+            if escaped {
+                out.push(ch);
+                escaped = false;
+            } else if ch == '\\' {
+                out.push(ch);
+                escaped = true;
+            } else if ch == '"' {
+                out.push(ch);
+                in_string = false;
+            } else if ch == '\n' {
+                out.push_str("\\n");
+            } else if ch == '\r' {
+                out.push_str("\\r");
+            } else if ch == '\t' {
+                out.push_str("\\t");
+            } else {
+                out.push(ch);
+            }
+        } else {
+            if ch == '"' {
+                in_string = true;
+            }
+            out.push(ch);
+        }
+    }
+    out
+}
+
 fn parse_layer_decision(raw: &str) -> Result<LayerDreamDecision, String> {
     let trimmed = raw.trim();
     let json_slice = trimmed
@@ -1365,6 +1401,7 @@ fn parse_layer_decision(raw: &str) -> Result<LayerDreamDecision, String> {
         .unwrap_or(trimmed);
 
     serde_json::from_str(json_slice)
+        .or_else(|_| serde_json::from_str(&escape_control_chars_in_json_strings(json_slice)))
         .map_err(|e| format!("failed to parse dreaming layer JSON decision: {e}"))
 }
 
@@ -1465,6 +1502,7 @@ async fn reflect_skills_for_experience(
         .unwrap_or(trimmed);
 
     let decision: SkillReflectionDecision = serde_json::from_str(json_slice)
+        .or_else(|_| serde_json::from_str(&escape_control_chars_in_json_strings(json_slice)))
         .map_err(|e| format!("failed to parse skill reflection JSON: {e}"))?;
 
     if !decision.should_update || decision.operations.is_empty() {

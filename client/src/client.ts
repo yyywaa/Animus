@@ -923,7 +923,13 @@ export class AnimusClient {
     );
   }
 
-  async triggerDream(characterId: string): Promise<{ outcome: string }> {
+  async triggerDream(characterId: string): Promise<{
+    outcome: string;
+    status?: "updated" | "skipped";
+    digested_count?: number;
+    experiences_processed?: number;
+    updated_layers?: unknown[];
+  }> {
     return this.jsonRequest(
       "POST",
       `/api/v1/characters/${encodeURIComponent(characterId)}/dream`,

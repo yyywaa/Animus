@@ -473,6 +473,11 @@ export type ServerPushEvent =
   | {
       type: "state_changed";
       character_id?: string | null;
+    }
+  | {
+      type: "dreaming_state_changed";
+      character_id: string;
+      running: boolean;
     };
 
 export type PluginKind = "builtin" | "js" | "command" | "mcp" | "skill" | "bundle";

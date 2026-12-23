@@ -66,6 +66,12 @@ pub enum ServerPushEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         character_id: Option<String>,
     },
+    /// Broadcast when a character starts or finishes Dreaming on this node so
+    /// desktop views can lock the trigger button and display live status.
+    DreamingStateChanged {
+        character_id: String,
+        running: bool,
+    },
 }
 
 /// Shared application state for the local HTTP/SSE API server.
@@ -88,6 +94,7 @@ pub struct ApiState {
     pub p2p: Option<P2pNode>,
     pub task_manager: Option<crate::runtime::BackgroundTaskManager>,
     pub(crate) active_jobs: Arc<Mutex<HashSet<String>>>,
+    pub(crate) active_dreams: Arc<Mutex<HashSet<Uuid>>>,
     pub coordinator: BackgroundCoordinator,
     fix_lock: Arc<AsyncMutex<()>>,
     /// Per-character cached live runtimes so append-only `LocalContext` (Prefix Cache)
@@ -222,6 +229,7 @@ impl ApiState {
             p2p: None,
             task_manager: None,
             active_jobs: Arc::default(),
+            active_dreams: Arc::default(),
             coordinator,
             fix_lock: Arc::default(),
             runtimes: Arc::new(Mutex::new(HashMap::new())),
@@ -766,6 +774,36 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
     ) -> Result<DreamOutcome, DreamEntryError> {
         let uuid = cfg.resolved_uuid();
         let scope = cfg.scope_key();
+        {
+            let mut active = self.active_dreams.lock().unwrap();
+            if !active.insert(uuid) {
+                return Err(DreamEntryError::LeaseBusy);
+            }
+        }
+        struct DreamActiveGuard {
+            state: ApiState,
+            uuid: Uuid,
+            scope: String,
+        }
+        impl Drop for DreamActiveGuard {
+            fn drop(&mut self) {
+                self.state.active_dreams.lock().unwrap().remove(&self.uuid);
+                self.state.publish_event(ServerPushEvent::DreamingStateChanged {
+                    character_id: self.scope.clone(),
+                    running: false,
+                });
+            }
+        }
+        self.publish_event(ServerPushEvent::DreamingStateChanged {
+            character_id: scope.clone(),
+            running: true,
+        });
+        let _active_guard = DreamActiveGuard {
+            state: self.clone(),
+            uuid,
+            scope: scope.clone(),
+        };
+
         let device_id = self.config_snapshot().device_id;
         let llm = self.character_llm(&mut cfg);
         let peer = self.p2p.clone();

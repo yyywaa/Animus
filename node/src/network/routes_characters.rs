@@ -1556,10 +1556,32 @@ async fn trigger_dream(
     }
     let char_cfg = state.load_character(&id).map_err(not_found)?;
     match state.execute_character_dream(char_cfg).await {
-        Ok(outcome) => Ok(Json(json!({ "outcome": format!("{outcome:?}") }))),
+        Ok(outcome) => {
+            let body = match &outcome {
+                crate::runtime::DreamOutcome::SkippedNoNewEvents => json!({
+                    "outcome": format!("{outcome:?}"),
+                    "status": "skipped",
+                    "digested_count": 0,
+                    "experiences_processed": 0,
+                    "updated_layers": [],
+                }),
+                crate::runtime::DreamOutcome::Updated {
+                    digested_count,
+                    experiences_processed,
+                    updated_layers,
+                } => json!({
+                    "outcome": format!("{outcome:?}"),
+                    "status": "updated",
+                    "digested_count": digested_count,
+                    "experiences_processed": experiences_processed,
+                    "updated_layers": updated_layers,
+                }),
+            };
+            Ok(Json(body))
+        }
         Err(DreamEntryError::LeaseBusy) => Err((
             StatusCode::CONFLICT,
-            Json(json!({ "error": "another device currently holds the Dreaming lease" })),
+            Json(json!({ "error": "dreaming is already running for this character" })),
         )),
         Err(DreamEntryError::Cancelled) => Err((
             StatusCode::SERVICE_UNAVAILABLE,

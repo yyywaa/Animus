@@ -17,6 +17,8 @@ type Props = Pick<
   | "skillStudio"
   | "onTriggerCompact"
   | "onTriggerDream"
+  | "dreaming"
+  | "dreamFeedback"
   | "search"
 > & {
   onModels: () => void;
@@ -41,6 +43,8 @@ export function RightInspector({
   assignments,
   onTriggerCompact,
   onTriggerDream,
+  dreaming = false,
+  dreamFeedback = null,
   activePlugin,
   pluginCtx,
 }: Props) {
@@ -164,12 +168,34 @@ export function RightInspector({
                 </button>
                 <button
                   type="button"
+                  disabled={dreaming}
                   onClick={() => void onTriggerDream()}
-                  className="py-1 text-[11px] rounded border border-[var(--border)] bg-[var(--surface)] hover:border-[var(--accent)] cursor-pointer"
+                  className="py-1 text-[11px] rounded border border-[var(--border)] bg-[var(--surface)] hover:border-[var(--accent)] disabled:opacity-60 disabled:cursor-not-allowed cursor-pointer flex items-center justify-center gap-1.5"
                 >
-                  {t.dreamAction}
+                  {dreaming && (
+                    <span className="inline-block w-1.5 h-1.5 rounded-full bg-[var(--accent)] animate-pulse" />
+                  )}
+                  <span>
+                    {dreaming
+                      ? { zh: "整理记忆中…", en: "Dreaming…", ja: "記憶を整理中…" }[appearance.locale]
+                      : t.dreamAction}
+                  </span>
                 </button>
               </div>
+              {dreamFeedback && (
+                <p
+                  role="status"
+                  className={`text-[11px] leading-snug break-words ${
+                    dreamFeedback.tone === "error"
+                      ? "text-[var(--danger)]"
+                      : dreamFeedback.tone === "ok"
+                        ? "text-[var(--accent)]"
+                        : "text-[var(--fg-muted)]"
+                  }`}
+                >
+                  {dreamFeedback.text}
+                </p>
+              )}
               <button
                 type="button"
                 disabled={saving}

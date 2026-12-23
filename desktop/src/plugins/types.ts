@@ -79,6 +79,8 @@ export interface AnimusShellProps {
   skillStudio: React.ReactNode;
   onTriggerCompact: () => Promise<void>;
   onTriggerDream: () => Promise<void>;
+  dreaming?: boolean;
+  dreamFeedback?: { tone: "info" | "ok" | "error"; text: string } | null;
   onOpenActivitySpace: () => void;
   taskCenter: React.ReactNode;
   onOpenBackup: () => void;
