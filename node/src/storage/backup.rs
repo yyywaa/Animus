@@ -34,6 +34,8 @@ pub(crate) fn backup_connection_to(
             apply_sqlcipher_key(&dst_conn, db_key)?;
             let backup = Backup::new(src_conn, &mut dst_conn)?;
             backup.run_to_completion(100, Duration::from_millis(5), None)?;
+            drop(backup);
+            dst_conn.execute_batch("DELETE FROM fold_cache")?;
         }
         File::open(&tmp_path)?.sync_all()?;
         fs::rename(&tmp_path, dest_path)?;

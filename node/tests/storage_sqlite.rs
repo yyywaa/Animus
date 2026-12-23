@@ -338,6 +338,7 @@ fn sync_batch_is_atomic_separates_channel_cursors_and_orders_synced_before_pendi
     };
     store.apply_sync_batch(&good_batch).unwrap();
 
+    assert_eq!(store.load_core_state(char_uuid("cloudra")).unwrap(),CoreState::fold(char_uuid("cloudra"),&store.load_events(char_uuid("cloudra")).unwrap()));
     // Priority cursor advanced; Stream cursor untouched.
     assert_eq!(store.get_cursor(char_uuid("cloudra"), SyncChannel::Priority).unwrap(), 11);
     assert_eq!(store.get_cursor(char_uuid("cloudra"), SyncChannel::Stream).unwrap(), 0);
@@ -360,6 +361,17 @@ fn sync_batch_is_atomic_separates_channel_cursors_and_orders_synced_before_pendi
         state.memory(&slot_long).unwrap().content,
         "local pending long term"
     );
+    let cid=char_uuid("cloudra");
+    let mut batch=SyncBatch{channel:SyncChannel::Stream,acked:vec![],conflicts:Default::default(),rejected_event_ids:vec![],remote_events:vec![],new_cursor:Some((cid,11))};
+    store.apply_sync_batch(&batch).unwrap();
+    assert_eq!(store.load_core_state(cid).unwrap(),state);
+    assert_eq!(store.load_core_state(cid).unwrap(),state);
+    let mut late=loaded[0].clone();
+    late.event_id=Uuid::now_v7();
+    batch.channel=SyncChannel::Priority;
+    batch.remote_events.push((9,seal_remote(&store,&late)));
+    store.apply_sync_batch(&batch).unwrap();
+    assert_eq!(store.load_core_state(cid).unwrap(),CoreState::fold(cid,&store.load_events(cid).unwrap()));
 }
 
 #[test]

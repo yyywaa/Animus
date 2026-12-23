@@ -1,3 +1,4 @@
+mod fold;
 mod search;
 pub use search::{ExperienceQuery, SearchHit};
 
@@ -1073,20 +1074,24 @@ impl SqliteStore {
     /// Loads and decrypts all non-rejected events for `character_uuid` in canonical fold order,
     /// verifying full [`EventHeader`] AAD binding on every row.
     pub fn load_events(&self, character_uuid: Uuid) -> Result<Vec<EventEnvelope>, StorageError> {
+        self.fold_rows(character_uuid,0,None)
+    }
+
+    fn fold_rows(&self,character_uuid:Uuid,after:u64,through:Option<u64>)->Result<Vec<EventEnvelope>,StorageError>{
         let mut stmt = self.conn.prepare(
             "SELECT local_seq, event_id, character_uuid, channel, event_type,
                     experience_id, slot_key, base_revision, resolves_conflict_id,
                     occurred_at, source_device_id, dek_version, payload_enc,
                     cloud_seq, sync_state
              FROM events
-             WHERE character_uuid = ?1 AND sync_state != 'rejected'
+             WHERE character_uuid = ?1 AND ((sync_state='synced' AND cloud_seq>?2 AND cloud_seq<=coalesce(?3,9223372036854775807)) OR (?3 IS NULL AND sync_state='pending'))
              ORDER BY
                  CASE WHEN sync_state = 'synced' THEN 0 ELSE 1 END ASC,
                  cloud_seq ASC,
                  local_seq ASC",
         )?;
 
-        let rows = stmt.query_map(params![character_uuid.to_string()], read_raw_event_row)?;
+        let rows = stmt.query_map(params![character_uuid.to_string(),to_sqlite_seq(after)?,through.map(to_sqlite_seq).transpose()?], read_raw_event_row)?;
         let mut out = Vec::new();
         for row in rows {
             out.push(self.decrypt_raw_row(row?)?.envelope);
@@ -1211,6 +1216,7 @@ impl SqliteStore {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
 
+        fold::invalidate_fold_cache(&tx,character_uuid)?;
         let pending_rows: Vec<RawEventRow> = {
             let mut stmt = tx.prepare(
                 "SELECT local_seq, event_id, character_uuid, channel, event_type,

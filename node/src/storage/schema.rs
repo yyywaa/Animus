@@ -110,6 +110,12 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(), StorageError> {
         );
         CREATE INDEX IF NOT EXISTS model_usage_month ON model_usage(month, model);
 
+        CREATE TABLE IF NOT EXISTS fold_cache (
+            character_uuid TEXT PRIMARY KEY, schema_version INTEGER NOT NULL,
+            cutoff_cloud_seq INTEGER NOT NULL, dek_version INTEGER NOT NULL,
+            state_enc BLOB NOT NULL, updated_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_fold_tail ON events(character_uuid,sync_state,cloud_seq);
         CREATE TABLE IF NOT EXISTS sync_cursors (
             character_uuid TEXT NOT NULL,
             channel        TEXT NOT NULL CHECK (channel IN ('priority', 'stream')),
@@ -117,5 +123,12 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(), StorageError> {
             PRIMARY KEY(character_uuid, channel)
         );",
     )?;
+    // Even a late acknowledgement can move a pending event into the cached prefix.
+    for (action,row) in [("INSERT","NEW"),("UPDATE","NEW"),("UPDATE","OLD"),("DELETE","OLD")] {
+        conn.execute_batch(&format!("CREATE TRIGGER IF NOT EXISTS invalidate_fold_cache_{action}_{row}
+          AFTER {action} ON events WHEN {row}.sync_state='synced'
+          BEGIN DELETE FROM fold_cache WHERE character_uuid={row}.character_uuid
+          AND cutoff_cloud_seq >= {row}.cloud_seq; END;"))?;
+    }
     Ok(())
 }

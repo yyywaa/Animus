@@ -42,6 +42,14 @@ enum DbCommand {
         batch: SyncBatch,
         reply: oneshot::Sender<Result<(), StorageError>>,
     },
+    LoadCoreState {
+        character_uuid: Uuid,
+        reply: oneshot::Sender<Result<crate::core::CoreState, StorageError>>,
+    },
+    LoadStateAndEvents {
+        character_uuid: Uuid,
+        reply: oneshot::Sender<Result<(crate::core::CoreState, Vec<EventEnvelope>), StorageError>>,
+    },
     LoadEvents {
         character_uuid: Uuid,
         reply: oneshot::Sender<Result<Vec<EventEnvelope>, StorageError>>,
@@ -207,6 +215,18 @@ impl StoreHandle {
                         }
                         DbCommand::ApplySyncBatch { batch, reply } => {
                             let _ = reply.send(store.apply_sync_batch(&batch));
+                        }
+                        DbCommand::LoadCoreState {
+                            character_uuid,
+                            reply,
+                        } => {
+                            let _ = reply.send(store.load_core_state(character_uuid));
+                        }
+                        DbCommand::LoadStateAndEvents {
+                            character_uuid,
+                            reply,
+                        } => {
+                            let _ = reply.send(store.load_state_and_events(character_uuid));
                         }
                         DbCommand::LoadEvents {
                             character_uuid,
@@ -387,6 +407,36 @@ impl StoreHandle {
         let (reply, rx) = oneshot::channel();
         self.send(DbCommand::ApplySyncBatch { batch, reply }, rx)
             .await
+    }
+
+    pub async fn load_core_state(
+        &self,
+        character_uuid: Uuid,
+    ) -> Result<crate::core::CoreState, StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(
+            DbCommand::LoadCoreState {
+                character_uuid,
+                reply,
+            },
+            rx,
+        )
+        .await
+    }
+
+    pub async fn load_state_and_events(
+        &self,
+        character_uuid: Uuid,
+    ) -> Result<(crate::core::CoreState, Vec<EventEnvelope>), StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(
+            DbCommand::LoadStateAndEvents {
+                character_uuid,
+                reply,
+            },
+            rx,
+        )
+        .await
     }
 
     pub async fn load_events(
