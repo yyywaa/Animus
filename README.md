@@ -22,13 +22,13 @@ pnpm --dir desktop install
 pnpm --dir desktop start
 ```
 
-在 macOS 上也可以直接安装为原生应用入口（安装后可从 Spotlight 搜索 `Animus` 或固定到 Dock 启动，无需打开终端）：
+在 macOS 上也可以直接安装为原生应用入口（默认装到 `~/Applications/Animus.app`，也可传入 `/Applications/Animus.app`，安装后可从 Spotlight 启动或固定到 Dock）：
 
 ```bash
-./scripts/install_mac_app.sh
+./scripts/install_mac_app.sh /Applications/Animus.app
 ```
 
-桌面端启动时会自动检查并拉起本机 `animus-node`。打开右侧「配置与角色」填入模型接口地址（OpenAI Responses API 兼容）、API Key 和默认模型，即可开始对话。桌面端支持多角色隔离、拖拽/点选附带本地文件路径、插件管理、主题换肤（内置默认、`Cloudra`、`Caffeine Ink` 以及本地自定义组件包导入），以及多设备节点图与备份同步。
+桌面端启动时会自动检查并拉起本机 `animus-node`。在左下角「全局模型」添加模型连接（支持 OpenAI Responses API、Chat Completions、ChatGPT OAuth 与 Antigravity ACP）并选定默认模型后，即可开始对话。桌面端支持多角色严格隔离、连续对话时间线、经历目录与 AI 摘要、拖拽/点选附带本地文件路径、插件与内置服务管理、主题换肤（内置默认、`Cloudra`、`Caffeine Ink` 以及本地自定义组件包导入），以及多设备节点图与备份同步。
 
 ### 启用内置服务
 
@@ -79,7 +79,16 @@ cargo run --release --locked --manifest-path node/Cargo.toml --target-dir node/t
 
 ---
 
-## 2. 多设备互联与权限隔离
+## 2. 核心机制：记忆、经历、做梦与巢穴
+
+- **四层隐私正交 Memory（不使用 RAG）**：每个角色按 `character_id` 独立维护 `Soul`（纯粹自我，全场合加载）、`Relationship`（公开社交印象，私聊与群聊均可安全加载）、以及 `PrivateLongTerm` / `PrivateRecent`（强隐私记忆，物理上仅限 1:1 独处私聊加载，绝不进入群聊）。
+- **Experience 连续时间线与经历目录**：无需手动新建或切换 Session。桌面端将私聊经历拼接为连续时间线（支持窗口懒加载与滚动锚定），并提供「经历目录」面板，支持 FTS5 全文与标签检索、编辑标题/状态/标签/摘要，以及按需调用当前角色模型生成摘要。
+- **Dreaming（后台做梦沉淀）**：按角色与有新内容的经历逐段运行。角色带着自身身份（`letter.md`、基础设定与 `Soul`）先在严格受限的只读范围内自主查阅旧经历或展开 Compact 摘要，再逐页独立判断记忆更新（公开页不接触私密记忆与私聊探索笔记），主人私聊中还可在目录里留下一条状态为 `Completed` 的「给醒来的自己」短信，最后独立执行可复用技能整理。
+- **巢穴笔记与自建插件（Habitat）**：内置 `animus-habitat` 指南，角色在主人私聊中可维护按设备隔离的私密巢穴工作笔记，按需编写并热重载本地插件。
+
+---
+
+## 3. 多设备互联与权限隔离
 
 Animus 内嵌 Iroh P2P 网络，设备配对后即可通过 QUIC 加密直连（支持局域网、ZeroTier 或自托管 Relay）。
 
@@ -91,7 +100,7 @@ Animus 内嵌 Iroh P2P 网络，设备配对后即可通过 QUIC 加密直连（
 | :--- | :--- |
 | `capabilities` | 查看本机设备名、已加载工具/插件列表与基础节点信息（只读元信息） |
 | `client_chat` | 作为轻量客户端列角色、拉取当前聊天流、发送消息并接收流式回复 |
-| `client_admin` | 作为轻量客户端读写三层 Memory、增删改角色、手动触发 Compact 与 Dreaming |
+| `client_admin` | 作为轻量客户端读写四层 Memory、增删改角色、手动触发 Compact 与 Dreaming |
 | `experience_pull` | 跨设备热拉取本机尚未同步上云的近期经历尾段 |
 | `notify` | 向本机发送轻量状态通知 |
 | `rpc_tool` | 远程调用本机的只读工具及外部插件工具 |
@@ -104,10 +113,10 @@ Animus 内嵌 Iroh P2P 网络，设备配对后即可通过 QUIC 加密直连（
 | **工作设备（只读查资料）** | `[]`（全空） | `capabilities`, `rpc_tool` | 我方 Agent 能发现工作电脑上的工具、远程读文件或调只读插件，但调 `bash`/`write`/`edit`/`task_kill` 会被拒；工作电脑端连回来任何请求全被拦截，完全看不到聊天记录和记忆 |
 | **工作设备（完整操作电脑）** | `[]`（全空） | `capabilities`, `rpc_tool`, `rpc_shell` | 我方 Agent 能在工作电脑上完整干活（跑 `bash`、读写改文件、管后台任务、调插件）；工作电脑端依然拿不到任何入站权限，既看不到我方聊天记录、记忆，也不能借我方发消息 |
 | **手机 / 自有轻量端（只聊天）** | `capabilities`, `client_chat` | 无（轻量端不对外提供工具） | 手机可以列角色、看当前聊天流、给角色发消息并收流式回复，但不能读写 Memory、不能增删改角色、也不能手动触发 Compact / Dreaming |
-| **手机 / 自有轻量端（完整控制）** | `capabilities`, `client_chat`, `client_admin` | 无（轻量端不对外提供工具） | 手机拥有完整客户端控制权，除了聊天和看流之外，还能直接改三层 Memory、增删改角色、手动 Compact 和 Dreaming，但不能远程在主节点上直接调 `rpc_tool` / `bash` |
+| **手机 / 自有轻量端（完整控制）** | `capabilities`, `client_chat`, `client_admin` | 无（轻量端不对外提供工具） | 手机拥有完整客户端控制权，除了聊天和看流之外，还能直接改四层 Memory、增删改角色、手动 Compact 和 Dreaming，但不能远程在主节点上直接调 `rpc_tool` / `bash` |
 | **自有完整设备互通（Mac / PC / VPS）** | `capabilities`, `experience_pull`, `notify`, `rpc_tool`, `rpc_shell`（按需加 `client_chat`, `client_admin`） | 双向对称同上 | 两边完全平权协作：Agent 能互相发现插件、跨机热拉还没来得及上云的近期经历、发轻量通知，也能直接带着 `device` 参数互相跑命令和改文件 |
 
-> **硬性安全边界**：无论如何授权，记忆写入工具（`memory.update_recent`、`experience.create`、`experience.update`）永远禁止通过 `rpc_tool` 远程调用；同时协议层禁止多跳转发，已配对设备无法借道主节点再去遥控第三台设备。
+> **硬性安全边界**：无论如何授权，记忆与经历写入工具（`memory.update_soul`、`memory.update_relationship`、`memory.update_private`、`experience.create`、`experience.update`）永远禁止通过 `rpc_tool` 远程调用；同时协议层禁止多跳转发，已配对设备无法借道主节点再去遥控第三台设备。
 
 ### 实操示例：接入一台工作电脑且不暴露聊天记录
 
@@ -118,7 +127,7 @@ Animus 内嵌 Iroh P2P 网络，设备配对后即可通过 QUIC 加密直连（
 
 ---
 
-## 3. 安卓客户端（内嵌 Iroh P2P 节点）
+## 4. 安卓客户端（内嵌 Iroh P2P 节点）
 
 安卓端位于 `android/`，使用原生 Kotlin + Jetpack Compose 编写，内嵌交叉编译的 Rust Iroh 动态库（`libanimus_iroh.so`）。手机安装 APK 后即拥有独立持久身份，直接通过 P2P 连接你的主节点。
 
@@ -168,7 +177,7 @@ Animus 内嵌 Iroh P2P 网络，设备配对后即可通过 QUIC 加密直连（
 
 ---
 
-## 4. 云端同步与备份（可选）
+## 5. 云端同步与备份（可选）
 
 如果你有多台自有电脑（如 Mac + PC + VPS），希望跨设备共享长期 Memory 与过往经历，可以部署 `cloud/` 目录下的 Cloudflare Worker + D1 账本：
 
