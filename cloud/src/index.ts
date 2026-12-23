@@ -1,3 +1,4 @@
+import { ledgerObjects } from "./compaction.ts";
 import {
   authenticateCloudRequest,
   authenticateOwnerRequest,
@@ -101,6 +102,14 @@ export function createWorkerHandler(deps: WorkerDeps = {}): ExportedHandler<Env>
         return Response.json({ error: authOutcome.error }, { status: authOutcome.status });
       }
       const auth = authOutcome.auth;
+      if (url.pathname === "/api/v1/ledger/snapshot" || url.pathname === "/api/v1/ledger/compact") {
+        if (!env.BACKUP_BUCKET) return Response.json({error:"R2 disabled"},{status:503});
+        try {
+          return await ledgerObjects(env.DB,env.BACKUP_BUCKET,auth,verifier,request,bodyBytes);
+        } catch {
+          return Response.json({error:"invalid_ledger_snapshot"},{status:400});
+        }
+      }
 
       if (request.method === "POST" && url.pathname === "/api/v1/sync") {
         let parsed: unknown;

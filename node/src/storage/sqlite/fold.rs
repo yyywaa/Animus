@@ -129,7 +129,7 @@ pub(super) fn seal_snapshot(
     Ok([nonce.as_slice(), &enc].concat())
 }
 
-fn open_snapshot(
+pub(super) fn open_snapshot(
     cid: Uuid,
     cut: u64,
     v: u32,

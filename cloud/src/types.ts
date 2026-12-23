@@ -59,6 +59,7 @@ export interface EncryptedEventWire extends EventHeader {
 }
 
 export interface SyncRequest {
+  snapshot_version?: number;
   device_id: string;
   character_uuid?: string;
   channel: SyncChannel;
@@ -86,6 +87,9 @@ export interface SyncConflictInfo {
 }
 
 export interface SyncResponse {
+  latest_cutoff_cloud_seq?: number;
+  snapshot_required?: boolean;
+  size_after?: number;
   channel: SyncChannel;
   acked: SyncedAck[];
   rejected_event_ids: string[];

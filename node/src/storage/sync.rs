@@ -1,3 +1,4 @@
+mod ledger;
 mod vault;
 
 use std::sync::{Arc, RwLock};
@@ -100,6 +101,7 @@ impl EncryptedEventWire {
 
 #[derive(Debug, Serialize)]
 struct SyncRequestWire<'a> {
+    snapshot_version:u32,
     device_id: &'a str,
     channel: &'static str,
     since_cloud_seq: u64,
@@ -127,6 +129,8 @@ struct SyncConflictWire {
 
 #[derive(Debug, Deserialize)]
 struct SyncResponseWire {
+    #[serde(default)]
+    latest_cutoff_cloud_seq:u64,
     #[serde(default)]
     conflicts: Vec<SyncConflictWire>,
     acked: Vec<SyncedAckWire>,
@@ -435,6 +439,7 @@ impl CloudSyncClient {
         let path = "/api/v1/sync";
         let url = format!("{}{}", self.base_url, path);
 
+        let local_cutoff=store.ledger_cutoff(char_uuid.unwrap_or_default()).await.map_err(|e|e.to_string())?;
         let pending = store
             .pending_page(
                 channel,
@@ -466,6 +471,7 @@ impl CloudSyncClient {
             .map_err(|e| format!("failed to read sync cursor: {e}"))?;
         let pushed_count = wire_events.len();
         let payload = SyncRequestWire {
+            snapshot_version:1,
             device_id: effective_device_id,
             channel: channel_wire_name(channel),
             since_cloud_seq,
@@ -504,6 +510,10 @@ impl CloudSyncClient {
             .await
             .map_err(|e| format!("invalid cloud sync response JSON: {e}"))?;
 
+        if wire.latest_cutoff_cloud_seq<local_cutoff{return Err("cloud snapshot rollback".into())}
+        if wire.latest_cutoff_cloud_seq>local_cutoff{
+            self.fetch_ledger(store,cid,wire.latest_cutoff_cloud_seq).await?;
+        }
         let acked_count = wire.acked.len();
         let rejected_count = wire.rejected_event_ids.len();
         let pulled_count = wire.remote_events.len();

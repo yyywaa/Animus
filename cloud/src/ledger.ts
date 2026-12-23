@@ -240,6 +240,10 @@ export async function handleSync(
   const failedPolicyChars = new Set<string>();
   let allowedDevices = new Set<string>(auth.syncDeviceIds);
 
+  const headSnapshot = await db.prepare("SELECT cutoff_cloud_seq FROM character_snapshots WHERE character_uuid=?")
+    .bind(auth.characterUuid).first<{cutoff_cloud_seq:number}>();
+  const cutoff = headSnapshot?.cutoff_cloud_seq ?? 0;
+  if (cutoff && req.snapshot_version !== 1) throw new ForbiddenLedgerError("snapshot_upgrade_required");
   const sinceSeq =
     Number.isSafeInteger(req.since_cloud_seq) && req.since_cloud_seq >= 0
       ? req.since_cloud_seq
@@ -292,7 +296,7 @@ export async function handleSync(
 
     // 1. Idempotent dedup scoped to character_uuid.
     const existing = await db
-      .prepare("SELECT cloud_seq, character_uuid FROM cloud_events WHERE event_id = ?1")
+      .prepare("SELECT cloud_seq, character_uuid FROM cloud_events WHERE event_id = ?1 UNION ALL SELECT cloud_seq, character_uuid FROM archived_event_ids WHERE event_id=?1")
       .bind(eventId)
       .first<{ cloud_seq: number; character_uuid: string }>();
 
@@ -503,7 +507,7 @@ export async function handleSync(
       const msg = err instanceof Error ? err.message : String(err);
       if (/UNIQUE|PRIMARY KEY|constraint/i.test(msg)) {
         const raceExisting = await db
-          .prepare("SELECT cloud_seq, character_uuid FROM cloud_events WHERE event_id = ?1")
+          .prepare("SELECT cloud_seq, character_uuid FROM cloud_events WHERE event_id = ?1 UNION ALL SELECT cloud_seq, character_uuid FROM archived_event_ids WHERE event_id=?1")
           .bind(eventId)
           .first<{ cloud_seq: number; character_uuid: string }>();
         if (raceExisting && raceExisting.character_uuid === charUuid) {
@@ -526,7 +530,7 @@ export async function handleSync(
        ORDER BY cloud_seq ASC
        LIMIT ?4`,
     )
-    .bind(auth.characterUuid, req.channel, sinceSeq, limit)
+    .bind(auth.characterUuid, req.channel, Math.max(cutoff,sinceSeq), limit)
     .all<{
       cloud_seq: number;
       event_id: string;
@@ -564,10 +568,13 @@ export async function handleSync(
   const next_cursor =
     remote_events.length > 0
       ? remote_events[remote_events.length - 1]!.cloud_seq
-      : sinceSeq;
+      : Math.max(cutoff,sinceSeq);
 
   return {
     channel: req.channel,
+    latest_cutoff_cloud_seq: cutoff,
+    snapshot_required: sinceSeq < cutoff,
+    size_after: pulled.meta.size_after,
     acked,
     rejected_event_ids,
     remote_events,
@@ -696,7 +703,7 @@ async function commitPolicyUpdate(
     const msg = err instanceof Error ? err.message : String(err);
     if (/UNIQUE|PRIMARY KEY|constraint/i.test(msg)) {
       const existing = await db
-        .prepare("SELECT cloud_seq, character_uuid FROM cloud_events WHERE event_id = ?1")
+        .prepare("SELECT cloud_seq, character_uuid FROM cloud_events WHERE event_id = ?1 UNION ALL SELECT cloud_seq, character_uuid FROM archived_event_ids WHERE event_id=?1")
         .bind(eventId)
         .first<{ cloud_seq: number; character_uuid: string }>();
       if (existing && existing.character_uuid === charUuid) {
@@ -810,7 +817,7 @@ async function commitMemoryUpdate(
     const msg = err instanceof Error ? err.message : String(err);
     if (/UNIQUE|PRIMARY KEY|constraint/i.test(msg)) {
       const existing = await db
-        .prepare("SELECT cloud_seq, character_uuid FROM cloud_events WHERE event_id = ?1")
+        .prepare("SELECT cloud_seq, character_uuid FROM cloud_events WHERE event_id = ?1 UNION ALL SELECT cloud_seq, character_uuid FROM archived_event_ids WHERE event_id=?1")
         .bind(eventId)
         .first<{ cloud_seq: number; character_uuid: string }>();
       if (existing && existing.character_uuid === charUuid) {
