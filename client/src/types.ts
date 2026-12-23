@@ -341,6 +341,7 @@ export interface PeerRecord {
   label: string;
   scopes: PeerScope[];
   endpoint_addr?: NetworkIdentity["endpoint_addr"];
+  expires_at?: number | null;
   added_at: number;
 }
 

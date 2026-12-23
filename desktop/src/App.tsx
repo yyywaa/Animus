@@ -1234,7 +1234,12 @@ export const App: React.FC = () => {
             />
           }
           onClose={() => setActivityModalOpen(false)}
-          onAddPeer={async (peerId: string, label: string, scopes: PeerScope[]) => {
+          onAddPeer={async (
+            peerId: string,
+            label: string,
+            scopes: PeerScope[],
+            ttlMs?: number | null,
+          ) => {
             await runWithErrorSurface(async () => {
               let resolvedId = peerId;
               if (peerId.startsWith("{")) {
@@ -1247,6 +1252,9 @@ export const App: React.FC = () => {
               } else {
                 await client.pairPeer(peerId, label, scopes);
               }
+              if (ttlMs != null) {
+                await client.setPeerExpiry(resolvedId, ttlMs);
+              }
               if (rootIdentity?.user_id && scopes.length > 0) {
                 await client.upsertTerritoryRule({
                   user_id: rootIdentity.user_id,
@@ -1255,6 +1263,12 @@ export const App: React.FC = () => {
                   scopes,
                 });
               }
+              await refreshGlobal();
+            });
+          }}
+          onUpdatePeerExpiry={async (peerId: string, ttlMs: number | null) => {
+            await runWithErrorSurface(async () => {
+              await client.setPeerExpiry(peerId, ttlMs);
               await refreshGlobal();
             });
           }}

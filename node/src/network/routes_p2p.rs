@@ -6,7 +6,7 @@ use animus_crypto::{
 };
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use iroh::EndpointAddr;
 use serde::Deserialize;
@@ -39,6 +39,7 @@ pub fn router() -> Router<ApiState> {
         .route("/api/v1/network/identity", get(get_identity))
         .route("/api/v1/network/peers", get(list_peers).post(upsert_peer))
         .route("/api/v1/network/peers/{peer_id}", delete(remove_peer))
+        .route("/api/v1/network/peers/{peer_id}/expiry", patch(set_peer_expiry))
         .route("/api/v1/network/peers/{peer_id}/probe", post(probe_peer))
         .route("/api/v1/network/invite", post(create_invite))
         .route("/api/v1/network/candidate", post(invite_candidate))
@@ -323,6 +324,7 @@ fn peer_record_json(
         "label": dev.label,
         "owner_user_id": dev.owner_user_id,
         "endpoint_addr": dev.endpoint_addr,
+        "expires_at": dev.expires_at,
         "scopes": scopes,
         "added_at": dev.added_at,
     })
@@ -370,6 +372,36 @@ async fn remove_peer(
         .remove_device(&peer_id)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))))?;
     Ok(Json(json!({ "peer_id": peer_id, "removed": removed })))
+}
+
+#[derive(Debug, Deserialize)]
+struct SetPeerExpiryBody {
+    #[serde(default)]
+    ttl_ms: Option<i64>,
+}
+
+async fn set_peer_expiry(
+    State(state): State<ApiState>,
+    Path(peer_id): Path<String>,
+    Json(body): Json<SetPeerExpiryBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let now_ms = now_unix_ms();
+    let expires_at = match body.ttl_ms {
+        Some(ttl) if ttl <= 0 => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "ttl_ms must be positive" })),
+            ));
+        }
+        Some(ttl) => Some(now_ms.saturating_add(ttl)),
+        None => None,
+    };
+    let rec = state
+        .territory
+        .set_device_expiry(&peer_id, expires_at)
+        .map_err(|e| (StatusCode::NOT_FOUND, Json(json!({ "error": e }))))?;
+    let rules = state.territory.list_inbound_rules();
+    Ok(Json(peer_record_json(&rec, &rules)))
 }
 
 async fn list_territory_rules(State(state): State<ApiState>) -> Json<Value> {

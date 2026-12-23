@@ -3,11 +3,26 @@ import { QRCodeSVG } from "qrcode.react";
 import type { AnimusClient, CharacterConfig, PeerRecord } from "@animus/client";
 import type { Locale } from "../i18n";
 
+const DAY_MS = 24 * 60 * 60 * 1000;
+const TTL_OPTIONS = [
+  { key: "never", ms: null },
+  { key: "7d", ms: 7 * DAY_MS },
+  { key: "30d", ms: 30 * DAY_MS },
+  { key: "90d", ms: 90 * DAY_MS },
+] as const;
+
 const labels = {
-  zh: { title: "扫码配对、角色托管与诊断", start: "生成手机配对码", help: "用 Android 的节点配对页扫码。两分钟有效，只能使用一次。", confirm: "核对手机 ID 后仅授予查看设备和聊天权限", cancel: "取消", done: "已配对", close: "关闭", online: "在线", restricted: "在线 · 权限不足", unreachable: "无法连接", timeout: "超时", probing: "正在连接", capabilities: "可用工具", hint: "每 15 秒重试。仅作为客户端的手机可能无法响应探测。", expired: "邀请码已失效，请重新生成。" },
-  en: { title: "Pair, host & diagnose", start: "Generate phone QR", help: "Scan from Android pairing. Single use, expires in two minutes.", confirm: "Verify phone ID and grant metadata + chat only", cancel: "Cancel", done: "Paired", close: "Close", online: "Online", restricted: "Online · Restricted", unreachable: "Unreachable", timeout: "Timeout", probing: "Checking", capabilities: "Available tools", hint: "Retries every 15 seconds. Client-only phones may not respond.", expired: "Invitation expired. Generate a new code." },
-  ja: { title: "ペアリング・配置・診断", start: "スマホ用QRを発行", help: "Androidのペアリング画面でスキャン。2分間、1回限り有効です。", confirm: "IDを確認して端末情報とチャットのみ許可", cancel: "キャンセル", done: "接続済み", close: "閉じる", online: "オンライン", restricted: "オンライン・権限不足", unreachable: "接続不可", timeout: "タイムアウト", probing: "確認中", capabilities: "ツール", hint: "15秒ごとに再試行。クライアント専用端末は応答しない場合があります。", expired: "期限切れ。再発行してください。" },
+  zh: { title: "扫码配对、角色托管与诊断", start: "生成手机配对码", help: "用 Android 的节点配对页扫码。两分钟有效，只能使用一次。", confirm: "核对手机 ID 后仅授予查看设备和聊天权限", cancel: "取消", done: "已配对", close: "关闭", online: "在线", restricted: "在线 · 权限不足", unreachable: "无法连接", timeout: "超时", probing: "正在连接", capabilities: "可用工具", hint: "每 15 秒重试。仅作为客户端的手机可能无法响应探测。", expired: "邀请码已失效，请重新生成。", ttlLabel: "授权有效期", never: "永不过期", d7: "7 天", d30: "30 天", d90: "90 天", saveTtl: "更新", ttlSaved: "有效期已更新", ttlExpired: "已过期", ttlUntil: "有效期至" },
+  en: { title: "Pair, host & diagnose", start: "Generate phone QR", help: "Scan from Android pairing. Single use, expires in two minutes.", confirm: "Verify phone ID and grant metadata + chat only", cancel: "Cancel", done: "Paired", close: "Close", online: "Online", restricted: "Online · Restricted", unreachable: "Unreachable", timeout: "Timeout", probing: "Checking", capabilities: "Available tools", hint: "Retries every 15 seconds. Client-only phones may not respond.", expired: "Invitation expired. Generate a new code.", ttlLabel: "Access expiry", never: "Never expires", d7: "7 days", d30: "30 days", d90: "90 days", saveTtl: "Update", ttlSaved: "Expiry updated", ttlExpired: "Expired", ttlUntil: "Expires" },
+  ja: { title: "ペアリング・配置・診断", start: "スマホ用QRを発行", help: "Androidのペアリング画面でスキャン。2分間、1回限り有効です。", confirm: "IDを確認して端末情報とチャットのみ許可", cancel: "キャンセル", done: "接続済み", close: "閉じる", online: "オンライン", restricted: "オンライン・権限不足", unreachable: "接続不可", timeout: "タイムアウト", probing: "確認中", capabilities: "ツール", hint: "15秒ごとに再試行。クライアント専用端末は応答しない場合があります。", expired: "期限切れ。再発行してください。", ttlLabel: "有効期限", never: "無期限", d7: "7日", d30: "30日", d90: "90日", saveTtl: "更新", ttlSaved: "有効期限を更新しました", ttlExpired: "期限切れ", ttlUntil: "期限" },
 };
+
+function ttlOptionLabel(t: (typeof labels)[Locale], key: (typeof TTL_OPTIONS)[number]["key"]) {
+  if (key === "7d") return t.d7;
+  if (key === "30d") return t.d30;
+  if (key === "90d") return t.d90;
+  return t.never;
+}
 
 const hosting = {
   zh: {
@@ -36,12 +51,29 @@ const hosting = {
 type Invitation = Awaited<ReturnType<AnimusClient["createInvitation"]>>;
 type Probe = Awaited<ReturnType<AnimusClient["probePeer"]>>;
 
-function DeviceStatus({ peer, client, locale, character }: {
-  peer: PeerRecord; client: AnimusClient; locale: Locale; character: CharacterConfig | null;
+function DeviceStatus({ peer, client, locale, character, refresh }: {
+  peer: PeerRecord; client: AnimusClient; locale: Locale; character: CharacterConfig | null; refresh: () => Promise<void>;
 }) {
   const h = hosting[locale];
   const [sending, setSending] = useState(false);
+  const [savingTtl, setSavingTtl] = useState(false);
+  const [ttlKey, setTtlKey] = useState<(typeof TTL_OPTIONS)[number]["key"]>(peer.expires_at ? "7d" : "never");
   const [message, setMessage] = useState("");
+
+  async function saveExpiry() {
+    setSavingTtl(true);
+    setMessage("");
+    try {
+      const ttlMs = TTL_OPTIONS.find((o) => o.key === ttlKey)?.ms ?? null;
+      await client.setPeerExpiry(peer.peer_id, ttlMs);
+      await refresh();
+      setMessage(t.ttlSaved);
+    } catch (error) {
+      setMessage(String(error));
+    } finally {
+      setSavingTtl(false);
+    }
+  }
 
   async function host() {
     if (!character || !window.confirm(
@@ -88,6 +120,33 @@ function DeviceStatus({ peer, client, locale, character }: {
       {result?.latency_ms != null && <span>{result.latency_ms} ms</span>}
     </div>
     <p className="font-mono text-[var(--fg-muted)] break-all">{peer.peer_id}</p>
+    <div className="flex flex-wrap items-center gap-2 pt-0.5 text-[11px]">
+      <span className={peer.expires_at && peer.expires_at <= Date.now() ? "text-[var(--danger)]" : "text-[var(--fg-muted)]"}>
+        {t.ttlLabel}:{" "}
+        {peer.expires_at == null
+          ? t.never
+          : peer.expires_at <= Date.now()
+            ? `${t.ttlExpired} (${new Date(peer.expires_at).toLocaleDateString()})`
+            : `${t.ttlUntil} ${new Date(peer.expires_at).toLocaleDateString()}`}
+      </span>
+      <select
+        value={ttlKey}
+        onChange={(e) => setTtlKey(e.target.value as (typeof TTL_OPTIONS)[number]["key"])}
+        className="px-1.5 py-0.5 rounded border border-[var(--border)] bg-[var(--bg)] text-[var(--fg)] text-[11px]"
+      >
+        {TTL_OPTIONS.map((opt) => (
+          <option key={opt.key} value={opt.key}>{ttlOptionLabel(t, opt.key)}</option>
+        ))}
+      </select>
+      <button
+        type="button"
+        disabled={savingTtl}
+        onClick={() => void saveExpiry()}
+        className="px-2 py-0.5 rounded border border-[var(--border)] hover:border-[var(--accent)] text-[var(--fg)] cursor-pointer disabled:opacity-50"
+      >
+        {t.saveTtl}
+      </button>
+    </div>
     {result?.tools && <details>
       <summary className="cursor-pointer">{result.device} · {t.capabilities} ({result.tools.length})</summary>
       <p className="break-words pt-2">{result.tools.join(" · ")}</p>
@@ -111,6 +170,7 @@ export function DevicePanel({ client, peers, locale, refresh, character }: {
   const [open, setOpen] = useState(false);
   const [invite, setInvite] = useState<Invitation>();
   const [candidate, setCandidate] = useState<string | null>(null);
+  const [inviteTtlKey, setInviteTtlKey] = useState<(typeof TTL_OPTIONS)[number]["key"]>("never");
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
   const active = useRef<string | undefined>(undefined);
@@ -151,7 +211,8 @@ export function DevicePanel({ client, peers, locale, refresh, character }: {
     setNotice("");
     try {
       if (invite && candidate) {
-        await client.finishInvitation(invite.token, candidate);
+        const ttlMs = TTL_OPTIONS.find((o) => o.key === inviteTtlKey)?.ms ?? null;
+        await client.finishInvitation(invite.token, candidate, ttlMs);
         active.current = undefined;
         setInvite(undefined);
         setCandidate(null);
@@ -184,7 +245,21 @@ export function DevicePanel({ client, peers, locale, refresh, character }: {
         <p>{t.help}</p>
         <QRCodeSVG className="mx-auto max-w-full" value={JSON.stringify(invite)} level="M" marginSize={4} size={300} />
       </>}
-      {candidate && <pre className="font-mono break-all whitespace-pre-wrap">{candidate}</pre>}
+      {candidate && <>
+        <pre className="font-mono break-all whitespace-pre-wrap">{candidate}</pre>
+        <label className="flex items-center gap-2">
+          <span className="text-[var(--fg-muted)]">{t.ttlLabel}</span>
+          <select
+            value={inviteTtlKey}
+            onChange={(e) => setInviteTtlKey(e.target.value as (typeof TTL_OPTIONS)[number]["key"])}
+            className="px-2 py-1 rounded border border-[var(--border)] bg-[var(--bg)] text-[var(--fg)]"
+          >
+            {TTL_OPTIONS.map((opt) => (
+              <option key={opt.key} value={opt.key}>{ttlOptionLabel(t, opt.key)}</option>
+            ))}
+          </select>
+        </label>
+      </>}
       <div className="flex items-center gap-4">
         {(!invite || candidate) && <button type="button" disabled={busy}
           className="rounded-md bg-[var(--accent-soft)] text-[var(--accent)] cursor-pointer px-3 py-2"
@@ -192,7 +267,7 @@ export function DevicePanel({ client, peers, locale, refresh, character }: {
         {invite && <button type="button" disabled={busy} onClick={cancel}>{t.cancel}</button>}
       </div>
       <p className="text-[var(--fg-muted)]">{t.hint}</p>
-      {open && peers.map(peer => <DeviceStatus character={character} key={peer.peer_id + ":" + character?.character_id} peer={peer} client={client} locale={locale} />)}
+      {open && peers.map(peer => <DeviceStatus character={character} key={peer.peer_id + ":" + character?.character_id} peer={peer} client={client} locale={locale} refresh={refresh} />)}
     </dialog>
   </>;
 }

@@ -459,6 +459,7 @@ export class AnimusClient {
       sync_device_ids?: string[];
       territory_grants?: Record<string, PeerScope[]>;
       revoked_device_ids?: string[];
+      auth_claim_ttl_ms?: number;
     },
   ): Promise<CharacterPolicyResponse> {
     return this.jsonRequest(
@@ -599,8 +600,18 @@ export class AnimusClient {
     );
   }
 
-  async finishInvitation(token: string, accept?: string) {
-    return this.jsonRequest<boolean>("POST", "/api/v1/network/confirm", { token, accept });
+  async finishInvitation(token: string, accept?: string, ttlMs?: number | null) {
+    const body: { token: string; accept?: string; ttl_ms?: number } = { token, accept };
+    if (ttlMs != null) body.ttl_ms = ttlMs;
+    return this.jsonRequest<boolean>("POST", "/api/v1/network/confirm", body);
+  }
+
+  async setPeerExpiry(peerId: string, ttlMs: number | null): Promise<PeerRecord> {
+    return this.jsonRequest<PeerRecord>(
+      "PATCH",
+      `/api/v1/network/peers/${encodeURIComponent(peerId)}/expiry`,
+      { ttl_ms: ttlMs },
+    );
   }
 
   async authorizeAndHost(characterId: string, endpoint: string) {

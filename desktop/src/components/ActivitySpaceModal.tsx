@@ -23,7 +23,8 @@ interface ActivitySpaceModalProps {
   peers: PeerRecord[];
   trustedUsers?: TrustedUserRecord[];
   onClose: () => void;
-  onAddPeer: (peerId: string, label: string, scopes: PeerScope[]) => Promise<void>;
+  onAddPeer: (peerId: string, label: string, scopes: PeerScope[], ttlMs?: number | null) => Promise<void>;
+  onUpdatePeerExpiry?: (peerId: string, ttlMs: number | null) => Promise<void>;
   devicePanel: React.ReactNode;
   onRemovePeer: (peerId: string) => Promise<void>;
   onAddTrustedUser?: (label: string, publicKey: HybridVerifyKey) => Promise<void>;
@@ -44,6 +45,29 @@ const ALL_SCOPES: PeerScope[] = [
   "file_receive",
 ];
 
+const DAY_MS = 24 * 60 * 60 * 1000;
+const EXPIRY_OPTIONS = [
+  { key: "never", ms: null },
+  { key: "7d", ms: 7 * DAY_MS },
+  { key: "30d", ms: 30 * DAY_MS },
+  { key: "90d", ms: 90 * DAY_MS },
+] as const;
+type ExpiryKey = (typeof EXPIRY_OPTIONS)[number]["key"];
+
+const expiryCopy = {
+  zh: { label: "授权有效期", never: "永不过期", d7: "7 天", d30: "30 天", d90: "90 天", save: "更新有效期", expired: "已过期", until: "有效期至" },
+  en: { label: "Access expiry", never: "Never expires", d7: "7 days", d30: "30 days", d90: "90 days", save: "Update expiry", expired: "Expired", until: "Expires" },
+  ja: { label: "有効期限", never: "無期限", d7: "7日", d30: "30日", d90: "90日", save: "期限を更新", expired: "期限切れ", until: "期限" },
+};
+
+function expiryOptionText(locale: Locale, key: ExpiryKey) {
+  const c = expiryCopy[locale];
+  if (key === "7d") return c.d7;
+  if (key === "30d") return c.d30;
+  if (key === "90d") return c.d90;
+  return c.never;
+}
+
 const PRESET_WORK: PeerScope[] = [];
 const PRESET_MOBILE: PeerScope[] = ["capabilities", "client_chat", "client_admin"];
 const PRESET_OWN: PeerScope[] = ALL_SCOPES.filter(
@@ -61,6 +85,7 @@ export const ActivitySpaceModal: React.FC<ActivitySpaceModalProps> = ({
   trustedUsers = [],
   onClose,
   onAddPeer,
+  onUpdatePeerExpiry,
   devicePanel,
   onRemovePeer,
   onAddTrustedUser,
@@ -71,6 +96,8 @@ export const ActivitySpaceModal: React.FC<ActivitySpaceModalProps> = ({
   const [newPeerId, setNewPeerId] = useState("");
   const [newLabel, setNewLabel] = useState("");
   const [selectedScopes, setSelectedScopes] = useState<PeerScope[]>([]);
+  const [newPeerExpiry, setNewPeerExpiry] = useState<ExpiryKey>("never");
+  const [editPeerExpiry, setEditPeerExpiry] = useState<ExpiryKey>("never");
   const [newUserLabel, setNewUserLabel] = useState("");
   const [newUserPkJson, setNewUserPkJson] = useState("");
   const [userError, setUserError] = useState<string | null>(null);
@@ -103,9 +130,11 @@ export const ActivitySpaceModal: React.FC<ActivitySpaceModalProps> = ({
     if (!newPeerId.trim() || !newLabel.trim()) return;
     setBusy(true);
     try {
-      await onAddPeer(newPeerId.trim(), newLabel.trim(), selectedScopes);
+      const ttlMs = EXPIRY_OPTIONS.find((o) => o.key === newPeerExpiry)?.ms ?? null;
+      await onAddPeer(newPeerId.trim(), newLabel.trim(), selectedScopes, ttlMs);
       setNewPeerId("");
       setNewLabel("");
+      setNewPeerExpiry("never");
     } finally {
       setBusy(false);
     }
@@ -296,6 +325,54 @@ export const ActivitySpaceModal: React.FC<ActivitySpaceModalProps> = ({
                     ))
                   )}
                 </div>
+                {onUpdatePeerExpiry && (
+                  <div className="pt-1 border-t border-[var(--border)] space-y-1.5">
+                    <div
+                      className={`text-[10px] ${
+                        activePeer.expires_at && activePeer.expires_at <= Date.now()
+                          ? "text-[var(--danger)]"
+                          : "text-[var(--fg-muted)]"
+                      }`}
+                    >
+                      {expiryCopy[locale].label}:{" "}
+                      {activePeer.expires_at == null
+                        ? expiryCopy[locale].never
+                        : activePeer.expires_at <= Date.now()
+                          ? `${expiryCopy[locale].expired} (${new Date(activePeer.expires_at).toLocaleDateString()})`
+                          : `${expiryCopy[locale].until} ${new Date(activePeer.expires_at).toLocaleDateString()}`}
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <select
+                        value={editPeerExpiry}
+                        onChange={(e) => setEditPeerExpiry(e.target.value as ExpiryKey)}
+                        className="px-1.5 py-0.5 rounded border border-[var(--border)] bg-[var(--bg)] text-[var(--fg)] text-[11px]"
+                      >
+                        {EXPIRY_OPTIONS.map((opt) => (
+                          <option key={opt.key} value={opt.key}>
+                            {expiryOptionText(locale, opt.key)}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={async () => {
+                          setBusy(true);
+                          try {
+                            const ttlMs =
+                              EXPIRY_OPTIONS.find((o) => o.key === editPeerExpiry)?.ms ?? null;
+                            await onUpdatePeerExpiry(activePeer.peer_id, ttlMs);
+                          } finally {
+                            setBusy(false);
+                          }
+                        }}
+                        className="px-2 py-0.5 rounded border border-[var(--border)] hover:border-[var(--accent)] text-[11px] text-[var(--fg)] cursor-pointer disabled:opacity-40"
+                      >
+                        {expiryCopy[locale].save}
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             ) : null}
           </div>
@@ -364,6 +441,20 @@ export const ActivitySpaceModal: React.FC<ActivitySpaceModalProps> = ({
                 })}
               </div>
             </div>
+            <label className="flex items-center justify-between gap-2 text-[11px]">
+              <span className="text-[var(--fg-muted)]">{expiryCopy[locale].label}</span>
+              <select
+                value={newPeerExpiry}
+                onChange={(e) => setNewPeerExpiry(e.target.value as ExpiryKey)}
+                className="px-2 py-0.5 rounded border border-[var(--border)] bg-[var(--bg)] text-[var(--fg)] text-[11px]"
+              >
+                {EXPIRY_OPTIONS.map((opt) => (
+                  <option key={opt.key} value={opt.key}>
+                    {expiryOptionText(locale, opt.key)}
+                  </option>
+                ))}
+              </select>
+            </label>
             <button
               type="submit"
               disabled={busy || !newPeerId.trim() || !newLabel.trim()}

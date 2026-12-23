@@ -21,6 +21,8 @@ pub struct KnownDeviceRecord {
     pub owner_user_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endpoint_addr: Option<EndpointAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
     pub added_at: i64,
 }
 
@@ -272,6 +274,7 @@ impl TerritoryPolicyStore {
             Some(owner_uid.clone()),
             None,
         )?;
+        self.set_device_expiry(&device_id, bundle.delegation.expires_at)?;
         let scopes = BTreeSet::from([PeerScope::Capabilities, PeerScope::ClientChat]);
         self.set_inbound_rule(
             owner_uid,
@@ -312,18 +315,42 @@ impl TerritoryPolicyStore {
                 addr.id
             ));
         }
-        let record = KnownDeviceRecord {
-            device_id: device_id.clone(),
-            label: label.into(),
-            owner_user_id,
-            endpoint_addr,
-            added_at: current_unix_ms(),
-        };
-
-        let snapshot = {
+        let (record, snapshot) = {
             let mut guard = self.state.write().unwrap();
+            let existing_expiry = guard
+                .devices
+                .get(&device_id)
+                .and_then(|existing| existing.expires_at);
+            let record = KnownDeviceRecord {
+                device_id: device_id.clone(),
+                label: label.into(),
+                owner_user_id,
+                endpoint_addr,
+                expires_at: existing_expiry,
+                added_at: current_unix_ms(),
+            };
             guard.devices.insert(device_id, record.clone());
-            snapshot_from_state(&guard)
+            (record, snapshot_from_state(&guard))
+        };
+        save_json_atomic(&self.path, &snapshot, "territory_policy.json")?;
+        Ok(record)
+    }
+
+    /// Updates or clears the local inbound authorization expiry for a known peer device.
+    /// `None` means non-expiring; `Some(ts_ms)` blocks inbound requests at or after `ts_ms`.
+    pub fn set_device_expiry(
+        &self,
+        device_id: &str,
+        expires_at: Option<i64>,
+    ) -> Result<KnownDeviceRecord, String> {
+        let (record, snapshot) = {
+            let mut guard = self.state.write().unwrap();
+            let Some(existing) = guard.devices.get_mut(device_id) else {
+                return Err(format!("unknown device `{device_id}`"));
+            };
+            existing.expires_at = expires_at;
+            let updated = existing.clone();
+            (updated, snapshot_from_state(&guard))
         };
         save_json_atomic(&self.path, &snapshot, "territory_policy.json")?;
         Ok(record)
@@ -443,6 +470,9 @@ impl TerritoryPolicyStore {
         required: PeerScope,
     ) -> AuthResult {
         let guard = self.state.read().unwrap();
+        if is_device_expired(&guard, device_id) {
+            return AuthResult::ForbiddenScope;
+        }
         let allowed = guard.inbound_rules.iter().any(|rule| {
             rule.enabled
                 && rule.user_id == user_id
@@ -467,6 +497,9 @@ impl TerritoryPolicyStore {
         required: PeerScope,
     ) -> AuthResult {
         let guard = self.state.read().unwrap();
+        if is_device_expired(&guard, device_id) {
+            return AuthResult::ForbiddenScope;
+        }
         let allowed = guard.inbound_rules.iter().any(|rule| {
             if !rule.enabled || rule.user_id != user_id {
                 return false;
@@ -547,6 +580,14 @@ impl TerritoryPolicyStore {
 
         Ok(())
     }
+}
+
+fn is_device_expired(state: &TerritoryState, device_id: &str) -> bool {
+    state
+        .devices
+        .get(device_id)
+        .and_then(|dev| dev.expires_at)
+        .is_some_and(|exp| current_unix_ms() >= exp)
 }
 
 fn snapshot_from_state(state: &TerritoryState) -> TerritoryPolicyFile {
