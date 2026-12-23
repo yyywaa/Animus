@@ -579,6 +579,7 @@ impl CharacterRuntime {
                 },
                 participants: BTreeSet::from([owner_uid]),
                 tags: BTreeSet::new(),
+                category: crate::core::ExperienceCategory::Conversation,
             })?);
         }
         batch.push(self.make_envelope(EventPayload::InputRecorded {
@@ -852,6 +853,7 @@ impl CharacterRuntime {
             None => {
                 let new_id = Uuid::now_v7();
                 initial_batch.push(self.make_envelope(EventPayload::ExperienceCreated {
+                    category: crate::core::ExperienceCategory::Conversation,
                     experience_id: new_id,
                     title: None,
                     summary: None,
@@ -1482,6 +1484,7 @@ impl CharacterRuntime {
         }
         let new_id = Uuid::now_v7();
         let created = self.make_envelope(EventPayload::ExperienceCreated {
+            category: crate::core::ExperienceCategory::Conversation,
             experience_id: new_id,
             title: None,
             summary: None,

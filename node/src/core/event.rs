@@ -195,6 +195,20 @@ pub enum MemoryUpdateSource {
     ConflictFix,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExperienceCategory {
+    #[default]
+    Conversation,
+    Dream,
+}
+
+impl ExperienceCategory {
+    pub fn is_default(&self) -> bool {
+        matches!(self, Self::Conversation)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ExperienceKind {
@@ -644,6 +658,8 @@ pub enum EventPayload {
         participants: BTreeSet<String>,
         #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
         tags: BTreeSet<String>,
+        #[serde(default, skip_serializing_if = "ExperienceCategory::is_default")]
+        category: ExperienceCategory,
     },
     ExperienceUpdated {
         experience_id: Uuid,

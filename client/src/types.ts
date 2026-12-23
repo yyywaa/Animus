@@ -245,6 +245,7 @@ export interface ExperienceSummary {
   kind?: ExperienceKind;
   participants?: string[];
   tags?: string[];
+  category?: "conversation" | "dream";
   status: "active" | "completed";
   source_device_id: string;
   created_at: number;

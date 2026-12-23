@@ -17,8 +17,9 @@ pub use context::{
 };
 pub use event::{
     CharacterAuthClaim, CharacterPolicy, CompactReference, CompactTrigger, CoreError,
-    DEFAULT_WAKE_COOLDOWN_SECS, EventEnvelope, EventPayload, ExperienceKind, ExperienceStatus,
-    GroupAccessRole, HybridSignature, HybridVerifyKey, InputOrigin, MAX_WAKE_RULES_PER_CHARACTER,
+    DEFAULT_WAKE_COOLDOWN_SECS, EventEnvelope, EventPayload, ExperienceCategory, ExperienceKind,
+    ExperienceStatus, GroupAccessRole, HybridSignature, HybridVerifyKey, InputOrigin,
+    MAX_WAKE_RULES_PER_CHARACTER,
     MIN_WAKE_INTERVAL_SECS, MIN_WAKE_POLL_SECS, MediaAttachment, MediaKind, MemorySlot,
     MemoryUpdateSource, ModelOutputItem, PeerScope, StdoutMatchMode, SyncChannel, ToolCallResult,
     WakeRule, WakeTriggerKind, MAX_EXPERIENCE_SUMMARY_CHARS, normalize_experience_summary,

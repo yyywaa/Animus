@@ -446,6 +446,7 @@ impl DreamFixture {
             base + 100,
             "mac",
             EventPayload::ExperienceCreated {
+                category: animus_node::core::ExperienceCategory::Conversation,
                 experience_id: exp_owner_1,
                 title: Some("Snow chat".into()),
                 summary: None,
@@ -503,6 +504,7 @@ impl DreamFixture {
             base + 200,
             "pc",
             EventPayload::ExperienceCreated {
+                category: animus_node::core::ExperienceCategory::Conversation,
                 experience_id: exp_owner_2,
                 title: Some("Sync debugging".into()),
                 summary: None,
@@ -542,6 +544,7 @@ impl DreamFixture {
             base + 300,
             "mac",
             EventPayload::ExperienceCreated {
+                category: animus_node::core::ExperienceCategory::Conversation,
                 experience_id: exp_friend,
                 title: Some("Friend chat".into()),
                 summary: None,
@@ -570,6 +573,7 @@ impl DreamFixture {
             base + 400,
             "mac",
             EventPayload::ExperienceCreated {
+                category: animus_node::core::ExperienceCategory::Conversation,
                 experience_id: exp_group,
                 title: Some("Group sync".into()),
                 summary: None,
@@ -641,6 +645,7 @@ impl DreamFixture {
             base + 100,
             "vps",
             EventPayload::ExperienceCreated {
+                category: animus_node::core::ExperienceCategory::Conversation,
                 experience_id: exp_owner_b,
                 title: Some("Character B private".into()),
                 summary: None,

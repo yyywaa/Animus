@@ -1410,6 +1410,7 @@ async fn observe_group_member_pulls_stream_but_cannot_chat_and_stranger_hidden_f
                 ts + 1,
                 "mac-host",
                 EventPayload::ExperienceCreated {
+                    category: animus_node::core::ExperienceCategory::Conversation,
                     experience_id: exp_owner_direct,
                     title: Some("Private Solo".into()),
                     summary: None,
@@ -1440,6 +1441,7 @@ async fn observe_group_member_pulls_stream_but_cannot_chat_and_stranger_hidden_f
                 ts + 3,
                 "mac-host",
                 EventPayload::ExperienceCreated {
+                    category: animus_node::core::ExperienceCategory::Conversation,
                     experience_id: exp_group,
                     title: Some("Group Room".into()),
                     summary: None,
@@ -1845,6 +1847,7 @@ async fn p2p_remote_read_image_and_provisional_tail_work_over_animus_rpc_2() {
         ts + 1,
         "node-a",
         EventPayload::ExperienceCreated {
+            category: animus_node::core::ExperienceCategory::Conversation,
             experience_id: tail_exp_id,
             title: Some("Tail Exp".into()),
             summary: None,
@@ -2984,6 +2987,7 @@ async fn update_participants_requires_monotonic_seq_and_fresh_root_signature() {
                 ts + 1,
                 "mac-host",
                 EventPayload::ExperienceCreated {
+                    category: animus_node::core::ExperienceCategory::Conversation,
                     experience_id: exp_group,
                     title: Some("Council".into()),
                     summary: None,

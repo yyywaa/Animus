@@ -145,6 +145,7 @@ async fn per_experience_upload_and_metered_backup_prompt_flow_end_to_end() {
                     1_700_000_000_000,
                     "mac-test",
                     EventPayload::ExperienceCreated {
+                        category: animus_node::core::ExperienceCategory::Conversation,
                         experience_id: exp_id,
                         title: Some(title.into()),
                         summary: None,

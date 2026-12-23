@@ -587,6 +587,7 @@ async fn scoped_pull_keeps_each_characters_cursor_across_rounds() {
                     1_700_000_000_000,
                     "pc",
                     EventPayload::ExperienceCreated {
+                        category: animus_node::core::ExperienceCategory::Conversation,
                         experience_id: Uuid::now_v7(),
                         title: None,
                         summary: None,
@@ -628,6 +629,7 @@ async fn bidirectional_sync_and_independent_channel_cursors() {
         1_700_000_000_000,
         "mac",
         EventPayload::ExperienceCreated {
+            category: animus_node::core::ExperienceCategory::Conversation,
             experience_id: exp_id,
             title: Some("Debug sync".into()),
             summary: None,
@@ -863,6 +865,7 @@ async fn cloud_outage_preserves_pending_events_and_recovers() {
         1_700_000_030_000,
         "mac",
         EventPayload::ExperienceCreated {
+            category: animus_node::core::ExperienceCategory::Conversation,
             experience_id: Uuid::now_v7(),
             title: Some("Offline work".into()),
             summary: None,
@@ -1033,6 +1036,7 @@ async fn experience_open_pulls_from_cloud_d1_on_demand_without_advancing_global_
                 1_700_000_000_000,
                 "mac",
                 EventPayload::ExperienceCreated {
+                    category: animus_node::core::ExperienceCategory::Conversation,
                     experience_id: exp_id,
                     title: Some("Archived Mac session".into()),
                     summary: None,
@@ -1183,6 +1187,7 @@ async fn api_state_auto_fixes_conflicts_and_runs_lease_guarded_dreaming() {
         1_700_000_049_000,
         "vps",
         EventPayload::ExperienceCreated {
+            category: animus_node::core::ExperienceCategory::Conversation,
             experience_id: exp_id,
             title: Some("VPS chat".into()),
             summary: None,
@@ -1387,6 +1392,7 @@ async fn seed_dream_events(
                 created_at,
                 "mac",
                 EventPayload::ExperienceCreated {
+                    category: animus_node::core::ExperienceCategory::Conversation,
                     experience_id: exp_id,
                     title: Some((*title).to_string()),
                     summary: None,
@@ -1838,6 +1844,7 @@ async fn renew_expiring_auth_claims_renews_expired_claim_and_prioritizes_policy_
             now_ms - 100 + idx,
             "mac",
             EventPayload::ExperienceCreated {
+                category: animus_node::core::ExperienceCategory::Conversation,
                 experience_id: Uuid::now_v7(),
                 title: Some(format!("backlog-{idx}")),
                 summary: None,

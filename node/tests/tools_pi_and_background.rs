@@ -209,6 +209,7 @@ async fn slow_bash_transitions_to_background_and_injects_completion_event() {
                 1_700_000_000_000,
                 "mac",
                 animus_node::core::EventPayload::ExperienceCreated {
+                    category: animus_node::core::ExperienceCategory::Conversation,
                     experience_id: Uuid::now_v7(),
                     title: Some("Background task".into()),
                     summary: None,

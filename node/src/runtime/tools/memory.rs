@@ -783,6 +783,7 @@ impl HostCapability for ExperienceCreateTool {
             };
             let exp_id = Uuid::now_v7();
             let envelope = ctx.make_envelope(EventPayload::ExperienceCreated {
+                category: crate::core::ExperienceCategory::Conversation,
                 experience_id: exp_id,
                 title: title.clone(),
                 summary: summary.clone(),
@@ -1428,6 +1429,7 @@ mod tests {
                 character_a,
                 2,
                 EventPayload::ExperienceCreated {
+                    category: crate::core::ExperienceCategory::Conversation,
                     experience_id: exp_owner,
                     title: Some("Owner direct".into()),
                     summary: None,
@@ -1443,6 +1445,7 @@ mod tests {
                 character_a,
                 3,
                 EventPayload::ExperienceCreated {
+                    category: crate::core::ExperienceCategory::Conversation,
                     experience_id: exp_letter,
                     title: Some("给醒来的自己".into()),
                     summary: Some("LETTER_MARKER_TWO".into()),
@@ -1471,6 +1474,7 @@ mod tests {
                 character_a,
                 5,
                 EventPayload::ExperienceCreated {
+                    category: crate::core::ExperienceCategory::Conversation,
                     experience_id: exp_friend,
                     title: Some("Friend direct".into()),
                     summary: None,
@@ -1486,6 +1490,7 @@ mod tests {
                 character_a,
                 6,
                 EventPayload::ExperienceCreated {
+                    category: crate::core::ExperienceCategory::Conversation,
                     experience_id: exp_group,
                     title: Some("Group chat".into()),
                     summary: None,
@@ -1524,6 +1529,7 @@ mod tests {
                 character_b,
                 2,
                 EventPayload::ExperienceCreated {
+                    category: crate::core::ExperienceCategory::Conversation,
                     experience_id: exp_other_character,
                     title: Some("Other character".into()),
                     summary: Some("CHAR_B_SECRET".into()),

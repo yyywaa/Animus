@@ -384,6 +384,7 @@ async fn bash_llm_guard_enforces_clean_context_approve_tool_and_fail_closed() {
                 10,
                 "mac",
                 EventPayload::ExperienceCreated {
+                    category: animus_node::core::ExperienceCategory::Conversation,
                     experience_id: exp_id,
                     title: Some("Cleanup".into()),
                     summary: None,

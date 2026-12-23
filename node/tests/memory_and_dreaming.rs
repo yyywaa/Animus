@@ -123,6 +123,7 @@ async fn lossless_chained_compact_exposes_index_and_expands_for_js_filtering() {
         100,
         "mac",
         EventPayload::ExperienceCreated {
+            category: animus_node::core::ExperienceCategory::Conversation,
             experience_id: exp_id,
             title: Some("Chained compact test".into()),
             summary: None,
@@ -352,6 +353,7 @@ async fn dreaming_consolidates_incrementally_skips_when_idle_and_catches_late_ev
                 20,
                 "mac",
                 EventPayload::ExperienceCreated {
+                    category: animus_node::core::ExperienceCategory::Conversation,
                     experience_id: exp_id,
                     title: Some("Rust chat".into()),
                     summary: None,
@@ -512,6 +514,7 @@ async fn soul_bootstrap_guides_character_and_update_soul_tool_persists_evolution
             10,
             "mac",
             EventPayload::ExperienceCreated {
+                category: animus_node::core::ExperienceCategory::Conversation,
                 experience_id: exp_id,
                 title: Some("Soul bootstrap".into()),
                 summary: None,
@@ -649,6 +652,7 @@ async fn dreaming_processes_multiple_changed_experiences_in_order_and_uses_compa
                 50,
                 "mac",
                 EventPayload::ExperienceCreated {
+                    category: animus_node::core::ExperienceCategory::Conversation,
                     experience_id: e1,
                     title: Some("First Exp".into()),
                     summary: None,
@@ -690,6 +694,7 @@ async fn dreaming_processes_multiple_changed_experiences_in_order_and_uses_compa
                 200,
                 "pc",
                 EventPayload::ExperienceCreated {
+                    category: animus_node::core::ExperienceCategory::Conversation,
                     experience_id: e2,
                     title: Some("Second Exp".into()),
                     summary: None,
@@ -1009,6 +1014,7 @@ async fn dreaming_letter_appears_in_directory_but_never_hijacks_active_chat_or_w
                 created_at + 1,
                 "mac",
                 EventPayload::ExperienceCreated {
+                    category: animus_node::core::ExperienceCategory::Conversation,
                     experience_id: exp_id,
                     title: Some("Active chat".into()),
                     summary: None,

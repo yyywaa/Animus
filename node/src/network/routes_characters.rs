@@ -3,7 +3,7 @@ use std::convert::Infallible;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use animus_crypto::{CharacterAuthClaim, PeerScope};
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::routing::{get, patch, post, put};
@@ -16,9 +16,9 @@ use uuid::Uuid;
 
 use crate::core::{
     CharacterPolicy, CompactReference, CompactTrigger, ContextItem, ContextRole, CoreState,
-    EventEnvelope, EventPayload, ExperienceKind, ExperienceStatus, GroupAccessRole, InputOrigin,
-    MAX_EXPERIENCE_SUMMARY_CHARS, MemorySlot, MemoryUpdateSource, ModelOutputItem,
-    normalize_experience_summary,
+    EventEnvelope, EventPayload, ExperienceCategory, ExperienceKind, ExperienceStatus,
+    GroupAccessRole, InputOrigin, MAX_EXPERIENCE_SUMMARY_CHARS, MemorySlot, MemoryUpdateSource,
+    ModelOutputItem, normalize_experience_summary,
 };
 use crate::runtime::{
     CharacterConfig, ModelRequest, PendingInput, RuntimeStreamEvent,
@@ -887,9 +887,16 @@ async fn put_memory_layer(
     })))
 }
 
+#[derive(Debug, Deserialize, Default)]
+struct ListExperiencesQuery {
+    #[serde(default)]
+    category: Option<ExperienceCategory>,
+}
+
 async fn list_experiences(
     State(state): State<ApiState>,
     Path(id): Path<String>,
+    Query(query): Query<ListExperiencesQuery>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let char_uuid = resolve_character_uuid(&state, &id);
     let core = state
@@ -897,7 +904,11 @@ async fn list_experiences(
         .load_core_state(char_uuid)
         .await
         .map_err(|e| internal_err(e.to_string()))?;
-    let mut list: Vec<_> = core.experiences.values().collect();
+    let mut list: Vec<_> = core
+        .experiences
+        .values()
+        .filter(|e| query.category.is_none_or(|category| e.category == category))
+        .collect();
     list.sort_by(|a, b| b.last_active_at.cmp(&a.last_active_at));
 
     let items: Vec<Value> = list
@@ -910,6 +921,7 @@ async fn list_experiences(
                 "kind": e.kind,
                 "participants": e.participants,
                 "tags": e.tags,
+                "category": e.category,
                 "status": e.status,
                 "source_device_id": e.source_device_id,
                 "created_at": e.created_at,
@@ -974,6 +986,7 @@ async fn create_experience(
             kind: body.kind.clone(),
             participants: participants.clone(),
             tags: tags.clone(),
+            category: ExperienceCategory::Conversation,
         },
     )
     .map_err(|e| bad_request(e.to_string()))?;

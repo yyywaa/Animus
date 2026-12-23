@@ -343,6 +343,7 @@ mod tests {
                     1_000,
                     "mac",
                     EventPayload::ExperienceCreated {
+                        category: crate::core::ExperienceCategory::Conversation,
                         experience_id: direct_exp,
                         title: Some("Owner chat".into()),
                         summary: None,
@@ -365,6 +366,7 @@ mod tests {
                     1_100,
                     "mac",
                     EventPayload::ExperienceCreated {
+                        category: crate::core::ExperienceCategory::Conversation,
                         experience_id: group_exp,
                         title: Some("Group chat".into()),
                         summary: None,

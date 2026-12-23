@@ -2,8 +2,9 @@ use std::collections::BTreeSet;
 
 use animus_node::core::{
     CharacterPolicy, CompactReference, CompactTrigger, ContextItem, ContextRole, CoreError,
-    CoreState, EventEnvelope, EventPayload, ExperienceKind, ExperienceStatus, InputOrigin,
-    LocalContext, MemorySlot, MemoryUpdateSource, ModelOutputItem, SyncChannel, ToolCallResult,
+    CoreState, EventEnvelope, EventPayload, ExperienceCategory, ExperienceKind, ExperienceStatus,
+    InputOrigin, LocalContext, MemorySlot, MemoryUpdateSource, ModelOutputItem, SyncChannel,
+    ToolCallResult,
 };
 use animus_node::runtime::CharacterConfig;
 use uuid::Uuid;
@@ -231,6 +232,7 @@ fn duplicate_delivery_is_idempotent_and_replay_matches_incremental_fold() {
         100,
         "mac",
         EventPayload::ExperienceCreated {
+            category: animus_node::core::ExperienceCategory::Conversation,
             experience_id: exp_id,
             title: None,
             summary: None,
@@ -349,6 +351,7 @@ fn fold_builds_valid_append_only_responses_context_with_compact_references() {
         40,
         "mac",
         EventPayload::ExperienceCreated {
+            category: animus_node::core::ExperienceCategory::Conversation,
             experience_id: exp_id,
             title: Some("Core event fold".into()),
             summary: None,
@@ -537,6 +540,7 @@ fn character_isolation_prevents_cross_character_leakage_in_fold_and_context() {
         20,
         "mac",
         EventPayload::ExperienceCreated {
+            category: animus_node::core::ExperienceCategory::Conversation,
             experience_id: exp_a,
             title: Some("Alpha private".into()),
             summary: None,
@@ -552,6 +556,7 @@ fn character_isolation_prevents_cross_character_leakage_in_fold_and_context() {
         21,
         "mac",
         EventPayload::ExperienceCreated {
+            category: animus_node::core::ExperienceCategory::Conversation,
             experience_id: exp_b,
             title: Some("Beta private".into()),
             summary: None,
@@ -602,6 +607,7 @@ fn cross_channel_out_of_order_fold_preserves_stream_and_checkpoint() {
         10,
         "mac",
         EventPayload::ExperienceCreated {
+            category: animus_node::core::ExperienceCategory::Conversation,
             experience_id: exp_id,
             title: Some("Initial Title".into()),
             summary: None,
@@ -716,6 +722,7 @@ fn function_call_output_renders_plain_string_without_attachments_and_parts_with_
         10,
         "mac-1",
         EventPayload::ExperienceCreated {
+            category: animus_node::core::ExperienceCategory::Conversation,
             experience_id: exp_id,
             title: Some("Multimodal".into()),
             summary: None,
@@ -828,6 +835,7 @@ fn local_context_estimate_tokens_scales_with_text_and_caps_base64_images() {
         10,
         "mac-1",
         EventPayload::ExperienceCreated {
+            category: animus_node::core::ExperienceCategory::Conversation,
             experience_id: exp_id,
             title: Some("Estimate".into()),
             summary: None,
@@ -913,4 +921,232 @@ fn local_context_estimate_tokens_scales_with_text_and_caps_base64_images() {
         delta < 5_000,
         "base64 image should not inflate token estimate (got delta={delta})"
     );
+}
+
+#[test]
+fn legacy_experience_created_without_category_defaults_to_conversation() {
+    let exp_id = Uuid::now_v7();
+    let legacy = serde_json::json!({
+        "type": "experience_created",
+        "experience_id": exp_id,
+        "title": "Legacy chat",
+        "summary": null,
+        "kind": {"kind": "direct", "peer_user_id": "owner"},
+        "participants": ["owner"],
+        "tags": ["legacy"]
+    });
+    let payload: EventPayload = serde_json::from_value(legacy).expect("legacy JSON deserializes");
+    match &payload {
+        EventPayload::ExperienceCreated { category, .. } => {
+            assert_eq!(*category, ExperienceCategory::Conversation);
+        }
+        other => panic!("expected ExperienceCreated, got {other:?}"),
+    }
+    let serialized = serde_json::to_string(&payload).unwrap();
+    assert!(!serialized.contains("\"category\""));
+
+    let dream = EventPayload::ExperienceCreated {
+        experience_id: exp_id,
+        title: Some("Dream".into()),
+        summary: None,
+        kind: ExperienceKind::Direct {
+            peer_user_id: "owner".into(),
+        },
+        participants: BTreeSet::from(["owner".to_string()]),
+        tags: BTreeSet::new(),
+        category: ExperienceCategory::Dream,
+    };
+    let serialized = serde_json::to_string(&dream).unwrap();
+    assert!(serialized.contains("\"category\":\"dream\""));
+}
+
+#[test]
+fn dream_experience_never_hijacks_resolve_active_experience_for_device() {
+    let conversation_id = Uuid::now_v7();
+    let dream_id = Uuid::now_v7();
+    let events = [
+        env(
+            10,
+            "mac",
+            EventPayload::ExperienceCreated {
+                experience_id: conversation_id,
+                title: Some("Daytime chat".into()),
+                summary: None,
+                kind: ExperienceKind::Direct {
+                    peer_user_id: "owner".into(),
+                },
+                participants: BTreeSet::from(["owner".to_string()]),
+                tags: BTreeSet::new(),
+                category: ExperienceCategory::Conversation,
+            },
+        ),
+        env(
+            20,
+            "mac",
+            EventPayload::ExperienceCreated {
+                experience_id: dream_id,
+                title: Some("Dream".into()),
+                summary: Some("A note for waking".into()),
+                kind: ExperienceKind::Direct {
+                    peer_user_id: "owner".into(),
+                },
+                participants: BTreeSet::from(["owner".to_string()]),
+                tags: BTreeSet::new(),
+                category: ExperienceCategory::Dream,
+            },
+        ),
+    ];
+    let state = CoreState::fold(char_uuid("cloudra"), events.iter());
+    assert_eq!(
+        state
+            .experiences
+            .get(&dream_id)
+            .expect("dream summary")
+            .category,
+        ExperienceCategory::Dream
+    );
+    assert_eq!(
+        state.resolve_active_experience_for_device("mac"),
+        Some(conversation_id),
+        "a newer Dream experience must never become the active chat"
+    );
+}
+
+fn created_experience(
+    experience_id: Uuid,
+    title: &str,
+    summary: Option<&str>,
+    category: ExperienceCategory,
+) -> EventPayload {
+    EventPayload::ExperienceCreated {
+        experience_id,
+        title: Some(title.into()),
+        summary: summary.map(str::to_string),
+        kind: ExperienceKind::Direct {
+            peer_user_id: "owner".into(),
+        },
+        participants: BTreeSet::from(["owner".to_string()]),
+        tags: BTreeSet::new(),
+        category,
+    }
+}
+
+#[test]
+fn local_context_directory_allocates_independent_budgets_to_conversations_and_dream_summaries() {
+    let active = Uuid::now_v7();
+    let events = vec![
+        env(
+            10,
+            "mac",
+            created_experience(
+                Uuid::now_v7(),
+                "CONV_A",
+                None,
+                ExperienceCategory::Conversation,
+            ),
+        ),
+        env(
+            20,
+            "mac",
+            created_experience(
+                Uuid::now_v7(),
+                "CONV_B",
+                None,
+                ExperienceCategory::Conversation,
+            ),
+        ),
+        env(
+            30,
+            "mac",
+            created_experience(
+                Uuid::now_v7(),
+                "CONV_C",
+                None,
+                ExperienceCategory::Conversation,
+            ),
+        ),
+        env(
+            40,
+            "mac",
+            created_experience(
+                Uuid::now_v7(),
+                "DREAM_1",
+                Some("first dream summary"),
+                ExperienceCategory::Dream,
+            ),
+        ),
+        env(
+            50,
+            "mac",
+            created_experience(
+                Uuid::now_v7(),
+                "DREAM_2",
+                Some("second dream summary"),
+                ExperienceCategory::Dream,
+            ),
+        ),
+        env(
+            60,
+            "mac",
+            created_experience(
+                Uuid::now_v7(),
+                "DREAM_3",
+                Some("third dream summary"),
+                ExperienceCategory::Dream,
+            ),
+        ),
+        env(
+            70,
+            "mac",
+            created_experience(
+                Uuid::now_v7(),
+                "DREAM_4",
+                Some("fourth dream summary"),
+                ExperienceCategory::Dream,
+            ),
+        ),
+        env(
+            80,
+            "mac",
+            created_experience(
+                Uuid::now_v7(),
+                "DREAM_BLANK",
+                None,
+                ExperienceCategory::Dream,
+            ),
+        ),
+        env(
+            100,
+            "mac",
+            created_experience(
+                active,
+                "CONV_NEW_ACTIVE",
+                None,
+                ExperienceCategory::Conversation,
+            ),
+        ),
+    ];
+
+    let state = CoreState::fold(char_uuid("cloudra"), events.iter());
+    let ctx = LocalContext::build_for_experience(
+        &state,
+        "Base",
+        active,
+        &CharacterPolicy::new("owner"),
+        2,
+        std::iter::empty(),
+    );
+    let text = serde_json::to_string(ctx.items()).unwrap();
+
+    // Conversation budget 2: active + newest conversation only.
+    assert!(text.contains("CONV_NEW_ACTIVE"));
+    assert!(text.contains("CONV_C"));
+    assert!(!text.contains("CONV_B"));
+    assert!(!text.contains("CONV_A"));
+    // Independent dream budget 3: newest three dreams that actually have summaries.
+    assert!(text.contains("DREAM_4"));
+    assert!(text.contains("DREAM_3"));
+    assert!(text.contains("DREAM_2"));
+    assert!(!text.contains("DREAM_1"));
+    assert!(!text.contains("DREAM_BLANK"));
 }

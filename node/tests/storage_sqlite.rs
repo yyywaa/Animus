@@ -135,6 +135,7 @@ fn local_append_is_idempotent_validates_and_survives_reopen() {
         100,
         "mac",
         EventPayload::ExperienceCreated {
+            category: animus_node::core::ExperienceCategory::Conversation,
             experience_id: exp_id,
             title: Some("SQLite test".into()),
             summary: None,
@@ -385,6 +386,7 @@ fn online_backup_restores_synced_pending_and_cursors_identically() {
         10,
         "vps",
         EventPayload::ExperienceCreated {
+            category: animus_node::core::ExperienceCategory::Conversation,
             experience_id: exp_id,
             title: Some("Backup check".into()),
             summary: None,
@@ -461,6 +463,7 @@ async fn store_handle_serializes_concurrent_async_writes_without_lock_errors() {
             1,
             "mac",
             EventPayload::ExperienceCreated {
+                category: animus_node::core::ExperienceCategory::Conversation,
                 experience_id: exp_id,
                 title: Some("Concurrent writes".into()),
                 summary: None,
@@ -565,6 +568,7 @@ async fn seed_dream_source(
             1_700_000_000_500,
             "mac",
             EventPayload::ExperienceCreated {
+                category: animus_node::core::ExperienceCategory::Conversation,
                 experience_id: exp_id,
                 title: Some("Dream source".into()),
                 summary: None,
@@ -690,6 +694,7 @@ async fn commit_dream_unit_pure_letter_is_written_once_and_survives_restart() {
             kind,
             participants,
             tags,
+            ..
         } => {
             assert_eq!(title.as_deref(), Some("给醒来的自己"));
             assert_eq!(summary.as_deref(), Some("Hello WAKING_SELF_MARKER"));

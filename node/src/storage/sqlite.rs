@@ -826,6 +826,7 @@ impl SqliteStore {
                 now_ms,
                 req.device_id.clone(),
                 EventPayload::ExperienceCreated {
+                    category: crate::core::ExperienceCategory::Conversation,
                     experience_id: letter_experience_id,
                     title: Some("给醒来的自己".into()),
                     summary: Some(clean),
@@ -1930,6 +1931,7 @@ mod dream_commit_tests {
                     1_700_000_000_500,
                     "mac",
                     EventPayload::ExperienceCreated {
+                        category: crate::core::ExperienceCategory::Conversation,
                         experience_id: exp_id,
                         title: Some("Fault source".into()),
                         summary: None,

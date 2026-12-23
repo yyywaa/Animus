@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::event::{
-    CharacterPolicy, CompactReference, EventEnvelope, EventPayload, ExperienceKind,
-    ExperienceStatus, InputOrigin, MemorySlot, ModelOutputItem, ToolCallResult,
+    CharacterPolicy, CompactReference, EventEnvelope, EventPayload, ExperienceCategory,
+    ExperienceKind, ExperienceStatus, InputOrigin, MemorySlot, ModelOutputItem, ToolCallResult,
 };
 use super::state::{
     CheckpointRecord, CoreState, ExperienceSummary, ExperienceVisibilityScope,
@@ -700,82 +700,113 @@ fn format_utc_timestamp(occurred_at_ms: i64) -> Option<String> {
     ))
 }
 
+const MAX_DREAM_DIRECTORY_SUMMARIES: usize = 3;
+
 fn format_experience_directory(
     state: &CoreState,
     active_experience: Option<&ExperienceSummary>,
     viewer_policy: &CharacterPolicy,
     max_experiences: usize,
 ) -> Option<String> {
-    if state.experiences.is_empty() || max_experiences == 0 {
+    if state.experiences.is_empty() {
         return None;
     }
     let active_exp = active_experience?;
+    let visible = |exp: &&ExperienceSummary| {
+        is_experience_visible(exp, active_exp, viewer_policy, ExperienceVisibilityScope::Chat)
+    };
 
-    let mut recent: Vec<&ExperienceSummary> = state
+    let mut recent_conversations: Vec<&ExperienceSummary> = state
         .experiences
         .values()
+        .filter(|exp| exp.category == ExperienceCategory::Conversation)
+        .filter(visible)
+        .collect();
+    let mut recent_dreams: Vec<&ExperienceSummary> = state
+        .experiences
+        .values()
+        .filter(|exp| exp.category == ExperienceCategory::Dream)
         .filter(|exp| {
-            is_experience_visible(
-                exp,
-                active_exp,
-                viewer_policy,
-                ExperienceVisibilityScope::Chat,
-            )
+            exp.summary
+                .as_deref()
+                .is_some_and(|summary| !summary.trim().is_empty())
         })
+        .filter(visible)
         .collect();
 
-    if recent.is_empty() {
-        return None;
-    }
-
-    recent.sort_by(|a, b| {
+    let by_recent = |a: &&ExperienceSummary, b: &&ExperienceSummary| {
         b.last_active_at
             .cmp(&a.last_active_at)
             .then_with(|| b.experience_id.cmp(&a.experience_id))
-    });
-    recent.truncate(max_experiences);
+    };
+    recent_conversations.sort_by(by_recent);
+    recent_dreams.sort_by(by_recent);
+    recent_conversations.truncate(max_experiences);
+    recent_dreams.truncate(MAX_DREAM_DIRECTORY_SUMMARIES);
 
-    let mut lines = vec![
-        "[experience_directory] Recent experiences (use experience.open to inspect details):"
-            .to_string(),
-    ];
-    for exp in recent {
-        let title = exp.title.as_deref().unwrap_or("(untitled)");
-        let tags_suffix = if exp.tags.is_empty() {
-            String::new()
-        } else {
-            let joined = exp
-                .tags
-                .iter()
-                .map(|t| format!("#{t}"))
-                .collect::<Vec<_>>()
-                .join(" ");
-            format!(" | tags=[{joined}]")
-        };
-        let summary_suffix = exp
-            .summary
-            .as_deref()
-            .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
-            .filter(|s| !s.is_empty())
-            .map(|s| {
-                let mut truncated: String = s.chars().take(180).collect();
-                if s.chars().count() > 180 {
-                    truncated.push('…');
-                }
-                format!(" | summary={truncated}")
-            })
-            .unwrap_or_default();
-        lines.push(format!(
-            "- {} | {} | {} | device={}{}{}",
-            exp.experience_id,
-            title,
-            format_status(exp.status),
-            exp.last_active_device_id,
-            tags_suffix,
-            summary_suffix
-        ));
+    let mut sections = Vec::new();
+    if !recent_conversations.is_empty() {
+        let mut lines = vec![
+            "[experience_directory] Recent experiences (use experience.open to inspect details):"
+                .to_string(),
+        ];
+        for exp in recent_conversations {
+            lines.push(format_directory_entry(exp));
+        }
+        sections.push(lines.join("\n"));
     }
-    Some(lines.join("\n"))
+    if !recent_dreams.is_empty() {
+        let mut lines = vec![
+            "[recent_dreams] Recent dream summaries (separate from daytime conversations; use experience.open to inspect details):"
+                .to_string(),
+        ];
+        for exp in recent_dreams {
+            lines.push(format_directory_entry(exp));
+        }
+        sections.push(lines.join("\n"));
+    }
+    if sections.is_empty() {
+        None
+    } else {
+        Some(sections.join("\n\n"))
+    }
+}
+
+fn format_directory_entry(exp: &ExperienceSummary) -> String {
+    let title = exp.title.as_deref().unwrap_or("(untitled)");
+    let tags_suffix = if exp.tags.is_empty() {
+        String::new()
+    } else {
+        let joined = exp
+            .tags
+            .iter()
+            .map(|t| format!("#{t}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        format!(" | tags=[{joined}]")
+    };
+    let summary_suffix = exp
+        .summary
+        .as_deref()
+        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            let mut truncated: String = s.chars().take(180).collect();
+            if s.chars().count() > 180 {
+                truncated.push('…');
+            }
+            format!(" | summary={truncated}")
+        })
+        .unwrap_or_default();
+    format!(
+        "- {} | {} | {} | device={}{}{}",
+        exp.experience_id,
+        title,
+        format_status(exp.status),
+        exp.last_active_device_id,
+        tags_suffix,
+        summary_suffix
+    )
 }
 
 fn format_checkpoint(checkpoint: &CheckpointRecord, cumulative_covered_count: usize) -> String {

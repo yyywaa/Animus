@@ -806,10 +806,15 @@ export class AnimusClient {
     );
   }
 
-  async listExperiences(characterId: string): Promise<ExperienceSummary[]> {
+  async listExperiences(
+    characterId: string,
+    options?: { category?: "conversation" | "dream" },
+  ): Promise<ExperienceSummary[]> {
+    const category = options?.category;
+    const query = category ? `?category=${encodeURIComponent(category)}` : "";
     const res = await this.jsonRequest<{ experiences: ExperienceSummary[] }>(
       "GET",
-      `/api/v1/characters/${encodeURIComponent(characterId)}/experiences`,
+      `/api/v1/characters/${encodeURIComponent(characterId)}/experiences${query}`,
     );
     return res.experiences;
   }

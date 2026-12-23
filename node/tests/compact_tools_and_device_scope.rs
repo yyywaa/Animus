@@ -116,6 +116,7 @@ async fn character_first_device_second_scopes_active_experience_stream_per_devic
                 100,
                 "mac",
                 EventPayload::ExperienceCreated {
+                    category: animus_node::core::ExperienceCategory::Conversation,
                     experience_id: exp_mac,
                     title: Some("Mac debugging session".into()),
                     summary: None,
@@ -216,6 +217,7 @@ async fn compact_engine_auto_extracts_skill_refs_rebuilds_context_and_stays_loss
                 10,
                 "mac",
                 EventPayload::ExperienceCreated {
+                    category: animus_node::core::ExperienceCategory::Conversation,
                     experience_id: exp_id,
                     title: Some("Skill task".into()),
                     summary: None,
@@ -427,6 +429,7 @@ async fn character_scoped_plugins_isolate_memory_tools_between_characters() {
                     10,
                     "mac",
                     EventPayload::ExperienceCreated {
+                        category: animus_node::core::ExperienceCategory::Conversation,
                         experience_id: eid,
                         title: Some("Private".into()),
                         summary: None,

@@ -2834,6 +2834,7 @@ impl ClientRpcHandler for ApiState {
                                     now_ms,
                                     device_id,
                                     EventPayload::ExperienceCreated {
+                                        category: crate::core::ExperienceCategory::Conversation,
                                         experience_id: new_id,
                                         title: None,
                                         summary: None,

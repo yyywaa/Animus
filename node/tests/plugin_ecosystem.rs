@@ -263,6 +263,7 @@ async fn plugins_http_api_lists_global_and_nodes_imports_patches_and_protects_bu
                 1_700_000_000_000,
                 &cfg.device_id,
                 animus_node::core::EventPayload::ExperienceCreated {
+                    category: animus_node::core::ExperienceCategory::Conversation,
                     experience_id: Uuid::now_v7(),
                     title: Some("Plugin warm context".into()),
                     summary: None,

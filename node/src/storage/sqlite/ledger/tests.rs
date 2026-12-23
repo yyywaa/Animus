@@ -42,6 +42,7 @@ impl Fixture {
                 auth_claim: None,
             }),
             event(EventPayload::ExperienceCreated {
+                category: crate::core::ExperienceCategory::Conversation,
                 experience_id: exp,
                 title: Some("冬日初雪".into()),
                 summary: Some("长沙".into()),

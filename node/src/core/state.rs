@@ -4,9 +4,9 @@ use animus_crypto::{CharacterAuthClaim, HybridVerifyKey, compute_user_id};
 use uuid::Uuid;
 
 use super::event::{
-    CharacterPolicy, CompactReference, CoreError, EventEnvelope, EventPayload, ExperienceKind,
-    ExperienceStatus, MemorySlot, MemoryUpdateSource, WakeRule, normalize_experience_tag,
-    owner_key_rotation_signing_bytes,
+    CharacterPolicy, CompactReference, CoreError, EventEnvelope, EventPayload, ExperienceCategory,
+    ExperienceKind, ExperienceStatus, MemorySlot, MemoryUpdateSource, WakeRule,
+    normalize_experience_tag, owner_key_rotation_signing_bytes,
 };
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Default, PartialEq, Eq)]
@@ -49,6 +49,8 @@ pub struct ExperienceSummary {
     pub kind: ExperienceKind,
     pub participants: BTreeSet<String>,
     pub tags: BTreeSet<String>,
+    #[serde(default)]
+    pub category: ExperienceCategory,
     pub status: ExperienceStatus,
     pub source_device_id: String,
     pub last_active_device_id: String,
@@ -388,6 +390,7 @@ impl CoreState {
                 kind,
                 participants,
                 tags,
+                category,
             } => {
                 if let ExperienceKind::Direct { peer_user_id } = kind
                     && participants.iter().any(|p| p != peer_user_id)
@@ -421,6 +424,7 @@ impl CoreState {
                         if !exp.kind_established {
                             exp.kind = kind.clone();
                             exp.participants = normalized_participants.clone();
+                            exp.category = *category;
                             exp.kind_established = true;
                         }
                         exp.directory_event_id = Some(event.event_id);
@@ -448,6 +452,7 @@ impl CoreState {
                         kind: kind.clone(),
                         participants: normalized_participants,
                         tags: normalized_tags,
+                        category: *category,
                         status: ExperienceStatus::Active,
                         source_device_id: event.source_device_id.clone(),
                         last_active_device_id: event.source_device_id.clone(),
@@ -680,6 +685,7 @@ impl CoreState {
                 kind: ExperienceKind::Group,
                 participants: BTreeSet::new(),
                 tags: BTreeSet::new(),
+                category: ExperienceCategory::Conversation,
                 status: ExperienceStatus::Active,
                 source_device_id: event.source_device_id.clone(),
                 last_active_device_id: event.source_device_id.clone(),
@@ -852,6 +858,7 @@ impl CoreState {
             .values()
             .filter(|exp| {
                 exp.status == ExperienceStatus::Active
+                    && exp.category == ExperienceCategory::Conversation
                     && exp.last_active_device_id == device_id
                     && !self.is_job_experience(exp.experience_id)
                     && matches!(&exp.kind, ExperienceKind::Direct { peer_user_id }

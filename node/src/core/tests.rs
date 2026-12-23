@@ -184,6 +184,7 @@ fn experience_visibility_and_reject_direct_to_group_transition() {
         1000,
         "mac",
         EventPayload::ExperienceCreated {
+            category: crate::core::ExperienceCategory::Conversation,
             experience_id: Uuid::now_v7(),
             title: Some("Bad direct".into()),
             summary: None,
@@ -204,6 +205,7 @@ fn experience_visibility_and_reject_direct_to_group_transition() {
         1000,
         "mac",
         EventPayload::ExperienceCreated {
+            category: crate::core::ExperienceCategory::Conversation,
             experience_id: direct_alice_id,
             title: Some("Alice 1:1".into()),
             summary: None,
@@ -219,6 +221,7 @@ fn experience_visibility_and_reject_direct_to_group_transition() {
         1010,
         "mac",
         EventPayload::ExperienceCreated {
+            category: crate::core::ExperienceCategory::Conversation,
             experience_id: group_ab_id,
             title: Some("Alice + Bob Group".into()),
             summary: None,
@@ -250,6 +253,7 @@ fn experience_visibility_and_reject_direct_to_group_transition() {
         1020,
         "mac",
         EventPayload::ExperienceCreated {
+            category: crate::core::ExperienceCategory::Conversation,
             experience_id: direct_alice_id,
             title: Some("Hijacked group".into()),
             summary: None,
@@ -492,6 +496,7 @@ fn build_multi_user_fixture(
             1010,
             "mac",
             EventPayload::ExperienceCreated {
+                category: crate::core::ExperienceCategory::Conversation,
                 experience_id: direct_owner_id,
                 title: Some("EXP_DIRECT_OWNER".into()),
                 summary: None,
@@ -507,6 +512,7 @@ fn build_multi_user_fixture(
             1011,
             "mac",
             EventPayload::ExperienceCreated {
+                category: crate::core::ExperienceCategory::Conversation,
                 experience_id: direct_alice_id,
                 title: Some("EXP_DIRECT_ALICE".into()),
                 summary: None,
@@ -522,6 +528,7 @@ fn build_multi_user_fixture(
             1012,
             "mac",
             EventPayload::ExperienceCreated {
+                category: crate::core::ExperienceCategory::Conversation,
                 experience_id: group_ab_id,
                 title: Some("EXP_GROUP_ALICE_BOB".into()),
                 summary: None,
@@ -710,6 +717,7 @@ fn group_with_owner_and_alice_excludes_direct_alice_from_directory() {
         1020,
         "mac",
         EventPayload::ExperienceCreated {
+            category: crate::core::ExperienceCategory::Conversation,
             experience_id: group_owner_alice_id,
             title: Some("EXP_GROUP_OWNER_ALICE".into()),
             summary: None,
@@ -950,6 +958,7 @@ fn input_recorded_requires_non_empty_speaker_for_new_user_client_but_allows_lega
         900,
         "mac",
         EventPayload::ExperienceCreated {
+            category: crate::core::ExperienceCategory::Conversation,
             experience_id: exp_id,
             title: Some("Speaker test".into()),
             summary: None,

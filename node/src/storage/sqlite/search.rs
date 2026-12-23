@@ -402,6 +402,7 @@ mod tests {
             1_700_000_000_001,
             "mac",
             EventPayload::ExperienceCreated {
+                category: crate::core::ExperienceCategory::Conversation,
                 experience_id: exp_a,
                 title: Some("量子化学讨论".into()),
                 summary: Some("讨论 DFT 基组选择与过渡态验证".into()),
@@ -638,6 +639,7 @@ mod tests {
         events.push(next_event(
             &mut ts,
             EventPayload::ExperienceCreated {
+                category: crate::core::ExperienceCategory::Conversation,
                 experience_id: exp_invisible,
                 title: Some("Owner private".into()),
                 summary: None,
@@ -662,6 +664,7 @@ mod tests {
         events.push(next_event(
             &mut ts,
             EventPayload::ExperienceCreated {
+                category: crate::core::ExperienceCategory::Conversation,
                 experience_id: exp_visible,
                 title: Some("Friend private".into()),
                 summary: None,
