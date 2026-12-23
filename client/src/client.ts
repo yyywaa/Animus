@@ -998,12 +998,22 @@ export class AnimusClient {
     confirm?: boolean;
     force_include_stale_active_days?: number;
     expected_cutoffs?: Record<string, number>;
+    experience_ids?: string[];
   }) {
     return this.jsonRequest<{
       local_only: boolean;
       ledger_bytes: number;
       d1_bytes: number;
-      characters: Array<{ character_uuid: string; rows?: number; cutoff?: number; blocked?: string; delete_pending?: boolean }>;
+      selective?: boolean;
+      characters: Array<{
+        character_uuid: string;
+        rows?: number;
+        cutoff?: number;
+        blocked?: string;
+        delete_pending?: boolean;
+        bytes?: number;
+        experiences?: string[];
+      }>;
     }>("POST", "/api/v1/storage/compact-ledger", options);
   }
 

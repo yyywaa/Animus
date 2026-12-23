@@ -923,6 +923,7 @@ async fn list_experiences(
                 "tags": e.tags,
                 "category": e.category,
                 "status": e.status,
+                "stream_archived": e.stream_archived,
                 "source_device_id": e.source_device_id,
                 "created_at": e.created_at,
                 "last_active_at": e.last_active_at,

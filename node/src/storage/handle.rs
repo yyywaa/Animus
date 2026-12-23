@@ -9,6 +9,7 @@ use zeroize::Zeroizing;
 
 use crate::core::{EventEnvelope, MediaAttachment, SyncChannel};
 
+use super::sqlite::ledger::StreamEvictionPreview;
 use super::sqlite::{ExperienceQuery, FileChunk, InboxItem, JobHead, PeerFile, SearchHit, SqliteStore};
 use super::types::{
     AppendOutcome, PendingExperienceSummary, ReencryptReport, StorageError, StoredEvent, SyncBatch,
@@ -29,6 +30,18 @@ enum DbCommand {
     CommitMemory {
         events: Vec<EventEnvelope>,
         reply: oneshot::Sender<Result<bool, StorageError>>,
+    },
+    DreamStreamEvictionCandidates {
+        cid: Uuid,
+        reply: oneshot::Sender<Result<Vec<Uuid>, StorageError>>,
+    },
+    EvictDreamStreams {
+        cid: Uuid,
+        experience_ids: Vec<Uuid>,
+        device_id: String,
+        local: bool,
+        dry_run: bool,
+        reply: oneshot::Sender<Result<StreamEvictionPreview, StorageError>>,
     },
     AppendLocalBatch {
         events: Vec<EventEnvelope>,
@@ -225,6 +238,12 @@ impl StoreHandle {
                         DbCommand::CommitMemory { events, reply } => {
                             let _ = reply.send(store.commit_memory(&events));
                         }
+                        DbCommand::DreamStreamEvictionCandidates { cid, reply } => {
+                            let _ = reply.send(store.dream_stream_eviction_candidates(cid));
+                        }
+                        DbCommand::EvictDreamStreams { cid, experience_ids, device_id, local, dry_run, reply } => {
+                            let _ = reply.send(store.evict_dream_streams(cid, &experience_ids, &device_id, local, dry_run));
+                        }
                         DbCommand::AppendLocalBatch { events, reply } => {
                             let _ = reply.send(store.append_local_batch(&events));
                         }
@@ -397,6 +416,38 @@ impl StoreHandle {
         let (reply, rx) = oneshot::channel();
         self.send(DbCommand::CommitMemory { events, reply }, rx)
             .await
+    }
+
+    pub(crate) async fn dream_stream_eviction_candidates(
+        &self,
+        cid: Uuid,
+    ) -> Result<Vec<Uuid>, StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(DbCommand::DreamStreamEvictionCandidates { cid, reply }, rx)
+            .await
+    }
+
+    pub(crate) async fn evict_dream_streams(
+        &self,
+        cid: Uuid,
+        experience_ids: Vec<Uuid>,
+        device_id: String,
+        local: bool,
+        dry_run: bool,
+    ) -> Result<StreamEvictionPreview, StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(
+            DbCommand::EvictDreamStreams {
+                cid,
+                experience_ids,
+                device_id,
+                local,
+                dry_run,
+                reply,
+            },
+            rx,
+        )
+        .await
     }
 
     pub async fn append_local_batch(

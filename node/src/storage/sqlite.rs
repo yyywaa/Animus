@@ -14,7 +14,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::core::{
-    CoreState, EventEnvelope, EventPayload, ExperienceStatus, MemorySlot,
+    CoreState, EventEnvelope, EventPayload, MemorySlot,
     MemoryUpdateSource, SyncChannel,
 };
 
@@ -1413,6 +1413,7 @@ pub fn payload_event_type(payload: &EventPayload) -> &'static str {
         EventPayload::WakeRuleDeleted { .. } => "wake_rule_deleted",
         EventPayload::CharacterPolicyUpdated { .. } => "character_policy_updated",
         EventPayload::DreamCheckpointRecorded { .. } => "dream_checkpoint_recorded",
+        EventPayload::ExperienceStreamArchived { .. } => "experience_stream_archived",
         EventPayload::OwnerKeyRotated { .. } => "owner_key_rotated",
         EventPayload::JobChanged { .. } => "job_changed",
         EventPayload::InboxReceipt { .. } => "inbox_receipt",

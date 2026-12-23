@@ -726,6 +726,11 @@ pub enum EventPayload {
         experience_id: Uuid,
         digested_event_ids: Vec<Uuid>,
     },
+    /// Marks an Experience's stream trace as archived while its directory
+    /// entry and summary remain hot and searchable.
+    ExperienceStreamArchived {
+        experience_id: Uuid,
+    },
     /// Cryptographic root owner key rotation preserving `character_uuid`.
     OwnerKeyRotated {
         previous_owner_user_id: String,
@@ -986,6 +991,7 @@ impl EventPayload {
             EventPayload::EventRevoked { .. }
             | EventPayload::WakeRuleDeleted { .. }
             | EventPayload::DreamCheckpointRecorded { .. }
+            | EventPayload::ExperienceStreamArchived { .. }
             | EventPayload::InboxReceipt { .. } => Ok(()),
             EventPayload::Board { action } => action.validate(),
             EventPayload::SkillChanged { op, reason, .. } => {
@@ -1004,6 +1010,7 @@ impl EventPayload {
             | EventPayload::WakeRuleDeleted { .. }
             | EventPayload::CharacterPolicyUpdated { .. }
             | EventPayload::DreamCheckpointRecorded { .. }
+            | EventPayload::ExperienceStreamArchived { .. }
             | EventPayload::OwnerKeyRotated { .. }
             | EventPayload::JobChanged { .. }
             | EventPayload::InboxReceipt { .. }
@@ -1033,7 +1040,8 @@ impl EventPayload {
             | EventPayload::AgentStepCompleted { experience_id, .. }
             | EventPayload::CompactCheckpoint { experience_id, .. }
             | EventPayload::EventRevoked { experience_id, .. }
-            | EventPayload::DreamCheckpointRecorded { experience_id, .. } => Some(*experience_id),
+            | EventPayload::DreamCheckpointRecorded { experience_id, .. }
+            | EventPayload::ExperienceStreamArchived { experience_id } => Some(*experience_id),
             EventPayload::JobChanged { job, .. } => Some(job.experience_id),
         }
     }

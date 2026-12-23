@@ -247,6 +247,7 @@ export interface ExperienceSummary {
   tags?: string[];
   category?: "conversation" | "dream";
   status: "active" | "completed";
+  stream_archived?: boolean;
   source_device_id: string;
   created_at: number;
   last_active_at: number;

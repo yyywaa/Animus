@@ -1,5 +1,8 @@
 use super::*;
-use crate::core::{CharacterPolicy, ExperienceKind, InputOrigin};
+use crate::core::{
+    CharacterPolicy, ExperienceCategory, ExperienceKind, ExperienceStatus, InputOrigin,
+    ModelOutputItem,
+};
 use crate::storage::{DataPaths, SyncedAck};
 use std::collections::BTreeSet;
 
@@ -411,4 +414,337 @@ async fn http_preview_confirmation_restart_and_portable_recovery() {
     assert_eq!(restored.load_core_state(f.cid).unwrap(), state);
     restored.ledger_cutoff(f.cid).unwrap();
     assert_eq!(restored.load_events(f.cid).unwrap(), f.events);
+}
+
+
+fn seed_cleanup_store() -> (
+    DataPaths,
+    SqliteStore,
+    Uuid,
+    Vec<Uuid>,
+    Uuid,
+    Vec<Uuid>,
+    Vec<Uuid>,
+) {
+    let paths = DataPaths::from_root(
+        std::env::temp_dir().join(format!("ledger-dream-cleanup-{}", Uuid::now_v7())),
+    );
+    let mut db = SqliteStore::open_in_data_dir(&paths).unwrap();
+    let cid = Uuid::now_v7();
+    db.vault.write().unwrap().ensure_character_dek(cid).unwrap();
+    let owner = db.vault.read().unwrap().user_id().unwrap();
+    let make = |ts: i64, payload| {
+        EventEnvelope::new(Uuid::now_v7(), cid, ts, "mac", payload).unwrap()
+    };
+    let mut events = vec![make(
+        1,
+        EventPayload::CharacterPolicyUpdated {
+            policy: CharacterPolicy::new(&owner),
+            base_revision: 0,
+            auth_claim: None,
+        },
+    )];
+    let mut dreams = Vec::new();
+    let mut dream_stream_ids = Vec::new();
+    for index in 0..2i64 {
+        let experience_id = Uuid::now_v7();
+        dreams.push(experience_id);
+        events.push(make(
+            100 + index * 100,
+            EventPayload::ExperienceCreated {
+                category: ExperienceCategory::Dream,
+                experience_id,
+                title: Some(format!("Dream archive {index}")),
+                summary: Some(format!("Dream summary marker {index}")),
+                kind: ExperienceKind::Direct {
+                    peer_user_id: owner.clone(),
+                },
+                participants: BTreeSet::from([owner.clone()]),
+                tags: BTreeSet::from(["dream".to_string()]),
+            },
+        ));
+        let stream = make(
+            110 + index * 100,
+            EventPayload::agent_step_completed(
+                experience_id,
+                "mock",
+                vec![ModelOutputItem::Message {
+                    text: format!("dream trace {index}"),
+                }],
+                vec![],
+            )
+            .unwrap(),
+        );
+        dream_stream_ids.push(stream.event_id);
+        events.push(stream);
+        events.push(make(
+            120 + index * 100,
+            EventPayload::ExperienceUpdated {
+                experience_id,
+                stream_tip: Some(dream_stream_ids.last().copied().unwrap()),
+                source_endpoint: None,
+                title: None,
+                summary: None,
+                status: Some(ExperienceStatus::Completed),
+                participants: None,
+                tags: None,
+            },
+        ));
+    }
+    let conversation = Uuid::now_v7();
+    events.push(make(
+        500,
+        EventPayload::ExperienceCreated {
+            category: ExperienceCategory::Conversation,
+            experience_id: conversation,
+            title: Some("Daytime conversation".into()),
+            summary: Some("Conversation summary".into()),
+            kind: ExperienceKind::Direct {
+                peer_user_id: owner.clone(),
+            },
+            participants: BTreeSet::from([owner.clone()]),
+            tags: BTreeSet::new(),
+        },
+    ));
+    let conversation_stream = make(
+        510,
+        EventPayload::InputRecorded {
+            experience_id: conversation,
+            origin: InputOrigin::UserClient,
+            speaker_user_id: Some(owner.clone()),
+            content: "conversation hot message".into(),
+        },
+    );
+    let conversation_stream_id = conversation_stream.event_id;
+    events.push(conversation_stream);
+    events.push(make(
+        520,
+        EventPayload::ExperienceUpdated {
+            experience_id: conversation,
+            stream_tip: Some(conversation_stream_id),
+            source_endpoint: None,
+            title: None,
+            summary: None,
+            status: Some(ExperienceStatus::Completed),
+            participants: None,
+            tags: None,
+        },
+    ));
+    db.append_local_batch(&events).unwrap();
+    (
+        paths,
+        db,
+        cid,
+        dreams,
+        conversation,
+        dream_stream_ids,
+        vec![conversation_stream_id],
+    )
+}
+
+#[test]
+fn dream_streams_are_selected_before_conversation_streams_for_auto_cleanup() {
+    let (_paths, db, cid, dreams, conversation, _dream_ids, _conversation_ids) =
+        seed_cleanup_store();
+    let candidates = db.dream_stream_eviction_candidates(cid).unwrap();
+    assert_eq!(
+        candidates, dreams,
+        "completed Dream experiences must be selected oldest-first and never include conversations"
+    );
+    assert!(!candidates.contains(&conversation));
+}
+
+#[test]
+fn selective_dream_cleanup_removes_only_selected_streams_and_keeps_summary_searchable() {
+    let (paths, mut db, cid, dreams, conversation, dream_stream_ids, conversation_stream_ids) =
+        seed_cleanup_store();
+    let selected = dreams[0];
+    let before = db
+        .load_experience_stream(&cid.to_string(), selected)
+        .unwrap();
+    assert!(!before.is_empty());
+    assert!(
+        before
+            .iter()
+            .any(|event| dream_stream_ids.contains(&event.event_id))
+    );
+
+    let dry = db
+        .evict_dream_streams(cid, &[selected], "mac", true, true)
+        .unwrap();
+    assert!(dry.blocked.is_none(), "{dry:?}");
+    assert_eq!(dry.experiences, vec![selected]);
+    assert!(dry.rows >= 1);
+    assert!(!paths.root.join("archives").exists());
+    assert_eq!(
+        db.load_experience_stream(&cid.to_string(), selected)
+            .unwrap(),
+        before,
+        "dry-run must not delete stream rows"
+    );
+
+    let preview = db
+        .evict_dream_streams(cid, &[selected], "mac", true, false)
+        .unwrap();
+    assert!(preview.blocked.is_none(), "{preview:?}");
+    assert_eq!(preview.experiences, vec![selected]);
+
+    assert!(
+        db.load_experience_stream(&cid.to_string(), selected)
+            .unwrap()
+            .is_empty(),
+        "selected Dream stream must be evicted from the hot ledger"
+    );
+    assert_eq!(
+        db.load_experience_stream(&cid.to_string(), conversation)
+            .unwrap()
+            .len(),
+        1,
+        "conversation streams must remain untouched"
+    );
+    assert!(
+        !db.load_experience_stream(&cid.to_string(), dreams[1])
+            .unwrap()
+            .is_empty(),
+        "unselected Dream streams must remain hot"
+    );
+    let events = db.load_events(cid).unwrap();
+    assert!(events
+        .iter()
+        .any(|event| matches!(
+            event.payload,
+            EventPayload::ExperienceStreamArchived { experience_id }
+                if experience_id == selected
+        )));
+    assert!(events
+        .iter()
+        .any(|event| event.event_id == conversation_stream_ids[0]));
+    assert!(paths
+        .root
+        .join("archives")
+        .join(cid.to_string())
+        .exists());
+
+    let state = db.load_core_state(cid).unwrap();
+    assert!(state.experiences[&selected].stream_archived);
+    assert_eq!(
+        state.experiences[&selected].summary.as_deref(),
+        Some("Dream summary marker 0")
+    );
+    assert_eq!(
+        state.experiences[&selected].status,
+        ExperienceStatus::Completed
+    );
+    let hits = db
+        .search_experiences(
+            cid,
+            ExperienceQuery {
+                query: "Dream summary marker 0".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(hits.len(), 1, "archived Dream summary must stay searchable");
+    assert_eq!(hits[0].experience_id, selected.to_string());
+
+    let blocked = db
+        .evict_dream_streams(cid, &[conversation], "mac", true, true)
+        .unwrap();
+    assert!(
+        blocked.blocked.is_some(),
+        "only completed Dream experiences may be selectively cleaned"
+    );
+}
+
+#[tokio::test]
+async fn http_selective_dream_cleanup_preview_and_confirm() {
+    use crate::network::{ApiState, build_api_router};
+    use crate::runtime::{CharacterConfig, NodeConfig, PluginRegistry};
+    use crate::storage::StoreHandle;
+    use serde_json::{Value, json};
+    use tower::ServiceExt;
+
+    let (paths, db, cid, dreams, conversation, _dream_ids, _conversation_ids) =
+        seed_cleanup_store();
+    let key = db.db_key();
+    let vault = db.vault();
+    let store = StoreHandle::spawn(
+        SqliteStore::open_encrypted(&paths.ledger_db, key, vault.clone()).unwrap(),
+    );
+    let state = ApiState::new(
+        paths.clone(),
+        store.clone(),
+        PluginRegistry::new(),
+        NodeConfig::default_for_root(paths.root.clone()),
+    );
+    state
+        .save_character(&CharacterConfig::new_with_uuid(cid, "Test", "hello", "mock"))
+        .unwrap();
+    let router = build_api_router(state.clone());
+    let request = |payload: Value| {
+        let app = router.clone();
+        async move {
+            let r = app
+                .oneshot(
+                    axum::http::Request::post("/api/v1/storage/compact-ledger")
+                        .header("host", "localhost")
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(payload.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = r.status().as_u16();
+            let bytes = axum::body::to_bytes(r.into_body(), 65536).await.unwrap();
+            (
+                status,
+                serde_json::from_slice::<Value>(&bytes).unwrap_or_default(),
+            )
+        }
+    };
+
+    let (status, preview) = request(json!({
+        "dry_run": true,
+        "experience_ids": [dreams[0].to_string()]
+    }))
+    .await;
+    assert_eq!(status, 200, "{preview}");
+    assert_eq!(preview["selective"], true);
+    assert_eq!(preview["characters"][0]["character_uuid"], cid.to_string());
+    assert_eq!(
+        preview["characters"][0]["experiences"][0],
+        dreams[0].to_string()
+    );
+    assert!(preview["characters"][0]["rows"].as_u64().unwrap() >= 1);
+    assert!(!store
+        .load_experience_stream(&cid.to_string(), dreams[0])
+        .await
+        .unwrap()
+        .is_empty());
+
+    let (status, confirmed) = request(json!({
+        "confirm": true,
+        "experience_ids": [dreams[0].to_string()]
+    }))
+    .await;
+    assert_eq!(status, 200, "{confirmed}");
+    assert!(store
+        .load_experience_stream(&cid.to_string(), dreams[0])
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        store
+            .load_experience_stream(&cid.to_string(), conversation)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    let state = store.load_core_state(cid).await.unwrap();
+    assert!(state.experiences[&dreams[0]].stream_archived);
+    assert_eq!(
+        state.experiences[&dreams[0]].summary.as_deref(),
+        Some("Dream summary marker 0")
+    );
 }

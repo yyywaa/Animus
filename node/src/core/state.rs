@@ -628,6 +628,13 @@ impl CoreState {
                 );
             }
 
+            EventPayload::ExperienceStreamArchived { experience_id } => {
+                let exp = self.ensure_experience_entry(*experience_id, event);
+                exp.stream_archived = true;
+                exp.stream_tip = None;
+                exp.directory_event_id = Some(event.event_id);
+            }
+
             EventPayload::JobChanged { base_revision, job } => {
                 if job.from_timer {
                     self.wake_rules.remove(&job.id);
