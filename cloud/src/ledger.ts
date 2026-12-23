@@ -913,7 +913,12 @@ export async function handlePullExperienceStream(
   events: CloudEventRecord[];
   next_cursor: number;
   has_more: boolean;
+  archived?: boolean;
+  archive_ref?: string;
 }> {
+  const archive = await db.prepare("SELECT cutoff_cloud_seq FROM archived_experiences WHERE character_uuid=? AND experience_id=?")
+    .bind(characterUuid.toLowerCase(), experienceId.toLowerCase()).first<{cutoff_cloud_seq:number}>();
+  afterSeq = Math.max(afterSeq, archive?.cutoff_cloud_seq ?? 0);
   const limit = Math.min(Math.max(limitRaw ?? 500, 1), 1000);
   const pulled = await db
     .prepare(
@@ -967,5 +972,6 @@ export async function handlePullExperienceStream(
   const next_cursor =
     events.length > 0 ? events[events.length - 1]!.cloud_seq : afterSeq;
 
-  return { experience_id: experienceId, events, next_cursor, has_more };
+  return { experience_id: experienceId, events, next_cursor, has_more,
+    ...(archive ? { archived: true, archive_ref: `archives/${characterUuid}/` } : {}) };
 }

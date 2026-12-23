@@ -1964,6 +1964,9 @@ mod dream_commit_tests {
         db.reencrypt_pending_after_dek_rotation(cid,new_v).unwrap();
         assert_eq!(db.conn.query_row("SELECT dek_version FROM committed_snapshots",[],|r|r.get::<_,u32>(0)).unwrap(),new_v);
         assert_eq!(db.load_core_state(cid).unwrap(),snap.state);
+        db.conn.execute("DELETE FROM events WHERE event_type='experience_created'",[]).unwrap();
+        let hits=db.search_experiences(cid,ExperienceQuery{query:"Fault source".into(),..Default::default()}).unwrap();
+        assert_eq!(hits[0].experience_id,exp.to_string());
         db.conn.execute("UPDATE committed_snapshots SET state_enc=x'ff'",[]).unwrap();
         assert!(db.load_core_state(cid).is_err());
         drop(db);

@@ -110,6 +110,7 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(), StorageError> {
         );
         CREATE INDEX IF NOT EXISTS model_usage_month ON model_usage(month, model);
 
+        CREATE TABLE IF NOT EXISTS directory_ready(character_uuid TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS committed_snapshots (
             character_uuid TEXT PRIMARY KEY, schema_version INTEGER NOT NULL,
             cutoff_cloud_seq INTEGER NOT NULL, dek_version INTEGER NOT NULL,
@@ -134,6 +135,13 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(), StorageError> {
           AFTER {action} ON events WHEN {row}.sync_state='synced'
           BEGIN DELETE FROM fold_cache WHERE character_uuid={row}.character_uuid
           AND cutoff_cloud_seq >= {row}.cloud_seq; END;"))?;
+    }
+    for (table,filter) in [("events","AND {row}.event_type IN ('experience_created','experience_updated','event_revoked')"),("committed_snapshots","")] {
+        for (action,row) in [("INSERT","NEW"),("UPDATE","NEW"),("DELETE","OLD")]{
+            let condition=filter.replace("{row}",row);
+            conn.execute_batch(&format!("CREATE TRIGGER IF NOT EXISTS dirty_directory_{table}_{action} AFTER {action} ON {table}
+              BEGIN DELETE FROM directory_ready WHERE character_uuid={row}.character_uuid {condition}; END;"))?;
+        }
     }
     Ok(())
 }

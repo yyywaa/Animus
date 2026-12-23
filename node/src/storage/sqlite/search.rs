@@ -3,9 +3,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{SqliteStore, StorageError, read_raw_event_row};
-use crate::core::{
-    EventPayload, InputOrigin, ModelOutputItem, normalize_experience_tag,
-};
+use crate::core::{EventPayload, InputOrigin, ModelOutputItem, normalize_experience_tag};
 
 #[derive(Default, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -58,6 +56,10 @@ impl SqliteStore {
             "CREATE VIRTUAL TABLE IF NOT EXISTS experience_text USING fts5(
                 body, kind UNINDEXED, tokenize='trigram'
              );
+             CREATE VIRTUAL TABLE IF NOT EXISTS experience_directory_fts USING fts5(
+                body, character_uuid UNINDEXED, experience_id UNINDEXED, event_id UNINDEXED,
+                source_device_id UNINDEXED, occurred_at UNINDEXED, kind UNINDEXED, tokenize='trigram'
+             );
              CREATE TABLE IF NOT EXISTS search_progress (
                 singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
                 last_seq INTEGER NOT NULL
@@ -77,18 +79,16 @@ impl SqliteStore {
                 ON experience_tags (character_uuid, tag, experience_id);",
         )?;
 
-        let last_seq: i64 = self
-            .conn
-            .query_row(
-                "SELECT coalesce((SELECT last_seq FROM search_progress WHERE singleton = 1), 0)",
-                [],
-                |row| row.get(0),
-            )?;
-        let max_seq: i64 = self
-            .conn
-            .query_row("SELECT coalesce(max(local_seq), 0) FROM events", [], |row| {
-                row.get(0)
-            })?;
+        let last_seq: i64 = self.conn.query_row(
+            "SELECT coalesce((SELECT last_seq FROM search_progress WHERE singleton = 1), 0)",
+            [],
+            |row| row.get(0),
+        )?;
+        let max_seq: i64 = self.conn.query_row(
+            "SELECT coalesce(max(local_seq), 0) FROM events",
+            [],
+            |row| row.get(0),
+        )?;
         if max_seq <= last_seq {
             return Ok(());
         }
@@ -106,8 +106,6 @@ impl SqliteStore {
                    AND event_type IN (
                      'input_recorded',
                      'agent_step_completed',
-                     'experience_created',
-                     'experience_updated',
                      'event_revoked'
                    )
                  ORDER BY local_seq ASC",
@@ -119,7 +117,6 @@ impl SqliteStore {
 
         let mut indexed: Vec<(i64, String, &'static str)> = Vec::new();
         let mut revoked: Vec<(String, String)> = Vec::new();
-        let mut tag_updates: Vec<(String, String, Vec<String>)> = Vec::new();
         for raw in raw_rows {
             let local_seq = raw.local_seq;
             let Ok(stored) = self.decrypt_raw_row(raw) else {
@@ -147,82 +144,6 @@ impl SqliteStore {
                         indexed.push((local_seq, body, "agent_step_completed"));
                     }
                 }
-                EventPayload::ExperienceCreated {
-                    experience_id,
-                    title,
-                    summary,
-                    tags,
-                    ..
-                } => {
-                    let norm_tags: Vec<String> = tags
-                        .into_iter()
-                        .filter_map(|t| normalize_experience_tag(&t))
-                        .collect();
-                    if !norm_tags.is_empty() {
-                        tag_updates.push((cid, experience_id.to_string(), norm_tags.clone()));
-                    }
-                    let mut parts = Vec::new();
-                    if let Some(t) = title
-                        && !t.is_empty()
-                    {
-                        parts.push(t);
-                    }
-                    if let Some(s) = summary
-                        && !s.trim().is_empty()
-                    {
-                        parts.push(s.trim().to_string());
-                    }
-                    if !norm_tags.is_empty() {
-                        parts.push(
-                            norm_tags
-                                .iter()
-                                .map(|t| format!("#{t}"))
-                                .collect::<Vec<_>>()
-                                .join(" "),
-                        );
-                    }
-                    if !parts.is_empty() {
-                        indexed.push((local_seq, parts.join(" "), "experience_created"));
-                    }
-                }
-                EventPayload::ExperienceUpdated {
-                    experience_id,
-                    title,
-                    summary,
-                    tags,
-                    ..
-                } => {
-                    let mut parts = Vec::new();
-                    if let Some(t) = title
-                        && !t.is_empty()
-                    {
-                        parts.push(t);
-                    }
-                    if let Some(s) = summary
-                        && !s.trim().is_empty()
-                    {
-                        parts.push(s.trim().to_string());
-                    }
-                    if let Some(raw_tags) = tags {
-                        let norm_tags: Vec<String> = raw_tags
-                            .into_iter()
-                            .filter_map(|t| normalize_experience_tag(&t))
-                            .collect();
-                        tag_updates.push((cid, experience_id.to_string(), norm_tags.clone()));
-                        if !norm_tags.is_empty() {
-                            parts.push(
-                                norm_tags
-                                    .iter()
-                                    .map(|t| format!("#{t}"))
-                                    .collect::<Vec<_>>()
-                                    .join(" "),
-                            );
-                        }
-                    }
-                    if !parts.is_empty() {
-                        indexed.push((local_seq, parts.join(" "), "experience_updated"));
-                    }
-                }
                 EventPayload::EventRevoked {
                     target_event_ids, ..
                 } => {
@@ -242,18 +163,6 @@ impl SqliteStore {
             for (local_seq, body, kind) in indexed {
                 ins_text.execute(params![local_seq, body, kind])?;
             }
-            let mut del_tags = tx.prepare(
-                "DELETE FROM experience_tags WHERE character_uuid = ?1 AND experience_id = ?2",
-            )?;
-            let mut ins_tag = tx.prepare(
-                "INSERT OR IGNORE INTO experience_tags(character_uuid, experience_id, tag) VALUES (?1, ?2, ?3)",
-            )?;
-            for (cid, exp_id, tags) in tag_updates {
-                del_tags.execute(params![cid, exp_id])?;
-                for tag in tags {
-                    ins_tag.execute(params![cid, exp_id, tag])?;
-                }
-            }
             let mut ins_rev = tx.prepare(
                 "INSERT OR IGNORE INTO search_revoked(character_uuid, event_id) VALUES (?1, ?2)",
             )?;
@@ -269,12 +178,60 @@ impl SqliteStore {
         Ok(())
     }
 
+    fn refresh_directory(&mut self, cid: Uuid) -> Result<(), StorageError> {
+        let id = cid.to_string();
+        if self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM directory_ready WHERE character_uuid=?)",
+            [&id],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Ok(());
+        }
+        let state = self.load_core_state(cid)?;
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "DELETE FROM experience_directory_fts WHERE character_uuid=?",
+            [&id],
+        )?;
+        tx.execute("DELETE FROM experience_tags WHERE character_uuid=?", [&id])?;
+        for exp in state.experiences.values() {
+            let Some(event) = exp.directory_event_id else {
+                continue;
+            };
+            if state.revoked_event_ids.contains(&event) {
+                continue;
+            }
+            let eid = exp.experience_id.to_string();
+            let mut parts: Vec<_> = exp
+                .title
+                .iter()
+                .chain(exp.summary.iter())
+                .cloned()
+                .collect();
+            for tag in &exp.tags {
+                parts.push(format!("#{tag}"));
+                tx.execute(
+                    "INSERT INTO experience_tags VALUES(?,?,?)",
+                    params![id, eid, tag],
+                )?;
+            }
+            if !parts.is_empty() {
+                tx.execute("INSERT INTO experience_directory_fts(body,character_uuid,experience_id,event_id,source_device_id,occurred_at,kind)
+                  VALUES(?,?,?,?,?,?,'experience_created')",params![parts.join(" "),id,eid,event.to_string(),exp.source_device_id,exp.last_active_at])?;
+            }
+        }
+        tx.execute("INSERT INTO directory_ready VALUES(?)", [id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn search_experiences(
         &mut self,
         character_uuid: Uuid,
         query: ExperienceQuery,
     ) -> Result<Vec<SearchHit>, StorageError> {
         self.refresh_search()?;
+        self.refresh_directory(character_uuid)?;
         if matches!(&query.allowed_experience_ids, Some(ids) if ids.is_empty()) {
             return Ok(Vec::new());
         }
@@ -312,18 +269,18 @@ impl SqliteStore {
             let param_idx = 10 + norm_tags.len();
             let ids_json: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
             allowed_json = Some(serde_json::to_string(&ids_json)?);
-            allowed_clause = format!(
-                " AND e.experience_id IN (SELECT value FROM json_each(?{param_idx}))"
-            );
+            allowed_clause =
+                format!(" AND e.experience_id IN (SELECT value FROM json_each(?{param_idx}))");
         }
 
+        let directory_predicate = predicate.replace("f.body", "e.body");
         let sql = format!(
             "SELECT e.event_id, e.experience_id, e.source_device_id, f.kind, f.body, e.occurred_at, e.local_seq
              FROM experience_text f
              JOIN events e ON f.rowid = e.local_seq
              WHERE e.character_uuid = ?1
                AND {predicate}
-               AND e.sync_state != 'rejected'
+               AND e.channel='stream' AND e.sync_state != 'rejected'
                AND e.experience_id IS NOT NULL
                AND (?3 IS NULL OR e.source_device_id = ?3)
                AND (?4 IS NULL OR e.experience_id = ?4)
@@ -337,7 +294,17 @@ impl SqliteStore {
                )
                {tag_clauses}
                {allowed_clause}
-             ORDER BY e.occurred_at DESC, e.local_seq DESC
+             UNION ALL
+             SELECT e.event_id,e.experience_id,e.source_device_id,e.kind,e.body,e.occurred_at,-e.rowid
+             FROM experience_directory_fts e WHERE e.character_uuid=?1 AND {directory_predicate}
+               AND (?3 IS NULL OR e.source_device_id = ?3)
+               AND (?4 IS NULL OR e.experience_id = ?4)
+               AND (?5 IS NULL OR e.occurred_at >= ?5)
+               AND (?6 IS NULL OR e.occurred_at <= ?6)
+               AND (?7 IS NULL OR (e.occurred_at, -e.rowid) < (?7, ?8))
+               {tag_clauses}
+               {allowed_clause}
+             ORDER BY 6 DESC, 7 DESC
              LIMIT ?9"
         );
         let char_str = character_uuid.to_string();
@@ -414,8 +381,18 @@ mod tests {
         let mut store = SqliteStore::open_in_data_dir(&paths).unwrap();
         let char_a = Uuid::now_v7();
         let char_b = Uuid::now_v7();
-        store.vault().write().unwrap().ensure_character_dek(char_a).unwrap();
-        store.vault().write().unwrap().ensure_character_dek(char_b).unwrap();
+        store
+            .vault()
+            .write()
+            .unwrap()
+            .ensure_character_dek(char_a)
+            .unwrap();
+        store
+            .vault()
+            .write()
+            .unwrap()
+            .ensure_character_dek(char_b)
+            .unwrap();
 
         let exp_a = Uuid::now_v7();
         let exp_b = Uuid::now_v7();

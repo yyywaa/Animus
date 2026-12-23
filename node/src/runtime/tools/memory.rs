@@ -419,6 +419,10 @@ pub(crate) async fn read_experience_open(
         "total": total,
         "events": page,
     });
+    if state.experiences.get(&exp_id).is_some_and(|exp|exp.stream_archived) {
+        result["archived"]=json!(true);
+        result["archive_ref"]=json!(format!("archives/{character_uuid}/"));
+    }
     if pulled_from_cloud {
         result["fetched_from_cloud"] = json!(true);
     }
