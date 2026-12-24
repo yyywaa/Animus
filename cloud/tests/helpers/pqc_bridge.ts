@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import os from "node:os";
 import { fileURLToPath } from "node:url";
 
 import type { PqcVerifier } from "../../src/auth.ts";
@@ -49,11 +50,41 @@ function ensureCliBinary(): string {
 
 function callCli<T>(payload: Record<string, unknown>): T {
   const bin = ensureCliBinary();
-  const stdout = execFileSync(bin, [], {
-    input: JSON.stringify(payload),
-    encoding: "utf8",
-    maxBuffer: 16 * 1024 * 1024,
-  });
+  // Ledger round trips sign and verify multi-megabyte requests. Feed the
+  // native test CLI via a regular file descriptor rather than a synchronous
+  // libuv stdin pipe: EOF then depends only on the input length, not pipe
+  // backpressure or shutdown. These are synthetic test keys and payloads;
+  // unlink the private file before writing them so a killed test leaves no
+  // named input file behind.
+  const request = Buffer.from(JSON.stringify(payload));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "animus-crypto-test-"));
+  const inputPath = path.join(dir, "request");
+  let reader: number | undefined;
+  let writer: number | undefined;
+  let stdout: string;
+  const started = Date.now();
+  try {
+    writer = fs.openSync(inputPath, "wx", 0o600);
+    reader = fs.openSync(inputPath, "r");
+    fs.unlinkSync(inputPath);
+    fs.writeFileSync(writer, request);
+    fs.closeSync(writer);
+    writer = undefined;
+    stdout = execFileSync(bin, [], {
+      stdio: [reader, "pipe", "pipe"],
+      encoding: "utf8",
+      maxBuffer: 16 * 1024 * 1024,
+      timeout: 60_000,
+      killSignal: "SIGKILL",
+    });
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code ?? "unknown";
+    throw new Error(`native test CLI ${payload.op} failed (${request.length} bytes, ${Date.now() - started} ms, ${code})`);
+  } finally {
+    if (writer !== undefined) fs.closeSync(writer);
+    if (reader !== undefined) fs.closeSync(reader);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
   const parsed = JSON.parse(stdout) as { ok: boolean; error?: string; result?: T };
   if (!parsed.ok) {
     throw new Error(parsed.error ?? "animus-crypto-cli verification failed");
