@@ -18,6 +18,32 @@ import { SqliteD1Harness } from "./helpers/sqlite_d1.ts";
 
 const verifier = new NativeBridgePqcVerifier();
 
+// Exercise both large requests and large results across the native test CLI
+// boundary; the payload is deliberately larger than OS pipe/socket buffers.
+test("native bridge: round trips a large encrypted event without truncation", () => {
+  const dek = crypto.randomBytes(32);
+  const header: Parameters<typeof encryptEventWire>[0]["header"] = {
+    event_id: crypto.randomUUID(),
+    character_uuid: crypto.randomUUID(),
+    channel: "stream",
+    event_type: "input_recorded",
+    experience_id: crypto.randomUUID(),
+    slot_key: null,
+    base_revision: null,
+    resolves_conflict_id: null,
+    occurred_at: 1_765_200_000_000,
+    source_device_id: "native-bridge-test",
+    dek_version: 1,
+  };
+  const payload = { type: "input_recorded", content: "x".repeat(512 * 1024) + "end marker" };
+  const encrypted = encryptEventWire({ dek, header, plaintextPayload: payload });
+  assert.deepEqual(
+    decryptEventWire({ dek, header, payloadEncB64: encrypted.payload_enc_b64 }),
+    payload,
+  );
+});
+
+
 function makeEnv(harness: SqliteD1Harness) {
   return {
     DB: harness.asD1(),
