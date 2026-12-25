@@ -11,6 +11,7 @@ pub mod fix;
 pub mod health;
 pub mod llm;
 pub mod oauth;
+pub mod phone_router;
 pub mod plugin;
 pub mod plugin_loader;
 pub mod sandbox;
@@ -39,6 +40,11 @@ pub use oauth::{
     OAuthFlowKind, OAuthFlowStatusKind, OAuthFlowStatusView, OAuthManager, OAuthOwner,
     OAuthResolvedCredentials, OAuthSpec, OAuthStartResult, OAuthStatus, OAuthTokenRecord,
     TokenRequestFormat,
+};
+pub use phone_router::{
+    DEFAULT_LONG_CHAT_REMINDER_THRESHOLD, DEFAULT_PHONE_DEBOUNCE_MS, DEFAULT_PHONE_MAX_WAIT_MS,
+    LocalCharacterResolver, PHONE_WAKE_LEASE_TTL_SECS, PhoneRouter, PhoneRouterConfig,
+    PhoneUiEvent, PhoneWakeDispatcher, WakeLeaseAcquirer,
 };
 pub use plugin::{
     BoxFuture, CapabilitySpec, GET_TOOL_DOCS_NAME, HostCapability, PluginRegistry,

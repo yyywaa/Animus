@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::thread;
 
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -181,6 +181,27 @@ impl Drop for WorkerGuard {
     }
 }
 
+/// Lightweight notification emitted after a local or remote event commits.
+/// Consumers re-read the authoritative fold from the store when needed.
+#[derive(Clone, Debug)]
+pub struct StoreEventNotice {
+    pub character_uuid: Uuid,
+    pub event_id: Uuid,
+    pub event_type: String,
+    pub occurred_at: i64,
+}
+
+impl StoreEventNotice {
+    fn from_envelope(event: &EventEnvelope) -> Self {
+        Self {
+            character_uuid: event.character_uuid,
+            event_id: event.event_id,
+            event_type: super::sqlite::payload_event_type(&event.payload).to_string(),
+            occurred_at: event.occurred_at,
+        }
+    }
+}
+
 /// Async, cloneable handle to a single dedicated SQLite worker thread.
 /// All operations flow FIFO through an `mpsc` queue with zero locks.
 #[derive(Clone)]
@@ -189,6 +210,7 @@ pub struct StoreHandle {
     pub(crate) media_root: Option<PathBuf>,
     pub(crate) db_key: Arc<Zeroizing<[u8; 32]>>,
     tx: mpsc::Sender<DbCommand>,
+    events_tx: broadcast::Sender<StoreEventNotice>,
     _worker: Arc<WorkerGuard>,
 }
 
@@ -213,6 +235,8 @@ impl StoreHandle {
         let media_root = store.media_root();
         let db_key = Arc::new(Zeroizing::new(store.db_key()));
         let (tx, mut rx) = mpsc::channel::<DbCommand>(CHANNEL_CAPACITY);
+        let (events_tx, _) = broadcast::channel::<StoreEventNotice>(512);
+        let events_for_worker = events_tx.clone();
 
         let join = thread::Builder::new()
             .name("animus-sqlite".to_string())
@@ -224,19 +248,48 @@ impl StoreHandle {
                         DbCommand::PrepareLedger{request,reply}=>{let _=reply.send(store.prepare_ledger(request));}
                         DbCommand::LedgerCutoff{cid,reply}=>{let _=reply.send(store.ledger_cutoff(cid));}
                         DbCommand::AppendLocal { event, reply } => {
-                            let _ = reply.send(store.append_local(&event));
+                            let result = store.append_local(&event);
+                            if let Ok(outcome) = &result
+                                && *outcome != AppendOutcome::AlreadyExists
+                            {
+                                let _ = events_for_worker
+                                    .send(StoreEventNotice::from_envelope(&event));
+                            }
+                            let _ = reply.send(result);
                         }
                         DbCommand::CommitMemory { events, reply } => {
                             let _ = reply.send(store.commit_memory(&events));
                         }
                         DbCommand::AppendLocalBatch { events, reply } => {
-                            let _ = reply.send(store.append_local_batch(&events));
+                            let result = store.append_local_batch(&events);
+                            if let Ok(outcomes) = &result {
+                                for (event, outcome) in events.iter().zip(outcomes) {
+                                    if *outcome == AppendOutcome::AlreadyExists {
+                                        continue;
+                                    }
+                                    let _ = events_for_worker
+                                        .send(StoreEventNotice::from_envelope(event));
+                                }
+                            }
+                            let _ = reply.send(result);
                         }
                         DbCommand::AcceptChatInput { events, reply } => {
                             let _ = reply.send(store.accept_chat_input(&events));
                         }
                         DbCommand::ApplySyncBatch { batch, reply } => {
-                            let _ = reply.send(store.apply_sync_batch(&batch));
+                            let result = store.apply_sync_batch(&batch);
+                            if result.is_ok() {
+                                for (_, record) in &batch.remote_events {
+                                    let header = &record.header;
+                                    let _ = events_for_worker.send(StoreEventNotice {
+                                        character_uuid: header.character_uuid,
+                                        event_id: header.event_id,
+                                        event_type: header.event_type.clone(),
+                                        occurred_at: header.occurred_at,
+                                    });
+                                }
+                            }
+                            let _ = reply.send(result);
                         }
                         DbCommand::LoadCoreState {
                             character_uuid,
@@ -388,8 +441,14 @@ impl StoreHandle {
             media_root,
             db_key,
             tx,
+            events_tx,
             _worker: Arc::new(WorkerGuard { join: Some(join) }),
         }
+    }
+
+    /// Subscribe to post-commit event notices for local and synced writes.
+    pub fn subscribe_store_events(&self) -> broadcast::Receiver<StoreEventNotice> {
+        self.events_tx.subscribe()
     }
 
     pub async fn append_local(&self, event: EventEnvelope) -> Result<AppendOutcome, StorageError> {

@@ -11,7 +11,7 @@ pub mod sync;
 pub mod types;
 pub mod vault;
 
-pub use handle::{StoreHandle, count_unread};
+pub use handle::{StoreEventNotice, StoreHandle, count_unread};
 pub use paths::{DataPaths, resolve_root_from_env};
 pub use sqlite::{SqliteStore, event_header_for_envelope, payload_event_type};
 pub use sync::{

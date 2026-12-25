@@ -22,12 +22,13 @@ use crate::network::p2p::{
 use crate::runtime::{
     BashCommandGuard, GuardDecision, LlmBashGuard, RiskMatch,
     BackgroundCoordinator, BoxFuture, CharacterConfig, CharacterRuntime, ConflictFixEngine,
-    DreamOutcome, DreamRunConfig, DreamStopReason, DreamingEngine, JsSandbox, LlmProvider,
-    NodeConfig, OAuthManager,
-    PendingInput, PendingMeteredPrompt, PluginManager, PluginRegistry, ResponsesClient,
+    DreamOutcome, DreamRunConfig, DreamStopReason, DreamingEngine, JsSandbox,
+    LocalCharacterResolver, LlmProvider, NodeConfig, OAuthManager, PendingInput,
+    PendingMeteredPrompt, PhoneEventCallback, PhoneRouter, PhoneRouterConfig, PhoneRuntimeNotice,
+    PhoneUiEvent, PhoneWakeDispatcher, PluginManager, PluginRegistry, ResponsesClient,
     RuntimeStreamEvent, SecurityGuardrails, StreamUploadOutcome, TaskCompletionNotice, TurnControl,
-    execute_readonly_poll_command,
-    register_memory_tools_for_uuid, register_plugin_reload_tool, register_skill_tools_for_uuid,
+    WakeLeaseAcquirer, execute_readonly_poll_command, register_memory_tools_for_uuid,
+    register_phone_tools_for_uuid, register_plugin_reload_tool, register_skill_tools_for_uuid,
     register_wake_tools_for_uuid_with_scope_checker,
 };
 use crate::storage::{DataPaths, StoreHandle};
@@ -101,6 +102,8 @@ pub struct ApiState {
     pub users: TrustedUserStore,
     pub territory: TerritoryPolicyStore,
     pub p2p: Option<P2pNode>,
+    pub phone_router: PhoneRouter,
+    pub phone_character_resolver: LocalCharacterResolver,
     pub task_manager: Option<crate::runtime::BackgroundTaskManager>,
     pub(crate) active_jobs: Arc<Mutex<HashSet<String>>>,
     pub(crate) active_dreams: Arc<Mutex<HashSet<Uuid>>>,
@@ -162,6 +165,87 @@ pub(crate) enum DreamEntryError {
     Cancelled,
     Conflict(String),
     Internal(String),
+}
+
+struct CloudWakeLeaseAcquirer {
+    coordinator: BackgroundCoordinator,
+    config: Arc<RwLock<NodeConfig>>,
+}
+
+impl WakeLeaseAcquirer for CloudWakeLeaseAcquirer {
+    fn try_acquire<'a>(
+        &'a self,
+        character_uuid: Uuid,
+        lease_key: &'a str,
+        ttl_secs: u64,
+    ) -> BoxFuture<'a, Result<bool, String>> {
+        let coordinator = self.coordinator.clone();
+        let config = self.config.clone();
+        let lease_key = lease_key.to_string();
+        Box::pin(async move {
+            let Some(client) = coordinator.cloud_client() else {
+                return Ok(true);
+            };
+            let device_id = config.read().unwrap().device_id.clone();
+            let ttl = Duration::from_secs(ttl_secs.max(1));
+            let renew = Duration::from_secs((ttl_secs / 3).max(1));
+            match client
+                .acquire_lease_with_watchdog(character_uuid, lease_key, device_id, ttl, renew)
+                .await
+            {
+                Ok(Some(_guard)) => Ok(true),
+                Ok(None) => Ok(false),
+                Err(err) => {
+                    // Cloud coordination is unavailable (offline or an
+                    // unwhitelisted subordinate node): allow the local wake
+                    // rather than silently dropping phone messages.
+                    eprintln!("phone wake lease unavailable: {err}");
+                    Ok(true)
+                }
+            }
+        })
+    }
+}
+
+struct ChannelPhoneDispatcher {
+    tx: mpsc::UnboundedSender<(String, String)>,
+}
+
+impl PhoneWakeDispatcher for ChannelPhoneDispatcher {
+    fn dispatch_push<'a>(
+        &'a self,
+        character_id: &'a str,
+        push_prompt: String,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        let tx = self.tx.clone();
+        let character_id = character_id.to_string();
+        Box::pin(async move {
+            tx.send((character_id, push_prompt))
+                .map_err(|_| "phone dispatch worker unavailable".to_string())
+        })
+    }
+}
+
+fn local_character_resolver(paths: DataPaths) -> LocalCharacterResolver {
+    Arc::new(move |character_id: &str| {
+        let dir = paths.root().join("characters");
+        let entries = fs::read_dir(dir).ok()?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|value| value.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(config) = CharacterConfig::load_from_file(&path) else {
+                continue;
+            };
+            if config.character_id == character_id
+                || config.resolved_uuid().to_string() == character_id
+            {
+                return Some(config.resolved_uuid());
+            }
+        }
+        None
+    })
 }
 
 /// Sets the shared cancellation flag whenever the outer caller future is dropped.
@@ -230,12 +314,26 @@ impl ApiState {
         }
         let config = Arc::new(RwLock::new(config));
         let coordinator = BackgroundCoordinator::new(paths.clone(), store.clone(), Arc::clone(&config));
+        let phone_character_resolver = local_character_resolver(paths.clone());
+        let (phone_dispatch_tx, phone_dispatch_rx) = mpsc::unbounded_channel::<(String, String)>();
+        let phone_router = PhoneRouter::new(
+            store.clone(),
+            phone_character_resolver.clone(),
+            Arc::new(CloudWakeLeaseAcquirer {
+                coordinator: coordinator.clone(),
+                config: Arc::clone(&config),
+            }),
+            Arc::new(ChannelPhoneDispatcher {
+                tx: phone_dispatch_tx,
+            }),
+            PhoneRouterConfig::default(),
+        );
         let (events_tx, _) = broadcast::channel(256);
         let started_at_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
-        Self {
+        let state = Self {
             paths,
             store,
             plugins,
@@ -251,6 +349,8 @@ impl ApiState {
             users,
             territory,
             p2p: None,
+            phone_router,
+            phone_character_resolver,
             task_manager: None,
             active_jobs: Arc::default(),
             active_dreams: Arc::default(),
@@ -267,7 +367,27 @@ impl ApiState {
             personal_node,
             wake_state: Arc::new(Mutex::new(HashMap::new())),
             started_at_ms,
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let worker_state = state.clone();
+            handle.spawn(async move {
+                let mut rx = phone_dispatch_rx;
+                while let Some((character_id, prompt)) = rx.recv().await {
+                    let dispatch_state = worker_state.clone();
+                    tokio::spawn(async move {
+                        let _ = dispatch_state
+                            .dispatch_phone_push(&character_id, prompt)
+                            .await;
+                    });
+                }
+            });
+            let router = state.phone_router.clone();
+            let store_rx = state.store.subscribe_store_events();
+            handle.spawn(async move {
+                router.listen_store_events(store_rx).await;
+            });
         }
+        state
     }
 
     pub async fn list_inbox(&self) -> Result<Vec<crate::storage::sqlite::InboxItem>, String> {
@@ -1337,6 +1457,39 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
         res.map(|_| ())
     }
 
+    async fn dispatch_phone_push(
+        &self,
+        character_id: &str,
+        prompt: String,
+    ) -> Result<(), String> {
+        let rt_arc = self.get_or_load_runtime(character_id).await?;
+        let (stream_tx, mut stream_rx) = mpsc::channel::<RuntimeStreamEvent>(64);
+        let forward_state = self.clone();
+        let forward_cid = character_id.to_string();
+        let forward_task = tokio::spawn(async move {
+            while let Some(ev) = stream_rx.recv().await {
+                forward_state.publish_event(ServerPushEvent::CharacterStream {
+                    character_id: forward_cid.clone(),
+                    event: ev,
+                });
+            }
+        });
+
+        let mut rt = rt_arc.lock().await;
+        let res = rt.handle_phone_push_stream(prompt, stream_tx.clone()).await;
+        if let Err(err) = &res {
+            let _ = stream_tx
+                .send(RuntimeStreamEvent::Error {
+                    message: err.clone(),
+                })
+                .await;
+        }
+        drop(rt);
+        drop(stream_tx);
+        let _ = forward_task.await;
+        res.map(|_| ())
+    }
+
     /// Evaluates all characters' synced `wake_rules` once and spawns wakeups for
     /// any rules that are due or whose read-only bash condition transitioned to match.
     pub async fn evaluate_wake_rules_once(&self) -> Result<usize, String> {
@@ -1807,6 +1960,36 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
             self.store.clone(),
             self.p2p.clone(),
             self.coordinator.cloud_client(),
+        )?;
+        let phone_router = self.phone_router.clone();
+        let phone_callback: PhoneEventCallback = Arc::new(move |notice| match notice {
+            PhoneRuntimeNotice::MessagePosted {
+                channel_id,
+                message,
+            } => {
+                let router = phone_router.clone();
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        let _ = router.handle_message(channel_id, message).await;
+                    });
+                }
+            }
+            PhoneRuntimeNotice::ChannelChanged { channel_id } => {
+                phone_router.publish_ui(PhoneUiEvent::ChannelChanged { channel_id });
+            }
+            PhoneRuntimeNotice::ApprovalRequested { character_uuid, .. }
+            | PhoneRuntimeNotice::ApprovalResolved { character_uuid, .. } => {
+                phone_router.publish_ui(PhoneUiEvent::ApprovalChanged { character_uuid });
+            }
+        });
+        register_phone_tools_for_uuid(
+            &plugins,
+            char_cfg.resolved_uuid(),
+            char_cfg.scope_key(),
+            &node_cfg.device_id,
+            self.store.clone(),
+            Some(phone_callback),
+            Some(self.phone_character_resolver.clone()),
         )?;
         register_skill_tools_for_uuid(
             &plugins,
