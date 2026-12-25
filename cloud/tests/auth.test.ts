@@ -1628,6 +1628,53 @@ test("auth: full_territory devices bootstrap channel streams while owner and tie
   );
   assert.equal(secondDevice.status, 200);
 
+  // Real desktop/VPS nodes stamp events with config.device_id (e.g. "node-..."),
+  // which differs from the Iroh endpoint_id stored in delegation.device_id.
+  // Phone/channel ledgers must accept events from any verified full_territory device.
+  const crossIdEvent = encryptEventWire({
+    dek,
+    header: {
+      event_id: crypto.randomUUID(),
+      character_uuid: channelUuid,
+      channel: "priority",
+      event_type: "channel",
+      experience_id: null,
+      slot_key: null,
+      base_revision: null,
+      resolves_conflict_id: null,
+      occurred_at: nowMs + 50,
+      source_device_id: "node-01a24926-config-id",
+      dek_version: 1,
+    },
+    plaintextPayload: { type: "channel", action: { kind: "message_posted" } },
+  });
+  const crossIdResp = await worker.fetch(
+    buildSignedCloudRequest({
+      method: "POST",
+      pathAndQuery: "/api/v1/sync",
+      characterUuid: channelUuid,
+      deviceId: "dev-vps-2",
+      deviceSigSkB64: devVps2.sk_b64,
+      delegation: delVps2,
+      timestampMs: nowMs,
+      body: {
+        device_id: "dev-vps-2",
+        character_uuid: channelUuid,
+        channel: "priority",
+        since_cloud_seq: 0,
+        pending_events: [crossIdEvent],
+      },
+    }),
+    env,
+  );
+  assert.equal(crossIdResp.status, 200);
+  const crossIdBody = (await crossIdResp.json()) as {
+    acked: Array<{ event_id: string }>;
+    rejected_event_ids: string[];
+  };
+  assert.equal(crossIdBody.acked.length, 1);
+  assert.deepEqual(crossIdBody.rejected_event_ids, []);
+
   // A different owner's full_territory delegation is rejected.
   const otherOwner = keygenUser();
   const otherDev = keygenUser();

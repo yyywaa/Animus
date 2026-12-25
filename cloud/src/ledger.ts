@@ -291,6 +291,7 @@ export async function handleSync(
       continue;
     }
     if (
+      !auth.isPhoneChannel &&
       ev.event_type !== "character_policy_updated" &&
       ev.source_device_id !== auth.deviceId &&
       !allowedDevices.has(ev.source_device_id)
