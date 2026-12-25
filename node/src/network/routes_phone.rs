@@ -8,11 +8,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use animus_crypto::DeviceTrustTier;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
+use base64::Engine as _;
 use futures_util::Stream;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -20,10 +21,10 @@ use tokio::sync::broadcast::error::RecvError;
 use uuid::Uuid;
 
 use crate::core::{
-    ApprovalStatus, ChannelAction, ChannelKind, ChannelState, ChannelTimelineEntry, EventEnvelope,
-    EventPayload, FoldedApproval, MemberApprovalKind, NotifyPolicy, PhoneAction, TrackedChannel,
-    owner_phone_uuid, parse_mentions, participant_character, participant_user, valid_group_name,
-    valid_message_text,
+    ApprovalStatus, AttachmentKind, ChannelAction, ChannelAttachment, ChannelKind, ChannelState,
+    ChannelTimelineEntry, EventEnvelope, EventPayload, FoldedApproval, MemberApprovalKind,
+    NotifyPolicy, PhoneAction, TrackedChannel, owner_phone_uuid, parse_mentions,
+    participant_character, participant_user, valid_group_name, valid_message_text,
 };
 use crate::network::p2p::CallerIdentity;
 use crate::runtime::PhoneUiEvent;
@@ -33,12 +34,21 @@ use super::state::ApiState;
 
 pub(super) fn router() -> Router<ApiState> {
     Router::new()
+        .route("/api/v1/phone/profile", get(get_profile).patch(update_profile))
         .route("/api/v1/phone/chats", get(list_chats))
         .route("/api/v1/phone/groups", post(create_group))
         .route("/api/v1/phone/chats/{channel_id}", get(get_chat))
         .route(
             "/api/v1/phone/chats/{channel_id}/messages",
             post(send_message),
+        )
+        .route(
+            "/api/v1/phone/chats/{channel_id}/attachments",
+            post(upload_attachment),
+        )
+        .route(
+            "/api/v1/phone/chats/{channel_id}/attachments/{attachment_id}",
+            get(download_attachment),
         )
         .route("/api/v1/phone/chats/{channel_id}/read", post(mark_read))
         .route(
@@ -142,6 +152,174 @@ async fn owner_user_id(state: &ApiState) -> PhoneResult<String> {
         }
     }
     Err(PhoneApiError::internal("owner identity unavailable"))
+}
+
+async fn get_profile(State(state): State<ApiState>) -> PhoneResult<Json<Value>> {
+    let owner = owner_user_id(&state).await?;
+    let phone = state
+        .store
+        .load_phone_state(owner_phone_uuid(&owner))
+        .await
+        .map_err(|error| PhoneApiError::internal(error.to_string()))?;
+    Ok(Json(json!({
+        "user_id": owner,
+        "display_name": phone.display_name,
+    })))
+}
+
+async fn update_profile(
+    State(state): State<ApiState>,
+    Json(body): Json<Value>,
+) -> PhoneResult<Json<Value>> {
+    let owner = owner_user_id(&state).await?;
+    let display_name = string_field(&body, "display_name")?.trim().to_string();
+    if display_name.is_empty() || display_name.len() > 64 {
+        return Err(PhoneApiError::bad_request(
+            "display_name must be non-blank and at most 64 bytes",
+        ));
+    }
+    let phone_id = owner_phone_uuid(&owner);
+    ensure_dek(&state, phone_id).await?;
+    let event = event_for(
+        &state,
+        phone_id,
+        EventPayload::Phone {
+            action: PhoneAction::ProfileUpdated {
+                display_name: display_name.clone(),
+            },
+        },
+    )?;
+    state
+        .store
+        .append_local(event)
+        .await
+        .map_err(|error| PhoneApiError::internal(error.to_string()))?;
+    state
+        .phone_router
+        .publish_ui(PhoneUiEvent::PhoneChanged {
+            character_uuid: phone_id,
+        });
+    Ok(Json(json!({
+        "user_id": owner,
+        "display_name": display_name,
+    })))
+}
+
+async fn upload_attachment(
+    State(state): State<ApiState>,
+    Path(channel_id): Path<Uuid>,
+    Json(body): Json<Value>,
+) -> PhoneResult<Json<Value>> {
+    let owner = owner_user_id(&state).await?;
+    let _ = human_channel_context(&state, &owner, channel_id).await?;
+    let filename = string_field(&body, "filename")?.trim().to_string();
+    if filename.is_empty() || filename.len() > 256 {
+        return Err(PhoneApiError::bad_request("invalid `filename`"));
+    }
+    let mime_type = body
+        .get("mime_type")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("application/octet-stream")
+        .to_string();
+    let data_b64 = string_field(&body, "data_base64")?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data_b64)
+        .map_err(|_| PhoneApiError::bad_request("invalid `data_base64`"))?;
+    if bytes.is_empty() || bytes.len() > 15 * 1024 * 1024 {
+        return Err(PhoneApiError::bad_request(
+            "attachment must be between 1 byte and 15 MiB",
+        ));
+    }
+    let kind = match body.get("kind").and_then(Value::as_str) {
+        Some("sticker") => AttachmentKind::Sticker,
+        Some("image") => AttachmentKind::Image,
+        Some("file") => AttachmentKind::File,
+        _ => {
+            if mime_type.starts_with("image/") {
+                AttachmentKind::Image
+            } else {
+                AttachmentKind::File
+            }
+        }
+    };
+    let attachment_id = Uuid::now_v7();
+    let safe_name: String = filename
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '.' || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let storage_key = format!("{attachment_id}_{safe_name}");
+    let dir = state
+        .paths
+        .root()
+        .join("phone_attachments")
+        .join(channel_id.to_string());
+    std::fs::create_dir_all(&dir)
+        .map_err(|error| PhoneApiError::internal(error.to_string()))?;
+    std::fs::write(dir.join(&storage_key), &bytes)
+        .map_err(|error| PhoneApiError::internal(error.to_string()))?;
+    let attachment = ChannelAttachment {
+        attachment_id,
+        kind,
+        filename,
+        mime_type,
+        size_bytes: bytes.len() as u64,
+        storage_key: Some(storage_key),
+    };
+    Ok(Json(
+        serde_json::to_value(attachment)
+            .map_err(|error| PhoneApiError::internal(error.to_string()))?,
+    ))
+}
+
+async fn download_attachment(
+    State(state): State<ApiState>,
+    Path((channel_id, attachment_id)): Path<(Uuid, Uuid)>,
+) -> Result<Response, PhoneApiError> {
+    let owner = owner_user_id(&state).await?;
+    let (channel, _) = human_channel_context(&state, &owner, channel_id).await?;
+    let found = channel
+        .messages
+        .iter()
+        .flat_map(|m| m.attachments.iter())
+        .find(|a| a.attachment_id == attachment_id);
+    let (mime_type, storage_key) = if let Some(att) = found {
+        (att.mime_type.clone(), att.storage_key.clone())
+    } else {
+        let dir = state
+            .paths
+            .root()
+            .join("phone_attachments")
+            .join(channel_id.to_string());
+        let prefix = format!("{attachment_id}_");
+        let matched = std::fs::read_dir(&dir)
+            .ok()
+            .and_then(|rd| {
+                rd.flatten()
+                    .find(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+            })
+            .map(|e| e.file_name().to_string_lossy().to_string());
+        ("application/octet-stream".to_string(), matched)
+    };
+    let Some(storage_key) = storage_key else {
+        return Err(PhoneApiError::not_found("attachment not found"));
+    };
+    let path = state
+        .paths
+        .root()
+        .join("phone_attachments")
+        .join(channel_id.to_string())
+        .join(storage_key);
+    let bytes =
+        std::fs::read(&path).map_err(|_| PhoneApiError::not_found("attachment file missing"))?;
+    Ok(([(header::CONTENT_TYPE, mime_type)], bytes).into_response())
 }
 
 async fn list_chats(
@@ -810,6 +988,12 @@ pub(crate) async fn phone_get_chat(
         .map(|entry| serde_json::to_value(entry).unwrap_or(Value::Null))
         .collect();
     let human = participant_user(owner);
+    let owner_phone = state
+        .store
+        .load_phone_state(owner_phone_uuid(owner))
+        .await
+        .ok();
+    let owner_display_name = owner_phone.and_then(|p| p.display_name);
     Ok(json!({
         "channel_id": channel_id,
         "name": channel.name,
@@ -818,6 +1002,7 @@ pub(crate) async fn phone_get_chat(
         "is_admin": channel.admin.as_deref() == Some(human.as_str()),
         "dissolved": channel.dissolved,
         "policy": tracked.policy,
+        "owner_display_name": owner_display_name,
         "timeline": timeline,
         "has_more": has_more,
     }))
@@ -836,14 +1021,28 @@ pub(crate) async fn phone_send_message(
     let raw_id = string_field(body, "id")?;
     let event_id = Uuid::parse_str(raw_id)
         .map_err(|_| PhoneApiError::bad_request("invalid message `id`"))?;
-    let text = string_field(body, "text")?.to_string();
-    if !valid_message_text(&text) {
+    let text = body
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let attachments: Vec<ChannelAttachment> = match body.get("attachments") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(val) => serde_json::from_value(val.clone())
+            .map_err(|_| PhoneApiError::bad_request("invalid `attachments`"))?,
+    };
+    if attachments.is_empty() && !valid_message_text(&text) {
         return Err(PhoneApiError::bad_request(
             "message text must be non-blank and at most 12000 bytes",
         ));
     }
     let human = participant_user(owner);
     let mut display_names = BTreeMap::new();
+    if let Ok(owner_phone) = state.store.load_phone_state(owner_phone_uuid(owner)).await
+        && let Some(name) = owner_phone.display_name
+    {
+        display_names.insert(human.clone(), name);
+    }
     for config in state.list_characters().map_err(PhoneApiError::internal)? {
         display_names.insert(
             participant_character(&config.scope_key()),
@@ -880,6 +1079,7 @@ pub(crate) async fn phone_send_message(
                 text,
                 mentions,
                 mention_all,
+                attachments,
             },
         },
     )

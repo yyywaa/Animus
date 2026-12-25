@@ -250,57 +250,58 @@ fn extract_sideband_media(
     let Some(media) = obj.remove(ANIMUS_MEDIA_FIELD) else {
         return Ok(());
     };
-
-    let kind_str = media
-        .get("kind")
-        .and_then(Value::as_str)
-        .unwrap_or("image");
-    let kind = match kind_str {
-        "image" => MediaKind::Image,
-        other => return Err(format!("unsupported media attachment kind `{other}`")),
+    let items: Vec<Value> = match media {
+        Value::Array(arr) => arr,
+        other => vec![other],
     };
-    let mime_type = media
-        .get("mime_type")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "missing `mime_type` in media attachment".to_string())?
-        .to_string();
-    let bytes = media
-        .get("bytes")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| "missing `bytes` in media attachment".to_string())?;
-    let source_path = media
-        .get("source_path")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "missing `source_path` in media attachment".to_string())?
-        .to_string();
-    let data_url = media
-        .get("data_url")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "missing `data_url` in media attachment".to_string())?
-        .to_string();
+    for media in items {
+        let kind_str = media
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("image");
+        let kind = match kind_str {
+            "image" => MediaKind::Image,
+            other => return Err(format!("unsupported media attachment kind `{other}`")),
+        };
+        let mime_type = media
+            .get("mime_type")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "missing `mime_type` in media attachment".to_string())?
+            .to_string();
+        let bytes = media
+            .get("bytes")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| "missing `bytes` in media attachment".to_string())?;
+        let source_path = media
+            .get("source_path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "missing `source_path` in media attachment".to_string())?
+            .to_string();
+        let data_url = media
+            .get("data_url")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "missing `data_url` in media attachment".to_string())?
+            .to_string();
 
-    let mut guard = sink
-        .lock()
-        .map_err(|_| "media attachment lock poisoned".to_string())?;
-    if guard.0.len() >= MAX_ATTACHMENTS_PER_EXEC {
-        return Err(format!(
-            "exceeded per-execution attachment limit of {MAX_ATTACHMENTS_PER_EXEC} items"
-        ));
+        let mut guard = sink
+            .lock()
+            .map_err(|_| "media attachment lock poisoned".to_string())?;
+        if guard.0.len() >= MAX_ATTACHMENTS_PER_EXEC {
+            break;
+        }
+        let next_bytes = guard.1.saturating_add(bytes);
+        if next_bytes > MAX_ATTACHMENT_BYTES_PER_EXEC {
+            continue;
+        }
+        guard.1 = next_bytes;
+        guard.0.push(MediaAttachment {
+            kind,
+            mime_type,
+            bytes,
+            source_path,
+            source_device_id: requested_device.clone(),
+            inline_data_url: Some(data_url),
+        });
     }
-    let next_bytes = guard.1.saturating_add(bytes);
-    if next_bytes > MAX_ATTACHMENT_BYTES_PER_EXEC {
-        return Err(format!(
-            "exceeded per-execution attachment limit of {MAX_ATTACHMENT_BYTES_PER_EXEC} bytes"
-        ));
-    }
-    guard.1 = next_bytes;
-    guard.0.push(MediaAttachment {
-        kind,
-        mime_type,
-        bytes,
-        source_path,
-        source_device_id: requested_device,
-        inline_data_url: Some(data_url),
-    });
     Ok(())
 }

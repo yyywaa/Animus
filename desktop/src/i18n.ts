@@ -206,7 +206,7 @@ export const MESSAGES: Record<Locale, Messages> = {
     settings: "设置",
     closeSettings: "关闭设置",
     devices: "设备与托管",
-    services: "服务与账号",
+    services: "插件中心",
     appearance: "语言与外观",
     limits: "推理与上下文限制",
     maintenance: "角色维护",

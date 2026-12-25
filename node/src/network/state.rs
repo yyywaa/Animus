@@ -2054,6 +2054,7 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
             Some(phone_callback),
             Some(self.phone_character_resolver.clone()),
             Some(display_names_provider),
+            Some(self.paths.root().join("phone_attachments")),
         )?;
         register_skill_tools_for_uuid(
             &plugins,

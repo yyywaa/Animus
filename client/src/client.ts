@@ -30,6 +30,7 @@ import type {
   AuthProfileView,
   NotifyPolicy,
   PhoneApprovalItem,
+  PhoneAttachment,
   PhoneChatDetail,
   PhoneChatSummary,
   PhoneUiEvent,
@@ -674,6 +675,41 @@ export class AnimusClient {
 
   // --- Agent Phone: human-facing group chats and approvals ---
 
+  async getPhoneProfile(): Promise<{ user_id: string; display_name: string | null }> {
+    return this.jsonRequest("GET", "/api/v1/phone/profile");
+  }
+
+  async updatePhoneProfile(displayName: string): Promise<{ user_id: string; display_name: string }> {
+    return this.jsonRequest("PATCH", "/api/v1/phone/profile", { display_name: displayName });
+  }
+
+  async uploadPhoneAttachment(
+    channelId: string,
+    payload: {
+      filename: string;
+      mime_type: string;
+      kind?: "image" | "file" | "sticker";
+      data_base64: string;
+    },
+  ): Promise<PhoneAttachment> {
+    return this.jsonRequest(
+      "POST",
+      `/api/v1/phone/chats/${encodeURIComponent(channelId)}/attachments`,
+      payload,
+    );
+  }
+
+  async downloadPhoneAttachment(channelId: string, attachmentId: string): Promise<Blob> {
+    const res = await this.fetchImpl(
+      `${this.baseUrl}/api/v1/phone/chats/${encodeURIComponent(channelId)}/attachments/${encodeURIComponent(attachmentId)}`,
+      { headers: this.buildHeaders() },
+    );
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status} downloading attachment`);
+    }
+    return res.blob();
+  }
+
   async listPhoneChats(): Promise<PhoneChatSummary[]> {
     return this.jsonRequest("GET", "/api/v1/phone/chats");
   }
@@ -706,6 +742,7 @@ export class AnimusClient {
       text: string;
       mentions?: string[];
       mention_all?: boolean;
+      attachments?: PhoneAttachment[];
     },
   ) {
     return this.jsonRequest<{ event_id: string; accepted: boolean }>(

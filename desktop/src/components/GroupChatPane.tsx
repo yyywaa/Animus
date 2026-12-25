@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import type {
   AnimusClient,
   CharacterConfig,
+  PhoneAttachment,
   PhoneChatDetail,
   PhoneChatSummary,
 } from "@animus/client";
@@ -13,8 +14,12 @@ function shortParticipant(participant: string): string {
   return participant.replace(/^(character|user):/, "");
 }
 
-function displayName(participant: string, characters: CharacterConfig[]): string {
-  if (participant.startsWith("user:")) return "你";
+function displayName(
+  participant: string,
+  characters: CharacterConfig[],
+  ownerDisplayName?: string | null,
+): string {
+  if (participant.startsWith("user:")) return ownerDisplayName || "你";
   if (participant.startsWith("character:")) {
     const id = participant.slice("character:".length);
     const found = characters.find(
@@ -25,6 +30,103 @@ function displayName(participant: string, characters: CharacterConfig[]): string
   }
   return participant;
 }
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function fileToBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const res = String(reader.result ?? "");
+      const idx = res.indexOf(",");
+      resolve(idx >= 0 ? res.slice(idx + 1) : res);
+    };
+    reader.onerror = () => reject(reader.error ?? new Error("read file failed"));
+    reader.readAsDataURL(file);
+  });
+}
+
+const GroupAttachmentView: React.FC<{
+  client: AnimusClient;
+  channelId: string;
+  attachment: PhoneAttachment;
+}> = ({ client, channelId, attachment }) => {
+  const [url, setUrl] = useState<string | null>(null);
+  const isImage = attachment.kind === "image" || attachment.kind === "sticker";
+
+  useEffect(() => {
+    if (!isImage) return;
+    let active = true;
+    let objectUrl: string | null = null;
+    void client
+      .downloadPhoneAttachment(channelId, attachment.attachment_id)
+      .then((blob) => {
+        if (!active) return;
+        objectUrl = URL.createObjectURL(blob);
+        setUrl(objectUrl);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [client, channelId, attachment.attachment_id, isImage]);
+
+  async function downloadFile() {
+    try {
+      const blob = await client.downloadPhoneAttachment(
+        channelId,
+        attachment.attachment_id,
+      );
+      const href = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = href;
+      a.download = attachment.filename;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(href), 5000);
+    } catch {
+      // ignore transient download failure
+    }
+  }
+
+  if (isImage) {
+    return (
+      <div className="mt-1.5">
+        {url ? (
+          <img
+            src={url}
+            alt={attachment.filename}
+            onClick={() => window.open(url, "_blank")}
+            className="max-h-60 max-w-full rounded border border-[var(--border)] object-contain cursor-pointer"
+          />
+        ) : (
+          <div className="text-[11px] font-mono text-[var(--fg-muted)]">
+            [图片加载中: {attachment.filename}]
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <button
+      type="button"
+      onClick={() => void downloadFile()}
+      className="mt-1.5 flex items-center gap-2 rounded border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-left text-xs hover:border-[var(--accent)] cursor-pointer"
+    >
+      <span className="truncate max-w-[220px] text-[var(--fg)]">
+        📎 {attachment.filename}
+      </span>
+      <span className="shrink-0 font-mono text-[10px] text-[var(--fg-muted)]">
+        {formatBytes(attachment.size_bytes)}
+      </span>
+    </button>
+  );
+};
 
 const POLICY_ICON: Record<string, string> = {
   special_care: "★",
@@ -122,9 +224,11 @@ export const GroupChatPane: React.FC<GroupChatPaneProps> = ({
 }) => {
   const [detail, setDetail] = useState<PhoneChatDetail | null>(null);
   const [draft, setDraft] = useState("");
+  const [pendingFiles, setPendingFiles] = useState<File[]>([]);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const atBottomRef = useRef(true);
   const lastMarkedRef = useRef<string | null>(null);
@@ -241,18 +345,37 @@ export const GroupChatPane: React.FC<GroupChatPaneProps> = ({
     );
   }
 
+  function addFiles(files: FileList | File[]) {
+    const incoming = Array.from(files).slice(0, 8);
+    if (incoming.length === 0) return;
+    setPendingFiles((prev) => [...prev, ...incoming].slice(0, 8));
+  }
+
   async function send() {
     const text = draft.trim();
-    if (!text || sending) return;
+    if ((!text && pendingFiles.length === 0) || sending) return;
     setSending(true);
     setError(null);
     try {
+      const uploaded: PhoneAttachment[] = [];
+      for (const file of pendingFiles) {
+        const data_base64 = await fileToBase64(file);
+        const att = await client.uploadPhoneAttachment(selectedGroupId, {
+          filename: file.name || `image-${Date.now()}.png`,
+          mime_type: file.type || "application/octet-stream",
+          kind: file.type.startsWith("image/") ? "image" : "file",
+          data_base64,
+        });
+        uploaded.push(att);
+      }
       const result = await client.sendPhoneMessage(selectedGroupId, {
         id: crypto.randomUUID(),
         text,
+        attachments: uploaded.length > 0 ? uploaded : undefined,
       });
       lastMarkedRef.current = result.event_id;
       setDraft("");
+      setPendingFiles([]);
       await refresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -328,7 +451,11 @@ export const GroupChatPane: React.FC<GroupChatPaneProps> = ({
                 className={`flex flex-col ${own ? "items-end" : "items-start"}`}
               >
                 <div className="mb-0.5 text-[10px] text-[var(--fg-muted)]">
-                  {displayName(entry.sender, characters)}
+                  {displayName(
+                    entry.sender,
+                    characters,
+                    detail.owner_display_name,
+                  )}
                 </div>
                 <div
                   className={`max-w-[85%] rounded-lg px-3 py-2 border text-[13px] leading-relaxed whitespace-pre-wrap break-words ${
@@ -337,7 +464,15 @@ export const GroupChatPane: React.FC<GroupChatPaneProps> = ({
                       : "border-[var(--border)] bg-[var(--surface)] text-[var(--fg)]"
                   }`}
                 >
-                  {entry.text}
+                  {entry.text && <div>{entry.text}</div>}
+                  {entry.attachments?.map((att) => (
+                    <GroupAttachmentView
+                      key={att.attachment_id}
+                      client={client}
+                      channelId={selectedGroupId}
+                      attachment={att}
+                    />
+                  ))}
                 </div>
               </div>
             );
@@ -369,23 +504,66 @@ export const GroupChatPane: React.FC<GroupChatPaneProps> = ({
         }}
         className="px-5 py-3 border-t border-[var(--border)] bg-[var(--surface)]"
       >
+        {pendingFiles.length > 0 && (
+          <div className="max-w-3xl mx-auto mb-2 flex flex-wrap gap-1.5">
+            {pendingFiles.map((file, idx) => (
+              <span
+                key={`${file.name}-${idx}`}
+                className="inline-flex items-center gap-1.5 rounded border border-[var(--border)] bg-[var(--bg)] px-2 py-1 text-[11px]"
+              >
+                <span className="truncate max-w-[160px]">{file.name}</span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setPendingFiles((prev) => prev.filter((_, i) => i !== idx))
+                  }
+                  className="text-[var(--fg-muted)] hover:text-[var(--danger)] cursor-pointer"
+                >
+                  ×
+                </button>
+              </span>
+            ))}
+          </div>
+        )}
         <div className="max-w-3xl mx-auto flex items-end gap-2">
+          <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            className="hidden"
+            onChange={(event) => {
+              if (event.target.files) addFiles(event.target.files);
+              event.target.value = "";
+            }}
+          />
+          <button
+            type="button"
+            disabled={sending}
+            onClick={() => fileInputRef.current?.click()}
+            className="h-8 px-2.5 rounded-md border border-[var(--border)] bg-[var(--bg)] text-xs text-[var(--fg-muted)] hover:text-[var(--fg)] hover:border-[var(--accent)] cursor-pointer"
+          >
+            图片/文件
+          </button>
           <textarea
             rows={2}
             value={draft}
             onChange={(event) => setDraft(event.target.value)}
+            onPaste={(event) => {
+              const files = Array.from(event.clipboardData.files);
+              if (files.length > 0) addFiles(files);
+            }}
             onKeyDown={(event) => {
               if (event.key === "Enter" && !event.shiftKey) {
                 event.preventDefault();
                 void send();
               }
             }}
-            placeholder="发消息… 输入 @ 提及成员"
+            placeholder="发消息… 输入 @ 提及成员，支持粘贴图片或附加文件"
             className="flex-1 min-h-[56px] max-h-[240px] resize-y px-3 py-2 rounded-md border border-[var(--border)] bg-[var(--bg)] text-[13px] leading-relaxed text-[var(--fg)] placeholder:text-[var(--fg-muted)] focus:outline-none focus:border-[var(--accent)]"
           />
           <button
             type="submit"
-            disabled={sending || !draft.trim()}
+            disabled={sending || (!draft.trim() && pendingFiles.length === 0)}
             className="h-8 px-3 rounded-md border border-[var(--accent-border)] bg-[var(--accent-soft)] text-xs text-[var(--fg)] disabled:opacity-40 cursor-pointer"
           >
             {sending ? "发送中…" : "发送"}

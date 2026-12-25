@@ -1746,6 +1746,7 @@ async fn phone_group_lifecycle_and_approval_idempotency() {
                 text: "hi owner".into(),
                 mentions: vec![],
                 mention_all: false,
+                attachments: vec![],
             },
         },
     )

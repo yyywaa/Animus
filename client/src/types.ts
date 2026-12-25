@@ -746,6 +746,17 @@ export interface PhoneChatSummary {
   updated_at: number;
 }
 
+export type PhoneAttachmentKind = "image" | "file" | "sticker";
+
+export interface PhoneAttachment {
+  attachment_id: string;
+  kind: PhoneAttachmentKind;
+  filename: string;
+  mime_type: string;
+  size_bytes: number;
+  storage_key?: string | null;
+}
+
 export type PhoneTimelineItem =
   | {
       type: "message";
@@ -755,6 +766,7 @@ export type PhoneTimelineItem =
       text: string;
       mentions: string[];
       mention_all: boolean;
+      attachments?: PhoneAttachment[];
     }
   | {
       type: "system";
@@ -771,6 +783,7 @@ export interface PhoneChatDetail {
   is_admin: boolean;
   dissolved: boolean;
   policy: NotifyPolicy;
+  owner_display_name?: string | null;
   timeline: PhoneTimelineItem[];
   has_more: boolean;
 }

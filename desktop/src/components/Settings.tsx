@@ -13,6 +13,7 @@ type SettingsTab = "node" | "appearance" | "sharing" | "notifications";
 type Props = Pick<
   AnimusShellProps,
   | "t"
+  | "client"
   | "appearance"
   | "onChangeAppearance"
   | "uiPlugins"
@@ -28,6 +29,7 @@ type Props = Pick<
 
 export function Settings({
   t,
+  client,
   appearance,
   onChangeAppearance,
   uiPlugins,
@@ -44,10 +46,16 @@ export function Settings({
   const dialog = useRef<HTMLDialogElement>(null);
   const [tab, setTab] = useState<SettingsTab>("node");
   const [copied, setCopied] = useState(false);
+  const [profileName, setProfileName] = useState("");
+  const [profileSaved, setProfileSaved] = useState(false);
   const endpoint = identity?.endpoint_id || identity?.device_id;
   useEffect(() => {
     dialog.current?.showModal();
-  }, []);
+    void client
+      .getPhoneProfile()
+      .then((res) => setProfileName(res.display_name ?? ""))
+      .catch(() => {});
+  }, [client]);
 
   return (
     <dialog
@@ -89,6 +97,34 @@ export function Settings({
         <div className="min-w-0 flex-1 p-5 overflow-y-auto space-y-4">
           {tab === "node" && (
             <>
+              <div className="rounded-lg border border-[var(--border)] bg-[var(--bg)] p-3 space-y-2">
+                <div className="font-medium">
+                  {{ zh: "我的用户名（群聊显示名）", en: "Display name (group chat)", ja: "表示名（グループチャット）" }[appearance.locale]}
+                </div>
+                <div className="flex items-center gap-2">
+                  <input
+                    value={profileName}
+                    onChange={(e) => {
+                      setProfileName(e.target.value);
+                      setProfileSaved(false);
+                    }}
+                    maxLength={64}
+                    placeholder={{ zh: "输入你想在群聊里显示的名字", en: "Name shown in group chats", ja: "グループチャットで表示する名前" }[appearance.locale]}
+                    className="flex-1 px-2.5 py-1.5 rounded border border-[var(--border)] bg-[var(--surface)] text-xs text-[var(--fg)] focus:outline-none focus:border-[var(--accent)]"
+                  />
+                  <button
+                    type="button"
+                    disabled={!profileName.trim()}
+                    onClick={async () => {
+                      await client.updatePhoneProfile(profileName.trim());
+                      setProfileSaved(true);
+                    }}
+                    className="px-3 py-1.5 rounded border border-[var(--accent-border)] bg-[var(--accent-soft)] text-xs text-[var(--fg)] disabled:opacity-40 cursor-pointer"
+                  >
+                    {profileSaved ? "✓" : t.save}
+                  </button>
+                </div>
+              </div>
               <div className="font-medium">{identity?.device_id || t.localNode}</div>
               {endpoint && (
                 <button

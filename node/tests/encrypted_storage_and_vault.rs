@@ -801,6 +801,7 @@ async fn channel_tracked_auto_imports_dek_for_paired_device_sync() {
                 text: "hello from the group".to_string(),
                 mentions: vec![],
                 mention_all: false,
+                attachments: vec![],
             },
         },
     )
@@ -849,6 +850,7 @@ async fn channel_tracked_auto_imports_dek_for_paired_device_sync() {
                 text: "different channel".to_string(),
                 mentions: vec![],
                 mention_all: false,
+                attachments: vec![],
             },
         },
     )

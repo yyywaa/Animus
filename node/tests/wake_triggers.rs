@@ -517,6 +517,7 @@ async fn post_phone_message(
                 text: text.to_string(),
                 mentions: mentions.clone(),
                 mention_all,
+                attachments: vec![],
             },
         },
     )
@@ -528,6 +529,7 @@ async fn post_phone_message(
         text: text.to_string(),
         mentions,
         mention_all,
+        attachments: vec![],
     };
     store.append_local(event).await.unwrap();
     message

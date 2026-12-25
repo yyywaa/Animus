@@ -27,9 +27,9 @@ pub use event::{
     owner_key_rotation_signing_bytes, validate_readonly_bash_command,
 };
 pub use phone::{
-    ApprovalStatus, ChannelAction, ChannelKind, ChannelMessage, ChannelState,
-    ChannelTimelineEntry, FoldedApproval, MemberApprovalKind, NotifyPolicy, PhoneAction,
-    PhoneState, TrackedChannel, direct_channel_uuid, fold_channel, fold_phone_state,
+    ApprovalStatus, AttachmentKind, ChannelAction, ChannelAttachment, ChannelKind, ChannelMessage,
+    ChannelState, ChannelTimelineEntry, FoldedApproval, MemberApprovalKind, NotifyPolicy,
+    PhoneAction, PhoneState, TrackedChannel, direct_channel_uuid, fold_channel, fold_phone_state,
     owner_phone_uuid, parse_mentions, participant_character, participant_user, valid_group_name,
     valid_message_text,
 };

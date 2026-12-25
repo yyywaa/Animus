@@ -69,7 +69,9 @@ export const GroupSettingsDrawer: React.FC<GroupSettingsDrawerProps> = ({
       return found?.display_name || id;
     }
     if (member.startsWith("user:")) {
-      return member === humanParticipant ? "你" : member.slice("user:".length);
+      return member === humanParticipant
+        ? detail.owner_display_name || "你"
+        : shortParticipant(member);
     }
     return member;
   }

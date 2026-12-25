@@ -534,6 +534,8 @@ export const App: React.FC = () => {
     if (id) {
       setSelectedCharId(null);
       void refreshPhoneChats();
+    } else if (!selectedCharId && characters.length > 0) {
+      setSelectedCharId(characters[0].character_id);
     }
   }
 
@@ -1368,7 +1370,7 @@ export const App: React.FC = () => {
 
   const navigation = <Navigation {...shellProps} onModels={() => setModelScope("global")} onSettings={() => setSettingsOpen(true)} />;
   const inspector = sections.rightOpen && (
-    <RightInspector onModels={openCharacterModels} key={characterKey} {...shellProps} onOpenDreams={() => setDreamModalOpen(true)} activePlugin={activePlugin} pluginCtx={pluginCtx}
+    <RightInspector onModels={openCharacterModels} key={`inspector-${characterKey ?? "none"}`} {...shellProps} onOpenDreams={() => setDreamModalOpen(true)} activePlugin={activePlugin} pluginCtx={pluginCtx}
       assignments={selectedChar && (
         <Assignments client={client} locale={appearance.locale} title={t.assignments}
           character={selectedChar.character_id} name={selectedChar.display_name} />
@@ -1458,7 +1460,7 @@ export const App: React.FC = () => {
             ) : (
               <>
                 <ChatPane
-                  key={characterKey}
+                  key={`chat-${characterKey ?? "none"}`}
                   client={client}
                   draft={draft}
                   setDraft={setDraft}

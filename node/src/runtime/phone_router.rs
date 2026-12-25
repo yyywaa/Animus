@@ -421,12 +421,30 @@ impl PhoneRouter {
             .rev()
             .take_while(|message| message.sender.starts_with("character:"))
             .count();
+        let owner_display_name = {
+            let mut found = None;
+            for member in &channel.members {
+                if let Some(uid) = member.strip_prefix("user:") {
+                    if let Ok(owner_phone) = self
+                        .inner
+                        .store
+                        .load_phone_state(crate::core::owner_phone_uuid(uid))
+                        .await
+                    {
+                        found = owner_phone.display_name;
+                    }
+                    break;
+                }
+            }
+            found
+        };
         let prompt = format_push_prompt(
             &channel,
             &batch.character_id,
             policy,
             &messages,
             consecutive_agent_messages >= self.inner.long_chat_reminder_threshold,
+            owner_display_name.as_deref(),
         );
         if let Err(err) = self
             .inner
@@ -477,6 +495,7 @@ fn format_push_prompt(
     policy: NotifyPolicy,
     messages: &[ChannelMessage],
     long_chat_reminder: bool,
+    owner_display_name: Option<&str>,
 ) -> String {
     let kind_label = match channel.kind {
         ChannelKind::Group => "群聊",
@@ -492,7 +511,7 @@ fn format_push_prompt(
             .members
             .iter()
             .find(|member| *member != &self_participant)
-            .map(|member| short_participant(member).to_string())
+            .map(|member| short_participant(member, owner_display_name).to_string())
             .unwrap_or_else(|| "对方".to_string()),
     };
     let policy_label = match policy {
@@ -507,23 +526,47 @@ fn format_push_prompt(
         messages.len()
     );
     for message in messages {
-        prompt.push_str(&format!(
-            "- {}: {}\n",
-            short_participant(&message.sender),
-            message.text
-        ));
+        let sender = short_participant(&message.sender, owner_display_name);
+        if message.attachments.is_empty() {
+            prompt.push_str(&format!("- {sender}: {}\n", message.text));
+        } else {
+            let att_desc: Vec<String> = message
+                .attachments
+                .iter()
+                .map(|att| {
+                    let label = match att.kind {
+                        crate::core::AttachmentKind::Image => "图片",
+                        crate::core::AttachmentKind::Sticker => "表情包",
+                        crate::core::AttachmentKind::File => "文件",
+                    };
+                    format!("[{label}: {}, {} B]", att.filename, att.size_bytes)
+                })
+                .collect();
+            if message.text.trim().is_empty() {
+                prompt.push_str(&format!("- {sender}: {}\n", att_desc.join(" ")));
+            } else {
+                prompt.push_str(&format!(
+                    "- {sender}: {} {}\n",
+                    message.text,
+                    att_desc.join(" ")
+                ));
+            }
+        }
     }
     if long_chat_reminder {
         prompt.push_str("提醒：你们聊了很多轮了，如果想说的已经说完了就道别吧。\n");
     }
     prompt.push_str(
-        "\n提示：你可以用 phone 工具回复、翻看上下文或调整推送设置。如果处理完不需要转头向主人私聊汇报，请直接回复 [NO_REPLY] 结束本轮；只有当你确实想跟主人私聊说这件事时，才直接输出对主人说的话。",
+        "\n提示：你可以用 phone 工具回复、翻看上下文或调整推送设置（若包含图片附件，调用 phone.read_messages 可查看图片；非多模态模型会自动降级为附件元信息）。如果处理完不需要转头向主人私聊汇报，请直接回复 [NO_REPLY] 结束本轮；只有当你确实想跟主人私聊说这件事时，才直接输出对主人说的话。",
     );
     prompt
 }
 
-fn short_participant(participant: &str) -> &str {
+fn short_participant<'a>(participant: &'a str, owner_display_name: Option<&'a str>) -> &'a str {
     if let Some(rest) = participant.strip_prefix("user:") {
+        if let Some(name) = owner_display_name.filter(|s| !s.trim().is_empty()) {
+            return name;
+        }
         if rest.starts_with("u1:") && rest.len() > 16 {
             return "主人";
         }

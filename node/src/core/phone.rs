@@ -70,6 +70,25 @@ impl NotifyPolicy {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum AttachmentKind {
+    Image,
+    File,
+    Sticker,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelAttachment {
+    pub attachment_id: Uuid,
+    pub kind: AttachmentKind,
+    pub filename: String,
+    pub mime_type: String,
+    pub size_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_key: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum MemberApprovalKind {
     CreateGroup,
     AddMember,
@@ -112,6 +131,8 @@ pub enum ChannelAction {
         mentions: Vec<String>,
         #[serde(default)]
         mention_all: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<ChannelAttachment>,
     },
 }
 
@@ -236,6 +257,7 @@ impl ChannelAction {
                 sender,
                 text,
                 mentions,
+                attachments,
                 ..
             } => {
                 if !participant_ok(sender) {
@@ -243,9 +265,31 @@ impl ChannelAction {
                         "message sender must not be empty".into(),
                     ));
                 }
-                if !valid_message_text(text) {
+                if attachments.len() > 8 {
+                    return Err(CoreError::InvalidChannel(
+                        "at most 8 attachments are allowed per message".into(),
+                    ));
+                }
+                for att in attachments {
+                    if att.attachment_id.is_nil()
+                        || att.filename.trim().is_empty()
+                        || att.filename.len() > 256
+                        || att.mime_type.trim().is_empty()
+                    {
+                        return Err(CoreError::InvalidChannel(
+                            "invalid attachment metadata".into(),
+                        ));
+                    }
+                }
+                if attachments.is_empty() {
+                    if !valid_message_text(text) {
+                        return Err(CoreError::InvalidChannel(format!(
+                            "message text must be non-blank and at most {MAX_MESSAGE_BYTES} bytes"
+                        )));
+                    }
+                } else if text.len() > MAX_MESSAGE_BYTES {
                     return Err(CoreError::InvalidChannel(format!(
-                        "message text must be non-blank and at most {MAX_MESSAGE_BYTES} bytes"
+                        "message text must be at most {MAX_MESSAGE_BYTES} bytes"
                     )));
                 }
                 if mentions.iter().any(|m| !participant_ok(m)) {
@@ -295,6 +339,9 @@ pub enum PhoneAction {
         approved: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resolved_channel_id: Option<Uuid>,
+    },
+    ProfileUpdated {
+        display_name: String,
     },
 }
 
@@ -400,6 +447,16 @@ impl PhoneAction {
                     Ok(())
                 }
             }
+            Self::ProfileUpdated { display_name } => {
+                let trimmed = display_name.trim();
+                if trimmed.is_empty() || trimmed.len() > 64 {
+                    Err(CoreError::InvalidPhoneAction(
+                        "display_name must be non-blank and at most 64 bytes".into(),
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
         }
     }
 }
@@ -412,6 +469,8 @@ pub struct ChannelMessage {
     pub text: String,
     pub mentions: Vec<String>,
     pub mention_all: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<ChannelAttachment>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -471,6 +530,8 @@ pub struct FoldedApproval {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PhoneState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
     pub tracked: BTreeMap<Uuid, TrackedChannel>,
     pub approvals: BTreeMap<Uuid, FoldedApproval>,
 }
@@ -749,6 +810,7 @@ pub fn fold_channel(channel_id: Uuid, events: &[EventEnvelope]) -> Option<Channe
                 text,
                 mentions,
                 mention_all,
+                attachments,
             } => {
                 if !channel.dissolved && channel.members.contains(sender) {
                     let message = ChannelMessage {
@@ -758,6 +820,7 @@ pub fn fold_channel(channel_id: Uuid, events: &[EventEnvelope]) -> Option<Channe
                         text: text.clone(),
                         mentions: mentions.clone(),
                         mention_all: *mention_all,
+                        attachments: attachments.clone(),
                     };
                     channel.messages.push(message.clone());
                     channel.timeline.push(ChannelTimelineEntry::Message(message));
@@ -859,6 +922,12 @@ pub fn fold_phone_state(owner_stream_uuid: Uuid, events: &[EventEnvelope]) -> Ph
                         ApprovalStatus::Rejected
                     };
                     approval.resolved_channel_id = *resolved_channel_id;
+                }
+            }
+            PhoneAction::ProfileUpdated { display_name } => {
+                let trimmed = display_name.trim();
+                if !trimmed.is_empty() {
+                    state.display_name = Some(trimmed.to_string());
                 }
             }
         }
@@ -1047,6 +1116,7 @@ mod tests {
                     text: "still here?".into(),
                     mentions: vec![],
                     mention_all: false,
+                    attachments: vec![],
                 },
             ),
         ];
@@ -1103,6 +1173,7 @@ mod tests {
                     text: "hi".into(),
                     mentions: vec![x.clone()],
                     mention_all: false,
+                    attachments: vec![],
                 },
             ),
         ];

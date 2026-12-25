@@ -2,17 +2,19 @@
 //! Tools are thin I/O shells; all channel/phone state folds live in `core::phone`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use base64::Engine as _;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::core::{
-    ChannelAction, ChannelKind, ChannelMessage, ChannelState, EventEnvelope, EventPayload,
-    MemberApprovalKind, NotifyPolicy, PhoneAction, PhoneState,
-    direct_channel_uuid, parse_mentions, participant_character, valid_group_name,
-    valid_message_text,
+    AttachmentKind, ChannelAction, ChannelAttachment, ChannelKind, ChannelMessage, ChannelState,
+    EventEnvelope, EventPayload, MemberApprovalKind, NotifyPolicy, PhoneAction, PhoneState,
+    direct_channel_uuid, owner_phone_uuid, parse_mentions, participant_character,
+    valid_group_name, valid_message_text,
 };
 use crate::runtime::plugin::{BoxFuture, CapabilitySpec, HostCapability, PluginRegistry};
 use crate::storage::{StoreHandle, count_unread};
@@ -58,6 +60,7 @@ struct PhoneToolContext {
     callback: Option<PhoneEventCallback>,
     resolve_character_uuid: Option<CharacterUuidResolver>,
     display_names: Option<DisplayNamesProvider>,
+    attachments_root: Option<PathBuf>,
 }
 
 impl PhoneToolContext {
@@ -295,16 +298,65 @@ impl PhoneToolContext {
                 .await?;
             self.notify(PhoneRuntimeNotice::ChannelChanged { channel_id });
         }
-        let messages: Vec<Value> = page.iter().map(message_json).collect();
-        Ok(json!({
+        let mut owner_display_name: Option<String> = None;
+        for member in &channel.members {
+            if let Some(uid) = member.strip_prefix("user:") {
+                if let Ok(owner_phone) = self.store.load_phone_state(owner_phone_uuid(uid)).await {
+                    owner_display_name = owner_phone.display_name;
+                }
+                break;
+            }
+        }
+        let messages: Vec<Value> = page
+            .iter()
+            .map(|msg| message_json(msg, owner_display_name.as_deref(), self.attachments_root.as_deref(), channel_id))
+            .collect();
+        let mut media_items: Vec<Value> = Vec::new();
+        if let Some(root) = &self.attachments_root {
+            for msg in page.iter().rev() {
+                for att in &msg.attachments {
+                    if media_items.len() >= 4 {
+                        break;
+                    }
+                    if !matches!(att.kind, AttachmentKind::Image | AttachmentKind::Sticker) {
+                        continue;
+                    }
+                    let Some(key) = &att.storage_key else {
+                        continue;
+                    };
+                    let path = root.join(channel_id.to_string()).join(key);
+                    let Ok(bytes) = std::fs::read(&path) else {
+                        continue;
+                    };
+                    if bytes.len() > 4 * 1024 * 1024 {
+                        continue;
+                    }
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                    let data_url = format!("data:{};base64,{b64}", att.mime_type);
+                    media_items.push(json!({
+                        "kind": "image",
+                        "mime_type": att.mime_type,
+                        "bytes": bytes.len() as u64,
+                        "source_path": path.to_string_lossy().to_string(),
+                        "data_url": data_url,
+                    }));
+                }
+            }
+        }
+        let mut out = json!({
             "channel_id": channel_id,
             "kind": channel.kind,
             "name": channel.name,
             "members": channel.members,
             "admin": channel.admin,
+            "owner_display_name": owner_display_name,
             "messages": messages,
             "has_more": has_more,
-        }))
+        });
+        if !media_items.is_empty() {
+            out["__animus_media"] = Value::Array(media_items);
+        }
+        Ok(out)
     }
 
     async fn send_message(&self, args: &Value) -> Result<Value, String> {
@@ -312,12 +364,53 @@ impl PhoneToolContext {
         let text = args
             .get("text")
             .and_then(Value::as_str)
-            .ok_or_else(|| "missing string `text`".to_string())?
+            .unwrap_or("")
             .to_string();
         let explicit_mentions = string_array_arg(args, "mentions")?;
         let explicit_all = bool_arg(args, "mention_all", false)?;
+        let file_paths = string_array_arg(args, "file_paths")?;
+        let mut attachments = Vec::new();
+        if !file_paths.is_empty() {
+            let root = self
+                .attachments_root
+                .as_ref()
+                .ok_or_else(|| "attachments storage not configured".to_string())?;
+            let dir = root.join(channel_id.to_string());
+            std::fs::create_dir_all(&dir)
+                .map_err(|e| format!("failed to prepare attachments dir: {e}"))?;
+            for raw_path in file_paths.into_iter().take(8) {
+                let src = PathBuf::from(&raw_path);
+                let bytes = std::fs::read(&src)
+                    .map_err(|e| format!("failed to read `{raw_path}`: {e}"))?;
+                if bytes.len() > 15 * 1024 * 1024 {
+                    return Err(format!("file `{raw_path}` exceeds 15 MiB limit"));
+                }
+                let filename = src
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("attachment")
+                    .to_string();
+                let (kind, mime_type) = guess_attachment_kind_and_mime(&filename);
+                let attachment_id = Uuid::now_v7();
+                let safe_name: String = filename
+                    .chars()
+                    .map(|c| if c.is_alphanumeric() || c == '.' || c == '-' || c == '_' { c } else { '_' })
+                    .collect();
+                let storage_key = format!("{attachment_id}_{safe_name}");
+                std::fs::write(dir.join(&storage_key), &bytes)
+                    .map_err(|e| format!("failed to store attachment: {e}"))?;
+                attachments.push(ChannelAttachment {
+                    attachment_id,
+                    kind,
+                    filename,
+                    mime_type: mime_type.to_string(),
+                    size_bytes: bytes.len() as u64,
+                    storage_key: Some(storage_key),
+                });
+            }
+        }
         let message = self
-            .send_message_inner(channel_id, text, &explicit_mentions, explicit_all)
+            .send_message_inner(channel_id, text, &explicit_mentions, explicit_all, attachments)
             .await?;
         Ok(json!({
             "event_id": message.event_id,
@@ -331,6 +424,7 @@ impl PhoneToolContext {
         text: String,
         explicit_mentions: &[String],
         explicit_all: bool,
+        attachments: Vec<ChannelAttachment>,
     ) -> Result<ChannelMessage, String> {
         let channel = self.channel_state(channel_id).await?;
         let self_participant = self.self_participant();
@@ -340,14 +434,22 @@ impl PhoneToolContext {
         if !channel.members.contains(&self_participant) {
             return Err("you are not a member of this channel".into());
         }
-        if !valid_message_text(&text) {
+        if attachments.is_empty() && !valid_message_text(&text) {
             return Err("message text must be non-blank and at most 12000 bytes".into());
         }
-        let display_names = self
+        let mut display_names = self
             .display_names
             .as_ref()
             .map(|f| f())
             .unwrap_or_default();
+        for member in &channel.members {
+            if let Some(uid) = member.strip_prefix("user:")
+                && let Ok(owner_phone) = self.store.load_phone_state(owner_phone_uuid(uid)).await
+                && let Some(name) = owner_phone.display_name
+            {
+                display_names.insert(member.clone(), name);
+            }
+        }
         let (parsed_mentions, parsed_all) =
             parse_mentions(&text, &channel.members, &display_names);
         let mut matched: BTreeSet<String> = parsed_mentions.into_iter().collect();
@@ -375,6 +477,7 @@ impl PhoneToolContext {
                         text: text.clone(),
                         mentions: mentions.clone(),
                         mention_all,
+                        attachments: attachments.clone(),
                     },
                 },
             )
@@ -387,6 +490,7 @@ impl PhoneToolContext {
             text,
             mentions,
             mention_all,
+            attachments,
         };
         self.notify(PhoneRuntimeNotice::MessagePosted {
             channel_id,
@@ -509,7 +613,7 @@ impl PhoneToolContext {
             self.notify(PhoneRuntimeNotice::ChannelChanged { channel_id });
         }
         if let Some(text) = initial_text {
-            self.send_message_inner(channel_id, text, &[], false)
+            self.send_message_inner(channel_id, text, &[], false, Vec::new())
                 .await?;
         }
         Ok(json!({
@@ -813,13 +917,66 @@ fn pending_approval_json(request_id: Uuid) -> Value {
     })
 }
 
-fn message_json(message: &ChannelMessage) -> Value {
+fn guess_attachment_kind_and_mime(filename: &str) -> (AttachmentKind, &'static str) {
+    let ext = filename
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => (AttachmentKind::Image, "image/png"),
+        "jpg" | "jpeg" => (AttachmentKind::Image, "image/jpeg"),
+        "gif" => (AttachmentKind::Image, "image/gif"),
+        "webp" => (AttachmentKind::Image, "image/webp"),
+        "pdf" => (AttachmentKind::File, "application/pdf"),
+        "txt" | "md" => (AttachmentKind::File, "text/plain"),
+        "json" => (AttachmentKind::File, "application/json"),
+        _ => (AttachmentKind::File, "application/octet-stream"),
+    }
+}
+
+fn message_json(
+    message: &ChannelMessage,
+    owner_display_name: Option<&str>,
+    attachments_root: Option<&std::path::Path>,
+    channel_id: Uuid,
+) -> Value {
+    let sender_name = if message.sender.starts_with("user:") {
+        owner_display_name.unwrap_or("主人").to_string()
+    } else {
+        message
+            .sender
+            .strip_prefix("character:")
+            .unwrap_or(&message.sender)
+            .to_string()
+    };
+    let attachments: Vec<Value> = message
+        .attachments
+        .iter()
+        .map(|att| {
+            let local_path = attachments_root.and_then(|root| {
+                att.storage_key
+                    .as_ref()
+                    .map(|k| root.join(channel_id.to_string()).join(k).to_string_lossy().to_string())
+            });
+            json!({
+                "attachment_id": att.attachment_id,
+                "kind": att.kind,
+                "filename": att.filename,
+                "mime_type": att.mime_type,
+                "size_bytes": att.size_bytes,
+                "local_path": local_path,
+            })
+        })
+        .collect();
     json!({
         "event_id": message.event_id,
         "sender": message.sender,
+        "sender_name": sender_name,
         "text": message.text,
         "mentions": message.mentions,
         "mention_all": message.mention_all,
+        "attachments": attachments,
         "occurred_at": message.occurred_at,
     })
 }
@@ -986,6 +1143,7 @@ pub fn register_phone_tools_for_uuid(
         callback,
         resolve_character_uuid,
         None,
+        None,
     )
 }
 
@@ -998,6 +1156,7 @@ pub fn register_phone_tools_for_uuid_with_display_names(
     callback: Option<PhoneEventCallback>,
     resolve_character_uuid: Option<CharacterUuidResolver>,
     display_names: Option<DisplayNamesProvider>,
+    attachments_root: Option<PathBuf>,
 ) -> Result<(), String> {
     let scope_key = scope_key.into();
     let ctx = PhoneToolContext {
@@ -1008,6 +1167,7 @@ pub fn register_phone_tools_for_uuid_with_display_names(
         callback,
         resolve_character_uuid,
         display_names,
+        attachments_root,
     };
     let capabilities: Vec<Arc<dyn HostCapability>> = vec![
         Arc::new(PhoneTool {
