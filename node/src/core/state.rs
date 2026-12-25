@@ -591,7 +591,9 @@ impl CoreState {
                 self.wake_rules.remove(rule_id);
             }
 
-            EventPayload::InboxReceipt { .. } | EventPayload::Board { .. } => {}
+            EventPayload::InboxReceipt { .. }
+            | EventPayload::Channel { .. }
+            | EventPayload::Phone { .. } => {}
 
             EventPayload::SkillChanged { op, actor, reason } => {
                 super::skills::apply_skill_change(

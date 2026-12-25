@@ -217,7 +217,8 @@ impl SqliteStore {
             // These projections still read raw events, including job result streams.
             if matches!(
                 e.payload,
-                EventPayload::Board { .. }
+                EventPayload::Channel { .. }
+                    | EventPayload::Phone { .. }
                     | EventPayload::InboxReceipt { .. }
                     | EventPayload::JobChanged { .. }
             ) {

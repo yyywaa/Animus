@@ -629,7 +629,8 @@ fn append_payload_items(
         | EventPayload::OwnerKeyRotated { .. }
         | EventPayload::JobChanged { .. }
         | EventPayload::InboxReceipt { .. }
-        | EventPayload::Board { .. }
+        | EventPayload::Channel { .. }
+        | EventPayload::Phone { .. }
         | EventPayload::SkillChanged { .. } => {}
     }
 }

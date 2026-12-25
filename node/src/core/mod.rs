@@ -2,10 +2,10 @@
 //! privacy-split memory slots, and deterministic state folding.
 //! Must remain free of I/O and side effects.
 
-pub mod boards;
 pub mod context;
 pub mod event;
 pub mod jobs;
+pub mod phone;
 pub mod skills;
 pub mod state;
 #[cfg(test)]
@@ -25,6 +25,13 @@ pub use event::{
     WakeRule, WakeTriggerKind, MAX_EXPERIENCE_SUMMARY_CHARS, normalize_experience_summary,
     normalize_experience_tag, normalize_experience_tags,
     owner_key_rotation_signing_bytes, validate_readonly_bash_command,
+};
+pub use phone::{
+    ApprovalStatus, ChannelAction, ChannelKind, ChannelMessage, ChannelState,
+    ChannelTimelineEntry, FoldedApproval, MemberApprovalKind, NotifyPolicy, PhoneAction,
+    PhoneState, TrackedChannel, direct_channel_uuid, fold_channel, fold_phone_state,
+    owner_phone_uuid, parse_mentions, participant_character, participant_user, valid_group_name,
+    valid_message_text,
 };
 pub use skills::{
     MAX_SKILL_FILE_BYTES, MAX_SKILL_FILES_PER_SKILL, SkillActor, SkillAuditEntry, SkillChangeOp,

@@ -1416,7 +1416,8 @@ pub fn payload_event_type(payload: &EventPayload) -> &'static str {
         EventPayload::OwnerKeyRotated { .. } => "owner_key_rotated",
         EventPayload::JobChanged { .. } => "job_changed",
         EventPayload::InboxReceipt { .. } => "inbox_receipt",
-        EventPayload::Board { .. } => "board",
+        EventPayload::Channel { .. } => "channel",
+        EventPayload::Phone { .. } => "phone",
         EventPayload::SkillChanged { .. } => "skill_changed",
     }
 }

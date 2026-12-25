@@ -88,11 +88,6 @@ impl EventEnvelope {
                 ));
             }
         }
-        if (self.character_uuid == super::boards::ledger_uuid())
-            != matches!(self.payload, EventPayload::Board { .. })
-        {
-            return Err(CoreError::InvalidBoard);
-        }
         self.payload.validate()
     }
 }
@@ -743,9 +738,13 @@ pub enum EventPayload {
         message_id: Uuid,
         read: bool,
     },
-    /// Shared multi-character public board transcript event (isolated under `@boards`).
-    Board {
-        action: super::boards::Action,
+    /// Event on an independent encrypted channel stream (group or character direct).
+    Channel {
+        action: super::phone::ChannelAction,
+    },
+    /// Per-character/per-owner subjective phone state event.
+    Phone {
+        action: super::phone::PhoneAction,
     },
     /// Immutable audit-backed skill file/bundle mutation (character-scoped, E2EE priority channel).
     SkillChanged {
@@ -987,7 +986,8 @@ impl EventPayload {
             | EventPayload::WakeRuleDeleted { .. }
             | EventPayload::DreamCheckpointRecorded { .. }
             | EventPayload::InboxReceipt { .. } => Ok(()),
-            EventPayload::Board { action } => action.validate(),
+            EventPayload::Channel { action } => action.validate(),
+            EventPayload::Phone { action } => action.validate(),
             EventPayload::SkillChanged { op, reason, .. } => {
                 super::skills::validate_skill_change(op, reason)
             }
@@ -1007,7 +1007,8 @@ impl EventPayload {
             | EventPayload::OwnerKeyRotated { .. }
             | EventPayload::JobChanged { .. }
             | EventPayload::InboxReceipt { .. }
-            | EventPayload::Board { .. }
+            | EventPayload::Channel { .. }
+            | EventPayload::Phone { .. }
             | EventPayload::SkillChanged { .. } => SyncChannel::Priority,
             EventPayload::InputRecorded { .. }
             | EventPayload::AgentStepCompleted { .. }
@@ -1025,7 +1026,8 @@ impl EventPayload {
             | EventPayload::CharacterPolicyUpdated { .. }
             | EventPayload::OwnerKeyRotated { .. }
             | EventPayload::InboxReceipt { .. }
-            | EventPayload::Board { .. }
+            | EventPayload::Channel { .. }
+            | EventPayload::Phone { .. }
             | EventPayload::SkillChanged { .. } => None,
             EventPayload::ExperienceCreated { experience_id, .. }
             | EventPayload::ExperienceUpdated { experience_id, .. }
@@ -1202,7 +1204,8 @@ fn validate_experience_summary(summary: &str) -> Result<(), CoreError> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoreError {
-    InvalidBoard,
+    InvalidChannel(String),
+    InvalidPhoneAction(String),
     InvalidSkill(String),
     EmptyField(&'static str),
     InvalidSlotKey(String),
@@ -1219,7 +1222,8 @@ pub enum CoreError {
 impl fmt::Display for CoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            CoreError::InvalidBoard => write!(f, "invalid board event or namespace"),
+            CoreError::InvalidChannel(msg) => write!(f, "invalid channel event: {msg}"),
+            CoreError::InvalidPhoneAction(msg) => write!(f, "invalid phone action: {msg}"),
             CoreError::InvalidSkill(msg) => write!(f, "invalid skill change: {msg}"),
             CoreError::EmptyField(field) => write!(f, "required field `{field}` must not be empty"),
             CoreError::InvalidSlotKey(key) => write!(f, "invalid memory slot key `{key}`"),

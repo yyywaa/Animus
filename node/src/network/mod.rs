@@ -4,7 +4,7 @@ mod hosting;
 pub mod jobs;
 pub mod p2p;
 pub mod plugin_webhooks;
-mod routes_boards;
+
 pub mod routes_characters;
 pub mod routes_config;
 mod routes_files;
@@ -57,7 +57,6 @@ pub fn build_api_router(state: ApiState) -> Router {
         .merge(routes_config::router())
         .merge(routes_oauth::router())
         .merge(routes_plugins::router())
-        .merge(routes_boards::router())
         .merge(routes_characters::router())
         .merge(routes_skills::router())
         .merge(routes_p2p::router())
