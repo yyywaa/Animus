@@ -31,8 +31,6 @@ export interface DreamLiveState {
   error?: string;
 }
 
-type CompactLedgerResult = Awaited<ReturnType<AnimusClient["compactLedger"]>>;
-
 const labels = {
   zh: {
     title: "最近做梦",
@@ -51,21 +49,6 @@ const labels = {
     args: "参数",
     result: "结果",
     emptySteps: "暂时没有可显示的过程记录。",
-    cleanupTitle: "清理旧梦境轨迹",
-    cleanupHint: "仅本地账本支持按梦境清理。会先冷归档再顶出过程流，只保留目录与摘要；未完成或被任务保护的经历不可选择。",
-    selectAll: "全选可清理项",
-    clearSelection: "清空选择",
-    preview: "预览清理",
-    previewing: "正在生成预览…",
-    confirm: "确认清理",
-    cancel: "取消",
-    cleaning: "正在清理…",
-    confirmWarning: "即将从热库移除所选梦境的过程轨迹并写入冷归档，目录与摘要会保留。操作不可逆，请确认。",
-    previewSummary: (dreams: number, rows: number, bytes: number) =>
-      `将处理 ${dreams} 个梦境、${rows} 行事件，约 ${(bytes / 1024).toFixed(1)} KB。`,
-    cleaned: "已清理所选梦境的过程轨迹，摘要仍然保留。",
-    noSelection: "请先勾选至少一个已完成的旧梦境。",
-    localOnlyHint: "云端同步账本请使用完整的前缀归档维护。",
   },
   en: {
     title: "Recent dreams",
@@ -84,21 +67,6 @@ const labels = {
     args: "Arguments",
     result: "Result",
     emptySteps: "No trace is available yet.",
-    cleanupTitle: "Clean old dream traces",
-    cleanupHint: "Per-dream cleanup is available on a local-only ledger. Traces are cold-archived and evicted while the directory and summary stay; active or job-protected experiences cannot be selected.",
-    selectAll: "Select cleanable",
-    clearSelection: "Clear",
-    preview: "Preview cleanup",
-    previewing: "Building preview…",
-    confirm: "Confirm cleanup",
-    cancel: "Cancel",
-    cleaning: "Cleaning…",
-    confirmWarning: "The selected dream traces will be removed from the hot ledger and written to a cold archive. Directory entries and summaries remain. This cannot be undone automatically; please confirm.",
-    previewSummary: (dreams: number, rows: number, bytes: number) =>
-      `Will process ${dreams} dream(s), ${rows} event row(s), about ${(bytes / 1024).toFixed(1)} KB.`,
-    cleaned: "Selected dream traces were cleaned; summaries remain available.",
-    noSelection: "Select at least one completed old dream first.",
-    localOnlyHint: "Cloud-synced ledgers use full prefix archive maintenance.",
   },
   ja: {
     title: "最近の夢",
@@ -117,21 +85,6 @@ const labels = {
     args: "引数",
     result: "結果",
     emptySteps: "表示できる過程記録はまだありません。",
-    cleanupTitle: "古い夢の記録を整理",
-    cleanupHint: "夢ごとの整理はローカル台帳でのみ利用できます。記録をコールドアーカイブしてからホット台帳から外し、目録と要約は残します。進行中やタスク保護中の経験は選べません。",
-    selectAll: "整理可能をすべて選択",
-    clearSelection: "選択解除",
-    preview: "整理をプレビュー",
-    previewing: "プレビューを作成中…",
-    confirm: "整理を確定",
-    cancel: "キャンセル",
-    cleaning: "整理中…",
-    confirmWarning: "選択した夢の過程記録をホット台帳から外し、コールドアーカイブへ書き込みます。目録と要約は残ります。自動で元に戻せません。確認してください。",
-    previewSummary: (dreams: number, rows: number, bytes: number) =>
-      `${dreams} 件の夢、${rows} 行のイベント、約 ${(bytes / 1024).toFixed(1)} KB を処理します。`,
-    cleaned: "選択した夢の過程記録を整理しました。要約は残っています。",
-    noSelection: "先に完了済みの古い夢を1件以上選択してください。",
-    localOnlyHint: "クラウド同期台帳は完全なプレフィックスアーカイブで保守してください。",
   },
 } as const;
 
@@ -217,12 +170,8 @@ export function DreamViewModal({
   const [loadingStream, setLoadingStream] = useState(false);
   const [error, setError] = useState("");
   const [streamRefresh, setStreamRefresh] = useState(0);
-  const [selectedForCleanup, setSelectedForCleanup] = useState<Set<string>>(new Set());
-  const [preview, setPreview] = useState<CompactLedgerResult | null>(null);
-  const [cleanupBusy, setCleanupBusy] = useState(false);
-  const [cleanupMessage, setCleanupMessage] = useState("");
-  const [cleanupError, setCleanupError] = useState("");
   const lastLatestRef = useRef<string | null>(null);
+  const reloadedForLatestRef = useRef<string | null>(null);
   const wasLiveRef = useRef(false);
 
   const loadDreams = useCallback(
@@ -255,13 +204,19 @@ export function DreamViewModal({
 
   useEffect(() => {
     if (!latestDreamId || latestDreamId === lastLatestRef.current) return;
-    if (!dreams.some((dream) => dream.experience_id === latestDreamId)) return;
+    if (!dreams.some((dream) => dream.experience_id === latestDreamId)) {
+      if (reloadedForLatestRef.current !== latestDreamId) {
+        reloadedForLatestRef.current = latestDreamId;
+        void loadDreams(true);
+      }
+      return;
+    }
     lastLatestRef.current = latestDreamId;
     if (dreaming) {
       setSelectedId(latestDreamId);
       setStreamRefresh((value) => value + 1);
     }
-  }, [latestDreamId, dreaming, dreams]);
+  }, [latestDreamId, dreaming, dreams, loadDreams]);
 
   useEffect(() => {
     if (!selectedId) {
@@ -327,75 +282,6 @@ export function DreamViewModal({
         ),
     [selectedLiveState?.steps, committedStepIds],
   );
-  const cleanable = dreams.filter((dream) => dream.status === "completed" && !dream.stream_archived);
-  const previewRows = preview?.characters.reduce((sum, item) => sum + (item.rows ?? 0), 0) ?? 0;
-  const previewBytes = preview?.characters.reduce((sum, item) => sum + (item.bytes ?? 0), 0) ?? 0;
-  const previewBlocked = (preview?.characters ?? [])
-    .map((item) => item.blocked)
-    .filter(Boolean)
-    .join(" · ");
-
-  function toggleCleanup(experienceId: string) {
-    setPreview(null);
-    setCleanupError("");
-    setSelectedForCleanup((prev) => {
-      const next = new Set(prev);
-      if (next.has(experienceId)) next.delete(experienceId);
-      else next.add(experienceId);
-      return next;
-    });
-  }
-
-  async function handlePreviewCleanup() {
-    if (selectedForCleanup.size === 0) {
-      setCleanupError(t.noSelection);
-      return;
-    }
-    setCleanupBusy(true);
-    setCleanupError("");
-    setCleanupMessage("");
-    try {
-      const result = await client.compactLedger({
-        dry_run: true,
-        experience_ids: Array.from(selectedForCleanup),
-      });
-      setPreview(result);
-    } catch (err) {
-      setCleanupError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setCleanupBusy(false);
-    }
-  }
-
-  async function handleConfirmCleanup() {
-    if (selectedForCleanup.size === 0) {
-      setCleanupError(t.noSelection);
-      return;
-    }
-    setCleanupBusy(true);
-    setCleanupError("");
-    try {
-      const result = await client.compactLedger({
-        dry_run: false,
-        confirm: true,
-        experience_ids: Array.from(selectedForCleanup),
-      });
-      const blocked = result.characters.map((item) => item.blocked).filter(Boolean);
-      if (blocked.length > 0) {
-        setCleanupError(blocked.join(" · "));
-        return;
-      }
-      setPreview(null);
-      setSelectedForCleanup(new Set());
-      setCleanupMessage(t.cleaned);
-      await loadDreams(false);
-      setStreamRefresh((value) => value + 1);
-    } catch (err) {
-      setCleanupError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setCleanupBusy(false);
-    }
-  }
 
   return (
     <div
@@ -453,11 +339,7 @@ export function DreamViewModal({
                 <span className="text-[11px] text-[var(--fg-muted)]">{t.choose}</span>
                 <select
                   value={selectedId ?? ""}
-                  onChange={(event) => {
-                    setSelectedId(event.target.value || null);
-                    setPreview(null);
-                    setCleanupError("");
-                  }}
+                  onChange={(event) => setSelectedId(event.target.value || null)}
                   className="min-w-0 flex-1 rounded border border-[var(--border)] bg-[var(--bg)] px-2 py-1 text-xs"
                 >
                   {dreams.map((dream) => (
@@ -530,100 +412,6 @@ export function DreamViewModal({
                   </div>
                 </section>
               )}
-
-              <details className="rounded-lg border border-[var(--border)] p-3">
-                <summary className="cursor-pointer text-[11px] font-medium">{t.cleanupTitle}</summary>
-                <div className="mt-3 space-y-3">
-                  <p className="text-[11px] leading-relaxed text-[var(--fg-muted)]">{t.cleanupHint}</p>
-                  <div className="space-y-1.5">
-                    {dreams.map((dream) => {
-                      const checkable = dream.status === "completed" && !dream.stream_archived;
-                      return (
-                        <label
-                          key={dream.experience_id}
-                          className={`flex items-center gap-2 rounded border border-[var(--border)] px-2 py-1.5 ${
-                            checkable ? "cursor-pointer" : "opacity-60"
-                          }`}
-                        >
-                          <input
-                            type="checkbox"
-                            disabled={!checkable}
-                            checked={selectedForCleanup.has(dream.experience_id)}
-                            onChange={() => toggleCleanup(dream.experience_id)}
-                          />
-                          <span className="min-w-0 flex-1 truncate">
-                            {(dream.title ?? "Dream") + " · " + formatTime(dream.last_active_at, locale)}
-                          </span>
-                          <span className="text-[10px] text-[var(--fg-muted)]">
-                            {dream.stream_archived ? "archived" : dream.status}
-                          </span>
-                        </label>
-                      );
-                    })}
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      disabled={cleanable.length === 0}
-                      onClick={() => setSelectedForCleanup(new Set(cleanable.map((d) => d.experience_id)))}
-                      className="rounded border border-[var(--border)] px-2 py-1 text-[11px] hover:border-[var(--accent)] disabled:opacity-50 cursor-pointer"
-                    >
-                      {t.selectAll}
-                    </button>
-                    <button
-                      type="button"
-                      disabled={selectedForCleanup.size === 0}
-                      onClick={() => {
-                        setSelectedForCleanup(new Set());
-                        setPreview(null);
-                      }}
-                      className="rounded border border-[var(--border)] px-2 py-1 text-[11px] hover:border-[var(--accent)] disabled:opacity-50 cursor-pointer"
-                    >
-                      {t.clearSelection}
-                    </button>
-                    <button
-                      type="button"
-                      disabled={cleanupBusy || selectedForCleanup.size === 0}
-                      onClick={() => void handlePreviewCleanup()}
-                      className="rounded border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2.5 py-1 text-[11px] disabled:opacity-50 cursor-pointer"
-                    >
-                      {cleanupBusy ? t.previewing : t.preview}
-                    </button>
-                  </div>
-                  {previewBlocked && (
-                    <p role="alert" className="text-[var(--danger)]">{previewBlocked}</p>
-                  )}
-                  {preview && !previewBlocked && (
-                    <div className="space-y-2 rounded-md border border-[var(--border)] p-2.5">
-                      <p>{t.previewSummary(selectedForCleanup.size, previewRows, previewBytes)}</p>
-                      <p className="text-[var(--fg-muted)]">{t.confirmWarning}</p>
-                      <div className="flex items-center gap-2">
-                        <button
-                          type="button"
-                          disabled={cleanupBusy}
-                          onClick={() => void handleConfirmCleanup()}
-                          className="rounded border border-[var(--danger)] px-2.5 py-1 text-[11px] text-[var(--danger)] disabled:opacity-50 cursor-pointer"
-                        >
-                          {cleanupBusy ? t.cleaning : t.confirm}
-                        </button>
-                        <button
-                          type="button"
-                          disabled={cleanupBusy}
-                          onClick={() => setPreview(null)}
-                          className="rounded border border-[var(--border)] px-2 py-1 text-[11px] disabled:opacity-50 cursor-pointer"
-                        >
-                          {t.cancel}
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                  {cleanupError && (
-                    <p role="alert" className="text-[var(--danger)]">{cleanupError}</p>
-                  )}
-                  {cleanupMessage && <p className="text-[var(--accent)]">{cleanupMessage}</p>}
-                  <p className="text-[10px] text-[var(--fg-muted)]">{t.localOnlyHint}</p>
-                </div>
-              </details>
             </>
           )}
         </div>

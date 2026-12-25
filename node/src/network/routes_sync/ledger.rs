@@ -13,20 +13,16 @@ pub(super) struct Options {
     confirm: bool,
     expected_cutoffs: Option<std::collections::BTreeMap<Uuid, u64>>,
     force_include_stale_active_days: Option<u32>,
-    experience_ids: Option<Vec<Uuid>>,
 }
 pub(super) async fn compact(
     State(state): State<ApiState>,
     Json(opts): Json<Options>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    if !opts.dry_run && !opts.confirm
-        || opts.force_include_stale_active_days == Some(0)
-        || opts.experience_ids.as_ref().is_some_and(Vec::is_empty)
-    {
+    if !opts.dry_run && !opts.confirm || opts.force_include_stale_active_days == Some(0) {
         return Err((
             StatusCode::BAD_REQUEST,
             Json(
-                json!({"error":"Preview with dry_run or explicitly confirm. Stale days must be positive. experience_ids must not be empty."}),
+                json!({"error":"Preview with dry_run or explicitly confirm. Stale days must be positive."}),
             ),
         ));
     }
@@ -67,10 +63,6 @@ async fn run(state: &ApiState, opts: Options, auto: bool) -> Result<Value, Strin
         .map_err(|_| "ledger maintenance busy")?;
     let cloud = state.coordinator.cloud_client();
     let local = cloud.is_none();
-    let device_id = state.config_snapshot().device_id;
-    if opts.experience_ids.is_some() {
-        return run_selective(state, opts, local).await;
-    }
     let (before, d1) = sizes(state);
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -111,41 +103,6 @@ async fn run(state: &ApiState, opts: Options, auto: bool) -> Result<Value, Strin
                 return Err("ledger changed, preview again".into());
             }
         }
-        if auto && local {
-            loop {
-                let size = sizes(state);
-                if size.0 < LOW {
-                    break;
-                }
-                let candidates = state
-                    .store
-                    .dream_stream_eviction_candidates(cid)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let Some(experience_id) = candidates.first().copied() else {
-                    break;
-                };
-                let preview = state
-                    .store
-                    .evict_dream_streams(
-                        cid,
-                        vec![experience_id],
-                        device_id.clone(),
-                        true,
-                        false,
-                    )
-                    .await
-                    .map_err(|e| e.to_string())?;
-                if preview.blocked.is_some() {
-                    break;
-                }
-                state.evict_runtime(&ch.character_id);
-                state.coordinator.notify_priority_change();
-                state.publish_event(ServerPushEvent::StateChanged {
-                    character_id: Some(ch.character_id.clone()),
-                });
-            }
-        }
         let mut lease = None;
         if !opts.dry_run {
             if let Some(c) = &cloud {
@@ -153,7 +110,7 @@ async fn run(state: &ApiState, opts: Options, auto: bool) -> Result<Value, Strin
                     .acquire_lease_with_watchdog(
                         cid,
                         format!("compact:{cid}"),
-                        device_id.clone(),
+                        state.config_snapshot().device_id,
                         Duration::from_secs(300),
                         Duration::from_secs(120),
                     )
@@ -230,72 +187,4 @@ async fn run(state: &ApiState, opts: Options, auto: bool) -> Result<Value, Strin
     Ok(
         json!({"local_only":local,"dry_run":opts.dry_run,"ledger_bytes":before,"d1_bytes":d1,"characters":results}),
     )
-}
-
-
-async fn run_selective(
-    state: &ApiState,
-    opts: Options,
-    local: bool,
-) -> Result<Value, String> {
-    if !local {
-        return Err(
-            "selective Dream stream cleanup requires a local-only ledger; use full ledger compaction with cloud backup instead"
-                .into(),
-        );
-    }
-    let selected = opts.experience_ids.unwrap_or_default();
-    if selected.is_empty() {
-        return Err("experience_ids must not be empty".into());
-    }
-    let device_id = state.config_snapshot().device_id;
-    let mut found = std::collections::BTreeSet::new();
-    let mut results = Vec::new();
-    for ch in state.list_characters()? {
-        let cid = ch.resolved_uuid();
-        let core = state
-            .store
-            .load_core_state(cid)
-            .await
-            .map_err(|e| e.to_string())?;
-        let ids: Vec<Uuid> = selected
-            .iter()
-            .copied()
-            .filter(|experience_id| core.experiences.contains_key(experience_id))
-            .collect();
-        if ids.is_empty() {
-            continue;
-        }
-        found.extend(ids.iter().copied());
-        let preview = state
-            .store
-            .evict_dream_streams(cid, ids, device_id.clone(), true, opts.dry_run)
-            .await
-            .map_err(|e| e.to_string())?;
-        let mut value = serde_json::to_value(&preview).map_err(|e| e.to_string())?;
-        value["character_uuid"] = json!(cid);
-        results.push(value);
-        if !opts.dry_run && preview.blocked.is_none() {
-            state.evict_runtime(&ch.character_id);
-            state.coordinator.notify_priority_change();
-            state.publish_event(ServerPushEvent::StateChanged {
-                character_id: Some(ch.character_id.clone()),
-            });
-        }
-    }
-    if found.len() != selected.len() {
-        let missing: Vec<Uuid> = selected
-            .into_iter()
-            .filter(|experience_id| !found.contains(experience_id))
-            .collect();
-        return Err(format!("unknown experience ids: {missing:?}"));
-    }
-    Ok(json!({
-        "local_only": local,
-        "dry_run": opts.dry_run,
-        "selective": true,
-        "characters": results,
-        "ledger_bytes": state.paths.ledger_db.metadata().map(|m| m.len()).unwrap_or(0),
-        "d1_bytes": state.store.d1_bytes.load(Ordering::Relaxed),
-    }))
 }

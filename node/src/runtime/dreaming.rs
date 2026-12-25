@@ -721,7 +721,7 @@ fn dream_outcome(
     experiences_processed: usize,
     updated_layers: Vec<MemorySlot>,
 ) -> DreamOutcome {
-    if experiences_processed == 0 {
+    if experiences_processed == 0 && updated_layers.is_empty() {
         DreamOutcome::SkippedNoNewEvents
     } else {
         DreamOutcome::Updated {

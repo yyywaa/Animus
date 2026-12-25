@@ -626,7 +626,6 @@ fn append_payload_items(
         | EventPayload::WakeRuleDeleted { .. }
         | EventPayload::CharacterPolicyUpdated { .. }
         | EventPayload::DreamCheckpointRecorded { .. }
-        | EventPayload::ExperienceStreamArchived { .. }
         | EventPayload::OwnerKeyRotated { .. }
         | EventPayload::JobChanged { .. }
         | EventPayload::InboxReceipt { .. }

@@ -56,6 +56,13 @@ pub enum ServerPushEvent {
         character_id: String,
         event: RuntimeStreamEvent,
     },
+    /// Live stream events produced by a running Dream experience. Kept separate
+    /// from `CharacterStream` so concurrent daytime chat and Dreaming never
+    /// hijack or interleave each other's UI state.
+    DreamStream {
+        character_id: String,
+        event: RuntimeStreamEvent,
+    },
     MeteredPromptPending {
         prompt: PendingMeteredPrompt,
     },
@@ -880,7 +887,7 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
                 model: &cfg.model,
                 reasoning_effort: cfg.reasoning_effort.as_deref(),
                 emit_stream: Some(Arc::new(move |event: RuntimeStreamEvent| {
-                    stream_state.publish_event(ServerPushEvent::CharacterStream {
+                    stream_state.publish_event(ServerPushEvent::DreamStream {
                         character_id: stream_scope.clone(),
                         event,
                     });

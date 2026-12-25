@@ -316,7 +316,6 @@ export const App: React.FC = () => {
     setLatestDreamIdByChar(next);
   }, []);
   const [dreamLiveByChar, setDreamLiveByChar] = useState<Record<string, LiveTurnState>>({});
-  const dreamStreamTargetRef = useRef<Record<string, string>>({});
   const [dreamModalOpen, setDreamModalOpen] = useState(false);
   const [dreamFeedback, setDreamFeedback] = useState<{
     charId: string;
@@ -732,24 +731,6 @@ export const App: React.FC = () => {
 
   const handleRuntimeEvent = useCallback(
     (cid: string, ev: RuntimeStreamEvent) => {
-      const latestDreamId = latestDreamIdRef.current[cid];
-      if (ev.type === "turn_started") {
-        if (latestDreamId && ev.experience_id === latestDreamId) {
-          dreamStreamTargetRef.current[cid] = latestDreamId;
-        } else if (dreamStreamTargetRef.current[cid]) {
-          delete dreamStreamTargetRef.current[cid];
-        }
-      }
-      if (dreamStreamTargetRef.current[cid]) {
-        setDreamLiveByChar((prev) => ({
-          ...prev,
-          [cid]: applyRuntimeEventToLiveTurn(dreamLiveBase(prev[cid], ev), ev),
-        }));
-        if (ev.type === "turn_completed" || ev.type === "turn_cancelled" || ev.type === "error") {
-          delete dreamStreamTargetRef.current[cid];
-        }
-        return;
-      }
       if (ev.type === "turn_started" && cid === selectedCharRef.current) {
         ++viewReqSeqRef.current;
       }
@@ -800,15 +781,17 @@ export const App: React.FC = () => {
                   void refreshCharacterView(activeId);
                 }
               }
+            } else if (ev.type === "dream_stream") {
+              setDreamLiveByChar((prev) => ({
+                ...prev,
+                [ev.character_id]: applyRuntimeEventToLiveTurn(
+                  dreamLiveBase(prev[ev.character_id], ev.event),
+                  ev.event,
+                ),
+              }));
             } else if (ev.type === "character_stream") {
               // Skip duplicate delivery when this tab already holds the direct primary SSE stream.
-              // Dream streams are still routed so live dream viewers keep updating.
-              const dreamId = latestDreamIdRef.current[ev.character_id];
-              const isDreamStream =
-                ev.event.type === "turn_started"
-                  ? Boolean(dreamId && ev.event.experience_id === dreamId)
-                  : Boolean(dreamStreamTargetRef.current[ev.character_id]);
-              if (localPrimaryStreamRef.current[ev.character_id] && !isDreamStream) {
+              if (localPrimaryStreamRef.current[ev.character_id]) {
                 continue;
               }
               handleRuntimeEvent(ev.character_id, ev.event);

@@ -469,6 +469,11 @@ export type ServerPushEvent =
       event: RuntimeStreamEvent;
     }
   | {
+      type: "dream_stream";
+      character_id: string;
+      event: RuntimeStreamEvent;
+    }
+  | {
       type: "metered_prompt_pending";
       prompt: PendingMeteredPrompt;
     }

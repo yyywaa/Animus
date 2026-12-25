@@ -1337,13 +1337,11 @@ async fn snow_in_compact_expands_into_note_memory_and_waking_letter_across_resta
 }
 
 #[tokio::test]
-async fn dream_lifecycle_e2e_scope_isolation_restart_and_selective_cleanup() {
+async fn dream_lifecycle_e2e_scope_isolation_and_restart() {
     use std::sync::atomic::AtomicBool;
 
-    use animus_node::network::{ApiState, build_api_router};
+    use animus_node::network::ApiState;
     use animus_node::runtime::{DreamRunConfig, DreamStopReason, DreamingEngine, NodeConfig};
-    use animus_node::storage::sqlite::ExperienceQuery;
-    use tower::ServiceExt;
 
     let fixture = DreamFixture::new();
     let dir = TempDir::new("dream-e2e-acceptance");
@@ -1559,94 +1557,5 @@ async fn dream_lifecycle_e2e_scope_isolation_restart_and_selective_cleanup() {
         llm_concrete.call_count(),
         calls_before_rerun,
         "the Dream experiences themselves must never be re-queued"
-    );
-
-    // Selective cleanup through the public compact-ledger API.
-    let app = build_api_router(state.clone());
-    let request = |payload: Value| {
-        let app = app.clone();
-        async move {
-            let response = app
-                .oneshot(
-                    axum::http::Request::post("/api/v1/storage/compact-ledger")
-                        .header("host", "localhost")
-                        .header("content-type", "application/json")
-                        .body(axum::body::Body::from(payload.to_string()))
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            let status = response.status().as_u16();
-            let bytes = axum::body::to_bytes(response.into_body(), 65536).await.unwrap();
-            (
-                status,
-                serde_json::from_slice::<Value>(&bytes).unwrap_or_default(),
-            )
-        }
-    };
-    let owner_dream_id = owner_dream.experience_id;
-    let (status, preview) = request(json!({
-        "dry_run": true,
-        "experience_ids": [owner_dream_id.to_string()]
-    }))
-    .await;
-    assert_eq!(status, 200, "{preview}");
-    assert_eq!(preview["selective"], true);
-    assert!(preview["characters"][0]["rows"].as_u64().unwrap() >= 1);
-    assert!(
-        !state
-            .store
-            .load_experience_stream(&fixture.character_a.to_string(), owner_dream_id)
-            .await
-            .unwrap()
-            .is_empty(),
-        "dry-run must keep the hot Dream stream"
-    );
-
-    let (status, confirmed) = request(json!({
-        "dry_run": false,
-        "confirm": true,
-        "experience_ids": [owner_dream_id.to_string()]
-    }))
-    .await;
-    assert_eq!(status, 200, "{confirmed}");
-    let cleaned = state.store.load_core_state(fixture.character_a).await.unwrap();
-    assert!(cleaned.experiences[&owner_dream_id].stream_archived);
-    assert_eq!(
-        cleaned.experiences[&owner_dream_id].summary.as_deref(),
-        Some(note)
-    );
-    assert!(
-        state
-            .store
-            .load_experience_stream(&fixture.character_a.to_string(), owner_dream_id)
-            .await
-            .unwrap()
-            .is_empty(),
-        "selected Dream stream must be evicted"
-    );
-    assert!(
-        !state
-            .store
-            .load_experience_stream(&fixture.character_a.to_string(), fixture.exp_owner_1)
-            .await
-            .unwrap()
-            .is_empty(),
-        "daytime conversation streams must remain hot"
-    );
-    let hits = state
-        .store
-        .search_experiences(
-            fixture.character_a,
-            ExperienceQuery {
-                query: "NOTE".into(),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    assert!(
-        hits.iter().any(|hit| hit.experience_id == owner_dream_id.to_string()),
-        "archived Dream summary must remain searchable"
     );
 }

@@ -1075,6 +1075,14 @@
         .await
         .unwrap();
         assert_eq!(result.stop_reason, DreamStopReason::Cancelled);
+        assert_eq!(
+            result.outcome,
+            super::DreamOutcome::Updated {
+                digested_count: 0,
+                experiences_processed: 0,
+                updated_layers: vec![MemorySlot::Soul],
+            }
+        );
         let (state, stored_events) = store.load_state_and_events(cid).await.unwrap();
         assert_eq!(
             state.memory_content(&MemorySlot::Soul),
