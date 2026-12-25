@@ -10,6 +10,8 @@ import {
   StopIcon,
 } from "../../components/Icons";
 import { MarkdownContent } from "../../components/MarkdownContent";
+import { GroupChatPane, PhoneGroupList } from "../../components/GroupChatPane";
+import { MemberApprovalCard } from "../../components/MemberApprovalCard";
 import { useTimelineScroll } from "../../useTimelineScroll";
 import { saveAndApplyAppearance } from "../../theme";
 import type { AnimusShellProps } from "../types";
@@ -60,7 +62,11 @@ export const CloudraAcidShell: React.FC<AnimusShellProps> = ({
   appearance,
   sections,
   onChangeSections,
-  boards,
+  client,
+  phoneChats,
+  selectedGroupId,
+  onSelectGroup,
+  onOpenCreateGroup,
   characters,
   selectedChar,
   chatItems,
@@ -262,7 +268,13 @@ export const CloudraAcidShell: React.FC<AnimusShellProps> = ({
 
         {/* Character list */}
         <div className="flex-1 overflow-y-auto px-3 pb-4 space-y-1">
-          {boards}
+          <PhoneGroupList
+            t={t}
+            chats={phoneChats}
+            selectedGroupId={selectedGroupId}
+            onSelectGroup={onSelectGroup}
+            onOpenCreateGroup={onOpenCreateGroup}
+          />
           <div
             className="px-2.5 py-1 text-[11px] font-medium tracking-wide"
             style={{ color: ACID.fgMuted }}
@@ -317,6 +329,17 @@ export const CloudraAcidShell: React.FC<AnimusShellProps> = ({
         className="relative flex-1 min-w-0 h-full flex flex-col"
         style={{ backgroundColor: ACID.bg }}
       >
+        {selectedGroupId ? (
+          <GroupChatPane
+            client={client}
+            t={t}
+            characters={characters}
+            chats={phoneChats}
+            selectedGroupId={selectedGroupId}
+            onSelectGroup={onSelectGroup}
+          />
+        ) : (
+          <>
         {dragActive && (
           <div
             className="pointer-events-none absolute inset-4 z-20 rounded-[14px] flex items-center justify-center"
@@ -424,6 +447,16 @@ export const CloudraAcidShell: React.FC<AnimusShellProps> = ({
             )}
 
             {chatItems.map((item) => {
+              if (item.kind === "phone_approval" && item.phoneApproval) {
+                return (
+                  <MemberApprovalCard
+                    key={item.id}
+                    client={client}
+                    approval={item.phoneApproval}
+                    characterName={selectedChar?.display_name}
+                  />
+                );
+              }
               if (item.role === "divider") {
                 return (
                   <div
@@ -683,6 +716,8 @@ export const CloudraAcidShell: React.FC<AnimusShellProps> = ({
             </div>
           </div>
         </form>
+          </>
+        )}
       </main>
       {inspector}
     </div>

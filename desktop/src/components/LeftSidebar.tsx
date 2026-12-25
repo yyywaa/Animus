@@ -1,13 +1,17 @@
 import React, { useState } from "react";
-import type { CharacterConfig } from "@animus/client";
+import type { CharacterConfig, PhoneChatSummary } from "@animus/client";
 import type { Messages } from "../i18n";
 import { PluginSlot } from "../plugins/PluginSlot";
 import type { AnimusShellProps, UiPluginContext, UiPluginDefinition } from "../plugins/types";
 import { CloudIcon, PlusIcon } from "./Icons";
+import { PhoneGroupList } from "./GroupChatPane";
 
 interface LeftSidebarProps {
   t: Messages;
-  boards: React.ReactNode;
+  phoneChats: PhoneChatSummary[];
+  selectedGroupId: string | null;
+  onSelectGroup: (id: string | null) => void;
+  onOpenCreateGroup: () => void;
   characters: CharacterConfig[];
   selectedId: string | null;
   unreadBadge: (character: CharacterConfig) => React.ReactNode;
@@ -20,7 +24,10 @@ interface LeftSidebarProps {
 
 export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   t,
-  boards,
+  phoneChats,
+  selectedGroupId,
+  onSelectGroup,
+  onOpenCreateGroup,
   characters,
   selectedId,
   unreadBadge,
@@ -91,7 +98,6 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
 
       {/* Character list (No Sessions!) */}
       <div className="flex-1 overflow-y-auto p-2 space-y-1">
-        {boards}
         <div className="px-2 py-1 text-[11px] font-mono uppercase tracking-wider text-[var(--fg-muted)]">
           {t.charactersHeading}
         </div>
@@ -120,6 +126,15 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
             );
           })
         )}
+        <div className="pt-2 mt-2 border-t border-[var(--border)]">
+          <PhoneGroupList
+            t={t}
+            chats={phoneChats}
+            selectedGroupId={selectedGroupId}
+            onSelectGroup={onSelectGroup}
+            onOpenCreateGroup={onOpenCreateGroup}
+          />
+        </div>
       </div>
 
       <PluginSlot plugin={activePlugin} slot="sidebar.footer" ctx={pluginCtx} />

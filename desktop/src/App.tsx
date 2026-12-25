@@ -13,6 +13,7 @@ import {
   type NodeConfigPatch,
   type PeerRecord,
   type PeerScope,
+  type PhoneChatSummary,
   type PluginPatch,
   type PluginsOverviewResponse,
   type PublicNodeConfig,
@@ -29,7 +30,8 @@ import { PluginManagerModal } from "./components/PluginManagerModal";
 import { ExperienceSearch } from "./components/ExperienceSearch";
 import { DreamViewModal } from "./components/DreamViewModal";
 import { ChatPane, type ChatTurnItem } from "./components/ChatPane";
-import { Boards } from "./components/Boards";
+import { GroupChatPane } from "./components/GroupChatPane";
+import { CreateGroupDialog } from "./components/GroupSettingsDrawer";
 import { Models } from "./components/Models";
 import { Settings } from "./components/Settings";
 import { Assignments } from "./components/TaskCenter";
@@ -257,6 +259,9 @@ export const App: React.FC = () => {
   const [syncStatus, setSyncStatus] = useState<BackupSyncStatus | null>(null);
 
   const [characters, setCharacters] = useState<CharacterConfig[]>([]);
+  const [phoneChats, setPhoneChats] = useState<PhoneChatSummary[]>([]);
+  const [selectedGroupId, setSelectedGroupId] = useState<string | null>(null);
+  const [createGroupOpen, setCreateGroupOpen] = useState(false);
   const [selectedCharId, setSelectedCharId] = useState<string | null>(null);
   const selectedCharRef = useRef<string | null>(null);
   selectedCharRef.current = selectedCharId;
@@ -270,6 +275,33 @@ export const App: React.FC = () => {
   const characterKey = selectedChar?.character_uuid || selectedCharId;
   const characterKeyRef = useRef(characterKey);
   characterKeyRef.current = characterKey;
+
+  const refreshPhoneChats = useCallback(async () => {
+    try {
+      setPhoneChats(await client.listPhoneChats());
+    } catch {
+      // Phone chats load lazily; node may still be starting.
+    }
+  }, [client]);
+
+  useEffect(() => {
+    if (nodeOnline) void refreshPhoneChats();
+  }, [nodeOnline, refreshPhoneChats]);
+
+  useEffect(() => {
+    if (!nodeOnline) return;
+    const controller = new AbortController();
+    (async () => {
+      try {
+        for await (const _event of client.streamPhoneEvents(controller.signal)) {
+          void refreshPhoneChats();
+        }
+      } catch {
+        // Stream closed or aborted; chats still refresh on open.
+      }
+    })();
+    return () => controller.abort();
+  }, [client, nodeOnline, refreshPhoneChats]);
   const [snapshot, setSnapshot] = useState<{
     key: string;
     memory: CharacterMemorySnapshot | null;
@@ -422,10 +454,19 @@ export const App: React.FC = () => {
   useVisibleReceipts(chatItems, read);
 
   function selectCharacter(id: string) {
+    setSelectedGroupId(null);
     if (id === selectedCharId) {
       document.querySelector("main [data-unread]")?.scrollIntoView({ block: "center" });
     } else {
       setSelectedCharId(id);
+    }
+  }
+
+  function selectGroup(id: string | null) {
+    setSelectedGroupId(id);
+    if (id) {
+      setSelectedCharId(null);
+      void refreshPhoneChats();
     }
   }
 
@@ -1081,7 +1122,11 @@ export const App: React.FC = () => {
     identity,
     peers,
     syncStatus,
-    boards: <Boards client={client} characters={characters} locale={appearance.locale} />,
+    client,
+    phoneChats,
+    selectedGroupId,
+    onSelectGroup: selectGroup,
+    onOpenCreateGroup: () => setCreateGroupOpen(true),
     characters,
     selectedChar,
     memory,
@@ -1318,10 +1363,13 @@ export const App: React.FC = () => {
         ) : (
           <>
             <LeftSidebar
-              boards={shellProps.boards}
               t={t}
+              phoneChats={phoneChats}
+              selectedGroupId={selectedGroupId}
+              onSelectGroup={selectGroup}
+              onOpenCreateGroup={() => setCreateGroupOpen(true)}
               characters={characters}
-              selectedId={selectedCharId}
+              selectedId={selectedGroupId ? null : selectedCharId}
               unreadBadge={unreadBadge}
               onSelect={selectCharacter}
               onCreateCharacter={handleCreateCharacter}
@@ -1330,35 +1378,50 @@ export const App: React.FC = () => {
               pluginCtx={pluginCtx}
             />
 
-            <ChatPane
-              key={characterKey}
-              draft={draft}
-              setDraft={setDraft}
-              t={t}
-              characterName={selectedChar?.display_name ?? ""}
-              onModels={openCharacterModels}
-              model={selectedChar?.model ?? ""}
-              items={chatItems}
-              isStreaming={isStreaming}
-              errorBanner={errorBanner}
-              onDismissError={() => setErrorBanner(null)}
-              rightOpen={sections.rightOpen}
-              onToggleRight={() => handleChangeSections({ rightOpen: !sections.rightOpen })}
-              onSend={(text) => void handleSend(text)}
-              onStop={handleStop}
-              search={!sections.rightOpen && shellProps.search}
-              onRevoke={(ids) => void handleRevoke(ids)}
-              hasOlderExperiences={hasOlderExperiences}
-              loadingOlderExperiences={loadingOlderExperiences}
-              onLoadOlderExperiences={() => void handleLoadOlderExperiences()}
-              attachedFiles={attachedFiles}
-              onPickFiles={handlePickFiles}
-              onAddAttachedFiles={handleAddAttachedFiles}
-              onRemoveAttachedFile={handleRemoveAttachedFile}
-              activePlugin={activePlugin}
-              pluginCtx={pluginCtx}
-            />
-            {inspector}
+            {selectedGroupId ? (
+              <GroupChatPane
+                client={client}
+                t={t}
+                characters={characters}
+                chats={phoneChats}
+                selectedGroupId={selectedGroupId}
+                onSelectGroup={selectGroup}
+                onChatsChanged={refreshPhoneChats}
+              />
+            ) : (
+              <>
+                <ChatPane
+                  key={characterKey}
+                  client={client}
+                  draft={draft}
+                  setDraft={setDraft}
+                  t={t}
+                  characterName={selectedChar?.display_name ?? ""}
+                  onModels={openCharacterModels}
+                  model={selectedChar?.model ?? ""}
+                  items={chatItems}
+                  isStreaming={isStreaming}
+                  errorBanner={errorBanner}
+                  onDismissError={() => setErrorBanner(null)}
+                  rightOpen={sections.rightOpen}
+                  onToggleRight={() => handleChangeSections({ rightOpen: !sections.rightOpen })}
+                  onSend={(text) => void handleSend(text)}
+                  onStop={handleStop}
+                  search={!sections.rightOpen && shellProps.search}
+                  onRevoke={(ids) => void handleRevoke(ids)}
+                  hasOlderExperiences={hasOlderExperiences}
+                  loadingOlderExperiences={loadingOlderExperiences}
+                  onLoadOlderExperiences={() => void handleLoadOlderExperiences()}
+                  attachedFiles={attachedFiles}
+                  onPickFiles={handlePickFiles}
+                  onAddAttachedFiles={handleAddAttachedFiles}
+                  onRemoveAttachedFile={handleRemoveAttachedFile}
+                  activePlugin={activePlugin}
+                  pluginCtx={pluginCtx}
+                />
+                {inspector}
+              </>
+            )}
           </>
         )}
       </div>
@@ -1378,6 +1441,20 @@ export const App: React.FC = () => {
           client={client} refresh={refreshGlobal} onClose={() => setModelScope(null)} />
       )}
       {settingsOpen && <Settings {...shellProps} onClose={() => setSettingsOpen(false)} />}
+      {createGroupOpen && (
+        <CreateGroupDialog
+          client={client}
+          t={t}
+          characters={characters}
+          onClose={() => setCreateGroupOpen(false)}
+          onCreated={(channelId) => {
+            setCreateGroupOpen(false);
+            setSelectedCharId(null);
+            setSelectedGroupId(channelId);
+            void refreshPhoneChats();
+          }}
+        />
+      )}
       {activityModalOpen && (
         <ActivitySpaceModal
           client={client}

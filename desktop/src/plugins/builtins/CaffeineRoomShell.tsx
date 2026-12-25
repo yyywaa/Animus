@@ -2,6 +2,8 @@ import React, { useEffect, useRef, useState } from "react";
 import { saveAndApplyAppearance } from "../../theme";
 import type { AnimusShellProps } from "../types";
 import { MarkdownContent } from "../../components/MarkdownContent";
+import { GroupChatPane, PhoneGroupList } from "../../components/GroupChatPane";
+import { MemberApprovalCard } from "../../components/MemberApprovalCard";
 import { useTimelineScroll } from "../../useTimelineScroll";
 
 type CaffeineMode = "light" | "dark" | "mono";
@@ -16,7 +18,11 @@ export const CaffeineRoomShell: React.FC<AnimusShellProps> = ({
   appearance,
   sections,
   onChangeSections,
-  boards,
+  client,
+  phoneChats,
+  selectedGroupId,
+  onSelectGroup,
+  onOpenCreateGroup,
   characters,
   selectedChar,
   chatItems,
@@ -284,7 +290,13 @@ export const CaffeineRoomShell: React.FC<AnimusShellProps> = ({
           )}
 
           <div className="flex-1 overflow-y-auto p-1.5 space-y-1">
-            {boards}
+            <PhoneGroupList
+              t={t}
+              chats={phoneChats}
+              selectedGroupId={selectedGroupId}
+              onSelectGroup={onSelectGroup}
+              onOpenCreateGroup={onOpenCreateGroup}
+            />
             <div className="px-1.5 py-0.5 text-[12px]" style={{ color: p.comment }}>
               * {t.charactersHeading}
             </div>
@@ -333,6 +345,17 @@ export const CaffeineRoomShell: React.FC<AnimusShellProps> = ({
         onDrop={handleDrop}
         className="relative flex-1 min-w-0 h-full flex flex-col gap-[6px]"
       >
+        {selectedGroupId ? (
+          <GroupChatPane
+            client={client}
+            t={t}
+            characters={characters}
+            chats={phoneChats}
+            selectedGroupId={selectedGroupId}
+            onSelectGroup={onSelectGroup}
+          />
+        ) : (
+          <>
         {dragActive && (
           <div
             className="pointer-events-none absolute inset-2 z-20 flex items-center justify-center"
@@ -436,6 +459,16 @@ export const CaffeineRoomShell: React.FC<AnimusShellProps> = ({
           )}
 
           {chatItems.map((item) => {
+            if (item.kind === "phone_approval" && item.phoneApproval) {
+              return (
+                <MemberApprovalCard
+                  key={item.id}
+                  client={client}
+                  approval={item.phoneApproval}
+                  characterName={selectedChar?.display_name}
+                />
+              );
+            }
             if (item.role === "divider") {
               return (
                 <div
@@ -616,6 +649,8 @@ export const CaffeineRoomShell: React.FC<AnimusShellProps> = ({
             </div>
           </div>
         </form>
+          </>
+        )}
       </main>
       {inspector}
     </div>

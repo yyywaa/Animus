@@ -1,5 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
+import type { AnimusClient } from "@animus/client";
 import type { Messages } from "../i18n";
+import { MemberApprovalCard } from "./MemberApprovalCard";
 import { PluginSlot } from "../plugins/PluginSlot";
 import type { UiPluginContext, UiPluginDefinition } from "../plugins/types";
 import { ChevronIcon, CloseIcon, PaperclipIcon, RevokeIcon, SendIcon, SidebarIcon, StopIcon } from "./Icons";
@@ -9,6 +11,17 @@ import { useTimelineScroll } from "../useTimelineScroll";
 function basename(filePath: string): string {
   const parts = filePath.split(/[/\\]/).filter(Boolean);
   return parts[parts.length - 1] || filePath;
+}
+
+export interface PhoneApprovalCardData {
+  requestId: string;
+  action: "create_group" | "add_member";
+  channelId: string | null;
+  groupName: string;
+  targetMembers: string[];
+  reason: string | null;
+  status: "pending" | "approved" | "rejected";
+  resolvedChannelId: string | null;
 }
 
 export interface ChatTurnItem {
@@ -23,10 +36,13 @@ export interface ChatTurnItem {
   toolLog?: string[];
   revoked?: boolean;
   streaming?: boolean;
+  kind?: "phone_approval";
+  phoneApproval?: PhoneApprovalCardData;
 }
 
 interface ChatPaneProps {
   t: Messages;
+  client: AnimusClient;
   characterName: string;
   model: string;
   onModels: () => void;
@@ -55,6 +71,7 @@ interface ChatPaneProps {
 
 export const ChatPane: React.FC<ChatPaneProps> = ({
   t,
+  client,
   characterName,
   model,
   onModels,
@@ -259,6 +276,17 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                 >
                   {t.revokedMarker}
                 </div>
+              );
+            }
+
+            if (item.kind === "phone_approval" && item.phoneApproval) {
+              return (
+                <MemberApprovalCard
+                  key={item.id}
+                  client={client}
+                  approval={item.phoneApproval}
+                  characterName={characterName}
+                />
               );
             }
 

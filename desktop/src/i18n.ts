@@ -17,6 +17,12 @@ export interface Messages {
   localOnline: string;
   pendingCount: (n: number) => string;
   syncLabel: string;
+  phoneGroupsHeading: string;
+  phoneNewGroup: string;
+  phoneNoGroups: string;
+  phoneGroupBack: string;
+  phoneGroupSettings: string;
+  phonePrivacyWarning: string;
 
   // ChatPane
   noCharacterSelected: string;
@@ -154,6 +160,13 @@ export const MESSAGES: Record<Locale, Messages> = {
     localOnline: "本机在线",
     pendingCount: (n) => `${n} 待传`,
     syncLabel: "同步",
+    phoneGroupsHeading: "群聊",
+    phoneNewGroup: "+ 新建群聊",
+    phoneNoGroups: "暂无群聊",
+    phoneGroupBack: "返回",
+    phoneGroupSettings: "群设置",
+    phonePrivacyWarning:
+      "隐私开放提示：群聊属于开放上下文环境，角色会带着日常记忆与上下文参与对话，群内成员均可看到公开发言。确认将所选成员加入群聊？",
 
     noCharacterSelected: "未选择角色",
     toggleRightCollapse: "收起右侧栏",
@@ -302,6 +315,13 @@ export const MESSAGES: Record<Locale, Messages> = {
     localOnline: "ローカル稼働中",
     pendingCount: (n) => `${n} 件未送信`,
     syncLabel: "同期",
+    phoneGroupsHeading: "グループ",
+    phoneNewGroup: "+ 新しいグループ",
+    phoneNoGroups: "グループなし",
+    phoneGroupBack: "戻る",
+    phoneGroupSettings: "グループ設定",
+    phonePrivacyWarning:
+      "プライバシー注意：グループはオープンな文脈で、キャラクターは日常の記憶と文脈を持って会話に参加し、公開された発言はメンバー全員に見えます。選択したメンバーをグループに追加しますか？",
 
     noCharacterSelected: "キャラクター未選択",
     toggleRightCollapse: "右パネルを閉じる",
@@ -450,6 +470,13 @@ export const MESSAGES: Record<Locale, Messages> = {
     localOnline: "Local online",
     pendingCount: (n) => `${n} pending`,
     syncLabel: "Sync",
+    phoneGroupsHeading: "Groups",
+    phoneNewGroup: "+ New group",
+    phoneNoGroups: "No groups yet",
+    phoneGroupBack: "Back",
+    phoneGroupSettings: "Group settings",
+    phonePrivacyWarning:
+      "Privacy notice: group chats are open-context environments. Characters participate with their everyday memory and context, and all members can see public messages. Add the selected members to this group?",
 
     noCharacterSelected: "No character selected",
     toggleRightCollapse: "Hide inspector",

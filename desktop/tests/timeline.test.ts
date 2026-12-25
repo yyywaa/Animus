@@ -250,3 +250,60 @@ test("selectDirectTimelineExperiences excludes Dream experiences even when marke
 
   assert.deepEqual(selected.map((e) => e.experience_id), ["exp-chat"]);
 });
+
+test("convertEventsToChatItems hides pure [NO_REPLY] proactive placeholders", () => {
+  const events: TimelineEvent[] = [
+    makeAssistantEvent("ev-no-reply", 100, "[NO_REPLY]"),
+    makeAssistantEvent("ev-empty", 200, ""),
+    makeAssistantEvent("ev-real", 300, "Visible reply"),
+  ];
+  const items = convertEventsToChatItems(events, new Set(), "exp-1");
+  assert.deepEqual(
+    items.map((item) => item.text),
+    ["Visible reply"],
+  );
+});
+
+test("convertEventsToChatItems merges an approval request and resolution into one card", () => {
+  const requested: TimelineEvent = {
+    event_id: "ev-req",
+    character_id: "char-1",
+    occurred_at: 100,
+    source_device_id: "mac-1",
+    payload: {
+      type: "phone",
+      action: {
+        kind: "member_approval_requested",
+        request_id: "req-1",
+        action: "create_group",
+        channel_id: null,
+        group_name: "Book Club",
+        target_members: ["character:bob"],
+        reason: "weekly reading",
+      },
+    },
+  };
+  const resolved: TimelineEvent = {
+    event_id: "ev-res",
+    character_id: "char-1",
+    occurred_at: 200,
+    source_device_id: "mac-1",
+    payload: {
+      type: "phone",
+      action: {
+        kind: "member_approval_resolved",
+        request_id: "req-1",
+        approved: true,
+        resolved_channel_id: "chan-1",
+      },
+    },
+  };
+
+  const items = convertEventsToChatItems([requested, resolved], new Set(), "exp-1");
+  assert.equal(items.length, 1);
+  assert.equal(items[0]?.kind, "phone_approval");
+  assert.equal(items[0]?.phoneApproval?.status, "approved");
+  assert.equal(items[0]?.phoneApproval?.groupName, "Book Club");
+  assert.equal(items[0]?.phoneApproval?.resolvedChannelId, "chan-1");
+  assert.deepEqual(items[0]?.eventIds, ["ev-req", "ev-res"]);
+});

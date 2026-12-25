@@ -63,6 +63,7 @@ export function convertEventsToChatItems(
   experienceId: string | null,
 ): ChatTurnItem[] {
   const items: ChatTurnItem[] = [];
+  const approvalIndexes = new Map<string, number>();
 
   for (const ev of events) {
     const isRevoked = revokedIds.has(ev.event_id);
@@ -95,6 +96,12 @@ export function convertEventsToChatItems(
         }
       }
 
+      const rawText = messageParts.join("\n");
+      const trimmed = rawText.trim();
+      const placeholder = trimmed === "" || trimmed === "[NO_REPLY]";
+      if (placeholder && toolLogs.length === 0 && reasoningParts.length === 0) {
+        continue;
+      }
       if (messageParts.length > 0 || toolLogs.length > 0 || reasoningParts.length > 0) {
         items.push({
           id: ev.event_id,
@@ -102,11 +109,58 @@ export function convertEventsToChatItems(
           experienceId: experienceId ?? undefined,
           time: ev.occurred_at,
           role: "assistant",
-          text: messageParts.join("\n"),
+          text: placeholder ? "" : rawText,
           reasoning: reasoningParts.join("\n") || undefined,
           toolLog: toolLogs.length > 0 ? toolLogs : undefined,
           revoked: isRevoked,
         });
+      }
+    } else if (p.type === "phone") {
+      const action = p.action as Record<string, unknown> | undefined;
+      const kind = String(action?.kind ?? "");
+      const requestId = String(action?.request_id ?? "");
+      if (!requestId) continue;
+      if (kind === "member_approval_requested") {
+        const item: ChatTurnItem = {
+          id: ev.event_id,
+          eventIds: [ev.event_id],
+          experienceId: experienceId ?? undefined,
+          time: ev.occurred_at,
+          role: "system",
+          text: "",
+          kind: "phone_approval",
+          phoneApproval: {
+            requestId,
+            action: action?.action === "add_member" ? "add_member" : "create_group",
+            channelId:
+              typeof action?.channel_id === "string" ? action.channel_id : null,
+            groupName: String(action?.group_name ?? ""),
+            targetMembers: Array.isArray(action?.target_members)
+              ? action.target_members.map(String)
+              : [],
+            reason:
+              typeof action?.reason === "string" ? action.reason : null,
+            status: "pending",
+            resolvedChannelId: null,
+          },
+          revoked: isRevoked,
+        };
+        approvalIndexes.set(requestId, items.length);
+        items.push(item);
+      } else if (kind === "member_approval_resolved") {
+        const index = approvalIndexes.get(requestId);
+        if (index === undefined) continue;
+        const item = items[index];
+        if (!item?.phoneApproval) continue;
+        item.phoneApproval = {
+          ...item.phoneApproval,
+          status: action?.approved ? "approved" : "rejected",
+          resolvedChannelId:
+            typeof action?.resolved_channel_id === "string"
+              ? action.resolved_channel_id
+              : null,
+        };
+        item.eventIds = [...item.eventIds, ev.event_id];
       }
     }
   }

@@ -1,5 +1,6 @@
 import type React from "react";
 import type {
+  AnimusClient,
   BackupSyncStatus,
   CharacterConfig,
   CharacterMemorySnapshot,
@@ -7,6 +8,7 @@ import type {
   NetworkIdentity,
   NodeConfigPatch,
   PeerRecord,
+  PhoneChatSummary,
   PublicNodeConfig,
 } from "@animus/client";
 import type { ChatTurnItem } from "../components/ChatPane";
@@ -48,7 +50,11 @@ export interface AnimusShellProps {
   identity: NetworkIdentity | null;
   peers: PeerRecord[];
   syncStatus: BackupSyncStatus | null;
-  boards: React.ReactNode;
+  client: AnimusClient;
+  phoneChats: PhoneChatSummary[];
+  selectedGroupId: string | null;
+  onSelectGroup: (id: string | null) => void;
+  onOpenCreateGroup: () => void;
   characters: CharacterConfig[];
   selectedChar: CharacterConfig | null;
   memory: CharacterMemorySnapshot | null;
