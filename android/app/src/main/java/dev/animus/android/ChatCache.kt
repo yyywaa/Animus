@@ -99,12 +99,19 @@ class AndroidKeystoreCacheCipher(private val alias: String = "animus_chat_cache_
  * Hardware-Keystore-encrypted local cache keyed by `(hostId, characterUuid, experienceId)`.
  * Never writes plaintext JSON to disk.
  */
+data class PendingGroupMessage(
+    val id: String,
+    val channelId: String,
+    val text: String,
+    val createdAt: Long,
+)
+
 class ChatCache(
     private val dir: File,
     private val cipher: CacheCipher,
 ) {
     constructor(context: Context) : this(
-        File(context.cacheDir, "animus_cache_v2").apply { mkdirs() },
+        File(context.filesDir, "animus_cache_v2").apply { mkdirs() },
         AndroidKeystoreCacheCipher(),
     )
 
@@ -250,5 +257,205 @@ class ChatCache(
 
     fun clearStream(hostId: String, characterUuid: String, experienceId: String = "") {
         runCatching { streamFile(hostId, characterUuid, experienceId).delete() }
+    }
+
+    fun loadPhoneChats(hostId: String): List<PhoneChatSummary> {
+        val file = File(dir, "phone_chats_${safeKey(hostId)}.enc")
+        val raw = readEncryptedText(file) ?: return emptyList()
+        return try {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val membersArr = obj.optJSONArray("members")
+                    val members = buildList {
+                        if (membersArr != null) {
+                            for (j in 0 until membersArr.length()) {
+                                val m = membersArr.optString(j)
+                                if (m.isNotBlank()) add(m)
+                            }
+                        }
+                    }
+                    add(
+                        PhoneChatSummary(
+                            channelId = obj.optString("channel_id"),
+                            kind = obj.optString("kind", "group"),
+                            name = obj.optString("name"),
+                            members = members,
+                            admin = if (obj.isNull("admin")) null else obj.optString("admin"),
+                            isAdmin = obj.optBoolean("is_admin"),
+                            dissolved = obj.optBoolean("dissolved"),
+                            policy = NotifyPolicy.fromWire(obj.optString("policy")),
+                            unreadCount = obj.optInt("unread_count"),
+                            lastMessageSender = obj.optString("last_message_sender"),
+                            lastMessageText = obj.optString("last_message_text"),
+                            lastMessageAt = obj.optLong("last_message_at"),
+                            updatedAt = obj.optLong("updated_at"),
+                        )
+                    )
+                }
+            }
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    }
+
+    fun savePhoneChats(hostId: String, items: List<PhoneChatSummary>) {
+        val file = File(dir, "phone_chats_${safeKey(hostId)}.enc")
+        val arr = JSONArray()
+        for (item in items) {
+            arr.put(
+                JSONObject()
+                    .put("channel_id", item.channelId)
+                    .put("kind", item.kind)
+                    .put("name", item.name)
+                    .put("members", JSONArray(item.members))
+                    .put("admin", item.admin ?: JSONObject.NULL)
+                    .put("is_admin", item.isAdmin)
+                    .put("dissolved", item.dissolved)
+                    .put("policy", item.policy.wire)
+                    .put("unread_count", item.unreadCount)
+                    .put("last_message_sender", item.lastMessageSender)
+                    .put("last_message_text", item.lastMessageText)
+                    .put("last_message_at", item.lastMessageAt)
+                    .put("updated_at", item.updatedAt)
+            )
+        }
+        writeEncryptedText(file, arr.toString())
+    }
+
+    fun loadGroupChat(hostId: String, channelId: String): PhoneChatDetail? {
+        val file = File(dir, "phone_group_${safeKey(hostId)}_${safeKey(channelId)}.enc")
+        val raw = readEncryptedText(file) ?: return null
+        return try {
+            val obj = JSONObject(raw)
+            val membersArr = obj.optJSONArray("members")
+            val members = buildList {
+                if (membersArr != null) {
+                    for (i in 0 until membersArr.length()) {
+                        val m = membersArr.optString(i)
+                        if (m.isNotBlank()) add(m)
+                    }
+                }
+            }
+            val timelineArr = obj.optJSONArray("timeline")
+            val timeline = buildList {
+                if (timelineArr != null) {
+                    for (i in 0 until timelineArr.length()) {
+                        val item = timelineArr.optJSONObject(i) ?: continue
+                        val mentionsArr = item.optJSONArray("mentions")
+                        val mentions = buildList {
+                            if (mentionsArr != null) {
+                                for (j in 0 until mentionsArr.length()) {
+                                    val m = mentionsArr.optString(j)
+                                    if (m.isNotBlank()) add(m)
+                                }
+                            }
+                        }
+                        add(
+                            PhoneTimelineItem(
+                                type = item.optString("type"),
+                                eventId = item.optString("event_id"),
+                                occurredAt = item.optLong("occurred_at"),
+                                sender = item.optString("sender"),
+                                text = item.optString("text"),
+                                mentions = mentions,
+                                mentionAll = item.optBoolean("mention_all"),
+                            )
+                        )
+                    }
+                }
+            }
+            PhoneChatDetail(
+                channelId = obj.optString("channel_id", channelId),
+                name = if (obj.isNull("name")) null else obj.optString("name"),
+                members = members,
+                admin = if (obj.isNull("admin")) null else obj.optString("admin"),
+                isAdmin = obj.optBoolean("is_admin"),
+                dissolved = obj.optBoolean("dissolved"),
+                policy = NotifyPolicy.fromWire(obj.optString("policy")),
+                timeline = timeline,
+                hasMore = obj.optBoolean("has_more"),
+            )
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    fun saveGroupChat(hostId: String, detail: PhoneChatDetail) {
+        val file = File(dir, "phone_group_${safeKey(hostId)}_${safeKey(detail.channelId)}.enc")
+        val timelineArr = JSONArray()
+        for (item in detail.timeline.takeLast(200)) {
+            timelineArr.put(
+                JSONObject()
+                    .put("type", item.type)
+                    .put("event_id", item.eventId)
+                    .put("occurred_at", item.occurredAt)
+                    .put("sender", item.sender)
+                    .put("text", item.text)
+                    .put("mentions", JSONArray(item.mentions))
+                    .put("mention_all", item.mentionAll)
+            )
+        }
+        val root = JSONObject()
+            .put("channel_id", detail.channelId)
+            .put("name", detail.name ?: JSONObject.NULL)
+            .put("members", JSONArray(detail.members))
+            .put("admin", detail.admin ?: JSONObject.NULL)
+            .put("is_admin", detail.isAdmin)
+            .put("dissolved", detail.dissolved)
+            .put("policy", detail.policy.wire)
+            .put("timeline", timelineArr)
+            .put("has_more", detail.hasMore)
+        writeEncryptedText(file, root.toString())
+    }
+
+    fun loadPendingGroupMessages(hostId: String): List<PendingGroupMessage> {
+        val file = File(dir, "phone_pending_${safeKey(hostId)}.enc")
+        val raw = readEncryptedText(file) ?: return emptyList()
+        return try {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val id = obj.optString("id")
+                    val channelId = obj.optString("channel_id")
+                    val text = obj.optString("text")
+                    if (id.isNotBlank() && channelId.isNotBlank() && text.isNotBlank()) {
+                        add(
+                            PendingGroupMessage(
+                                id = id,
+                                channelId = channelId,
+                                text = text,
+                                createdAt = obj.optLong("created_at"),
+                            )
+                        )
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    }
+
+    fun savePendingGroupMessages(hostId: String, items: List<PendingGroupMessage>) {
+        val file = File(dir, "phone_pending_${safeKey(hostId)}.enc")
+        val arr = JSONArray()
+        for (item in items) {
+            arr.put(
+                JSONObject()
+                    .put("id", item.id)
+                    .put("channel_id", item.channelId)
+                    .put("text", item.text)
+                    .put("created_at", item.createdAt)
+            )
+        }
+        writeEncryptedText(file, arr.toString())
+    }
+
+    fun clearAll() {
+        runCatching {
+            dir.listFiles()?.forEach { it.delete() }
+        }
     }
 }

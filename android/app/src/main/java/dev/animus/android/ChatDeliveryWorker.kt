@@ -58,7 +58,7 @@ class ChatDeliveryWorker(context: Context, params: WorkerParameters) : Coroutine
             val work = OneTimeWorkRequestBuilder<ChatDeliveryWorker>()
                 .setInputData(Data.Builder().putString("id", id).build())
                 .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
-                .setInitialDelay(30, TimeUnit.SECONDS)
+                .setInitialDelay(5, TimeUnit.SECONDS)
                 .build()
             WorkManager.getInstance(context).enqueueUniqueWork("deliver:$id", ExistingWorkPolicy.KEEP, work)
         }

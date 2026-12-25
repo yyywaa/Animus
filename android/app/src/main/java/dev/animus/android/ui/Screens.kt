@@ -451,8 +451,8 @@ private fun ChatScreen(characterId: String, state: AnimusUiState, vm: AnimusView
                     }
                 },
                 actions = {
-                    if (state.hostOnline && character?.canManage == true) IconButton(onClick = { vm.openCharacterSettings(characterId) }) {
-                        Icon(Icons.Default.Settings, contentDescription = "Settings", tint = AnimusPalette.TextPrimary)
+                    if (state.hostOnline) IconButton(onClick = { vm.openCharacterSettings(characterId) }) {
+                        Icon(Icons.Default.Settings, contentDescription = "Settings & Memory", tint = AnimusPalette.TextPrimary)
                     }
                 },
             )
@@ -513,9 +513,6 @@ private fun ChatScreen(characterId: String, state: AnimusUiState, vm: AnimusView
                 Text("Read only · Direct chat is unavailable", color = AnimusPalette.TextSecondary,
                     modifier = Modifier.padding(16.dp))
                 return@Column
-            }
-            androidx.compose.runtime.key(state.activeHostId, characterId) {
-                VoiceChat(state, characterId, { input = it }, { vm.sendMessage(characterId, it) })
             }
             if (state.pendingRetry) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
@@ -607,6 +604,28 @@ private fun ChatBubble(message: ChatMessage) {
                             fontSize = 12.sp,
                             color = AnimusPalette.TextSecondary,
                             modifier = Modifier.padding(top = 4.dp),
+                        )
+                    }
+                }
+            }
+        }
+
+        if (!isUser && message.toolLogs.isNotEmpty()) {
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = AnimusPalette.SurfaceElevated.copy(alpha = 0.7f),
+                border = BorderStroke(1.dp, AnimusPalette.Border),
+                modifier = Modifier
+                    .widthIn(max = 310.dp)
+                    .padding(bottom = 4.dp),
+            ) {
+                Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    message.toolLogs.forEach { log ->
+                        Text(
+                            text = "⚙ $log",
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = AnimusPalette.Accent,
                         )
                     }
                 }
@@ -729,35 +748,45 @@ private fun CharacterSettingsScreen(characterId: String, state: AnimusUiState, v
                 modifier = Modifier.fillMaxWidth(),
             )
 
-            Button(
-                onClick = {
-                    vm.saveCharacterSettings(
-                        characterId = characterId,
-                        displayName = displayName,
-                        model = model,
-                        baseInstructions = baseInstructions,
-                        reasoningEffort = reasoningEffort,
-                        soulContent = soulText,
-                    )
-                },
-                colors = ButtonDefaults.buttonColors(containerColor = AnimusPalette.Accent, contentColor = AnimusPalette.Bg),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Text("Save Changes", fontWeight = FontWeight.SemiBold)
+            val canManage = character?.canManage == true
+            if (!canManage) {
+                Text(
+                    "当前手机未开启管理员权限，记忆与角色设定为只读查看模式。",
+                    fontSize = 11.sp,
+                    color = AnimusPalette.TextSecondary,
+                )
             }
-
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                OutlinedButton(
-                    onClick = { vm.triggerCompact(characterId) },
-                    modifier = Modifier.weight(1f),
+            if (canManage) {
+                Button(
+                    onClick = {
+                        vm.saveCharacterSettings(
+                            characterId = characterId,
+                            displayName = displayName,
+                            model = model,
+                            baseInstructions = baseInstructions,
+                            reasoningEffort = reasoningEffort,
+                            soulContent = soulText,
+                        )
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = AnimusPalette.Accent, contentColor = AnimusPalette.Bg),
+                    modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Text("Compact", color = AnimusPalette.TextPrimary)
+                    Text("Save Changes", fontWeight = FontWeight.SemiBold)
                 }
-                OutlinedButton(
-                    onClick = { vm.triggerDream(characterId) },
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Text("Dream", color = AnimusPalette.Accent)
+
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedButton(
+                        onClick = { vm.triggerCompact(characterId) },
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text("Compact", color = AnimusPalette.TextPrimary)
+                    }
+                    OutlinedButton(
+                        onClick = { vm.triggerDream(characterId) },
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text("Dream", color = AnimusPalette.Accent)
+                    }
                 }
             }
 
@@ -782,15 +811,17 @@ private fun CharacterSettingsScreen(characterId: String, state: AnimusUiState, v
                 }
             }
 
-            Spacer(Modifier.height(6.dp))
-            OutlinedButton(
-                onClick = { confirmDelete = true },
-                border = BorderStroke(1.dp, AnimusPalette.Danger),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Icon(Icons.Default.Delete, contentDescription = null, tint = AnimusPalette.Danger, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(6.dp))
-                Text("Delete Character", color = AnimusPalette.Danger)
+            if (canManage) {
+                Spacer(Modifier.height(6.dp))
+                OutlinedButton(
+                    onClick = { confirmDelete = true },
+                    border = BorderStroke(1.dp, AnimusPalette.Danger),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(Icons.Default.Delete, contentDescription = null, tint = AnimusPalette.Danger, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Delete Character", color = AnimusPalette.Danger)
+                }
             }
         }
     }
@@ -822,10 +853,11 @@ private fun CharacterSettingsScreen(characterId: String, state: AnimusUiState, v
 @Composable
 private fun PairingSheet(state: AnimusUiState, vm: AnimusViewModel) {
     val clipboard = LocalClipboardManager.current
-    var label by remember { mutableStateOf("") }
-    var endpointInput by remember { mutableStateOf("") }
-    var directAddrInput by remember { mutableStateOf("") }
-    var relayInput by remember { mutableStateOf("") }
+    val active = state.activeHost
+    var label by remember(active?.endpointId) { mutableStateOf(active?.label.orEmpty()) }
+    var endpointInput by remember(active?.endpointId) { mutableStateOf(active?.endpointId.orEmpty()) }
+    var directAddrInput by remember(active?.endpointId) { mutableStateOf(active?.directAddr.orEmpty()) }
+    var relayInput by remember(active?.endpointId) { mutableStateOf(active?.relayUrl.orEmpty()) }
 
     ModalBottomSheet(
         onDismissRequest = { vm.setPairingSheet(false) },
@@ -834,11 +866,30 @@ private fun PairingSheet(state: AnimusUiState, vm: AnimusViewModel) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 18.dp)
                 .padding(bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text("Iroh P2P Node Pairing", fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = AnimusPalette.TextPrimary)
+            Text("节点配置与离线缓存", fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = AnimusPalette.TextPrimary)
+
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                OutlinedButton(
+                    onClick = { vm.retryPendingGroupMessages() },
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text(
+                        if (state.pendingGroupCount > 0) "重试待发 (${state.pendingGroupCount})" else "检查待发消息",
+                        fontSize = 12.sp,
+                    )
+                }
+                OutlinedButton(
+                    onClick = { vm.clearLocalCache() },
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text("清除本地缓存", fontSize = 12.sp)
+                }
+            }
 
             state.activeHost?.let { NotificationSettings(it, state.characters) }
             ScanInvitation(state.localEndpointId) { id, addresses ->
@@ -1388,6 +1439,28 @@ private fun GroupTimelineRow(item: PhoneTimelineItem, characters: List<Character
             color = AnimusPalette.TextSecondary,
         )
         Spacer(Modifier.height(2.dp))
+        if (!isUser && message.toolLogs.isNotEmpty()) {
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = AnimusPalette.SurfaceElevated.copy(alpha = 0.7f),
+                border = BorderStroke(1.dp, AnimusPalette.Border),
+                modifier = Modifier
+                    .widthIn(max = 310.dp)
+                    .padding(bottom = 4.dp),
+            ) {
+                Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    message.toolLogs.forEach { log ->
+                        Text(
+                            text = "⚙ $log",
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = AnimusPalette.Accent,
+                        )
+                    }
+                }
+            }
+        }
+
         Surface(
             shape = RoundedCornerShape(14.dp),
             color = if (own) AnimusPalette.UserBubble else AnimusPalette.Surface,

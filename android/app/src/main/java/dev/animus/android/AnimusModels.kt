@@ -61,7 +61,8 @@ data class ChatMessage(
     val role: String, // "user" | "assistant" | "trigger"
     val content: String,
     val reasoning: String = "",
-    val occurredAt: Long = 0L,
+    val toolLogs: List<String> = emptyList(),
+    val occurredAt: Long = System.currentTimeMillis(),
     val isStreaming: Boolean = false,
     val speakerUserId: String? = null,
     val experienceId: String = "",

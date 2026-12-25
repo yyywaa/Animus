@@ -221,6 +221,43 @@ async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
     std::future::pending::<()>().await;
 }
 
+fn describe_tool_call(tool_name: &str, arguments_json: &str) -> String {
+    if tool_name != RUN_JS_TOOL_NAME {
+        return tool_name.to_string();
+    }
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(arguments_json) else {
+        return tool_name.to_string();
+    };
+    let Some(code) = val.get("code").and_then(|v| v.as_str()) else {
+        return tool_name.to_string();
+    };
+    let mut found: Vec<String> = Vec::new();
+    let mut rest = code;
+    while let Some(idx) = rest.find("callTool") {
+        rest = &rest[idx + "callTool".len()..];
+        let trimmed = rest.trim_start();
+        let Some(after_paren) = trimmed.strip_prefix('(') else {
+            continue;
+        };
+        let arg = after_paren.trim_start();
+        let Some(quote) = arg.chars().next().filter(|c| *c == '"' || *c == '\'' || *c == '`') else {
+            continue;
+        };
+        let inner = &arg[quote.len_utf8()..];
+        if let Some(end) = inner.find(quote) {
+            let name = inner[..end].trim();
+            if !name.is_empty() && !found.iter().any(|s| s == name) {
+                found.push(name.to_string());
+            }
+        }
+    }
+    if found.is_empty() {
+        tool_name.to_string()
+    } else {
+        found.join(", ")
+    }
+}
+
 fn is_silent_proactive_text(text: &str) -> bool {
     let trimmed = text.trim();
     trimmed.is_empty() || trimmed == "[NO_REPLY]"
@@ -1217,7 +1254,7 @@ impl CharacterRuntime {
                             .send(RuntimeStreamEvent::ToolStarted {
                                 step: step_idx,
                                 call_id: call_id.clone(),
-                                tool_name: tool_name.clone(),
+                                tool_name: describe_tool_call(tool_name, arguments_json),
                                 arguments_json: arguments_json.clone(),
                             })
                             .await;

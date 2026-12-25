@@ -57,6 +57,24 @@ export function selectDirectTimelineExperiences(
   });
 }
 
+function describeToolCall(toolName: string, argsJson?: unknown): string {
+  if (toolName !== "run_js" || typeof argsJson !== "string") return toolName;
+  try {
+    const parsed = JSON.parse(argsJson) as { code?: unknown };
+    if (typeof parsed?.code !== "string") return toolName;
+    const names: string[] = [];
+    const re = /callTool\s*\(\s*["'`]([^"'`]+)["'`]/g;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(parsed.code)) !== null) {
+      const name = m[1]?.trim();
+      if (name && !names.includes(name)) names.push(name);
+    }
+    return names.length > 0 ? names.join(", ") : toolName;
+  } catch {
+    return toolName;
+  }
+}
+
 export function convertEventsToChatItems(
   events: TimelineEvent[],
   revokedIds: ReadonlySet<string>,
@@ -90,7 +108,11 @@ export function convertEventsToChatItems(
         if (out.type === "reasoning" && Array.isArray(out.summary)) {
           reasoningParts.push(...out.summary.map(String));
         } else if (out.type === "tool_call") {
-          toolLogs.push(`call ${String(out.tool_name ?? "tool")}`);
+          const name = describeToolCall(
+            String(out.tool_name ?? "tool"),
+            out.arguments_json,
+          );
+          toolLogs.push(`call ${name}`);
         } else if (out.type === "message") {
           messageParts.push(String(out.text ?? ""));
         }

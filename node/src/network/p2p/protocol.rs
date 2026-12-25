@@ -204,6 +204,7 @@ impl RpcRequest {
                 "file_offers" | "file_download" => PeerScope::FileCollect,
                 "list_inbox" | "read_inbox" | "wait_inbox" => PeerScope::ClientInbox,
                 "list_characters"
+                | "get_memory"
                 | "get_active_stream"
                 | "get_experience_stream"
                 | "list_experiences"
@@ -219,8 +220,7 @@ impl RpcRequest {
                 | "phone_resolve_approval"
                 | "phone_wait_updates"
                 | "phone_deliver_invite" => PeerScope::ClientChat,
-                "get_memory"
-                | "put_memory"
+                "put_memory"
                 | "create_character"
                 | "patch_character"
                 | "delete_character"

@@ -53,6 +53,7 @@ data class AnimusUiState(
     val activeGroupChat: PhoneChatDetail? = null,
     val phoneApprovals: List<PhoneApprovalItem> = emptyList(),
     val groupLoading: Boolean = false,
+    val pendingGroupCount: Int = 0,
 ) {
     val activeHost: PairedHost?
         get() = hosts.firstOrNull { it.endpointId == activeHostId } ?: hosts.firstOrNull()
@@ -345,12 +346,24 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
 
     fun refreshPhoneChats() {
         val host = _ui.value.activeHost ?: return
+        val cachedChats = cache.loadPhoneChats(host.endpointId)
+        val pendingCount = cache.loadPendingGroupMessages(host.endpointId).size
+        _ui.update { state ->
+            state.copy(
+                phoneChats = if (state.phoneChats.isEmpty()) cachedChats else state.phoneChats,
+                pendingGroupCount = pendingCount,
+            )
+        }
         if (!_ui.value.hostOnline) return
         viewModelScope.launch {
             IrohBridge.phoneListChats(host.endpointId, host.directAddr)
                 .onSuccess { data ->
                     val chats = parsePhoneChats(data.optJSONArray("chats"))
+                    cache.savePhoneChats(host.endpointId, chats)
                     _ui.update { it.copy(phoneChats = chats) }
+                    if (cache.loadPendingGroupMessages(host.endpointId).isNotEmpty()) {
+                        retryPendingGroupMessages(silent = true)
+                    }
                 }
         }
     }
@@ -398,17 +411,39 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    private fun mergePendingIntoDetail(hostId: String, detail: PhoneChatDetail): PhoneChatDetail {
+        val pending = cache.loadPendingGroupMessages(hostId).filter { it.channelId == detail.channelId }
+        if (pending.isEmpty()) return detail
+        val existingIds = detail.timeline.mapTo(mutableSetOf()) { it.eventId }
+        val extra = pending
+            .filter { !existingIds.contains(it.id) }
+            .map { item ->
+                PhoneTimelineItem(
+                    type = "message",
+                    eventId = item.id,
+                    occurredAt = item.createdAt,
+                    sender = "user:local",
+                    text = "${item.text}\n[待发送 · 点击主机设置重试]",
+                    mentions = emptyList(),
+                    mentionAll = false,
+                )
+            }
+        return if (extra.isEmpty()) detail else detail.copy(timeline = detail.timeline + extra)
+    }
+
     fun openGroup(groupId: String) {
+        val host = _ui.value.activeHost
+        val cached = host?.let { cache.loadGroupChat(it.endpointId, groupId)?.let { d -> mergePendingIntoDetail(it.endpointId, d) } }
         _ui.update {
             it.copy(
                 route = ScreenRoute.GroupChat(groupId),
-                activeGroupChat = null,
-                groupLoading = true,
+                activeGroupChat = cached,
+                groupLoading = cached == null,
                 mainTab = 1,
                 errorBanner = null,
             )
         }
-        loadGroupChat(groupId)
+        loadGroupChat(groupId, silent = cached != null)
     }
 
     fun openGroupSettings(groupId: String) {
@@ -423,6 +458,8 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
             IrohBridge.phoneGetChat(host.endpointId, groupId, directAddr = host.directAddr)
                 .onSuccess { data ->
                     val detail = parsePhoneChatDetail(data)
+                    cache.saveGroupChat(host.endpointId, detail)
+                    val merged = mergePendingIntoDetail(host.endpointId, detail)
                     val activeId = when (val route = _ui.value.route) {
                         is ScreenRoute.GroupChat -> route.channelId
                         is ScreenRoute.GroupSettings -> route.channelId
@@ -431,7 +468,7 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
                     if (activeId == groupId) {
                         _ui.update {
                             it.copy(
-                                activeGroupChat = detail,
+                                activeGroupChat = merged,
                                 groupLoading = false,
                                 errorBanner = null,
                             )
@@ -469,21 +506,91 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
         val text = rawText.trim()
         if (text.isEmpty()) return false
         val host = _ui.value.activeHost ?: return false
+        val msgId = UUID.randomUUID().toString()
+        val now = System.currentTimeMillis()
+        val item = PendingGroupMessage(id = msgId, channelId = groupId, text = text, createdAt = now)
+        val queue = cache.loadPendingGroupMessages(host.endpointId) + item
+        cache.savePendingGroupMessages(host.endpointId, queue)
+        _ui.update { state ->
+            val updatedDetail = state.activeGroupChat?.takeIf { it.channelId == groupId }?.let {
+                mergePendingIntoDetail(host.endpointId, it)
+            }
+            state.copy(
+                activeGroupChat = updatedDetail ?: state.activeGroupChat,
+                pendingGroupCount = queue.size,
+                errorBanner = null,
+            )
+        }
         viewModelScope.launch {
             IrohBridge.phoneSendMessage(
                 host.endpointId,
                 groupId,
-                UUID.randomUUID().toString(),
+                msgId,
                 text,
                 directAddr = host.directAddr,
             ).onSuccess {
+                val remaining = cache.loadPendingGroupMessages(host.endpointId).filterNot { it.id == msgId }
+                cache.savePendingGroupMessages(host.endpointId, remaining)
+                _ui.update { it.copy(pendingGroupCount = remaining.size) }
                 loadGroupChat(groupId, silent = true)
                 refreshPhoneChats()
             }.onFailure { err ->
-                _ui.update { it.copy(errorBanner = err.message) }
+                _ui.update {
+                    it.copy(
+                        errorBanner = "发送暂存本地，待网络恢复自动重试：${err.message ?: "offline"}",
+                    )
+                }
             }
         }
         return true
+    }
+
+    fun retryPendingGroupMessages(silent: Boolean = false) {
+        val host = _ui.value.activeHost ?: return
+        val pending = cache.loadPendingGroupMessages(host.endpointId)
+        if (pending.isEmpty()) {
+            if (!silent) _ui.update { it.copy(statusBanner = "没有待重发的离线群消息") }
+            return
+        }
+        viewModelScope.launch {
+            var remaining = pending.toMutableList()
+            var delivered = 0
+            for (item in pending) {
+                val res = IrohBridge.phoneSendMessage(
+                    host.endpointId,
+                    item.channelId,
+                    item.id,
+                    item.text,
+                    directAddr = host.directAddr,
+                )
+                if (res.isSuccess) {
+                    remaining = remaining.filterNot { it.id == item.id }.toMutableList()
+                    cache.savePendingGroupMessages(host.endpointId, remaining)
+                    delivered++
+                }
+            }
+            _ui.update {
+                it.copy(
+                    pendingGroupCount = remaining.size,
+                    statusBanner = if (!silent && delivered > 0) "已补发 $delivered 条离线消息" else it.statusBanner,
+                )
+            }
+            if (delivered > 0) {
+                refreshPhoneChats()
+                val route = _ui.value.route
+                if (route is ScreenRoute.GroupChat) loadGroupChat(route.channelId, silent = true)
+            }
+        }
+    }
+
+    fun clearLocalCache() {
+        cache.clearAll()
+        _ui.update {
+            it.copy(
+                pendingGroupCount = 0,
+                statusBanner = "已清除本地加密缓存",
+            )
+        }
     }
 
     fun setGroupPolicy(groupId: String, policy: NotifyPolicy) {
@@ -926,6 +1033,35 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
                                     msg.copy(content = msg.content + delta)
                                 } else {
                                     msg
+                                }
+                            }
+                            state.copy(messages = updated)
+                        }
+                    }
+                    "tool_started" -> {
+                        val toolName = ev.optString("tool_name", "tool")
+                        _ui.update { state ->
+                            val updated = state.messages.map { msg ->
+                                if (msg.id != assistantMsgId) msg
+                                else msg.copy(toolLogs = msg.toolLogs + "running $toolName…")
+                            }
+                            state.copy(messages = updated)
+                        }
+                    }
+                    "tool_finished" -> {
+                        val isError = ev.optBoolean("is_error", false)
+                        _ui.update { state ->
+                            val updated = state.messages.map { msg ->
+                                if (msg.id != assistantMsgId || msg.toolLogs.isEmpty()) msg
+                                else {
+                                    val last = msg.toolLogs.last()
+                                    val replaced = if (last.startsWith("running ")) {
+                                        val name = last.removePrefix("running ").removeSuffix("…")
+                                        if (isError) "failed $name" else "done $name"
+                                    } else {
+                                        last
+                                    }
+                                    msg.copy(toolLogs = msg.toolLogs.dropLast(1) + replaced)
                                 }
                             }
                             state.copy(messages = updated)
