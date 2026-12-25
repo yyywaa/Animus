@@ -1573,7 +1573,7 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
         };
         if conn.backend == crate::runtime::config::ModelBackend::Agy {
             return Arc::new(crate::runtime::llm::acp::Agy::new(
-                cfg.workspace_root, cfg.llm.policy, self.store.clone(), self.budget_gate.clone(),
+                self.paths.root().join("acp"), cfg.llm.policy, self.store.clone(), self.budget_gate.clone(),
             ));
         }
         let client = ResponsesClient::new(conn.base_url, conn.api_key)

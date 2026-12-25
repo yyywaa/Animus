@@ -10,7 +10,7 @@ use std::{path::{Path, PathBuf}, process::Stdio, sync::{Arc, Mutex}, time::Durat
 use tokio::{io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines}, process::{Child, ChildStdin, ChildStdout, Command}, sync::mpsc, time::timeout};
 
 pub(crate) struct Agy {
-    cwd: PathBuf,
+    root: PathBuf,
     meter: Meter,
     warm: Mutex<Option<Session>>,
     #[cfg(test)]
@@ -19,25 +19,33 @@ pub(crate) struct Agy {
 
 impl Agy {
     #[cfg(not(test))]
-    pub(crate) fn new(cwd: PathBuf, policy: ModelPolicy, store: crate::storage::StoreHandle,
+    pub(crate) fn new(root: PathBuf, policy: ModelPolicy, store: crate::storage::StoreHandle,
         gate: Arc<tokio::sync::Mutex<()>>) -> Self {
-        Self { cwd, meter: Meter { policy, store, gate }, warm: Mutex::new(None) }
+        Self { root, meter: Meter { policy, store, gate }, warm: Mutex::new(None) }
     }
 
     #[cfg(test)]
-    pub(crate) fn new(cwd: PathBuf, policy: ModelPolicy, store: crate::storage::StoreHandle,
+    pub(crate) fn new(root: PathBuf, policy: ModelPolicy, store: crate::storage::StoreHandle,
         gate: Arc<tokio::sync::Mutex<()>>) -> Self {
         Self {
-            cwd,
+            root,
             meter: Meter { policy, store, gate },
             warm: Mutex::new(None),
             test_script: None,
         }
     }
 
+    fn workspace_dir(&self) -> PathBuf {
+        self.root.join("workspace")
+    }
+
+    fn gemini_dir(&self) -> PathBuf {
+        self.root.join("gemini")
+    }
+
     /// Fully configured ACP child command. Tests can substitute the offline
     /// Python ACP fixture without touching `Agy.warm` or a real CLI.
-    fn command(&self) -> Command {
+    fn command(&self, gemini_dir: &Path) -> Command {
         #[cfg(test)]
         if let Some(script) = &self.test_script {
             let mut cmd = Command::new("python3");
@@ -51,6 +59,7 @@ impl Agy {
             "--sandbox",
             "--include-default-customizations=false",
         ]);
+        cmd.arg("--gemini-dir").arg(gemini_dir);
         cmd
     }
 
@@ -61,7 +70,18 @@ impl Agy {
         effort: Option<&str>,
         tools: &[Value],
     ) -> Result<Session, String> {
-        Session::open_with(self.command(), &self.cwd, key, model, effort, tools).await
+        // Isolate agy acp from both the user's global ~/.gemini/config (AGENTS.md,
+        // plugins, hooks, MCP servers) and the node's workspace_root (repo AGENTS.md).
+        let workspace_dir = self.workspace_dir();
+        let gemini_dir = self.gemini_dir();
+        std::fs::create_dir_all(&workspace_dir)
+            .map_err(|e| format!("ACP workspace dir: {e}"))?;
+        std::fs::create_dir_all(&gemini_dir)
+            .map_err(|e| format!("ACP gemini dir: {e}"))?;
+        let gemini_dir = gemini_dir
+            .canonicalize()
+            .map_err(|e| format!("ACP gemini dir: {e}"))?;
+        Session::open_with(self.command(&gemini_dir), &workspace_dir, key, model, effort, tools).await
     }
 
     async fn run(&self, req: ModelRequest<'_>, tools: &[Value], tx: Option<mpsc::Sender<StreamDelta>>)
@@ -595,7 +615,7 @@ mod tests {
             gate: Arc::new(tokio::sync::Mutex::new(())),
         };
         let agy = Agy {
-            cwd: root.clone(),
+            root: root.clone(),
             meter,
             warm: Mutex::new(None),
             test_script: Some(script.to_string()),
@@ -852,6 +872,28 @@ mod tests {
             agy.warm.lock().unwrap().is_none(),
             "dreaming must never populate the warm chat session"
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn acp_command_isolates_gemini_dir_and_workspace() {
+        let (root, mut agy, _store) = test_agy(include_str!("acp/fake_dream.py")).await;
+        agy.test_script = None;
+        let gemini_dir = agy.gemini_dir();
+        let cmd = agy.command(&gemini_dir);
+        let args: Vec<String> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.iter().any(|a| a == "--include-default-customizations=false"));
+        let idx = args
+            .iter()
+            .position(|a| a == "--gemini-dir")
+            .expect("must pass --gemini-dir");
+        assert_eq!(args.get(idx + 1).map(String::as_str), Some(gemini_dir.to_string_lossy().as_ref()));
+        assert_eq!(agy.workspace_dir(), root.join("workspace"));
         let _ = std::fs::remove_dir_all(root);
     }
 
