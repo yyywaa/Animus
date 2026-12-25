@@ -502,7 +502,8 @@ fn format_push_prompt(
         NotifyPolicy::Muted => "屏蔽",
     };
     let mut prompt = format!(
-        "[手机消息提醒] {kind_label}「{name}」（你的推送设置：{policy_label}）收到 {} 条新消息：\n",
+        "[手机消息提醒] {kind_label}「{name}」（channel_id: {}，你的推送设置：{policy_label}）收到 {} 条新消息：\n",
+        channel.id,
         messages.len()
     );
     for message in messages {
