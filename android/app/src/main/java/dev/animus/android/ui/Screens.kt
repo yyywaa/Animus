@@ -77,6 +77,10 @@ import dev.animus.android.AnimusUiState
 import dev.animus.android.AnimusViewModel
 import dev.animus.android.CharacterItem
 import dev.animus.android.ChatMessage
+import dev.animus.android.NotifyPolicy
+import dev.animus.android.PhoneApprovalItem
+import dev.animus.android.PhoneChatSummary
+import dev.animus.android.PhoneTimelineItem
 import dev.animus.android.ScreenRoute
 
 @Composable
@@ -99,6 +103,16 @@ fun AnimusApp(viewModel: AnimusViewModel) {
                     state = state,
                     vm = viewModel,
                 )
+                is ScreenRoute.GroupChat -> GroupChatScreen(
+                    channelId = route.channelId,
+                    state = state,
+                    vm = viewModel,
+                )
+                is ScreenRoute.GroupSettings -> GroupSettingsScreen(
+                    channelId = route.channelId,
+                    state = state,
+                    vm = viewModel,
+                )
             }
 
             if (state.showPairingSheet) {
@@ -109,6 +123,9 @@ fun AnimusApp(viewModel: AnimusViewModel) {
                     onDismiss = { viewModel.setCreateCharDialog(false) },
                     onCreate = { id, name, instr -> viewModel.createCharacter(id, name, instr) },
                 )
+            }
+            if (state.showCreateGroupDialog) {
+                CreateGroupDialog(state = state, vm = viewModel)
             }
         }
     }
@@ -180,6 +197,33 @@ private fun CharacterListScreen(state: AnimusUiState, vm: AnimusViewModel, proac
             StatusBanners(state = state, vm = vm)
             state.activeHost?.let { FileCenter(it) }
 
+            if (state.activeHost != null) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 12.dp, bottom = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    FilterChip(
+                        selected = state.mainTab == 0,
+                        onClick = { vm.setMainTab(0) },
+                        label = { Text("角色") },
+                    )
+                    FilterChip(
+                        selected = state.mainTab == 1,
+                        onClick = { vm.setMainTab(1) },
+                        label = { Text("群聊") },
+                    )
+                    Spacer(Modifier.weight(1f))
+                    if (state.mainTab == 1 && state.hostOnline) {
+                        TextButton(onClick = { vm.setShowCreateGroupDialog(true) }) {
+                            Text("+ 新建群聊")
+                        }
+                    }
+                }
+            }
+
             if (state.activeHost == null) {
                 Spacer(Modifier.height(16.dp))
                 Surface(
@@ -234,6 +278,8 @@ private fun CharacterListScreen(state: AnimusUiState, vm: AnimusViewModel, proac
                         }
                     }
                 }
+            } else if (state.mainTab == 1) {
+                GroupListContent(state, vm)
             } else if (state.loading && state.characters.isEmpty()) {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     CircularProgressIndicator(color = AnimusPalette.Accent, strokeWidth = 2.dp)
@@ -343,6 +389,10 @@ private fun ChatScreen(characterId: String, state: AnimusUiState, vm: AnimusView
     val listState = rememberLazyListState()
 
     val incoming = proactive.filter { it.uuid == character?.characterUuid }
+    val approvals = state.phoneApprovals.filter { approval ->
+        approval.status == "pending" &&
+            (approval.characterUuid == character?.characterUuid || approval.characterId == characterId)
+    }
     state.activeHost?.let { MarkVisibleRead(it, listState, incoming) }
     // Keep fetched messages separate from the history cursor and offline cache.
     val displayed = remember(state.messages, incoming) {
@@ -356,9 +406,10 @@ private fun ChatScreen(characterId: String, state: AnimusUiState, vm: AnimusView
         items
     }
     val lastMsg = displayed.lastOrNull()
-    LaunchedEffect(characterId, lastMsg?.id, lastMsg?.content?.length) {
+    LaunchedEffect(characterId, lastMsg?.id, lastMsg?.content?.length, approvals.size) {
         if (displayed.isNotEmpty()) {
-            listState.animateScrollToItem(displayed.lastIndex + if (state.hasMoreMessages || state.loadingOlder) 1 else 0)
+            val leading = approvals.size + if (state.hasMoreMessages || state.loadingOlder) 1 else 0
+            listState.animateScrollToItem(displayed.lastIndex + leading)
         }
     }
 
@@ -448,6 +499,9 @@ private fun ChatScreen(characterId: String, state: AnimusUiState, vm: AnimusView
                             }
                         }
                     }
+                }
+                items(approvals, key = { "approval-${it.requestId}" }) { approval ->
+                    PhoneApprovalCard(approval, vm)
                 }
                 items(displayed, key = { it.id }) { msg ->
                     ChatBubble(msg)
@@ -958,6 +1012,649 @@ private fun StatusBanners(state: AnimusUiState, vm: AnimusViewModel, modifier: M
                     .clickable { vm.dismissStatus() },
             ) {
                 Text(msg, color = AnimusPalette.Accent, fontSize = 12.sp, modifier = Modifier.padding(10.dp))
+            }
+        }
+    }
+}
+
+private fun participantShort(participant: String): String =
+    participant.removePrefix("character:").removePrefix("user:")
+
+private fun memberDisplay(participant: String, characters: List<CharacterItem>): String {
+    if (participant.startsWith("user:")) return "你"
+    if (participant.startsWith("character:")) {
+        val id = participant.removePrefix("character:")
+        return characters.firstOrNull { it.characterId == id || it.characterUuid == id }?.displayName ?: id
+    }
+    return participant
+}
+
+@Composable
+private fun GroupListContent(state: AnimusUiState, vm: AnimusViewModel) {
+    if (state.phoneChats.isEmpty()) {
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("暂无群聊", color = AnimusPalette.TextSecondary, fontSize = 14.sp)
+                OutlinedButton(onClick = { vm.refreshPhoneChats() }) {
+                    Text("刷新", color = AnimusPalette.Accent)
+                }
+            }
+        }
+        return
+    }
+    LazyColumn(
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+        contentPadding = PaddingValues(top = 8.dp, bottom = 24.dp),
+        modifier = Modifier.fillMaxSize(),
+    ) {
+        items(state.phoneChats, key = { it.channelId }) { chat ->
+            GroupCard(chat, state.characters) { vm.openGroup(chat.channelId) }
+        }
+    }
+}
+
+@Composable
+private fun GroupCard(chat: PhoneChatSummary, characters: List<CharacterItem>, onClick: () -> Unit) {
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = AnimusPalette.Surface,
+        border = BorderStroke(1.dp, AnimusPalette.Border),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick),
+    ) {
+        Row(
+            modifier = Modifier.padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(CircleShape)
+                    .background(AnimusPalette.AccentMuted),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = chat.name.take(1).uppercase(),
+                    color = AnimusPalette.Accent,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 18.sp,
+                )
+            }
+            if (chat.unreadCount > 0) Badge { Text(chat.unreadCount.toString()) }
+            Spacer(Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = chat.name,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 16.sp,
+                        color = AnimusPalette.TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (chat.policy != NotifyPolicy.NORMAL) {
+                        Text(
+                            text = when (chat.policy) {
+                                NotifyPolicy.SPECIAL_CARE -> "★"
+                                NotifyPolicy.DO_NOT_DISTURB -> "🔕"
+                                NotifyPolicy.MUTED -> "🔇"
+                                NotifyPolicy.NORMAL -> ""
+                            },
+                            fontSize = 11.sp,
+                            color = AnimusPalette.TextSecondary,
+                        )
+                    }
+                }
+                Spacer(Modifier.height(3.dp))
+                Text(
+                    text = if (chat.lastMessageText.isNotBlank()) {
+                        "${memberDisplay(chat.lastMessageSender, characters)}: ${chat.lastMessageText}"
+                    } else {
+                        "暂无消息"
+                    },
+                    fontSize = 13.sp,
+                    color = AnimusPalette.TextSecondary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun CreateGroupDialog(state: AnimusUiState, vm: AnimusViewModel) {
+    var name by remember { mutableStateOf("") }
+    var selected by remember { mutableStateOf(setOf<String>()) }
+    var acknowledged by remember { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = { vm.setShowCreateGroupDialog(false) },
+        title = { Text("新建群聊") },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text("群聊名称") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Text("选择本机角色", fontSize = 12.sp, color = AnimusPalette.TextSecondary)
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    state.characters.forEach { ch ->
+                        val id = ch.characterId.ifBlank { ch.characterUuid }
+                        FilterChip(
+                            selected = selected.contains(id),
+                            onClick = {
+                                selected = if (selected.contains(id)) selected - id else selected + id
+                                acknowledged = false
+                            },
+                            label = { Text(ch.displayName) },
+                        )
+                    }
+                }
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = AnimusPalette.AccentMuted,
+                    border = BorderStroke(1.dp, AnimusPalette.Accent),
+                ) {
+                    Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            "隐私开放提示：群聊属于开放上下文环境，角色会带着日常记忆与上下文参与对话，群内成员均可看到公开发言。确认将所选成员加入群聊？",
+                            fontSize = 12.sp,
+                            color = AnimusPalette.TextPrimary,
+                            lineHeight = 18.sp,
+                        )
+                        FilterChip(
+                            selected = acknowledged,
+                            onClick = { acknowledged = !acknowledged },
+                            label = { Text("我已经确认群聊是开放上下文环境") },
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = name.isNotBlank() && selected.isNotEmpty() && acknowledged,
+                onClick = { vm.createGroup(name, selected.toList()) },
+            ) {
+                Text("创建群聊")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = { vm.setShowCreateGroupDialog(false) }) {
+                Text("取消")
+            }
+        },
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun GroupChatScreen(channelId: String, state: AnimusUiState, vm: AnimusViewModel) {
+    val detail = state.activeGroupChat?.takeIf { it.channelId == channelId }
+    var input by remember { mutableStateOf("") }
+    var showMentions by remember { mutableStateOf(false) }
+    val listState = rememberLazyListState()
+
+    LaunchedEffect(channelId) { vm.loadGroupChat(channelId, silent = true) }
+    val timelineCount = detail?.timeline?.size ?: 0
+    LaunchedEffect(timelineCount) {
+        if (timelineCount > 0) listState.animateScrollToItem(timelineCount - 1)
+    }
+
+    Scaffold(
+        containerColor = AnimusPalette.Bg,
+        topBar = {
+            TopAppBar(
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = AnimusPalette.Surface,
+                    titleContentColor = AnimusPalette.TextPrimary,
+                ),
+                navigationIcon = {
+                    IconButton(onClick = { vm.navigateBack() }) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = AnimusPalette.TextPrimary)
+                    }
+                },
+                title = {
+                    Column {
+                        Text(
+                            text = detail?.name ?: "群聊",
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = "${detail?.members?.size ?: 0} 人",
+                            fontSize = 11.sp,
+                            color = AnimusPalette.TextSecondary,
+                        )
+                    }
+                },
+                actions = {
+                    IconButton(onClick = { vm.openGroupSettings(channelId) }) {
+                        Icon(Icons.Default.Settings, contentDescription = "Group settings", tint = AnimusPalette.TextPrimary)
+                    }
+                },
+            )
+        },
+    ) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+                .imePadding()
+                .navigationBarsPadding(),
+        ) {
+            StatusBanners(state = state, vm = vm, modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp))
+
+            if (state.groupLoading && detail == null) {
+                Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(color = AnimusPalette.Accent, strokeWidth = 2.dp)
+                }
+            } else {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    items(detail?.timeline.orEmpty(), key = { it.eventId }) { item ->
+                        GroupTimelineRow(item, state.characters)
+                    }
+                }
+            }
+
+            if (showMentions && detail != null) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 12.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    FilterChip(
+                        selected = false,
+                        onClick = {
+                            input = "${input.trimEnd()} @所有人 "
+                            showMentions = false
+                        },
+                        label = { Text("所有人") },
+                    )
+                    detail.members.filter { !it.startsWith("user:") }.forEach { member ->
+                        val token = participantShort(member)
+                        FilterChip(
+                            selected = false,
+                            onClick = {
+                                input = "${input.trimEnd()} @$token "
+                                showMentions = false
+                            },
+                            label = { Text(memberDisplay(member, state.characters)) },
+                        )
+                    }
+                }
+            }
+
+            HorizontalDivider(color = AnimusPalette.Border, thickness = 1.dp)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(AnimusPalette.Surface)
+                    .padding(horizontal = 8.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.Bottom,
+            ) {
+                IconButton(
+                    onClick = { showMentions = !showMentions },
+                    modifier = Modifier.size(42.dp),
+                ) {
+                    Text("@", color = AnimusPalette.Accent, fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                }
+                OutlinedTextField(
+                    value = input,
+                    onValueChange = { input = it },
+                    placeholder = { Text("发消息…", color = AnimusPalette.TextSecondary, fontSize = 14.sp) },
+                    maxLines = 5,
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = AnimusPalette.Accent,
+                        unfocusedBorderColor = AnimusPalette.Border,
+                        focusedContainerColor = AnimusPalette.Bg,
+                        unfocusedContainerColor = AnimusPalette.Bg,
+                        focusedTextColor = AnimusPalette.TextPrimary,
+                        unfocusedTextColor = AnimusPalette.TextPrimary,
+                    ),
+                )
+                Spacer(Modifier.width(6.dp))
+                IconButton(
+                    onClick = {
+                        if (vm.sendGroupMessage(channelId, input)) input = ""
+                    },
+                    enabled = input.isNotBlank(),
+                    modifier = Modifier
+                        .size(46.dp)
+                        .clip(CircleShape)
+                        .background(
+                            if (input.isNotBlank()) AnimusPalette.Accent else AnimusPalette.SurfaceElevated
+                        ),
+                ) {
+                    Icon(
+                        Icons.AutoMirrored.Filled.Send,
+                        contentDescription = "Send",
+                        tint = if (input.isNotBlank()) AnimusPalette.Bg else AnimusPalette.TextSecondary,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun GroupTimelineRow(item: PhoneTimelineItem, characters: List<CharacterItem>) {
+    if (item.type == "system") {
+        Text(
+            text = item.text,
+            fontSize = 11.sp,
+            color = AnimusPalette.TextSecondary,
+            modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+        )
+        return
+    }
+    val own = item.sender.startsWith("user:")
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalAlignment = if (own) Alignment.End else Alignment.Start,
+    ) {
+        Text(
+            text = memberDisplay(item.sender, characters),
+            fontSize = 10.sp,
+            color = AnimusPalette.TextSecondary,
+        )
+        Spacer(Modifier.height(2.dp))
+        Surface(
+            shape = RoundedCornerShape(14.dp),
+            color = if (own) AnimusPalette.UserBubble else AnimusPalette.Surface,
+            border = BorderStroke(1.dp, if (own) AnimusPalette.Accent.copy(alpha = 0.35f) else AnimusPalette.Border),
+            modifier = Modifier.widthIn(max = 320.dp),
+        ) {
+            MarkdownText(
+                markdown = item.text,
+                textColor = AnimusPalette.TextPrimary,
+                modifier = Modifier.padding(horizontal = 13.dp, vertical = 10.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun PhoneApprovalCard(approval: PhoneApprovalItem, vm: AnimusViewModel) {
+    var clicked by remember(approval.requestId) { mutableStateOf(false) }
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = AnimusPalette.AccentMuted,
+        border = BorderStroke(2.dp, AnimusPalette.Accent),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(
+                "隐私开放提示：群聊属于开放上下文环境，角色会带着日常记忆与上下文参与对话，群内成员均可看到公开发言。确认将所选成员加入群聊？",
+                fontSize = 12.sp,
+                color = AnimusPalette.TextPrimary,
+                lineHeight = 18.sp,
+            )
+            Text(
+                if (approval.action == "create_group") {
+                    "请求创建群聊「${approval.groupName}」"
+                } else {
+                    "请求向群聊「${approval.groupName}」添加成员"
+                },
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 14.sp,
+                color = AnimusPalette.TextPrimary,
+            )
+            Text(
+                "拟添加成员：${approval.targetMembers.joinToString("、") { participantShort(it) }}",
+                fontSize = 12.sp,
+                color = AnimusPalette.TextSecondary,
+            )
+            if (!approval.reason.isNullOrBlank()) {
+                Text("申请理由：${approval.reason}", fontSize = 12.sp, color = AnimusPalette.TextSecondary)
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    enabled = !clicked,
+                    onClick = {
+                        clicked = true
+                        vm.resolvePhoneApproval(approval.requestId, true)
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = AnimusPalette.Accent,
+                        contentColor = AnimusPalette.Bg,
+                    ),
+                ) { Text("确认添加") }
+                OutlinedButton(
+                    enabled = !clicked,
+                    onClick = {
+                        clicked = true
+                        vm.resolvePhoneApproval(approval.requestId, false)
+                    },
+                ) { Text("拒绝") }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun GroupSettingsScreen(channelId: String, state: AnimusUiState, vm: AnimusViewModel) {
+    val detail = state.activeGroupChat?.takeIf { it.channelId == channelId }
+    var newName by remember(detail?.channelId, detail?.name) { mutableStateOf(detail?.name.orEmpty()) }
+    var addSelected by remember(detail?.channelId) { mutableStateOf(setOf<String>()) }
+    var addAcknowledged by remember(detail?.channelId) { mutableStateOf(false) }
+    var transferTarget by remember(detail?.channelId) { mutableStateOf("") }
+
+    LaunchedEffect(channelId) {
+        if (state.activeGroupChat?.channelId != channelId) vm.loadGroupChat(channelId, silent = true)
+    }
+
+    Scaffold(
+        containerColor = AnimusPalette.Bg,
+        topBar = {
+            TopAppBar(
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = AnimusPalette.Surface,
+                    titleContentColor = AnimusPalette.TextPrimary,
+                ),
+                navigationIcon = {
+                    IconButton(onClick = { vm.navigateBack() }) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = AnimusPalette.TextPrimary)
+                    }
+                },
+                title = { Text("群设置", fontSize = 17.sp, fontWeight = FontWeight.SemiBold) },
+            )
+        },
+    ) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+                .verticalScroll(rememberScrollState())
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            StatusBanners(state = state, vm = vm)
+            if (detail == null) {
+                Text("正在加载群聊…", color = AnimusPalette.TextSecondary)
+                return@Column
+            }
+            val human = detail.members.firstOrNull { it.startsWith("user:") }
+
+            Text("推送策略", fontSize = 12.sp, color = AnimusPalette.TextSecondary)
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                NotifyPolicy.values().forEach { policy ->
+                    FilterChip(
+                        selected = detail.policy == policy,
+                        onClick = { vm.setGroupPolicy(channelId, policy) },
+                        label = { Text(policy.label) },
+                    )
+                }
+            }
+
+            Text("成员（${detail.members.size}）", fontSize = 12.sp, color = AnimusPalette.TextSecondary)
+            detail.members.forEach { member ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(memberDisplay(member, state.characters), color = AnimusPalette.TextPrimary, fontSize = 14.sp)
+                        if (member == detail.admin) {
+                            Text("管理员", fontSize = 10.sp, color = AnimusPalette.Accent)
+                        }
+                        if (member == human) {
+                            Text("你", fontSize = 10.sp, color = AnimusPalette.TextSecondary)
+                        }
+                    }
+                    if (detail.isAdmin && !detail.dissolved && member != human) {
+                        TextButton(onClick = { vm.removeGroupMember(channelId, member) }) {
+                            Text("移出")
+                        }
+                    }
+                }
+            }
+
+            if (!detail.isAdmin && !detail.dissolved) {
+                OutlinedButton(
+                    onClick = { vm.leaveGroup(channelId) },
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text("退出群聊") }
+            }
+
+            if (detail.isAdmin && !detail.dissolved) {
+                Text("修改群名", fontSize = 12.sp, color = AnimusPalette.TextSecondary)
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = newName,
+                        onValueChange = { newName = it },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Button(
+                        onClick = { vm.renameGroup(channelId, newName) },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = AnimusPalette.Accent,
+                            contentColor = AnimusPalette.Bg,
+                        ),
+                    ) { Text("保存") }
+                }
+
+                Text("添加本机角色", fontSize = 12.sp, color = AnimusPalette.TextSecondary)
+                val addable = state.characters.filter { ch ->
+                    val id = ch.characterId.ifBlank { ch.characterUuid }
+                    !detail.members.contains("character:$id")
+                }
+                if (addable.isEmpty()) {
+                    Text("没有可添加的本机角色", color = AnimusPalette.TextSecondary, fontSize = 13.sp)
+                } else {
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        addable.forEach { ch ->
+                            val id = ch.characterId.ifBlank { ch.characterUuid }
+                            FilterChip(
+                                selected = addSelected.contains(id),
+                                onClick = {
+                                    addSelected = if (addSelected.contains(id)) addSelected - id else addSelected + id
+                                    addAcknowledged = false
+                                },
+                                label = { Text(ch.displayName) },
+                            )
+                        }
+                    }
+                    if (addSelected.isNotEmpty()) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = AnimusPalette.AccentMuted,
+                            border = BorderStroke(1.dp, AnimusPalette.Accent),
+                        ) {
+                            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(
+                                    "隐私开放提示：群聊属于开放上下文环境，角色会带着日常记忆与上下文参与对话，群内成员均可看到公开发言。确认将所选成员加入群聊？",
+                                    fontSize = 12.sp,
+                                    color = AnimusPalette.TextPrimary,
+                                    lineHeight = 18.sp,
+                                )
+                                FilterChip(
+                                    selected = addAcknowledged,
+                                    onClick = { addAcknowledged = !addAcknowledged },
+                                    label = { Text("我已经确认将所选成员加入该开放群聊") },
+                                )
+                            }
+                        }
+                    }
+                    Button(
+                        enabled = addSelected.isNotEmpty() && addAcknowledged,
+                        onClick = {
+                            addSelected.forEach { id -> vm.addGroupMember(channelId, id) }
+                            addSelected = emptySet()
+                            addAcknowledged = false
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = AnimusPalette.Accent,
+                            contentColor = AnimusPalette.Bg,
+                        ),
+                    ) { Text("添加成员") }
+                }
+
+                Text("管理员", fontSize = 12.sp, color = AnimusPalette.TextSecondary)
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    detail.members.filter { it != human }.forEach { member ->
+                        FilterChip(
+                            selected = transferTarget == member,
+                            onClick = { transferTarget = member },
+                            label = { Text(memberDisplay(member, state.characters)) },
+                        )
+                    }
+                }
+                Button(
+                    enabled = transferTarget.isNotBlank(),
+                    onClick = { vm.transferGroupAdmin(channelId, transferTarget) },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = AnimusPalette.Accent,
+                        contentColor = AnimusPalette.Bg,
+                    ),
+                ) { Text("转让管理员") }
+
+                OutlinedButton(
+                    onClick = { vm.dissolveGroup(channelId) },
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text("解散群聊") }
+            }
+
+            if (detail.dissolved) {
+                Text("群聊已解散", color = AnimusPalette.TextSecondary, fontSize = 13.sp)
             }
         }
     }

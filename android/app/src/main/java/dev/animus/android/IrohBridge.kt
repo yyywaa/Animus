@@ -196,6 +196,139 @@ object IrohBridge {
         }
     }
 
+    suspend fun phoneListChats(
+        peerEndpointId: String,
+        directAddr: String = "",
+    ): Result<JSONObject> = clientCall(
+        peerEndpointId,
+        "phone_list_chats",
+        JSONObject(),
+        directAddr,
+    )
+
+    suspend fun phoneCreateGroup(
+        peerEndpointId: String,
+        name: String,
+        members: List<String>,
+        directAddr: String = "",
+    ): Result<JSONObject> = clientCall(
+        peerEndpointId,
+        "phone_create_group",
+        JSONObject()
+            .put("name", name)
+            .put("members", org.json.JSONArray(members)),
+        directAddr,
+    )
+
+    suspend fun phoneGetChat(
+        peerEndpointId: String,
+        channelId: String,
+        before: String = "",
+        limit: Int = 50,
+        directAddr: String = "",
+    ): Result<JSONObject> {
+        val payload = JSONObject()
+            .put("channel_id", channelId)
+            .put("limit", limit)
+        if (before.isNotBlank()) payload.put("before", before)
+        return clientCall(peerEndpointId, "phone_get_chat", payload, directAddr)
+    }
+
+    suspend fun phoneSendMessage(
+        peerEndpointId: String,
+        channelId: String,
+        id: String,
+        text: String,
+        mentions: List<String> = emptyList(),
+        mentionAll: Boolean = false,
+        directAddr: String = "",
+    ): Result<JSONObject> = clientCall(
+        peerEndpointId,
+        "phone_send_message",
+        JSONObject()
+            .put("channel_id", channelId)
+            .put("id", id)
+            .put("text", text)
+            .put("mentions", org.json.JSONArray(mentions))
+            .put("mention_all", mentionAll),
+        directAddr,
+    )
+
+    suspend fun phoneMarkRead(
+        peerEndpointId: String,
+        channelId: String,
+        lastReadEventId: String,
+        lastReadAt: Long,
+        directAddr: String = "",
+    ): Result<JSONObject> = clientCall(
+        peerEndpointId,
+        "phone_mark_read",
+        JSONObject()
+            .put("channel_id", channelId)
+            .put("last_read_event_id", lastReadEventId)
+            .put("last_read_at", lastReadAt),
+        directAddr,
+    )
+
+    suspend fun phoneSetPolicy(
+        peerEndpointId: String,
+        channelId: String,
+        policy: NotifyPolicy,
+        directAddr: String = "",
+    ): Result<JSONObject> = clientCall(
+        peerEndpointId,
+        "phone_set_policy",
+        JSONObject()
+            .put("channel_id", channelId)
+            .put("policy", policy.wire),
+        directAddr,
+    )
+
+    suspend fun phoneManageGroup(
+        peerEndpointId: String,
+        payload: JSONObject,
+        directAddr: String = "",
+    ): Result<JSONObject> = clientCall(
+        peerEndpointId,
+        "phone_manage_group",
+        payload,
+        directAddr,
+    )
+
+    suspend fun phoneListApprovals(
+        peerEndpointId: String,
+        characterId: String? = null,
+        directAddr: String = "",
+    ): Result<JSONObject> {
+        val payload = JSONObject()
+        if (!characterId.isNullOrBlank()) payload.put("character_id", characterId)
+        return clientCall(peerEndpointId, "phone_list_approvals", payload, directAddr)
+    }
+
+    suspend fun phoneResolveApproval(
+        peerEndpointId: String,
+        requestId: String,
+        approved: Boolean,
+        directAddr: String = "",
+    ): Result<JSONObject> = clientCall(
+        peerEndpointId,
+        "phone_resolve_approval",
+        JSONObject()
+            .put("request_id", requestId)
+            .put("approved", approved),
+        directAddr,
+    )
+
+    suspend fun phoneWaitUpdates(
+        peerEndpointId: String,
+        directAddr: String = "",
+    ): Result<JSONObject> = clientCall(
+        peerEndpointId,
+        "phone_wait_updates",
+        JSONObject(),
+        directAddr,
+    )
+
     private fun unwrapOk(raw: String, defaultErr: String): JSONObject {
         val resp = JSONObject(raw)
         if (!resp.optBoolean("ok", false)) {

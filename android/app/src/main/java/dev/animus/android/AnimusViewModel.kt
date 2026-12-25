@@ -8,8 +8,11 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.util.UUID
@@ -18,6 +21,8 @@ sealed interface ScreenRoute {
     data object CharacterList : ScreenRoute
     data class Chat(val characterId: String) : ScreenRoute
     data class CharacterSettings(val characterId: String) : ScreenRoute
+    data class GroupChat(val channelId: String) : ScreenRoute
+    data class GroupSettings(val channelId: String) : ScreenRoute
 }
 
 data class AnimusUiState(
@@ -42,6 +47,12 @@ data class AnimusUiState(
     val errorBanner: String? = null,
     val showPairingSheet: Boolean = false,
     val showCreateCharDialog: Boolean = false,
+    val showCreateGroupDialog: Boolean = false,
+    val mainTab: Int = 0,
+    val phoneChats: List<PhoneChatSummary> = emptyList(),
+    val activeGroupChat: PhoneChatDetail? = null,
+    val phoneApprovals: List<PhoneApprovalItem> = emptyList(),
+    val groupLoading: Boolean = false,
 ) {
     val activeHost: PairedHost?
         get() = hosts.firstOrNull { it.endpointId == activeHostId } ?: hosts.firstOrNull()
@@ -67,6 +78,9 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
         _ui.value.activeHost?.endpointId == host.endpointId && _ui.value.route == ScreenRoute.Chat(id)
     private val keyFile = File(application.filesDir, "device.key")
     private val memoryStreams = mutableMapOf<String, CachedStream>()
+    private var phoneUpdatesJob: Job? = null
+    private var phoneUpdatesHost: String? = null
+    private val lastMarkedGroups = mutableMapOf<String, String>()
 
     private val _ui = MutableStateFlow(
         run {
@@ -112,6 +126,8 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
     fun dismissStatus() = _ui.update { it.copy(statusBanner = null) }
     fun setPairingSheet(open: Boolean) = _ui.update { it.copy(showPairingSheet = open) }
     fun setCreateCharDialog(open: Boolean) = _ui.update { it.copy(showCreateCharDialog = open) }
+    fun setShowCreateGroupDialog(open: Boolean) = _ui.update { it.copy(showCreateGroupDialog = open) }
+    fun setMainTab(tab: Int) = _ui.update { it.copy(mainTab = tab) }
 
     fun addOrSelectHost(
         label: String,
@@ -221,10 +237,383 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
                     }
                     cache.saveCharacters(host.endpointId, list)
                     _ui.update { it.copy(characters = list, loading = false, characterListFailed = false) }
+                    refreshPhoneChats()
+                    refreshPhoneApprovals()
+                    startPhoneUpdates(host)
                 }
                 .onFailure { err ->
                     _ui.update { it.copy(loading = false, characterListFailed = true, errorBanner = err.message) }
                 }
+        }
+    }
+
+    private fun nullableString(obj: JSONObject, key: String): String? =
+        if (!obj.has(key) || obj.isNull(key)) null else obj.optString(key)
+
+    private fun stringList(arr: JSONArray?): List<String> {
+        if (arr == null) return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val value = arr.optString(i)
+                if (value.isNotBlank()) add(value)
+            }
+        }
+    }
+
+    private fun parsePhoneChats(arr: JSONArray?): List<PhoneChatSummary> {
+        if (arr == null) return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val last = obj.optJSONObject("last_message")
+                add(
+                    PhoneChatSummary(
+                        channelId = obj.optString("channel_id"),
+                        kind = obj.optString("kind", "group"),
+                        name = obj.optString("name"),
+                        members = stringList(obj.optJSONArray("members")),
+                        admin = nullableString(obj, "admin"),
+                        isAdmin = obj.optBoolean("is_admin"),
+                        dissolved = obj.optBoolean("dissolved"),
+                        policy = NotifyPolicy.fromWire(obj.optString("policy")),
+                        unreadCount = obj.optInt("unread_count"),
+                        lastMessageSender = last?.optString("sender").orEmpty(),
+                        lastMessageText = last?.optString("text").orEmpty(),
+                        lastMessageAt = last?.optLong("occurred_at") ?: 0L,
+                        updatedAt = obj.optLong("updated_at"),
+                    )
+                )
+            }
+        }
+    }
+
+    private fun parsePhoneTimeline(arr: JSONArray?): List<PhoneTimelineItem> {
+        if (arr == null) return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                add(
+                    PhoneTimelineItem(
+                        type = obj.optString("type"),
+                        eventId = obj.optString("event_id"),
+                        occurredAt = obj.optLong("occurred_at"),
+                        sender = obj.optString("sender"),
+                        text = obj.optString("text"),
+                        mentions = stringList(obj.optJSONArray("mentions")),
+                        mentionAll = obj.optBoolean("mention_all"),
+                    )
+                )
+            }
+        }
+    }
+
+    private fun parsePhoneChatDetail(obj: JSONObject): PhoneChatDetail = PhoneChatDetail(
+        channelId = obj.optString("channel_id"),
+        name = nullableString(obj, "name"),
+        members = stringList(obj.optJSONArray("members")),
+        admin = nullableString(obj, "admin"),
+        isAdmin = obj.optBoolean("is_admin"),
+        dissolved = obj.optBoolean("dissolved"),
+        policy = NotifyPolicy.fromWire(obj.optString("policy")),
+        timeline = parsePhoneTimeline(obj.optJSONArray("timeline")),
+        hasMore = obj.optBoolean("has_more"),
+    )
+
+    private fun parsePhoneApprovals(arr: JSONArray?): List<PhoneApprovalItem> {
+        if (arr == null) return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                add(
+                    PhoneApprovalItem(
+                        requestId = obj.optString("request_id"),
+                        characterUuid = obj.optString("character_uuid"),
+                        characterId = obj.optString("character_id"),
+                        action = obj.optString("action"),
+                        channelId = nullableString(obj, "channel_id"),
+                        groupName = obj.optString("group_name"),
+                        targetMembers = stringList(obj.optJSONArray("target_members")),
+                        reason = nullableString(obj, "reason"),
+                        createdAt = obj.optLong("created_at"),
+                        status = obj.optString("status"),
+                        resolvedChannelId = nullableString(obj, "resolved_channel_id"),
+                    )
+                )
+            }
+        }
+    }
+
+    fun refreshPhoneChats() {
+        val host = _ui.value.activeHost ?: return
+        if (!_ui.value.hostOnline) return
+        viewModelScope.launch {
+            IrohBridge.phoneListChats(host.endpointId, host.directAddr)
+                .onSuccess { data ->
+                    val chats = parsePhoneChats(data.optJSONArray("chats"))
+                    _ui.update { it.copy(phoneChats = chats) }
+                }
+        }
+    }
+
+    fun refreshPhoneApprovals() {
+        val host = _ui.value.activeHost ?: return
+        if (!_ui.value.hostOnline) return
+        viewModelScope.launch {
+            IrohBridge.phoneListApprovals(host.endpointId, directAddr = host.directAddr)
+                .onSuccess { data ->
+                    val approvals = parsePhoneApprovals(data.optJSONArray("approvals"))
+                    _ui.update { it.copy(phoneApprovals = approvals) }
+                }
+        }
+    }
+
+    private fun startPhoneUpdates(host: PairedHost) {
+        if (phoneUpdatesHost == host.endpointId && phoneUpdatesJob?.isActive == true) return
+        phoneUpdatesJob?.cancel()
+        phoneUpdatesHost = host.endpointId
+        phoneUpdatesJob = viewModelScope.launch {
+            var backoff = 1000L
+            while (true) {
+                val current = _ui.value.activeHost
+                if (current?.endpointId != host.endpointId || !_ui.value.irohReady) break
+                val result = IrohBridge.phoneWaitUpdates(host.endpointId, host.directAddr)
+                if (result.isSuccess) {
+                    backoff = 1000L
+                    if (result.getOrNull()?.optBoolean("updated") == true) {
+                        refreshPhoneChats()
+                        refreshPhoneApprovals()
+                        val route = _ui.value.route
+                        val groupId = when (route) {
+                            is ScreenRoute.GroupChat -> route.channelId
+                            is ScreenRoute.GroupSettings -> route.channelId
+                            else -> null
+                        }
+                        if (groupId != null) loadGroupChat(groupId, silent = true)
+                    }
+                } else {
+                    delay(backoff)
+                    backoff = (backoff * 2).coerceAtMost(15_000L)
+                }
+            }
+        }
+    }
+
+    fun openGroup(groupId: String) {
+        _ui.update {
+            it.copy(
+                route = ScreenRoute.GroupChat(groupId),
+                activeGroupChat = null,
+                groupLoading = true,
+                mainTab = 1,
+                errorBanner = null,
+            )
+        }
+        loadGroupChat(groupId)
+    }
+
+    fun openGroupSettings(groupId: String) {
+        _ui.update { it.copy(route = ScreenRoute.GroupSettings(groupId)) }
+        if (_ui.value.activeGroupChat?.channelId != groupId) loadGroupChat(groupId)
+    }
+
+    fun loadGroupChat(groupId: String, silent: Boolean = false) {
+        val host = _ui.value.activeHost ?: return
+        viewModelScope.launch {
+            if (!silent) _ui.update { it.copy(groupLoading = true) }
+            IrohBridge.phoneGetChat(host.endpointId, groupId, directAddr = host.directAddr)
+                .onSuccess { data ->
+                    val detail = parsePhoneChatDetail(data)
+                    val activeId = when (val route = _ui.value.route) {
+                        is ScreenRoute.GroupChat -> route.channelId
+                        is ScreenRoute.GroupSettings -> route.channelId
+                        else -> null
+                    }
+                    if (activeId == groupId) {
+                        _ui.update {
+                            it.copy(
+                                activeGroupChat = detail,
+                                groupLoading = false,
+                                errorBanner = null,
+                            )
+                        }
+                        detail.timeline.lastOrNull { it.type == "message" }?.let { last ->
+                            markGroupRead(groupId, last)
+                        }
+                    }
+                }
+                .onFailure { err ->
+                    _ui.update { it.copy(groupLoading = false, errorBanner = err.message) }
+                }
+        }
+    }
+
+    private fun markGroupRead(groupId: String, message: PhoneTimelineItem) {
+        if (lastMarkedGroups[groupId] == message.eventId) return
+        val host = _ui.value.activeHost ?: return
+        lastMarkedGroups[groupId] = message.eventId
+        viewModelScope.launch {
+            IrohBridge.phoneMarkRead(
+                host.endpointId,
+                groupId,
+                message.eventId,
+                message.occurredAt,
+                host.directAddr,
+            ).onFailure {
+                if (lastMarkedGroups[groupId] == message.eventId) lastMarkedGroups.remove(groupId)
+            }
+            refreshPhoneChats()
+        }
+    }
+
+    fun sendGroupMessage(groupId: String, rawText: String): Boolean {
+        val text = rawText.trim()
+        if (text.isEmpty()) return false
+        val host = _ui.value.activeHost ?: return false
+        viewModelScope.launch {
+            IrohBridge.phoneSendMessage(
+                host.endpointId,
+                groupId,
+                UUID.randomUUID().toString(),
+                text,
+                directAddr = host.directAddr,
+            ).onSuccess {
+                loadGroupChat(groupId, silent = true)
+                refreshPhoneChats()
+            }.onFailure { err ->
+                _ui.update { it.copy(errorBanner = err.message) }
+            }
+        }
+        return true
+    }
+
+    fun setGroupPolicy(groupId: String, policy: NotifyPolicy) {
+        val host = _ui.value.activeHost ?: return
+        viewModelScope.launch {
+            IrohBridge.phoneSetPolicy(host.endpointId, groupId, policy, host.directAddr)
+                .onSuccess {
+                    loadGroupChat(groupId, silent = true)
+                    refreshPhoneChats()
+                }
+                .onFailure { err -> _ui.update { it.copy(errorBanner = err.message) } }
+        }
+    }
+
+    fun createGroup(name: String, characterIds: List<String>) {
+        val trimmed = name.trim()
+        if (trimmed.isEmpty() || characterIds.isEmpty()) return
+        val host = _ui.value.activeHost ?: return
+        val members = characterIds.map { "character:$it" }
+        viewModelScope.launch {
+            IrohBridge.phoneCreateGroup(host.endpointId, trimmed, members, host.directAddr)
+                .onSuccess { data ->
+                    _ui.update {
+                        it.copy(
+                            showCreateGroupDialog = false,
+                            mainTab = 1,
+                            route = ScreenRoute.CharacterList,
+                            errorBanner = null,
+                        )
+                    }
+                    refreshPhoneChats()
+                    val channelId = data.optString("channel_id")
+                    if (channelId.isNotBlank()) openGroup(channelId)
+                }
+                .onFailure { err -> _ui.update { it.copy(errorBanner = err.message) } }
+        }
+    }
+
+    private fun manageGroup(groupId: String, payload: JSONObject, routeAway: Boolean = false) {
+        val host = _ui.value.activeHost ?: return
+        viewModelScope.launch {
+            IrohBridge.phoneManageGroup(host.endpointId, payload, host.directAddr)
+                .onSuccess {
+                    refreshPhoneChats()
+                    if (routeAway) {
+                        _ui.update {
+                            it.copy(
+                                route = ScreenRoute.CharacterList,
+                                activeGroupChat = null,
+                                groupLoading = false,
+                            )
+                        }
+                    } else {
+                        loadGroupChat(groupId, silent = true)
+                    }
+                }
+                .onFailure { err -> _ui.update { it.copy(errorBanner = err.message) } }
+        }
+    }
+
+    fun addGroupMember(groupId: String, characterId: String) {
+        manageGroup(
+            groupId,
+            JSONObject()
+                .put("action", "add_member")
+                .put("channel_id", groupId)
+                .put("member", "character:$characterId"),
+        )
+    }
+
+    fun removeGroupMember(groupId: String, participantId: String) {
+        manageGroup(
+            groupId,
+            JSONObject()
+                .put("action", "remove_member")
+                .put("channel_id", groupId)
+                .put("member", participantId),
+        )
+    }
+
+    fun transferGroupAdmin(groupId: String, participantId: String) {
+        manageGroup(
+            groupId,
+            JSONObject()
+                .put("action", "transfer_admin")
+                .put("channel_id", groupId)
+                .put("new_admin", participantId),
+        )
+    }
+
+    fun renameGroup(groupId: String, name: String) {
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) return
+        manageGroup(
+            groupId,
+            JSONObject()
+                .put("action", "rename")
+                .put("channel_id", groupId)
+                .put("name", trimmed),
+        )
+    }
+
+    fun dissolveGroup(groupId: String) {
+        manageGroup(
+            groupId,
+            JSONObject()
+                .put("action", "dissolve")
+                .put("channel_id", groupId),
+            routeAway = true,
+        )
+    }
+
+    fun leaveGroup(groupId: String, nextAdmin: String? = null) {
+        val payload = JSONObject()
+            .put("action", "leave")
+            .put("channel_id", groupId)
+        if (!nextAdmin.isNullOrBlank()) payload.put("next_admin", nextAdmin)
+        manageGroup(groupId, payload, routeAway = true)
+    }
+
+    fun resolvePhoneApproval(requestId: String, approved: Boolean) {
+        val host = _ui.value.activeHost ?: return
+        viewModelScope.launch {
+            IrohBridge.phoneResolveApproval(host.endpointId, requestId, approved, host.directAddr)
+                .onSuccess {
+                    refreshPhoneApprovals()
+                    refreshPhoneChats()
+                    _ui.value.activeGroupChat?.channelId?.let { loadGroupChat(it, silent = true) }
+                }
+                .onFailure { err -> _ui.update { it.copy(errorBanner = err.message) } }
         }
     }
 
@@ -308,6 +697,12 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
             when (val r = state.route) {
                 is ScreenRoute.CharacterSettings -> state.copy(route = ScreenRoute.Chat(r.characterId))
                 is ScreenRoute.Chat -> state.copy(route = ScreenRoute.CharacterList, isStreaming = false)
+                is ScreenRoute.GroupSettings -> state.copy(route = ScreenRoute.GroupChat(r.channelId))
+                is ScreenRoute.GroupChat -> state.copy(
+                    route = ScreenRoute.CharacterList,
+                    activeGroupChat = null,
+                    groupLoading = false,
+                )
                 ScreenRoute.CharacterList -> state
             }
         }

@@ -2970,9 +2970,12 @@ impl ClientRpcHandler for ApiState {
                     })?;
                     serde_json::json!({ "outcome": format!("{outcome:?}") })
                 }
-                "phone_list_chats" => super::routes_phone::phone_list_chats(self, &caller.user_id)
-                    .await
-                    .map_err(|error| error.message)?,
+                "phone_list_chats" => {
+                    let chats = super::routes_phone::phone_list_chats(self, &caller.user_id)
+                        .await
+                        .map_err(|error| error.message)?;
+                    serde_json::json!({ "chats": chats })
+                }
                 "phone_create_group" => {
                     super::routes_phone::phone_create_group(self, &caller.user_id, &payload)
                         .await
@@ -3037,9 +3040,10 @@ impl ClientRpcHandler for ApiState {
                 }
                 "phone_list_approvals" => {
                     let filter = payload.get("character_id").and_then(Value::as_str);
-                    super::routes_phone::phone_list_approvals(self, filter)
+                    let approvals = super::routes_phone::phone_list_approvals(self, filter)
                         .await
-                        .map_err(|error| error.message)?
+                        .map_err(|error| error.message)?;
+                    serde_json::json!({ "approvals": approvals })
                 }
                 "phone_resolve_approval" => {
                     let request_id = phone_payload_uuid(&payload, "request_id")?;

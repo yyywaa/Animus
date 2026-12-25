@@ -182,3 +182,71 @@ class NodePrefs(context: Context) {
         prefs.edit().putString("active_host_id", endpointId).apply()
     }
 }
+
+enum class NotifyPolicy(val wire: String, val label: String) {
+    SPECIAL_CARE("special_care", "特别关心"),
+    NORMAL("normal", "普通"),
+    DO_NOT_DISTURB("do_not_disturb", "免打扰"),
+    MUTED("muted", "屏蔽");
+
+    companion object {
+        fun fromWire(raw: String?): NotifyPolicy = when (raw?.lowercase()) {
+            "special_care" -> SPECIAL_CARE
+            "do_not_disturb", "dnd" -> DO_NOT_DISTURB
+            "muted" -> MUTED
+            else -> NORMAL
+        }
+    }
+}
+
+data class PhoneChatSummary(
+    val channelId: String,
+    val kind: String,
+    val name: String,
+    val members: List<String>,
+    val admin: String?,
+    val isAdmin: Boolean,
+    val dissolved: Boolean,
+    val policy: NotifyPolicy,
+    val unreadCount: Int,
+    val lastMessageSender: String = "",
+    val lastMessageText: String = "",
+    val lastMessageAt: Long = 0L,
+    val updatedAt: Long = 0L,
+)
+
+data class PhoneTimelineItem(
+    val type: String,
+    val eventId: String,
+    val occurredAt: Long,
+    val sender: String = "",
+    val text: String = "",
+    val mentions: List<String> = emptyList(),
+    val mentionAll: Boolean = false,
+)
+
+data class PhoneChatDetail(
+    val channelId: String,
+    val name: String?,
+    val members: List<String>,
+    val admin: String?,
+    val isAdmin: Boolean,
+    val dissolved: Boolean,
+    val policy: NotifyPolicy,
+    val timeline: List<PhoneTimelineItem>,
+    val hasMore: Boolean,
+)
+
+data class PhoneApprovalItem(
+    val requestId: String,
+    val characterUuid: String,
+    val characterId: String,
+    val action: String,
+    val channelId: String?,
+    val groupName: String,
+    val targetMembers: List<String>,
+    val reason: String?,
+    val createdAt: Long,
+    val status: String,
+    val resolvedChannelId: String?,
+)
