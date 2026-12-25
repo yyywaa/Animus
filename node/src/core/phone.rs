@@ -511,7 +511,7 @@ pub fn parse_mentions(
         } else {
             let mut end = start;
             for ch in rest.chars() {
-                if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+                if ch.is_alphanumeric() || ch == '_' || ch == '-' {
                     end += ch.len_utf8();
                 } else {
                     break;

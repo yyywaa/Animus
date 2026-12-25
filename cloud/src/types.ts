@@ -122,4 +122,5 @@ export interface AuthContext {
   activeDekVersion: number;
   isBootstrap: boolean;
   requiresPolicyHeadCommit?: boolean;
+  isPhoneChannel?: boolean;
 }

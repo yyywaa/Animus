@@ -172,21 +172,30 @@ export const GroupChatPane: React.FC<GroupChatPaneProps> = ({
 
   useEffect(() => {
     const controller = new AbortController();
+    let backoffMs = 1000;
     (async () => {
-      try {
-        for await (const event of client.streamPhoneEvents(controller.signal)) {
-          if (
-            (event.type === "message_posted" ||
-              event.type === "channel_changed") &&
-            event.channel_id === selectedGroupId
-          ) {
-            void refresh();
-          } else if (event.type === "phone_changed") {
-            void refresh();
+      while (!controller.signal.aborted) {
+        try {
+          for await (const event of client.streamPhoneEvents(controller.signal)) {
+            backoffMs = 1000;
+            if (
+              (event.type === "message_posted" ||
+                event.type === "channel_changed") &&
+              event.channel_id === selectedGroupId
+            ) {
+              void refresh();
+            } else if (event.type === "phone_changed") {
+              void refresh();
+            }
           }
+        } catch {
+          if (controller.signal.aborted) break;
         }
-      } catch {
-        // Stream closed or aborted; the pane still refreshes on open.
+        await new Promise((r) => setTimeout(r, backoffMs));
+        backoffMs = Math.min(backoffMs * 2, 10_000);
+        if (!controller.signal.aborted) {
+          void refresh();
+        }
       }
     })();
     return () => controller.abort();

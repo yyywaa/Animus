@@ -844,50 +844,6 @@ export async function authenticateCloudRequest(
     return forbid("auth_timestamp_window_expired");
   }
 
-  // Channel and owner-phone streams are owner-scoped: any current
-  // full_territory delegation from that owner may read/write them.
-  const phoneOwner = await db
-    .prepare(
-      `SELECT owner_user_id
-       FROM phone_channel_owners
-       WHERE channel_uuid = ?1`,
-    )
-    .bind(characterUuid)
-    .first<{ owner_user_id: string }>();
-  if (phoneOwner) {
-    const ownerPkJson = await ownerPublicKeyForUserId(db, phoneOwner.owner_user_id);
-    if (!ownerPkJson) return forbid("unknown_owner_user");
-    const verified = await verifyFullTerritoryDelegation(db, verifier, {
-      ownerUserId: phoneOwner.owner_user_id,
-      ownerPkJson,
-      deviceId,
-      headerDelegationJson,
-      method: request.method.toUpperCase(),
-      pathAndQuery,
-      timestampMs,
-      characterUuid,
-      body: bodyBytes,
-      sigJson,
-      nowMs,
-      maxSkewMs,
-    });
-    if (!verified.ok) return verified;
-    return {
-      ok: true,
-      auth: {
-        characterUuid,
-        deviceId,
-        ownerUserId: phoneOwner.owner_user_id,
-        ownerPublicKeyJson: ownerPkJson,
-        syncDeviceIds: [deviceId],
-        policyRevision: 0,
-        activeDekVersion: 1,
-        isBootstrap: false,
-        requiresPolicyHeadCommit: false,
-      },
-    };
-  }
-
   const row = await db
     .prepare(
       `SELECT o.owner_user_id, o.owner_public_key_json,
@@ -1022,6 +978,50 @@ export async function authenticateCloudRequest(
     };
   }
 
+  // Not a registered character: check if it is an existing phone/channel ledger.
+  const phoneOwner = await db
+    .prepare(
+      `SELECT owner_user_id
+       FROM phone_channel_owners
+       WHERE channel_uuid = ?1`,
+    )
+    .bind(characterUuid)
+    .first<{ owner_user_id: string }>();
+  if (phoneOwner) {
+    const ownerPkJson = await ownerPublicKeyForUserId(db, phoneOwner.owner_user_id);
+    if (!ownerPkJson) return forbid("unknown_owner_user");
+    const verified = await verifyFullTerritoryDelegation(db, verifier, {
+      ownerUserId: phoneOwner.owner_user_id,
+      ownerPkJson,
+      deviceId,
+      headerDelegationJson,
+      method: request.method.toUpperCase(),
+      pathAndQuery,
+      timestampMs,
+      characterUuid,
+      body: bodyBytes,
+      sigJson,
+      nowMs,
+      maxSkewMs,
+    });
+    if (!verified.ok) return verified;
+    return {
+      ok: true,
+      auth: {
+        characterUuid,
+        deviceId,
+        ownerUserId: phoneOwner.owner_user_id,
+        ownerPublicKeyJson: ownerPkJson,
+        syncDeviceIds: [deviceId],
+        policyRevision: 0,
+        activeDekVersion: 1,
+        isBootstrap: false,
+        requiresPolicyHeadCommit: false,
+        isPhoneChannel: true,
+      },
+    };
+  }
+
   // Character does not exist yet: only allow an authenticated owner bootstrap via
   // POST /api/v1/sync whose first pending event is CharacterPolicyUpdated(base_revision=0).
   if (
@@ -1101,6 +1101,7 @@ export async function authenticateCloudRequest(
           activeDekVersion: 1,
           isBootstrap: false,
           requiresPolicyHeadCommit: false,
+          isPhoneChannel: true,
         },
       };
     }

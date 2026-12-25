@@ -26,6 +26,7 @@ use crate::core::{
     valid_message_text,
 };
 use crate::network::p2p::CallerIdentity;
+use crate::runtime::PhoneUiEvent;
 use crate::storage::{AppendOutcome, count_unread};
 
 use super::state::ApiState;
@@ -274,8 +275,9 @@ async fn list_approvals(
     State(state): State<ApiState>,
     Query(query): Query<BTreeMap<String, String>>,
 ) -> PhoneResult<Json<Value>> {
+    let owner = owner_user_id(&state).await?;
     Ok(Json(
-        phone_list_approvals(&state, query.get("character_id").map(String::as_str)).await?,
+        phone_list_approvals(&state, &owner, query.get("character_id").map(String::as_str)).await?,
     ))
 }
 
@@ -419,6 +421,13 @@ async fn active_dek(state: &ApiState, stream: Uuid) -> PhoneResult<(u32, [u8; 32
         .map_err(|error| PhoneApiError::internal(format!("channel key unavailable: {error}")))
 }
 
+async fn character_owned_by(state: &ApiState, character_uuid: Uuid, owner: &str) -> bool {
+    match state.store.load_core_state(character_uuid).await {
+        Ok(core) => core.policy.owner_user_id.is_empty() || core.policy.is_owner(owner),
+        Err(_) => false,
+    }
+}
+
 async fn build_track_events(
     state: &ApiState,
     owner: &str,
@@ -435,7 +444,14 @@ async fn build_track_events(
             owner_phone_uuid(owner)
         } else if let Some(character_id) = member.strip_prefix("character:") {
             match (state.phone_character_resolver)(character_id) {
-                Some(character_uuid) => character_uuid,
+                Some(character_uuid) => {
+                    if !character_owned_by(state, character_uuid, owner).await {
+                        return Err(PhoneApiError::forbidden(
+                            "cannot add a character owned by another user",
+                        ));
+                    }
+                    character_uuid
+                }
                 None => continue,
             }
         } else {
@@ -578,7 +594,7 @@ async fn admin_channel(
     Ok((channel, human))
 }
 
-fn spawn_phone_invites(
+pub(crate) fn spawn_phone_invites(
     state: &ApiState,
     owner: &str,
     channel_id: Uuid,
@@ -1238,11 +1254,15 @@ fn approval_json(config: &crate::runtime::CharacterConfig, approval: &FoldedAppr
 
 pub(crate) async fn phone_list_approvals(
     state: &ApiState,
+    owner: &str,
     filter: Option<&str>,
 ) -> PhoneResult<Value> {
     let mut items = Vec::new();
     for config in state.list_characters().map_err(PhoneApiError::internal)? {
         let uuid = config.resolved_uuid();
+        if !character_owned_by(state, uuid, owner).await {
+            continue;
+        }
         if let Some(filter) = filter
             && filter != config.character_id
             && filter != config.scope_key()
@@ -1338,6 +1358,11 @@ pub(crate) async fn phone_resolve_approval(
         let Some((config, approval)) = found else {
             return Err(PhoneApiError::not_found("approval request not found"));
         };
+        if !character_owned_by(state, config.resolved_uuid(), owner).await {
+            return Err(PhoneApiError::forbidden(
+                "approval request belongs to another owner",
+            ));
+        }
         if approval.status != ApprovalStatus::Pending {
             return Err(PhoneApiError::conflict("approval already resolved"));
         }
@@ -1582,12 +1607,34 @@ pub(crate) async fn phone_resolve_approval(
     }))
 }
 
-pub(crate) async fn phone_wait_updates(state: &ApiState) -> PhoneResult<Value> {
+pub(crate) async fn phone_wait_updates(state: &ApiState, owner: &str) -> PhoneResult<Value> {
+    let human = participant_user(owner);
     let mut rx = state.phone_router.subscribe_ui();
     let event = tokio::time::timeout(Duration::from_secs(14), async {
         loop {
             match rx.recv().await {
-                Ok(event) => return Some(event),
+                Ok(event) => {
+                    let allowed = match &event {
+                        PhoneUiEvent::MessagePosted { channel_id }
+                        | PhoneUiEvent::ChannelChanged { channel_id } => state
+                            .store
+                            .load_channel_state(*channel_id)
+                            .await
+                            .ok()
+                            .flatten()
+                            .is_some_and(|ch| ch.members.contains(&human)),
+                        PhoneUiEvent::ApprovalChanged { character_uuid } => {
+                            character_owned_by(state, *character_uuid, owner).await
+                        }
+                        PhoneUiEvent::PhoneChanged { character_uuid } => {
+                            *character_uuid == owner_phone_uuid(owner)
+                                || character_owned_by(state, *character_uuid, owner).await
+                        }
+                    };
+                    if allowed {
+                        return Some(event);
+                    }
+                }
                 Err(RecvError::Lagged(_)) => continue,
                 Err(RecvError::Closed) => return None,
             }

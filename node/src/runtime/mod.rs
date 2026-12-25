@@ -70,6 +70,7 @@ pub use tools::{
     execute_readonly_poll_command, match_high_risk_command, register_coding_tools,
     register_coding_tools_with_guardrails, register_default_toolset, register_memory_tools,
     register_memory_tools_for_uuid, register_phone_tools, register_phone_tools_for_uuid,
+    register_phone_tools_for_uuid_with_display_names,
     PluginScopeChecker, register_skill_tools_for_uuid, register_wake_tools,
     register_wake_tools_for_uuid, register_wake_tools_for_uuid_with_scope_checker,
     validate_wake_poll_command,

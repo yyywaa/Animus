@@ -21,6 +21,7 @@ pub const CORE_PHONE_PLUGIN_ID: &str = "core.phone";
 
 pub type PhoneEventCallback = Arc<dyn Fn(PhoneRuntimeNotice) + Send + Sync>;
 pub type CharacterUuidResolver = Arc<dyn Fn(&str) -> Option<Uuid> + Send + Sync>;
+pub type DisplayNamesProvider = Arc<dyn Fn() -> BTreeMap<String, String> + Send + Sync>;
 
 #[derive(Clone, Debug)]
 pub enum PhoneRuntimeNotice {
@@ -39,6 +40,13 @@ pub enum PhoneRuntimeNotice {
         character_uuid: Uuid,
         request_id: Uuid,
     },
+    RemoteInviteNeeded {
+        peer_character_id: String,
+        channel_id: Uuid,
+        channel_kind: ChannelKind,
+        dek_version: u32,
+        channel_dek: [u8; 32],
+    },
 }
 
 #[derive(Clone)]
@@ -49,6 +57,7 @@ struct PhoneToolContext {
     store: StoreHandle,
     callback: Option<PhoneEventCallback>,
     resolve_character_uuid: Option<CharacterUuidResolver>,
+    display_names: Option<DisplayNamesProvider>,
 }
 
 impl PhoneToolContext {
@@ -334,8 +343,13 @@ impl PhoneToolContext {
         if !valid_message_text(&text) {
             return Err("message text must be non-blank and at most 12000 bytes".into());
         }
+        let display_names = self
+            .display_names
+            .as_ref()
+            .map(|f| f())
+            .unwrap_or_default();
         let (parsed_mentions, parsed_all) =
-            parse_mentions(&text, &channel.members, &BTreeMap::new());
+            parse_mentions(&text, &channel.members, &display_names);
         let mut matched: BTreeSet<String> = parsed_mentions.into_iter().collect();
         for raw in explicit_mentions {
             let candidate = normalize_participant(raw);
@@ -482,6 +496,14 @@ impl PhoneToolContext {
                 .await?;
             }
             peer_tracked = true;
+        } else {
+            self.notify(PhoneRuntimeNotice::RemoteInviteNeeded {
+                peer_character_id: peer_id.to_string(),
+                channel_id,
+                channel_kind: ChannelKind::Direct,
+                dek_version,
+                channel_dek,
+            });
         }
         if created {
             self.notify(PhoneRuntimeNotice::ChannelChanged { channel_id });
@@ -955,6 +977,28 @@ pub fn register_phone_tools_for_uuid(
     callback: Option<PhoneEventCallback>,
     resolve_character_uuid: Option<CharacterUuidResolver>,
 ) -> Result<(), String> {
+    register_phone_tools_for_uuid_with_display_names(
+        registry,
+        character_uuid,
+        scope_key,
+        device_id,
+        store,
+        callback,
+        resolve_character_uuid,
+        None,
+    )
+}
+
+pub fn register_phone_tools_for_uuid_with_display_names(
+    registry: &PluginRegistry,
+    character_uuid: Uuid,
+    scope_key: impl Into<String>,
+    device_id: impl Into<String>,
+    store: StoreHandle,
+    callback: Option<PhoneEventCallback>,
+    resolve_character_uuid: Option<CharacterUuidResolver>,
+    display_names: Option<DisplayNamesProvider>,
+) -> Result<(), String> {
     let scope_key = scope_key.into();
     let ctx = PhoneToolContext {
         character_uuid,
@@ -963,6 +1007,7 @@ pub fn register_phone_tools_for_uuid(
         store,
         callback,
         resolve_character_uuid,
+        display_names,
     };
     let capabilities: Vec<Arc<dyn HostCapability>> = vec![
         Arc::new(PhoneTool {

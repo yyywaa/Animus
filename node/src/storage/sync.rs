@@ -483,11 +483,21 @@ impl CloudSyncClient {
         let body_bytes =
             serde_json::to_vec(&payload).map_err(|e| format!("serialize sync payload: {e}"))?;
 
-        let req = self
+        let mut req = self
             .http
             .post(&url)
             .header("content-type", "application/json")
             .body(body_bytes.clone());
+        if char_uuid.is_some() && channel == SyncChannel::Priority && wire_events.is_empty() {
+            let has_character_policy = store
+                .load_core_state(cid)
+                .await
+                .map(|c| !c.policy.owner_user_id.is_empty())
+                .unwrap_or(false);
+            if !has_character_policy {
+                req = req.header("x-animus-ledger-scope", "channel");
+            }
+        }
         let req = self.apply_auth_headers(req, "POST", path, char_uuid, &body_bytes)?;
 
         let resp = req

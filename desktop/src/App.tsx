@@ -288,16 +288,53 @@ export const App: React.FC = () => {
     if (nodeOnline) void refreshPhoneChats();
   }, [nodeOnline, refreshPhoneChats]);
 
+  const [phoneApprovalsTick, setPhoneApprovalsTick] = useState(0);
+  const [phoneApprovals, setPhoneApprovals] = useState<
+    Awaited<ReturnType<AnimusClient["listPhoneApprovals"]>>
+  >([]);
+
+  useEffect(() => {
+    if (!nodeOnline || !selectedCharId) {
+      setPhoneApprovals([]);
+      return;
+    }
+    let cancelled = false;
+    void client
+      .listPhoneApprovals(selectedCharId)
+      .then((rows) => {
+        if (!cancelled) setPhoneApprovals(rows);
+      })
+      .catch(() => {
+        // Non-fatal: keep existing approval cards if transient error.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [client, nodeOnline, selectedCharId, phoneApprovalsTick]);
+
   useEffect(() => {
     if (!nodeOnline) return;
     const controller = new AbortController();
+    let backoffMs = 1000;
     (async () => {
-      try {
-        for await (const _event of client.streamPhoneEvents(controller.signal)) {
-          void refreshPhoneChats();
+      while (!controller.signal.aborted) {
+        try {
+          for await (const event of client.streamPhoneEvents(controller.signal)) {
+            backoffMs = 1000;
+            void refreshPhoneChats();
+            if (event.type === "approval_changed") {
+              setPhoneApprovalsTick((n) => n + 1);
+            }
+          }
+        } catch {
+          if (controller.signal.aborted) break;
         }
-      } catch {
-        // Stream closed or aborted; chats still refresh on open.
+        await new Promise((r) => setTimeout(r, backoffMs));
+        backoffMs = Math.min(backoffMs * 2, 10_000);
+        if (!controller.signal.aborted) {
+          void refreshPhoneChats();
+          setPhoneApprovalsTick((n) => n + 1);
+        }
       }
     })();
     return () => controller.abort();
@@ -450,7 +487,37 @@ export const App: React.FC = () => {
   }, [committedItems, visibleCommittedItems, selectedLiveTurn]);
 
   const { rows, unreadBadge, read } = useProactiveMessages(client, nodeOnline, appearance.locale);
-  const chatItems = useMemo(() => withProactiveMessages(streamItems, rows, selectedChar), [streamItems, rows, selectedChar]);
+  const chatItems = useMemo(() => {
+    const base = withProactiveMessages(streamItems, rows, selectedChar);
+    if (phoneApprovals.length === 0) return base;
+    const seen = new Set(
+      base
+        .map((item) => item.phoneApproval?.requestId)
+        .filter((id): id is string => Boolean(id)),
+    );
+    const cards: ChatTurnItem[] = phoneApprovals
+      .filter((ap) => !seen.has(ap.request_id))
+      .map((ap) => ({
+        id: `approval:${ap.request_id}`,
+        eventIds: [],
+        time: ap.created_at,
+        role: "system",
+        text: "",
+        kind: "phone_approval",
+        phoneApproval: {
+          requestId: ap.request_id,
+          action: ap.action,
+          channelId: ap.channel_id ?? null,
+          groupName: ap.group_name,
+          targetMembers: ap.target_members,
+          reason: ap.reason ?? null,
+          status: ap.status,
+          resolvedChannelId: ap.resolved_channel_id ?? null,
+        },
+      }));
+    if (cards.length === 0) return base;
+    return [...base, ...cards].sort((a, b) => (a.time ?? 0) - (b.time ?? 0));
+  }, [streamItems, rows, selectedChar, phoneApprovals]);
   useVisibleReceipts(chatItems, read);
 
   function selectCharacter(id: string) {

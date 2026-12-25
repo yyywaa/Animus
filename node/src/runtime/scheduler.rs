@@ -684,6 +684,12 @@ pub async fn sync_uuids_with_phone(store: &StoreHandle, base: &[Uuid]) -> Vec<Uu
                 break;
             }
         }
+        if let Some(owner) = &owner_uid
+            && let Ok(vault) = store.vault().await
+            && let Ok(guard) = vault.read()
+        {
+            owner_phone_has_dek = guard.active_dek(owner_phone_uuid(owner)).is_ok();
+        }
     }
     let mut streams = base.to_vec();
     if let Some(owner) = &owner_uid {

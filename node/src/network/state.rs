@@ -29,7 +29,8 @@ use crate::runtime::{
     PhoneUiEvent, PhoneWakeDispatcher, PluginManager, PluginRegistry, ResponsesClient,
     RuntimeStreamEvent, SecurityGuardrails, StreamUploadOutcome, TaskCompletionNotice, TurnControl,
     WakeLeaseAcquirer, execute_readonly_poll_command, register_memory_tools_for_uuid,
-    register_phone_tools_for_uuid, register_plugin_reload_tool, register_skill_tools_for_uuid,
+    register_phone_tools_for_uuid_with_display_names, register_plugin_reload_tool,
+    register_skill_tools_for_uuid,
     register_wake_tools_for_uuid_with_scope_checker,
 };
 use crate::storage::{DataPaths, StoreHandle};
@@ -1465,6 +1466,17 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
         character_id: &str,
         prompt: String,
     ) -> Result<(), String> {
+        if self.try_enqueue_mid_turn_input(
+            character_id,
+            PendingInput {
+                experience_id: None,
+                speaker_user_id: String::new(),
+                text: prompt.clone(),
+                request_id: None,
+            },
+        ) {
+            return Ok(());
+        }
         let rt_arc = self.get_or_load_runtime(character_id).await?;
         let (stream_tx, mut stream_rx) = mpsc::channel::<RuntimeStreamEvent>(64);
         let forward_state = self.clone();
@@ -1965,6 +1977,8 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
             self.coordinator.cloud_client(),
         )?;
         let phone_router = self.phone_router.clone();
+        let invite_state = self.clone();
+        let invite_owner_char_uuid = char_cfg.resolved_uuid();
         let phone_callback: PhoneEventCallback = Arc::new(move |notice| match notice {
             PhoneRuntimeNotice::MessagePosted {
                 channel_id,
@@ -1984,8 +1998,54 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
             | PhoneRuntimeNotice::ApprovalResolved { character_uuid, .. } => {
                 phone_router.publish_ui(PhoneUiEvent::ApprovalChanged { character_uuid });
             }
+            PhoneRuntimeNotice::RemoteInviteNeeded {
+                peer_character_id,
+                channel_id,
+                channel_kind,
+                dek_version,
+                channel_dek,
+            } => {
+                let state = invite_state.clone();
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        let owner = state
+                            .store
+                            .load_core_state(invite_owner_char_uuid)
+                            .await
+                            .ok()
+                            .map(|c| c.policy.owner_user_id)
+                            .filter(|id| !id.is_empty());
+                        if let Some(owner) = owner {
+                            super::routes_phone::spawn_phone_invites(
+                                &state,
+                                &owner,
+                                channel_id,
+                                channel_kind,
+                                dek_version,
+                                channel_dek,
+                                &[crate::core::participant_character(&peer_character_id)],
+                            );
+                        }
+                    });
+                }
+            }
         });
-        register_phone_tools_for_uuid(
+        let display_state = self.clone();
+        let display_names_provider: crate::runtime::tools::phone::DisplayNamesProvider =
+            Arc::new(move || {
+                display_state
+                    .list_characters()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|c| {
+                        (
+                            crate::core::participant_character(&c.scope_key()),
+                            c.display_name,
+                        )
+                    })
+                    .collect()
+            });
+        register_phone_tools_for_uuid_with_display_names(
             &plugins,
             char_cfg.resolved_uuid(),
             char_cfg.scope_key(),
@@ -1993,6 +2053,7 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
             self.store.clone(),
             Some(phone_callback),
             Some(self.phone_character_resolver.clone()),
+            Some(display_names_provider),
         )?;
         register_skill_tools_for_uuid(
             &plugins,
@@ -3040,9 +3101,13 @@ impl ClientRpcHandler for ApiState {
                 }
                 "phone_list_approvals" => {
                     let filter = payload.get("character_id").and_then(Value::as_str);
-                    let approvals = super::routes_phone::phone_list_approvals(self, filter)
-                        .await
-                        .map_err(|error| error.message)?;
+                    let approvals = super::routes_phone::phone_list_approvals(
+                        self,
+                        &caller.user_id,
+                        filter,
+                    )
+                    .await
+                    .map_err(|error| error.message)?;
                     serde_json::json!({ "approvals": approvals })
                 }
                 "phone_resolve_approval" => {
@@ -3056,9 +3121,11 @@ impl ClientRpcHandler for ApiState {
                     .await
                     .map_err(|error| error.message)?
                 }
-                "phone_wait_updates" => super::routes_phone::phone_wait_updates(self)
-                    .await
-                    .map_err(|error| error.message)?,
+                "phone_wait_updates" => {
+                    super::routes_phone::phone_wait_updates(self, &caller.user_id)
+                        .await
+                        .map_err(|error| error.message)?
+                }
                 "phone_deliver_invite" => {
                     super::routes_phone::phone_deliver_invite(self, caller, &payload)
                         .await

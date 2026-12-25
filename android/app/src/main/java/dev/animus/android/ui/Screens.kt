@@ -407,9 +407,10 @@ private fun ChatScreen(characterId: String, state: AnimusUiState, vm: AnimusView
     }
     val lastMsg = displayed.lastOrNull()
     LaunchedEffect(characterId, lastMsg?.id, lastMsg?.content?.length, approvals.size) {
-        if (displayed.isNotEmpty()) {
-            val leading = approvals.size + if (state.hasMoreMessages || state.loadingOlder) 1 else 0
-            listState.animateScrollToItem(displayed.lastIndex + leading)
+        val total = displayed.size + approvals.size
+        if (total > 0) {
+            val leading = if (state.hasMoreMessages || state.loadingOlder) 1 else 0
+            listState.animateScrollToItem(total - 1 + leading)
         }
     }
 
@@ -500,11 +501,11 @@ private fun ChatScreen(characterId: String, state: AnimusUiState, vm: AnimusView
                         }
                     }
                 }
-                items(approvals, key = { "approval-${it.requestId}" }) { approval ->
-                    PhoneApprovalCard(approval, vm)
-                }
                 items(displayed, key = { it.id }) { msg ->
                     ChatBubble(msg)
+                }
+                items(approvals, key = { "approval-${it.requestId}" }) { approval ->
+                    PhoneApprovalCard(approval, state.error, vm)
                 }
             }
 
@@ -1401,8 +1402,13 @@ private fun GroupTimelineRow(item: PhoneTimelineItem, characters: List<Character
 }
 
 @Composable
-private fun PhoneApprovalCard(approval: PhoneApprovalItem, vm: AnimusViewModel) {
+private fun PhoneApprovalCard(approval: PhoneApprovalItem, errorMessage: String?, vm: AnimusViewModel) {
     var clicked by remember(approval.requestId) { mutableStateOf(false) }
+    LaunchedEffect(errorMessage) {
+        if (errorMessage != null && approval.status == "pending") {
+            clicked = false
+        }
+    }
     Surface(
         shape = RoundedCornerShape(12.dp),
         color = AnimusPalette.AccentMuted,

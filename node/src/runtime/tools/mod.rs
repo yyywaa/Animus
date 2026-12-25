@@ -28,8 +28,9 @@ pub use fs::{EditTool, ReadTool, WriteTool};
 pub use guardrails::SecurityGuardrails;
 pub use memory::{CORE_MEMORY_PLUGIN_ID, register_memory_tools, register_memory_tools_for_uuid};
 pub use phone::{
-    CORE_PHONE_PLUGIN_ID, CharacterUuidResolver, PhoneEventCallback, PhoneRuntimeNotice,
-    register_phone_tools, register_phone_tools_for_uuid,
+    CORE_PHONE_PLUGIN_ID, CharacterUuidResolver, DisplayNamesProvider, PhoneEventCallback,
+    PhoneRuntimeNotice, register_phone_tools, register_phone_tools_for_uuid,
+    register_phone_tools_for_uuid_with_display_names,
 };
 pub use skills::{
     CORE_SKILLS_PLUGIN_ID, describe_skills_for_context, register_skill_tools_for_uuid,

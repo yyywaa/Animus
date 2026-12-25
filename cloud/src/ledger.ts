@@ -273,6 +273,14 @@ export async function handleSync(
       continue;
     }
     if (
+      auth.isPhoneChannel &&
+      ev.event_type !== "channel" &&
+      ev.event_type !== "phone"
+    ) {
+      rejected_event_ids.push(ev.event_id);
+      continue;
+    }
+    if (
       !allowedDevices.has(auth.deviceId) &&
       !(ev.event_type === "character_policy_updated" && batchAuthorizesDevice)
     ) {
