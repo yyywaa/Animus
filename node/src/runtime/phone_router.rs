@@ -405,6 +405,12 @@ impl PhoneRouter {
             .get(&channel_id)
             .map(|tracked| tracked.policy)
             .unwrap_or_else(|| NotifyPolicy::default_for(channel.kind));
+        if !channel
+            .members
+            .contains(&participant_character(&batch.character_id))
+        {
+            return;
+        }
         let messages = filter_unread(batch.messages, &phone, channel_id, &batch.character_id, policy);
         if messages.is_empty() {
             return;
