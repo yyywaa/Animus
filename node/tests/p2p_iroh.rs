@@ -13,6 +13,7 @@ use animus_node::core::{
     CharacterPolicy, ContextItem, EventEnvelope, EventPayload, ExperienceKind,
     FunctionCallOutputContent, GroupAccessRole, InputContentPart, InputOrigin, ModelOutputItem,
 };
+use animus_node::network::p2p::node::phone_action_scope_allowed;
 use animus_node::network::p2p::{
     CharacterTarget, P2pNodeIdentity, ServerHandshakeMessage, TerritoryPolicyStore,
     TrustedUserStore, load_or_create_secret_key, participants_update_signing_bytes,
@@ -3151,4 +3152,79 @@ async fn update_participants_requires_monotonic_seq_and_fresh_root_signature() {
 
     node_pc.shutdown().await;
     node_host.shutdown().await;
+}
+
+#[test]
+fn phone_rpc_scope_checks() {
+    for action in [
+        "phone_list_chats",
+        "phone_create_group",
+        "phone_get_chat",
+        "phone_send_message",
+        "phone_mark_read",
+        "phone_set_policy",
+        "phone_manage_group",
+        "phone_list_approvals",
+        "phone_resolve_approval",
+        "phone_wait_updates",
+        "phone_deliver_invite",
+    ] {
+        let request = RpcRequest::ClientCall {
+            action: action.to_string(),
+            payload_json: String::new(),
+        };
+        assert_eq!(
+            request.required_scope(),
+            PeerScope::ClientChat,
+            "{action} must stay in ClientChat, not ClientAdmin"
+        );
+    }
+
+    let dir = TempDir::new("phone-scope");
+    let territory =
+        TerritoryPolicyStore::load_or_empty(dir.path.join("territory_policy.json")).unwrap();
+    territory
+        .set_inbound_rule(
+            "usr_phone",
+            Some("dev_phone".into()),
+            CharacterTarget::AnyCharacter,
+            [PeerScope::ClientInbox],
+        )
+        .unwrap();
+    assert!(
+        phone_action_scope_allowed(
+            &territory,
+            "usr_phone",
+            "dev_phone",
+            "phone_wait_updates",
+            PeerScope::ClientChat,
+        ),
+        "wait_updates is allowed through ClientInbox"
+    );
+    assert!(
+        !phone_action_scope_allowed(
+            &territory,
+            "usr_phone",
+            "dev_phone",
+            "phone_list_chats",
+            PeerScope::ClientChat,
+        ),
+        "other phone actions still require ClientChat"
+    );
+
+    territory
+        .set_inbound_rule(
+            "usr_phone",
+            Some("dev_phone".into()),
+            CharacterTarget::AnyCharacter,
+            [PeerScope::ClientChat, PeerScope::ClientInbox],
+        )
+        .unwrap();
+    assert!(phone_action_scope_allowed(
+        &territory,
+        "usr_phone",
+        "dev_phone",
+        "phone_list_chats",
+        PeerScope::ClientChat,
+    ));
 }

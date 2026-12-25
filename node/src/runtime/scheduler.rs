@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, watch};
 use uuid::Uuid;
 
-use crate::core::{EventEnvelope, EventPayload, SyncChannel};
+use crate::core::{EventEnvelope, EventPayload, SyncChannel, owner_phone_uuid};
 use crate::storage::{
     CloudSyncClient, DataPaths, LocalVault, PendingExperienceSummary, StoreHandle, SyncRoundReport,
 };
@@ -237,7 +237,8 @@ impl BackgroundCoordinator {
             return Ok(None);
         };
         self.flush_activity().await?;
-        let char_uuids = self.local_character_uuids();
+        let char_uuids =
+            sync_uuids_with_phone(&self.store, &self.local_character_uuids()).await;
         let report = client
             .sync_channel_for_characters(
                 &self.store,
@@ -298,7 +299,8 @@ impl BackgroundCoordinator {
                         && e.contains("policy_head") =>
                 {
                     bootstrapped_priority = true;
-                    let char_uuids = self.local_character_uuids();
+                    let char_uuids =
+                        sync_uuids_with_phone(&self.store, &self.local_character_uuids()).await;
                     let _ = client
                         .sync_channel_for_characters(
                             &self.store,
@@ -657,6 +659,46 @@ impl BackgroundCoordinator {
         }
         out
     }
+}
+
+/// Extends the character sync set with the owner phone stream and every
+/// phone-tracked channel stream, but only when their DEK is available locally.
+pub async fn sync_uuids_with_phone(store: &StoreHandle, base: &[Uuid]) -> Vec<Uuid> {
+    let mut out: Vec<Uuid> = base.to_vec();
+    let mut owner_uid: Option<String> = None;
+    let mut owner_phone_has_dek = false;
+    if let Ok(vault) = store.vault().await
+        && let Ok(guard) = vault.read()
+    {
+        owner_uid = guard.user_signing_key().map(|key| key.user_id());
+        if let Some(owner) = &owner_uid {
+            owner_phone_has_dek = guard.active_dek(owner_phone_uuid(owner)).is_ok();
+        }
+    }
+    if owner_uid.is_none() {
+        for &character_uuid in base {
+            if let Ok(core) = store.load_core_state(character_uuid).await
+                && !core.policy.owner_user_id.is_empty()
+            {
+                owner_uid = Some(core.policy.owner_user_id);
+                break;
+            }
+        }
+    }
+    let mut streams = base.to_vec();
+    if let Some(owner) = &owner_uid {
+        let owner_phone = owner_phone_uuid(owner);
+        if owner_phone_has_dek {
+            out.push(owner_phone);
+            streams.push(owner_phone);
+        }
+    }
+    if let Ok(channels) = store.active_phone_channel_uuids(&streams).await {
+        out.extend(channels);
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 /// Detects whether the current host network is metered (e.g. cellular hotspot).

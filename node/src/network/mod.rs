@@ -11,6 +11,7 @@ mod routes_files;
 mod routes_inbox;
 pub mod routes_oauth;
 pub mod routes_p2p;
+mod routes_phone;
 pub mod routes_plugins;
 mod routes_skills;
 pub mod routes_sync;
@@ -57,6 +58,7 @@ pub fn build_api_router(state: ApiState) -> Router {
         .merge(routes_config::router())
         .merge(routes_oauth::router())
         .merge(routes_plugins::router())
+        .merge(routes_phone::router())
         .merge(routes_characters::router())
         .merge(routes_skills::router())
         .merge(routes_p2p::router())

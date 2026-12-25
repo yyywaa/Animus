@@ -7,6 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use animus_crypto::{CharacterAuthClaim, DeviceTrustTier, HybridSignature};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc, watch};
 use uuid::Uuid;
 
@@ -96,6 +97,7 @@ pub struct ApiState {
     pub config: Arc<RwLock<NodeConfig>>,
     pub budget_gate: Arc<AsyncMutex<()>>,
     pub(super) character_creation: Arc<AsyncMutex<()>>,
+    pub(crate) phone_approval_lock: Arc<AsyncMutex<()>>,
     pub vault_lock: Arc<AsyncMutex<()>>,
     pub health: crate::runtime::health::Monitor,
     pub shell_observer: crate::runtime::tools::tasks::ShellObserver,
@@ -342,6 +344,7 @@ impl ApiState {
             oauth,
             budget_gate: Arc::default(),
             character_creation: Arc::default(),
+            phone_approval_lock: Arc::default(),
             vault_lock: Arc::default(),
             health: Default::default(),
             shell_observer: Default::default(),
@@ -2085,6 +2088,14 @@ impl ApiState {
     }
 }
 
+fn phone_payload_uuid(payload: &Value, key: &str) -> Result<Uuid, String> {
+    let raw = payload
+        .get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("missing string `{key}`"))?;
+    Uuid::parse_str(raw).map_err(|error| format!("invalid `{key}`: {error}"))
+}
+
 fn require_full_territory(caller: &CallerIdentity, action: &str) -> Result<(), String> {
     if caller.tier != DeviceTrustTier::FullTerritory {
         return Err(format!(
@@ -2958,6 +2969,96 @@ impl ClientRpcHandler for ApiState {
                         }
                     })?;
                     serde_json::json!({ "outcome": format!("{outcome:?}") })
+                }
+                "phone_list_chats" => super::routes_phone::phone_list_chats(self, &caller.user_id)
+                    .await
+                    .map_err(|error| error.message)?,
+                "phone_create_group" => {
+                    super::routes_phone::phone_create_group(self, &caller.user_id, &payload)
+                        .await
+                        .map_err(|error| error.message)?
+                }
+                "phone_get_chat" => {
+                    let channel_id = phone_payload_uuid(&payload, "channel_id")?;
+                    let before = payload.get("before").and_then(Value::as_str);
+                    let limit = match payload.get("limit") {
+                        None | Some(Value::Null) => None,
+                        Some(Value::String(value)) => Some(value.clone()),
+                        Some(Value::Number(value)) => Some(value.to_string()),
+                        Some(_) => return Err("invalid `limit`".into()),
+                    };
+                    super::routes_phone::phone_get_chat(
+                        self,
+                        &caller.user_id,
+                        channel_id,
+                        before,
+                        limit.as_deref(),
+                    )
+                    .await
+                    .map_err(|error| error.message)?
+                }
+                "phone_send_message" => {
+                    let channel_id = phone_payload_uuid(&payload, "channel_id")?;
+                    super::routes_phone::phone_send_message(
+                        self,
+                        &caller.user_id,
+                        channel_id,
+                        &payload,
+                    )
+                    .await
+                    .map_err(|error| error.message)?
+                }
+                "phone_mark_read" => {
+                    let channel_id = phone_payload_uuid(&payload, "channel_id")?;
+                    super::routes_phone::phone_mark_read(
+                        self,
+                        &caller.user_id,
+                        channel_id,
+                        &payload,
+                    )
+                    .await
+                    .map_err(|error| error.message)?
+                }
+                "phone_set_policy" => {
+                    let channel_id = phone_payload_uuid(&payload, "channel_id")?;
+                    super::routes_phone::phone_set_policy(
+                        self,
+                        &caller.user_id,
+                        channel_id,
+                        &payload,
+                    )
+                    .await
+                    .map_err(|error| error.message)?
+                }
+                "phone_manage_group" => {
+                    super::routes_phone::phone_manage_group(self, &caller.user_id, &payload)
+                        .await
+                        .map_err(|error| error.message)?
+                }
+                "phone_list_approvals" => {
+                    let filter = payload.get("character_id").and_then(Value::as_str);
+                    super::routes_phone::phone_list_approvals(self, filter)
+                        .await
+                        .map_err(|error| error.message)?
+                }
+                "phone_resolve_approval" => {
+                    let request_id = phone_payload_uuid(&payload, "request_id")?;
+                    super::routes_phone::phone_resolve_approval(
+                        self,
+                        &caller.user_id,
+                        request_id,
+                        &payload,
+                    )
+                    .await
+                    .map_err(|error| error.message)?
+                }
+                "phone_wait_updates" => super::routes_phone::phone_wait_updates(self)
+                    .await
+                    .map_err(|error| error.message)?,
+                "phone_deliver_invite" => {
+                    super::routes_phone::phone_deliver_invite(self, caller, &payload)
+                        .await
+                        .map_err(|error| error.message)?
                 }
                 other => {
                     require_full_territory(caller, other)?;

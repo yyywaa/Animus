@@ -262,6 +262,36 @@ impl PhoneRouter {
         }
     }
 
+    /// Pushes an approval result back to the requesting character. A per-request
+    /// lease prevents duplicate wakes when several nodes resolve the same request.
+    pub async fn dispatch_approval_notice(
+        &self,
+        character_uuid: Uuid,
+        character_id: &str,
+        request_id: Uuid,
+        prompt: String,
+    ) {
+        let lease_key = format!("phone-approval:{character_uuid}:{request_id}");
+        match self
+            .inner
+            .lease
+            .try_acquire(character_uuid, &lease_key, PHONE_WAKE_LEASE_TTL_SECS)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(err) => eprintln!("phone approval lease failed for {lease_key}: {err}"),
+        }
+        if let Err(err) = self
+            .inner
+            .dispatcher
+            .dispatch_push(character_id, prompt)
+            .await
+        {
+            eprintln!("phone approval dispatch failed for {character_id}: {err}");
+        }
+    }
+
     fn enqueue(
         &self,
         character_uuid: Uuid,

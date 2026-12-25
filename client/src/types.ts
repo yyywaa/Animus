@@ -724,3 +724,73 @@ export interface PluginMutationResponse {
   plugin: PluginRecord;
   cloud_sync_triggered: boolean;
 }
+
+export type NotifyPolicy = "special_care" | "normal" | "do_not_disturb" | "muted";
+
+export interface PhoneChatSummary {
+  channel_id: string;
+  kind: "group";
+  name: string;
+  members: string[];
+  admin: string | null;
+  is_admin: boolean;
+  dissolved: boolean;
+  policy: NotifyPolicy;
+  unread_count: number;
+  last_message?: {
+    event_id: string;
+    sender: string;
+    text: string;
+    occurred_at: number;
+  };
+  updated_at: number;
+}
+
+export type PhoneTimelineItem =
+  | {
+      type: "message";
+      event_id: string;
+      occurred_at: number;
+      sender: string;
+      text: string;
+      mentions: string[];
+      mention_all: boolean;
+    }
+  | {
+      type: "system";
+      event_id: string;
+      occurred_at: number;
+      text: string;
+    };
+
+export interface PhoneChatDetail {
+  channel_id: string;
+  name: string | null;
+  members: string[];
+  admin: string | null;
+  is_admin: boolean;
+  dissolved: boolean;
+  policy: NotifyPolicy;
+  timeline: PhoneTimelineItem[];
+  has_more: boolean;
+}
+
+export interface PhoneApprovalItem {
+  request_id: string;
+  character_uuid: string;
+  character_id: string;
+  action: "create_group" | "add_member";
+  channel_id: string | null;
+  group_name: string;
+  target_members: string[];
+  reason: string | null;
+  created_at: number;
+  status: "pending" | "approved" | "rejected";
+  resolved_channel_id: string | null;
+}
+
+export type PhoneUiEvent =
+  | { type: "message_posted"; channel_id: string }
+  | { type: "channel_changed"; channel_id: string }
+  | { type: "approval_changed"; character_uuid: string }
+  | { type: "phone_changed"; character_uuid: string };

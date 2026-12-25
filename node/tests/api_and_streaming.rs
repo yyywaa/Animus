@@ -4,8 +4,12 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use animus_node::core::ModelOutputItem;
+use animus_node::core::{
+    ChannelAction, EventEnvelope, EventPayload, MemberApprovalKind, ModelOutputItem, PhoneAction,
+    participant_user,
+};
 use animus_node::network::{ApiState, build_api_router};
 use animus_node::runtime::{
     BoxFuture, CharacterConfig, LlmProvider, ModelRequest, NodeConfig, PluginRegistry,
@@ -1583,4 +1587,453 @@ async fn model_connections_are_scoped_and_switch_on_the_next_cached_turn() {
     assert_eq!(stored.llm.connections["first"].api_key, "secret-first");
     assert_eq!(stored.llm.connections["second"].api_key, "secret-second");
     patch(&app, "config", json!({"llm":{"delete_connection":"second"}}), 200).await;
+}
+
+struct PhoneNoReplyLlm;
+
+impl LlmProvider for PhoneNoReplyLlm {
+    fn complete<'a>(
+        &'a self,
+        _request: ModelRequest<'a>,
+    ) -> BoxFuture<'a, Result<Vec<ModelOutputItem>, String>> {
+        Box::pin(async {
+            Ok(vec![ModelOutputItem::Message {
+                text: "[NO_REPLY]".to_string(),
+            }])
+        })
+    }
+}
+
+fn phone_now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+
+#[tokio::test]
+async fn phone_group_lifecycle_and_approval_idempotency() {
+    let dir = TempDir::new("phone-api");
+    let paths = DataPaths::from_root(&dir.path);
+    paths.ensure_dirs().unwrap();
+    let mut config = NodeConfig::default_for_root(dir.path.join("workspace"));
+    config.device_id = "mac".to_string();
+    let store = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths).unwrap());
+    let state = ApiState::new(paths.clone(), store.clone(), PluginRegistry::new(), config)
+        .with_llm_override(Arc::new(PhoneNoReplyLlm));
+    let alice = CharacterConfig::new("alice", "Alice", "Be helpful.", "gpt-5");
+    let bob = CharacterConfig::new("bob", "Bob", "Be helpful.", "gpt-5");
+    state.save_character(&alice).unwrap();
+    state.save_character(&bob).unwrap();
+    {
+        let vault = store.vault().await.unwrap();
+        let mut guard = vault.write().unwrap();
+        guard.ensure_character_dek(alice.character_uuid).unwrap();
+        guard.ensure_character_dek(bob.character_uuid).unwrap();
+    }
+    let owner_uid = {
+        let vault = store.vault().await.unwrap();
+        let guard = vault.read().unwrap();
+        guard.user_id().unwrap()
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_state = state.clone();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, build_api_router(server_state))
+            .await
+            .unwrap();
+    });
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let base = format!("http://{addr}");
+
+    // Human creates a group, which is immediate (the UI already showed the privacy warning).
+    let created: Value = http
+        .post(format!("{base}/api/v1/phone/groups"))
+        .json(&json!({
+            "name": "Team",
+            "members": ["character:alice"],
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let channel_id = Uuid::parse_str(created["channel_id"].as_str().unwrap()).unwrap();
+
+    let chats: Value = http
+        .get(format!("{base}/api/v1/phone/chats"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let team = chats
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|chat| chat["channel_id"] == json!(channel_id))
+        .expect("new group appears in human chat list");
+    assert_eq!(team["name"], json!("Team"));
+    assert_eq!(team["is_admin"], json!(true));
+    assert_eq!(team["policy"], json!("normal"));
+    assert_eq!(team["unread_count"], json!(0));
+
+    // Human message is idempotent by client UUID.
+    let message_id = Uuid::now_v7();
+    let send_body = json!({
+        "id": message_id,
+        "text": "hello @alice",
+    });
+    let sent: Value = http
+        .post(format!(
+            "{base}/api/v1/phone/chats/{channel_id}/messages"
+        ))
+        .json(&send_body)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sent["accepted"], json!(true));
+    let resent: Value = http
+        .post(format!(
+            "{base}/api/v1/phone/chats/{channel_id}/messages"
+        ))
+        .json(&send_body)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(resent["accepted"], json!(false));
+
+    let chat: Value = http
+        .get(format!("{base}/api/v1/phone/chats/{channel_id}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(chat["is_admin"], json!(true));
+    assert_eq!(chat["policy"], json!("normal"));
+    let timeline = chat["timeline"].as_array().unwrap();
+    let human_message = timeline
+        .iter()
+        .find(|entry| entry["type"] == json!("message") && entry["text"] == json!("hello @alice"))
+        .expect("message is in the timeline");
+    assert_eq!(human_message["mentions"], json!(["character:alice"]));
+
+    // A reply from alice arrives through the channel stream and becomes unread for the human.
+    let alice_message_id = Uuid::now_v7();
+    let alice_occurred_at = phone_now_ms() + 1;
+    let alice_event = EventEnvelope::new(
+        alice_message_id,
+        channel_id,
+        alice_occurred_at,
+        "mac",
+        EventPayload::Channel {
+            action: ChannelAction::MessagePosted {
+                sender: "character:alice".into(),
+                text: "hi owner".into(),
+                mentions: vec![],
+                mention_all: false,
+            },
+        },
+    )
+    .unwrap();
+    store.append_local(alice_event).await.unwrap();
+    let chats: Value = http
+        .get(format!("{base}/api/v1/phone/chats"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let team = chats
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|chat| chat["channel_id"] == json!(channel_id))
+        .unwrap();
+    assert_eq!(team["unread_count"], json!(1));
+    let read: Value = http
+        .post(format!("{base}/api/v1/phone/chats/{channel_id}/read"))
+        .json(&json!({
+            "last_read_event_id": alice_message_id,
+            "last_read_at": alice_occurred_at,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(read["ok"], json!(true));
+    let chats: Value = http
+        .get(format!("{base}/api/v1/phone/chats"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let team = chats
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|chat| chat["channel_id"] == json!(channel_id))
+        .unwrap();
+    assert_eq!(team["unread_count"], json!(0));
+
+    // Policy, rename, add/remove member, admin transfer.
+    let policy: Value = http
+        .patch(format!(
+            "{base}/api/v1/phone/chats/{channel_id}/policy"
+        ))
+        .json(&json!({ "policy": "do_not_disturb" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(policy["ok"], json!(true));
+    let rename: Value = http
+        .patch(format!("{base}/api/v1/phone/groups/{channel_id}"))
+        .json(&json!({ "name": "Renamed Team" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rename["ok"], json!(true));
+    let add: Value = http
+        .post(format!(
+            "{base}/api/v1/phone/groups/{channel_id}/members"
+        ))
+        .json(&json!({ "member": "character:bob" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(add["ok"], json!(true));
+    let bob_phone = store.load_phone_state(bob.character_uuid).await.unwrap();
+    assert!(bob_phone.tracked.contains_key(&channel_id));
+    let remove = http
+        .delete(format!(
+            "{base}/api/v1/phone/groups/{channel_id}/members/character%3Abob"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(remove.status(), 200);
+    let bob_phone = store.load_phone_state(bob.character_uuid).await.unwrap();
+    assert!(!bob_phone.tracked.contains_key(&channel_id));
+    let transfer: Value = http
+        .post(format!(
+            "{base}/api/v1/phone/groups/{channel_id}/admin"
+        ))
+        .json(&json!({ "new_admin": "character:alice" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(transfer["ok"], json!(true));
+    let forbidden_rename = http
+        .patch(format!("{base}/api/v1/phone/groups/{channel_id}"))
+        .json(&json!({ "name": "Not allowed" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forbidden_rename.status(), 403);
+
+    // A human admin can dissolve a group; it remains visible as dissolved.
+    let dissolve_group: Value = http
+        .post(format!("{base}/api/v1/phone/groups"))
+        .json(&json!({ "name": "Bye", "members": ["character:alice"] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let dissolve_id = Uuid::parse_str(dissolve_group["channel_id"].as_str().unwrap()).unwrap();
+    let dissolved = http
+        .delete(format!("{base}/api/v1/phone/groups/{dissolve_id}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dissolved.status(), 200);
+    let chats: Value = http
+        .get(format!("{base}/api/v1/phone/chats"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bye = chats
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|chat| chat["channel_id"] == json!(dissolve_id))
+        .unwrap();
+    assert_eq!(bye["dissolved"], json!(true));
+
+    // Admin leave requires a next_admin and removes the human from their chat list.
+    let leave_group: Value = http
+        .post(format!("{base}/api/v1/phone/groups"))
+        .json(&json!({
+            "name": "Leave Town",
+            "members": ["character:alice", "character:bob"],
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let leave_id = Uuid::parse_str(leave_group["channel_id"].as_str().unwrap()).unwrap();
+    let human_participant = participant_user(&owner_uid);
+    let human_path = human_participant.replace(':', "%3A");
+    let lost: Value = http
+        .delete(format!(
+            "{base}/api/v1/phone/groups/{leave_id}/members/{human_path}?next_admin=character%3Aalice"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(lost["ok"], json!(true));
+    let chats: Value = http
+        .get(format!("{base}/api/v1/phone/chats"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        !chats
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|chat| chat["channel_id"] == json!(leave_id)),
+        "human left the group"
+    );
+
+    // Agent-requested approval: two concurrent clicks must produce one 200 and one 409.
+    let request_id = Uuid::now_v7();
+    let approval_event = EventEnvelope::new(
+        Uuid::now_v7(),
+        alice.character_uuid,
+        phone_now_ms(),
+        "mac",
+        EventPayload::Phone {
+            action: PhoneAction::MemberApprovalRequested {
+                request_id,
+                action: MemberApprovalKind::CreateGroup,
+                channel_id: None,
+                group_name: "Club".into(),
+                target_members: vec!["character:bob".into()],
+                reason: Some("weekly reading".into()),
+            },
+        },
+    )
+    .unwrap();
+    store.append_local(approval_event).await.unwrap();
+    let approvals: Value = http
+        .get(format!(
+            "{base}/api/v1/phone/approvals?character_id=alice"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let pending = approvals
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["request_id"] == json!(request_id))
+        .expect("pending approval is listed");
+    assert_eq!(pending["status"], json!("pending"));
+    assert_eq!(pending["target_members"], json!(["character:bob"]));
+    let url = format!("{base}/api/v1/phone/approvals/{request_id}");
+    let (first, second) = tokio::join!(
+        http.post(&url).json(&json!({ "approved": true })).send(),
+        http.post(&url).json(&json!({ "approved": true })).send(),
+    );
+    let mut statuses = vec![
+        first.unwrap().status().as_u16(),
+        second.unwrap().status().as_u16(),
+    ];
+    statuses.sort_unstable();
+    assert_eq!(statuses, vec![200, 409]);
+    let chats: Value = http
+        .get(format!("{base}/api/v1/phone/chats"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let clubs: Vec<_> = chats
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|chat| chat["name"] == json!("Club"))
+        .collect();
+    assert_eq!(clubs.len(), 1, "approval resolution must create exactly one group");
+    let club_id = Uuid::parse_str(clubs[0]["channel_id"].as_str().unwrap()).unwrap();
+    let club: Value = http
+        .get(format!("{base}/api/v1/phone/chats/{club_id}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(club["admin"], json!("character:alice"));
+    let members = club["members"].as_array().unwrap();
+    assert!(members.contains(&json!(human_participant)));
+    assert!(members.contains(&json!("character:bob")));
+    let approvals: Value = http
+        .get(format!(
+            "{base}/api/v1/phone/approvals?character_id=alice"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let resolved = approvals
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["request_id"] == json!(request_id))
+        .unwrap();
+    assert_eq!(resolved["status"], json!("approved"));
+    assert_eq!(resolved["resolved_channel_id"], json!(club_id));
+
+    server.abort();
 }

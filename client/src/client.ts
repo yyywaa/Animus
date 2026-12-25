@@ -28,6 +28,11 @@ import type {
   OAuthStartResult,
   OAuthStatus,
   AuthProfileView,
+  NotifyPolicy,
+  PhoneApprovalItem,
+  PhoneChatDetail,
+  PhoneChatSummary,
+  PhoneUiEvent,
   PluginAccountSummary,
   PluginPatch,
   PluginReloadResponse,
@@ -667,41 +672,169 @@ export class AnimusClient {
     return this.jsonRequest("POST", "/api/v1/characters", config);
   }
 
-  async listBoards() {
-    return this.jsonRequest<Array<{ id: string; name: string; members: string[]; count: number }>>(
+  // --- Agent Phone: human-facing group chats and approvals ---
+
+  async listPhoneChats(): Promise<PhoneChatSummary[]> {
+    return this.jsonRequest("GET", "/api/v1/phone/chats");
+  }
+
+  async createPhoneGroup(name: string, members: string[]) {
+    return this.jsonRequest<{ channel_id: string }>("POST", "/api/v1/phone/groups", {
+      name,
+      members,
+    });
+  }
+
+  async getPhoneChat(
+    channelId: string,
+    opts: { before?: string; limit?: number } = {},
+  ): Promise<PhoneChatDetail> {
+    const query = new URLSearchParams();
+    if (opts.before) query.set("before", opts.before);
+    if (opts.limit !== undefined) query.set("limit", String(opts.limit));
+    const suffix = query.toString() ? `?${query.toString()}` : "";
+    return this.jsonRequest(
       "GET",
-      "/api/v1/boards",
+      `/api/v1/phone/chats/${encodeURIComponent(channelId)}${suffix}`,
     );
   }
 
-  async createBoard(name: string, members: string[]) {
-    return this.jsonRequest<{ id: string }>("POST", "/api/v1/boards", { name, members });
-  }
-
-  async readBoard(id: string) {
-    return this.jsonRequest<{
+  async sendPhoneMessage(
+    channelId: string,
+    message: {
       id: string;
-      name: string;
-      members: string[];
-      turns: Array<{
-        id: string;
-        time: number;
-        text: string;
-        targets: string[];
-        replies: Record<string, { status: "posted" | "passed" | "failed"; text?: string }>;
-      }>;
-    }>("GET", `/api/v1/boards/${encodeURIComponent(id)}`);
-  }
-
-  async postBoard(
-    board: string,
-    message: { id: string; text: string; all: boolean; muted: string[] },
+      text: string;
+      mentions?: string[];
+      mention_all?: boolean;
+    },
   ) {
-    return this.jsonRequest<{ id: string; accepted: boolean }>(
+    return this.jsonRequest<{ event_id: string; accepted: boolean }>(
       "POST",
-      `/api/v1/boards/${encodeURIComponent(board)}`,
+      `/api/v1/phone/chats/${encodeURIComponent(channelId)}/messages`,
       message,
     );
+  }
+
+  async markPhoneRead(
+    channelId: string,
+    lastReadEventId: string,
+    lastReadAt: number,
+  ) {
+    return this.jsonRequest<{ ok: true }>(
+      "POST",
+      `/api/v1/phone/chats/${encodeURIComponent(channelId)}/read`,
+      { last_read_event_id: lastReadEventId, last_read_at: lastReadAt },
+    );
+  }
+
+  async setPhonePolicy(channelId: string, policy: NotifyPolicy) {
+    return this.jsonRequest<{ ok: true }>(
+      "PATCH",
+      `/api/v1/phone/chats/${encodeURIComponent(channelId)}/policy`,
+      { policy },
+    );
+  }
+
+  async renamePhoneGroup(channelId: string, name: string) {
+    return this.jsonRequest<{ ok: true }>(
+      "PATCH",
+      `/api/v1/phone/groups/${encodeURIComponent(channelId)}`,
+      { name },
+    );
+  }
+
+  async addPhoneMember(channelId: string, member: string) {
+    return this.jsonRequest<{ ok: true }>(
+      "POST",
+      `/api/v1/phone/groups/${encodeURIComponent(channelId)}/members`,
+      { member },
+    );
+  }
+
+  async removePhoneMember(
+    channelId: string,
+    participantId: string,
+    nextAdmin?: string,
+  ) {
+    const query = nextAdmin ? `?next_admin=${encodeURIComponent(nextAdmin)}` : "";
+    return this.jsonRequest<{ ok: true }>(
+      "DELETE",
+      `/api/v1/phone/groups/${encodeURIComponent(channelId)}/members/${encodeURIComponent(participantId)}${query}`,
+    );
+  }
+
+  async transferPhoneAdmin(channelId: string, newAdmin: string) {
+    return this.jsonRequest<{ ok: true }>(
+      "POST",
+      `/api/v1/phone/groups/${encodeURIComponent(channelId)}/admin`,
+      { new_admin: newAdmin },
+    );
+  }
+
+  async dissolvePhoneGroup(channelId: string) {
+    return this.jsonRequest<{ ok: true }>(
+      "DELETE",
+      `/api/v1/phone/groups/${encodeURIComponent(channelId)}`,
+    );
+  }
+
+  async listPhoneApprovals(characterId?: string): Promise<PhoneApprovalItem[]> {
+    const query = characterId
+      ? `?character_id=${encodeURIComponent(characterId)}`
+      : "";
+    return this.jsonRequest("GET", `/api/v1/phone/approvals${query}`);
+  }
+
+  async resolvePhoneApproval(requestId: string, approved: boolean) {
+    return this.jsonRequest<{
+      status: "approved" | "rejected";
+      channel_id?: string;
+    }>(
+      "POST",
+      `/api/v1/phone/approvals/${encodeURIComponent(requestId)}`,
+      { approved },
+    );
+  }
+
+  async *streamPhoneEvents(
+    signal?: AbortSignal,
+  ): AsyncGenerator<PhoneUiEvent, void, void> {
+    const resp = await this.fetchImpl(`${this.baseUrl}/api/v1/phone/stream`, {
+      method: "GET",
+      headers: this.buildHeaders({ Accept: "text/event-stream" }),
+      signal,
+    });
+    if (!resp.ok) {
+      const errText = await resp.text().catch(() => "");
+      throw new Error(`Animus phone stream failed (${resp.status}): ${errText}`);
+    }
+    if (!resp.body) {
+      throw new Error("Animus phone stream response has no body");
+    }
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let extracted = extractSseFrame(buffer);
+        while (extracted) {
+          buffer = extracted.rest;
+          const parsed = parseSseJson<PhoneUiEvent>(extracted.frame);
+          if (parsed) yield parsed;
+          extracted = extractSseFrame(buffer);
+        }
+      }
+      buffer += decoder.decode();
+      if (buffer.trim().length > 0) {
+        const parsed = parseSseJson<PhoneUiEvent>(buffer);
+        if (parsed) yield parsed;
+      }
+    } finally {
+      reader.releaseLock();
+    }
   }
 
   async getCharacter(characterId: string): Promise<CharacterConfig> {

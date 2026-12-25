@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::storage::OwnedDeviceBundle;
+use crate::runtime::scheduler::sync_uuids_with_phone;
 
 use super::p2p::{CharacterTarget, PeerScope, RpcRequest};
 use super::state::ApiState;
@@ -184,12 +185,17 @@ async fn export_device_bundle(
         )
     })?;
     let cids: Vec<Uuid> = if body.character_uuids.is_empty() {
-        state
+        let base: Vec<Uuid> = state
             .list_characters()
             .unwrap_or_default()
             .into_iter()
             .map(|c| c.resolved_uuid())
-            .collect()
+            .collect();
+        let mut ids = sync_uuids_with_phone(&state.store, &base).await;
+        let guard = vault.read().unwrap();
+        ids.retain(|uuid| guard.active_dek(*uuid).is_ok());
+        drop(guard);
+        ids
     } else {
         body.character_uuids
     };

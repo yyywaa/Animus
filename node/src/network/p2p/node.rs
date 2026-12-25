@@ -1469,6 +1469,16 @@ async fn dispatch_client_call(
             | "file_upload"
             | "file_offers"
             | "file_download"
+            | "phone_list_chats"
+            | "phone_create_group"
+            | "phone_get_chat"
+            | "phone_send_message"
+            | "phone_mark_read"
+            | "phone_set_policy"
+            | "phone_manage_group"
+            | "phone_list_approvals"
+            | "phone_resolve_approval"
+            | "phone_wait_updates"
     );
     let is_admin_mutation = matches!(
         action,
@@ -1483,6 +1493,21 @@ async fn dispatch_client_call(
             | "update_group_members"
             | "update_participants"
             | "rotate_dek"
+            | "phone_deliver_invite"
+    );
+    let is_phone_action = matches!(
+        action,
+        "phone_list_chats"
+            | "phone_create_group"
+            | "phone_get_chat"
+            | "phone_send_message"
+            | "phone_mark_read"
+            | "phone_set_policy"
+            | "phone_manage_group"
+            | "phone_list_approvals"
+            | "phone_resolve_approval"
+            | "phone_wait_updates"
+            | "phone_deliver_invite"
     );
 
     if caller.tier != DeviceTrustTier::FullTerritory && (is_admin_mutation || !is_known_read_action)
@@ -1495,7 +1520,17 @@ async fn dispatch_client_call(
         };
     }
 
-    if matches!(
+    if is_phone_action {
+        if !phone_action_scope_allowed(
+            &ctx.territory,
+            &caller.user_id,
+            &caller.device_id,
+            action,
+            required,
+        ) {
+            return forbidden_scope_resp(caller, required);
+        }
+    } else if matches!(
         action,
         "get_node_info" | "list_characters" | "create_character"
     ) {
@@ -1670,6 +1705,24 @@ async fn resolve_character_owner(
     let store = store?;
     let core = store.load_core_state(character_uuid).await.ok()?;
     (!core.policy.owner_user_id.is_empty()).then_some(core.policy.owner_user_id)
+}
+
+/// Phone client actions are owner/device scoped rather than character scoped.
+/// `phone_wait_updates` is additionally allowed for a device that only carries
+/// the existing `ClientInbox` grant.
+pub fn phone_action_scope_allowed(
+    territory: &TerritoryPolicyStore,
+    user_id: &str,
+    device_id: &str,
+    action: &str,
+    required: PeerScope,
+) -> bool {
+    if territory.check_user_device_scope(user_id, device_id, required) == AuthResult::Allowed {
+        return true;
+    }
+    action == "phone_wait_updates"
+        && territory.check_user_device_scope(user_id, device_id, PeerScope::ClientInbox)
+            == AuthResult::Allowed
 }
 
 fn forbidden_scope_resp(caller: &CallerIdentity, required: PeerScope) -> RpcResponse {
