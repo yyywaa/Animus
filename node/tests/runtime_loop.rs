@@ -4,17 +4,22 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use animus_node::core::{ContextItem, EventPayload, ModelOutputItem};
+use animus_node::core::{
+    ApprovalStatus, ChannelAction, ChannelKind, ContextItem, EventEnvelope, EventPayload,
+    MemberApprovalKind, ModelOutputItem, NotifyPolicy,
+};
 use animus_node::runtime::{
     BoxFuture, CapabilitySpec, CharacterConfig, CharacterRuntime, HostCapability, JsSandbox,
-    LlmProvider, ModelCompletion, ModelRequest, PluginRegistry, RUN_JS_TOOL_NAME, ResponsesClient,
-    RuntimeStreamEvent, SandboxConfig, StreamDelta,
+    LlmProvider, ModelCompletion, ModelRequest, PhoneEventCallback, PhoneRuntimeNotice,
+    PluginRegistry, RUN_JS_TOOL_NAME, ResponsesClient, RuntimeStreamEvent, SandboxConfig,
+    StreamDelta, register_phone_tools_for_uuid,
 };
 use animus_node::storage::{DataPaths, SqliteStore, StoreHandle};
 use axum::extract::State;
 use axum::{Json, Router, routing::post};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
+use tokio::sync::mpsc;
 use uuid::Uuid;
 
 struct TempDir {
@@ -921,4 +926,336 @@ async fn tool_errors_are_paired_into_history_and_recovered_in_next_step() {
         .expect("failing tool result must be recorded");
     assert!(failed_result.is_error);
     assert!(failed_result.output.contains("boom"), "{failed_result:?}");
+}
+
+struct ScriptedProactiveLlm {
+    turn: AtomicUsize,
+}
+
+impl LlmProvider for ScriptedProactiveLlm {
+    fn complete<'a>(
+        &'a self,
+        _request: ModelRequest<'a>,
+    ) -> BoxFuture<'a, Result<Vec<ModelOutputItem>, String>> {
+        let turn = self.turn.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            Ok(vec![ModelOutputItem::Message {
+                text: if turn == 0 {
+                    "[NO_REPLY]".to_string()
+                } else {
+                    "Visible report to the owner.".to_string()
+                },
+            }])
+        })
+    }
+}
+
+#[tokio::test]
+async fn proactive_no_reply_skips_inbox_receipt() {
+    let dir = TempDir::new("phone-no-reply");
+    let paths = DataPaths::from_root(&dir.path);
+    let config = CharacterConfig::new("quiet", "Quiet", "Be brief.", "gpt-5");
+    let sqlite = SqliteStore::open_in_data_dir(&paths).unwrap();
+    sqlite
+        .vault()
+        .write()
+        .unwrap()
+        .ensure_character_dek(config.character_uuid)
+        .unwrap();
+    let store = StoreHandle::spawn(sqlite);
+    let llm = Arc::new(ScriptedProactiveLlm {
+        turn: AtomicUsize::new(0),
+    });
+    let mut runtime = CharacterRuntime::load(
+        config.clone(),
+        "mac",
+        store.clone(),
+        llm,
+        PluginRegistry::new(),
+        JsSandbox::new(SandboxConfig::default()),
+    )
+    .await
+    .unwrap();
+
+    let (tx, _rx) = mpsc::channel(64);
+    let first = runtime
+        .handle_phone_push_stream("phone push one".into(), tx.clone())
+        .await
+        .unwrap()
+        .expect("first push runs a turn");
+    let second = runtime
+        .handle_phone_push_stream("phone push two".into(), tx)
+        .await
+        .unwrap()
+        .expect("second push runs a turn");
+    assert_eq!(
+        first.experience_id, second.experience_id,
+        "phone pushes stay in the same owner direct experience"
+    );
+
+    let events = store.load_events(config.character_uuid).await.unwrap();
+    let steps: Vec<_> = events
+        .iter()
+        .filter_map(|event| match &event.payload {
+            EventPayload::AgentStepCompleted { outputs, .. } => Some((event.event_id, outputs)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(steps.len(), 2);
+    assert!(steps[0].1.iter().any(|item| {
+        matches!(item, ModelOutputItem::Message { text } if text == "[NO_REPLY]")
+    }));
+    let receipts: Vec<_> = events
+        .iter()
+        .filter_map(|event| match &event.payload {
+            EventPayload::InboxReceipt { message_id, .. } => Some(*message_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0], steps[1].0);
+}
+
+#[tokio::test]
+async fn phone_tools_list_read_send_direct_policy_and_approval_gate() {
+    let dir = TempDir::new("phone-tools");
+    let paths = DataPaths::from_root(&dir.path);
+    let alice = CharacterConfig::new("alice", "Alice", "Be helpful.", "gpt-5");
+    let bob = CharacterConfig::new("bob", "Bob", "Be helpful.", "gpt-5");
+    let sqlite = SqliteStore::open_in_data_dir(&paths).unwrap();
+    {
+        let vault = sqlite.vault();
+        let mut guard = vault.write().unwrap();
+        guard.ensure_character_dek(alice.character_uuid).unwrap();
+        guard.ensure_character_dek(bob.character_uuid).unwrap();
+    }
+    let store = StoreHandle::spawn(sqlite);
+    let plugins = PluginRegistry::new();
+    let notices: Arc<Mutex<Vec<PhoneRuntimeNotice>>> = Arc::new(Mutex::new(Vec::new()));
+    let callback: PhoneEventCallback = Arc::new({
+        let notices = Arc::clone(&notices);
+        move |notice| notices.lock().unwrap().push(notice)
+    });
+    register_phone_tools_for_uuid(
+        &plugins,
+        alice.character_uuid,
+        "alice",
+        "mac",
+        store.clone(),
+        Some(callback.clone()),
+        None,
+    )
+    .unwrap();
+    register_phone_tools_for_uuid(
+        &plugins,
+        bob.character_uuid,
+        "bob",
+        "mac",
+        store.clone(),
+        Some(callback),
+        None,
+    )
+    .unwrap();
+
+    let direct = plugins
+        .invoke(
+            "phone.start_direct",
+            json!({
+                "peer_character_id": "bob",
+                "initial_text": "hello @bob",
+            }),
+            Some("alice".into()),
+        )
+        .await
+        .unwrap();
+    let channel_id = Uuid::parse_str(direct["channel_id"].as_str().unwrap()).unwrap();
+
+    let alice_state = store.load_phone_state(alice.character_uuid).await.unwrap();
+    assert_eq!(
+        alice_state.tracked.get(&channel_id).unwrap().policy,
+        NotifyPolicy::SpecialCare
+    );
+    let bob_state = store.load_phone_state(bob.character_uuid).await.unwrap();
+    assert_eq!(
+        bob_state.tracked.get(&channel_id).unwrap().policy,
+        NotifyPolicy::SpecialCare
+    );
+    let channel = store
+        .load_channel_state(channel_id)
+        .await
+        .unwrap()
+        .expect("direct channel exists");
+    assert_eq!(channel.kind, ChannelKind::Direct);
+    assert_eq!(channel.messages.len(), 1);
+    assert_eq!(channel.messages[0].mentions, vec!["character:bob".to_string()]);
+    assert!(notices.lock().unwrap().iter().any(|notice| {
+        matches!(notice, PhoneRuntimeNotice::MessagePosted { channel_id: cid, .. } if *cid == channel_id)
+    }));
+
+    let bob_chats = plugins
+        .invoke("phone.list_chats", json!({}), Some("bob".into()))
+        .await
+        .unwrap();
+    assert_eq!(bob_chats["chats"][0]["unread_count"].as_u64(), Some(1));
+    assert_eq!(bob_chats["chats"][0]["kind"].as_str(), Some("direct"));
+
+    let read = plugins
+        .invoke(
+            "phone.read_messages",
+            json!({ "channel_id": channel_id }),
+            Some("bob".into()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(read["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(read["has_more"].as_bool(), Some(false));
+    let first_message_id =
+        Uuid::parse_str(read["messages"][0]["event_id"].as_str().unwrap()).unwrap();
+    let bob_after_read = store.load_phone_state(bob.character_uuid).await.unwrap();
+    assert_eq!(
+        bob_after_read.tracked.get(&channel_id).unwrap().last_read_event_id,
+        Some(first_message_id)
+    );
+    let bob_chats = plugins
+        .invoke("phone.list_chats", json!({}), Some("bob".into()))
+        .await
+        .unwrap();
+    assert_eq!(bob_chats["chats"][0]["unread_count"].as_u64(), Some(0));
+
+    let sent = plugins
+        .invoke(
+            "phone.send_message",
+            json!({
+                "channel_id": channel_id,
+                "text": "reply @alice",
+            }),
+            Some("bob".into()),
+        )
+        .await
+        .unwrap();
+    assert!(sent["event_id"].is_string());
+    let channel = store
+        .load_channel_state(channel_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(channel.messages.len(), 2);
+    assert_eq!(channel.messages[1].mentions, vec!["character:alice".to_string()]);
+
+    let policy = plugins
+        .invoke(
+            "phone.set_notify_policy",
+            json!({ "channel_id": channel_id, "policy": "dnd" }),
+            Some("bob".into()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(policy["ok"].as_bool(), Some(true));
+    let bob_chats = plugins
+        .invoke("phone.list_chats", json!({}), Some("bob".into()))
+        .await
+        .unwrap();
+    assert_eq!(
+        bob_chats["chats"][0]["policy"].as_str(),
+        Some("do_not_disturb")
+    );
+
+    let pending = plugins
+        .invoke(
+            "phone.manage_group",
+            json!({
+                "action": "create",
+                "name": "Book Club",
+                "members": ["bob"],
+                "reason": "weekly reading",
+            }),
+            Some("alice".into()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        pending["status"].as_str(),
+        Some("pending_owner_approval")
+    );
+    let request_id = Uuid::parse_str(pending["request_id"].as_str().unwrap()).unwrap();
+    let alice_state = store.load_phone_state(alice.character_uuid).await.unwrap();
+    let approval = alice_state.approvals.get(&request_id).unwrap();
+    assert_eq!(approval.status, ApprovalStatus::Pending);
+    assert_eq!(approval.requester_character_uuid, alice.character_uuid);
+    assert_eq!(approval.action, MemberApprovalKind::CreateGroup);
+    assert_eq!(approval.group_name, "Book Club");
+    assert_eq!(approval.target_members, vec!["character:bob".to_string()]);
+    assert!(notices.lock().unwrap().iter().any(|notice| {
+        matches!(notice, PhoneRuntimeNotice::ApprovalRequested { request_id: rid, .. } if *rid == request_id)
+    }));
+    let alice_chats = plugins
+        .invoke("phone.list_chats", json!({}), Some("alice".into()))
+        .await
+        .unwrap();
+    assert_eq!(
+        alice_chats["chats"].as_array().unwrap().len(),
+        1,
+        "creating a group must wait for owner approval"
+    );
+
+    let group_id = Uuid::now_v7();
+    {
+        let vault = store.vault().await.unwrap();
+        vault
+            .write()
+            .unwrap()
+            .put_dek(group_id, 1, [0x5Au8; 32])
+            .unwrap();
+    }
+    let created = EventEnvelope::new(
+        Uuid::now_v7(),
+        group_id,
+        1_000,
+        "mac",
+        EventPayload::Channel {
+            action: ChannelAction::Created {
+                channel_kind: ChannelKind::Group,
+                name: Some("Existing Group".into()),
+                creator: "character:alice".into(),
+                members: vec!["character:alice".into(), "character:bob".into()],
+            },
+        },
+    )
+    .unwrap();
+    store.append_local(created).await.unwrap();
+    let pending_add = plugins
+        .invoke(
+            "phone.manage_group",
+            json!({
+                "action": "add_member",
+                "channel_id": group_id,
+                "member": "character:charlie",
+            }),
+            Some("alice".into()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        pending_add["status"].as_str(),
+        Some("pending_owner_approval")
+    );
+    let add_request_id = Uuid::parse_str(pending_add["request_id"].as_str().unwrap()).unwrap();
+    let alice_state = store.load_phone_state(alice.character_uuid).await.unwrap();
+    let add_approval = alice_state.approvals.get(&add_request_id).unwrap();
+    assert_eq!(add_approval.action, MemberApprovalKind::AddMember);
+    assert_eq!(add_approval.channel_id, Some(group_id));
+    assert_eq!(
+        add_approval.target_members,
+        vec!["character:charlie".to_string()]
+    );
+    let group = store
+        .load_channel_state(group_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        group.members,
+        vec!["character:alice".to_string(), "character:bob".to_string()],
+        "adding a member must wait for owner approval"
+    );
 }

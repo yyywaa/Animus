@@ -57,11 +57,13 @@ pub use scheduler::{
 };
 pub use tools::{
     APPROVE_TOOL_NAME, BackgroundTaskManager, BashCommandGuard, CORE_CODING_PLUGIN_ID,
-    CORE_MEMORY_PLUGIN_ID, CORE_SKILLS_PLUGIN_ID, CORE_WAKE_PLUGIN_ID, DENY_TOOL_NAME,
-    GuardDecision, LlmBashGuard, MAX_WAKE_STDOUT_BYTES, RiskMatch, SecurityGuardrails,
-    TaskCompletionNotice, describe_skills_for_context, execute_readonly_poll_command,
-    match_high_risk_command, register_coding_tools, register_coding_tools_with_guardrails,
-    register_default_toolset, register_memory_tools, register_memory_tools_for_uuid,
+    CORE_MEMORY_PLUGIN_ID, CORE_PHONE_PLUGIN_ID, CORE_SKILLS_PLUGIN_ID, CORE_WAKE_PLUGIN_ID,
+    CharacterUuidResolver, DENY_TOOL_NAME, GuardDecision, LlmBashGuard,
+    MAX_WAKE_STDOUT_BYTES, PhoneEventCallback, PhoneRuntimeNotice, RiskMatch,
+    SecurityGuardrails, TaskCompletionNotice, describe_skills_for_context,
+    execute_readonly_poll_command, match_high_risk_command, register_coding_tools,
+    register_coding_tools_with_guardrails, register_default_toolset, register_memory_tools,
+    register_memory_tools_for_uuid, register_phone_tools, register_phone_tools_for_uuid,
     PluginScopeChecker, register_skill_tools_for_uuid, register_wake_tools,
     register_wake_tools_for_uuid, register_wake_tools_for_uuid_with_scope_checker,
     validate_wake_poll_command,

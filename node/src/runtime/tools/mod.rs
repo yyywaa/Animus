@@ -6,6 +6,7 @@ pub mod desktop;
 pub mod fs;
 pub mod guardrails;
 pub mod memory;
+pub mod phone;
 pub mod skills;
 pub mod tasks;
 pub mod truncate;
@@ -26,6 +27,10 @@ pub use bash_guard::{
 pub use fs::{EditTool, ReadTool, WriteTool};
 pub use guardrails::SecurityGuardrails;
 pub use memory::{CORE_MEMORY_PLUGIN_ID, register_memory_tools, register_memory_tools_for_uuid};
+pub use phone::{
+    CORE_PHONE_PLUGIN_ID, CharacterUuidResolver, PhoneEventCallback, PhoneRuntimeNotice,
+    register_phone_tools, register_phone_tools_for_uuid,
+};
 pub use skills::{
     CORE_SKILLS_PLUGIN_ID, describe_skills_for_context, register_skill_tools_for_uuid,
 };
@@ -58,6 +63,14 @@ pub fn register_default_toolset(
     registry.register_tool_docs_capability()?;
     let manager = register_coding_tools(registry, workspace_root, blobs_dir, completion_tx)?;
     register_memory_tools(
+        registry,
+        character_id.clone(),
+        device_id.clone(),
+        store.clone(),
+        None,
+        None,
+    )?;
+    register_phone_tools(
         registry,
         character_id.clone(),
         device_id.clone(),

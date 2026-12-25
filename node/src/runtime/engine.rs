@@ -221,6 +221,11 @@ async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
     std::future::pending::<()>().await;
 }
 
+fn is_silent_proactive_text(text: &str) -> bool {
+    let trimmed = text.trim();
+    trimmed.is_empty() || trimmed == "[NO_REPLY]"
+}
+
 /// Event-centric single-character runtime.
 /// Every state transition is persisted atomically to SQLite first, then
 /// folded into memory (`CoreState` and per-`(character_uuid, experience_id)`
@@ -627,6 +632,17 @@ impl CharacterRuntime {
         event_tx: Option<mpsc::Sender<RuntimeStreamEvent>>,
     ) -> Result<Option<TurnOutcome>, String> {
         let exp_id = self.ensure_active_experience_id().await?;
+        self.handle_trigger_in_inner(exp_id, content, wake_agent, event_tx)
+            .await
+    }
+
+    async fn handle_trigger_in_inner(
+        &mut self,
+        exp_id: Uuid,
+        content: String,
+        wake_agent: bool,
+        event_tx: Option<mpsc::Sender<RuntimeStreamEvent>>,
+    ) -> Result<Option<TurnOutcome>, String> {
         self.ensure_context_for_experience(exp_id).await?;
         let event = self.make_envelope(EventPayload::InputRecorded {
             experience_id: exp_id,
@@ -661,6 +677,24 @@ impl CharacterRuntime {
         } else {
             Ok(None)
         }
+    }
+
+    /// Finds or creates the active owner-facing conversation Experience for
+    /// this device, excluding dedicated background Job experiences.
+    pub async fn ensure_owner_direct_experience_id(&mut self) -> Result<Uuid, String> {
+        self.ensure_active_experience_id().await
+    }
+
+    /// Runs a phone push as a proactive turn in the owner-facing conversation
+    /// Experience. The push content is already assembled by `PhoneRouter`.
+    pub async fn handle_phone_push_stream(
+        &mut self,
+        content: String,
+        event_tx: mpsc::Sender<RuntimeStreamEvent>,
+    ) -> Result<Option<TurnOutcome>, String> {
+        let exp_id = self.ensure_owner_direct_experience_id().await?;
+        self.handle_trigger_in_inner(exp_id, content, true, Some(event_tx))
+            .await
     }
 
     /// Processes a user message directed at a specific `experience_id` with an
@@ -1246,10 +1280,10 @@ impl CharacterRuntime {
             let has_tool_calls = outputs
                 .iter()
                 .any(|item| matches!(item, ModelOutputItem::ToolCall { .. }));
-            let has_text = outputs.iter().any(|item| {
-                matches!(item, ModelOutputItem::Message { text } if !text.trim().is_empty())
+            let has_visible_text = outputs.iter().any(|item| {
+                matches!(item, ModelOutputItem::Message { text } if !is_silent_proactive_text(text))
             });
-            if proactive && !has_tool_calls && has_text {
+            if proactive && !has_tool_calls && has_visible_text {
                 let receipt = self.make_envelope(EventPayload::InboxReceipt {
                     message_id: step_event_id,
                     read: false,
