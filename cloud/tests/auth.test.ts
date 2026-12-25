@@ -1491,3 +1491,208 @@ function buildAbiProbeWasmModule(): Uint8Array {
     ...codeSec,
   ]);
 }
+
+test("auth: full_territory devices bootstrap channel streams while owner and tier mismatches are rejected", async () => {
+  const nowMs = 1_765_200_000_000;
+  const harness = new SqliteD1Harness();
+  const worker = createWorkerHandler({ verifier, nowMs: () => nowMs });
+  const env = makeEnv(harness);
+
+  const owner = keygenUser();
+  const devMac = keygenUser();
+  const devVps = keygenUser();
+  const devVps2 = keygenUser();
+  const ownerChar = crypto.randomUUID();
+  const claim = signClaim({
+    ownerSkB64: owner.sk_b64,
+    characterUuid: ownerChar,
+    policyRevision: 1,
+    activeDekVersion: 1,
+    syncDeviceIds: ["dev-mac"],
+    issuedAt: nowMs - 1_000,
+    expiresAt: nowMs + 86_400_000,
+  });
+  // The owner already has a character, so D1 can verify delegations from this owner.
+  harness.seedCharacterAuth({ characterUuid: ownerChar, ownerPk: owner.pk, claim });
+  const delVps = signDelegation({
+    userSkB64: owner.sk_b64,
+    deviceId: "dev-vps",
+    deviceSigSkB64: devVps.sk_b64,
+    issuedAt: nowMs - 1_000,
+    expiresAt: nowMs + 86_400_000,
+  });
+  const delVps2 = signDelegation({
+    userSkB64: owner.sk_b64,
+    deviceId: "dev-vps-2",
+    deviceSigSkB64: devVps2.sk_b64,
+    issuedAt: nowMs - 1_000,
+    expiresAt: nowMs + 86_400_000,
+  });
+
+  const channelUuid = crypto.randomUUID();
+  const dek = crypto.randomBytes(32);
+  const channelEvent = encryptEventWire({
+    dek,
+    header: {
+      event_id: crypto.randomUUID(),
+      character_uuid: channelUuid,
+      channel: "priority",
+      event_type: "channel",
+      experience_id: null,
+      slot_key: null,
+      base_revision: null,
+      resolves_conflict_id: null,
+      occurred_at: nowMs,
+      source_device_id: "dev-vps",
+      dek_version: 1,
+    },
+    plaintextPayload: { type: "channel", note: "plaintext must stay encrypted" },
+  });
+
+  const boot = await worker.fetch(
+    buildSignedCloudRequest({
+      method: "POST",
+      pathAndQuery: "/api/v1/sync",
+      characterUuid: channelUuid,
+      deviceId: "dev-vps",
+      deviceSigSkB64: devVps.sk_b64,
+      delegation: delVps,
+      timestampMs: nowMs,
+      body: {
+        device_id: "dev-vps",
+        character_uuid: channelUuid,
+        channel: "priority",
+        since_cloud_seq: 0,
+        pending_events: [channelEvent],
+      },
+    }),
+    env,
+  );
+  assert.equal(boot.status, 200);
+  const bootBody = (await boot.json()) as SyncResponse;
+  assert.equal(bootBody.acked.length, 1);
+  assert.equal(
+    (
+      harness.raw
+        .prepare("SELECT owner_user_id FROM phone_channel_owners WHERE channel_uuid = ?1")
+        .get(channelUuid) as { owner_user_id: string } | undefined
+    )?.owner_user_id,
+    owner.user_id,
+  );
+
+  // Empty pending_events is allowed to pull when the channel scope header is declared;
+  // the cached full_territory delegation is reused without a per-device whitelist.
+  const pullReq = buildSignedCloudRequest({
+    method: "POST",
+    pathAndQuery: "/api/v1/sync",
+    characterUuid: channelUuid,
+    deviceId: "dev-vps",
+    deviceSigSkB64: devVps.sk_b64,
+    delegation: delVps,
+    timestampMs: nowMs,
+    includeDelegationHeader: false,
+    body: {
+      device_id: "dev-vps",
+      character_uuid: channelUuid,
+      channel: "priority",
+      since_cloud_seq: 0,
+      pending_events: [],
+    },
+  });
+  pullReq.headers.set("x-animus-ledger-scope", "channel");
+  const pull = await worker.fetch(pullReq, env);
+  assert.equal(pull.status, 200);
+  const pullBody = (await pull.json()) as SyncResponse;
+  assert.equal(pullBody.remote_events.length, 1);
+  assert.equal(pullBody.remote_events[0]!.event.event_id, channelEvent.event_id);
+
+  // A second full_territory device of the same owner is accepted without editing claims.
+  const secondDevice = await worker.fetch(
+    buildSignedCloudRequest({
+      method: "POST",
+      pathAndQuery: "/api/v1/sync",
+      characterUuid: channelUuid,
+      deviceId: "dev-vps-2",
+      deviceSigSkB64: devVps2.sk_b64,
+      delegation: delVps2,
+      timestampMs: nowMs,
+      body: {
+        device_id: "dev-vps-2",
+        character_uuid: channelUuid,
+        channel: "priority",
+        since_cloud_seq: 0,
+        pending_events: [],
+      },
+    }),
+    env,
+  );
+  assert.equal(secondDevice.status, 200);
+
+  // A different owner's full_territory delegation is rejected.
+  const otherOwner = keygenUser();
+  const otherDev = keygenUser();
+  const otherDelegation = signDelegation({
+    userSkB64: otherOwner.sk_b64,
+    deviceId: "dev-other",
+    deviceSigSkB64: otherDev.sk_b64,
+    issuedAt: nowMs - 1_000,
+    expiresAt: nowMs + 86_400_000,
+  });
+  const otherOwnerReq = buildSignedCloudRequest({
+    method: "POST",
+    pathAndQuery: "/api/v1/sync",
+    characterUuid: channelUuid,
+    deviceId: "dev-other",
+    deviceSigSkB64: otherDev.sk_b64,
+    delegation: otherDelegation,
+    timestampMs: nowMs,
+    body: {
+      device_id: "dev-other",
+      character_uuid: channelUuid,
+      channel: "priority",
+      since_cloud_seq: 0,
+      pending_events: [],
+    },
+  });
+  otherOwnerReq.headers.set("x-animus-ledger-scope", "channel");
+  const otherOwnerResp = await worker.fetch(otherOwnerReq, env);
+  assert.equal(otherOwnerResp.status, 403);
+  assert.equal(
+    ((await otherOwnerResp.json()) as { error: string }).error,
+    "channel_scope_forbidden",
+  );
+
+  // A standard_device delegation of the owning user is rejected for channel scopes.
+  const standardDev = keygenUser();
+  const standardDelegation = signDelegation({
+    userSkB64: owner.sk_b64,
+    deviceId: "dev-standard",
+    deviceSigSkB64: standardDev.sk_b64,
+    tier: "standard_device",
+    issuedAt: nowMs - 1_000,
+    expiresAt: nowMs + 86_400_000,
+  });
+  const standardReq = buildSignedCloudRequest({
+    method: "POST",
+    pathAndQuery: "/api/v1/sync",
+    characterUuid: channelUuid,
+    deviceId: "dev-standard",
+    deviceSigSkB64: standardDev.sk_b64,
+    delegation: standardDelegation,
+    timestampMs: nowMs,
+    body: {
+      device_id: "dev-standard",
+      character_uuid: channelUuid,
+      channel: "priority",
+      since_cloud_seq: 0,
+      pending_events: [],
+    },
+  });
+  standardReq.headers.set("x-animus-ledger-scope", "channel");
+  const standardResp = await worker.fetch(standardReq, env);
+  assert.equal(standardResp.status, 403);
+  assert.equal(
+    ((await standardResp.json()) as { error: string }).error,
+    "channel_scope_forbidden",
+  );
+});

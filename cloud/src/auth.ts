@@ -11,6 +11,7 @@ export const HEADER_CHARACTER_UUID = "x-animus-character-uuid";
 export const HEADER_TIMESTAMP = "x-animus-timestamp";
 export const HEADER_SIGNATURE = "x-animus-signature";
 export const HEADER_DEVICE_DELEGATION = "x-animus-device-delegation";
+export const HEADER_LEDGER_SCOPE = "x-animus-ledger-scope";
 
 export const DEFAULT_AUTH_WINDOW_MS = 300_000;
 
@@ -519,7 +520,7 @@ async function resolveAndVerifyRequestDelegation(
     nowMs: number;
     maxSkewMs: number;
   },
-): Promise<{ ok: true } | AuthFailure> {
+): Promise<{ ok: true; delegation: DeviceDelegation } | AuthFailure> {
   let delegationJson = params.headerDelegationJson;
   if (!delegationJson) {
     const cached = await db
@@ -564,7 +565,108 @@ async function resolveAndVerifyRequestDelegation(
       params.nowMs,
     );
   }
-  return { ok: true };
+  return { ok: true, delegation: verifiedDelegation };
+}
+
+function parseDelegationHeader(delegationJson: string | null): {
+  userId?: string;
+  tier?: string;
+} {
+  if (!delegationJson) return {};
+  try {
+    const parsed: unknown = JSON.parse(delegationJson);
+    if (!isPlainObject(parsed)) return {};
+    return {
+      userId: typeof parsed.user_id === "string" ? parsed.user_id.trim() : undefined,
+      tier: typeof parsed.tier === "string" ? parsed.tier : undefined,
+    };
+  } catch {
+    return {};
+  }
+}
+
+async function ownerPublicKeyForUserId(
+  db: D1Database,
+  ownerUserId: string,
+): Promise<string | null> {
+  const row = await db
+    .prepare(
+      `SELECT owner_public_key_json
+       FROM character_owners
+       WHERE owner_user_id = ?1
+       LIMIT 1`,
+    )
+    .bind(ownerUserId)
+    .first<{ owner_public_key_json: string }>();
+  return row?.owner_public_key_json ?? null;
+}
+
+function isChannelOrPhoneOnlySync(request: Request, bodyBytes: Uint8Array): boolean {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(TEXT_DECODER.decode(bodyBytes));
+  } catch {
+    return false;
+  }
+  if (validateSyncRequestBody(parsed) !== null) return false;
+  const syncReq = parsed as SyncRequest;
+  if (syncReq.pending_events.length > 0) {
+    return syncReq.pending_events.every(
+      (event) => event.event_type === "channel" || event.event_type === "phone",
+    );
+  }
+  const declared = request.headers.get(HEADER_LEDGER_SCOPE)?.trim().toLowerCase();
+  return declared === "channel" || declared === "phone";
+}
+
+async function verifyFullTerritoryDelegation(
+  db: D1Database,
+  verifier: PqcVerifier,
+  params: {
+    ownerUserId: string;
+    ownerPkJson: string;
+    deviceId: string;
+    headerDelegationJson: string | null;
+    method: string;
+    pathAndQuery: string;
+    timestampMs: number;
+    characterUuid: string;
+    body: Uint8Array;
+    sigJson: string;
+    nowMs: number;
+    maxSkewMs: number;
+  },
+): Promise<{ ok: true; delegation: DeviceDelegation } | AuthFailure> {
+  const parsed = parseDelegationHeader(params.headerDelegationJson);
+  if (parsed.userId && parsed.userId !== params.ownerUserId) {
+    return forbid("channel_scope_forbidden");
+  }
+  if (parsed.tier && parsed.tier !== "full_territory") {
+    return forbid("channel_scope_forbidden");
+  }
+  const reqAuth = await resolveAndVerifyRequestDelegation(db, verifier, {
+    ownerUserId: params.ownerUserId,
+    ownerPkJson: params.ownerPkJson,
+    deviceId: params.deviceId,
+    headerDelegationJson: params.headerDelegationJson,
+    method: params.method,
+    pathAndQuery: params.pathAndQuery,
+    timestampMs: params.timestampMs,
+    characterUuid: params.characterUuid,
+    body: params.body,
+    sigJson: params.sigJson,
+    nowMs: params.nowMs,
+    maxSkewMs: params.maxSkewMs,
+  });
+  if (!reqAuth.ok) return reqAuth;
+  if (
+    reqAuth.delegation.user_id !== params.ownerUserId ||
+    reqAuth.delegation.tier !== "full_territory" ||
+    reqAuth.delegation.device_id !== params.deviceId
+  ) {
+    return forbid("channel_scope_forbidden");
+  }
+  return reqAuth;
 }
 
 async function verifyOwnerPolicyHeadSync(
@@ -742,6 +844,50 @@ export async function authenticateCloudRequest(
     return forbid("auth_timestamp_window_expired");
   }
 
+  // Channel and owner-phone streams are owner-scoped: any current
+  // full_territory delegation from that owner may read/write them.
+  const phoneOwner = await db
+    .prepare(
+      `SELECT owner_user_id
+       FROM phone_channel_owners
+       WHERE channel_uuid = ?1`,
+    )
+    .bind(characterUuid)
+    .first<{ owner_user_id: string }>();
+  if (phoneOwner) {
+    const ownerPkJson = await ownerPublicKeyForUserId(db, phoneOwner.owner_user_id);
+    if (!ownerPkJson) return forbid("unknown_owner_user");
+    const verified = await verifyFullTerritoryDelegation(db, verifier, {
+      ownerUserId: phoneOwner.owner_user_id,
+      ownerPkJson,
+      deviceId,
+      headerDelegationJson,
+      method: request.method.toUpperCase(),
+      pathAndQuery,
+      timestampMs,
+      characterUuid,
+      body: bodyBytes,
+      sigJson,
+      nowMs,
+      maxSkewMs,
+    });
+    if (!verified.ok) return verified;
+    return {
+      ok: true,
+      auth: {
+        characterUuid,
+        deviceId,
+        ownerUserId: phoneOwner.owner_user_id,
+        ownerPublicKeyJson: ownerPkJson,
+        syncDeviceIds: [deviceId],
+        policyRevision: 0,
+        activeDekVersion: 1,
+        isBootstrap: false,
+        requiresPolicyHeadCommit: false,
+      },
+    };
+  }
+
   const row = await db
     .prepare(
       `SELECT o.owner_user_id, o.owner_public_key_json,
@@ -896,6 +1042,68 @@ export async function authenticateCloudRequest(
     nowMs,
   });
   if (!bootstrap.ok) {
+    if (headerDelegationJson && isChannelOrPhoneOnlySync(request, bodyBytes)) {
+      const parsed = parseDelegationHeader(headerDelegationJson);
+      const ownerUserId = parsed.userId ?? "";
+      if (
+        !USER_ID_RE.test(ownerUserId) ||
+        (parsed.tier !== undefined && parsed.tier !== "full_territory")
+      ) {
+        return forbid("channel_scope_forbidden");
+      }
+      const ownerPkJson = await ownerPublicKeyForUserId(db, ownerUserId);
+      if (!ownerPkJson) return forbid("unknown_owner_user");
+      const verified = await verifyFullTerritoryDelegation(db, verifier, {
+        ownerUserId,
+        ownerPkJson,
+        deviceId,
+        headerDelegationJson,
+        method: request.method.toUpperCase(),
+        pathAndQuery,
+        timestampMs,
+        characterUuid,
+        body: bodyBytes,
+        sigJson,
+        nowMs,
+        maxSkewMs,
+      });
+      if (!verified.ok) return verified;
+
+      await db
+        .prepare(
+          `INSERT OR IGNORE INTO phone_channel_owners (
+            channel_uuid, owner_user_id, created_at
+          ) VALUES (?1, ?2, ?3)`,
+        )
+        .bind(characterUuid, ownerUserId, nowMs)
+        .run();
+      const registered = await db
+        .prepare(
+          `SELECT owner_user_id
+           FROM phone_channel_owners
+           WHERE channel_uuid = ?1`,
+        )
+        .bind(characterUuid)
+        .first<{ owner_user_id: string }>();
+      if (!registered || registered.owner_user_id !== ownerUserId) {
+        return forbid("channel_scope_forbidden");
+      }
+
+      return {
+        ok: true,
+        auth: {
+          characterUuid,
+          deviceId,
+          ownerUserId,
+          ownerPublicKeyJson: ownerPkJson,
+          syncDeviceIds: [deviceId],
+          policyRevision: 0,
+          activeDekVersion: 1,
+          isBootstrap: false,
+          requiresPolicyHeadCommit: false,
+        },
+      };
+    }
     return bootstrap;
   }
 

@@ -1035,3 +1035,80 @@ test("ledger: inbox_receipt commits append-only on priority channel", async () =
   assert.equal(body.acked.length, 1);
   assert.equal(body.rejected_event_ids.length, 0);
 });
+
+test("ledger: channel and phone events use priority while board is rejected", async () => {
+  const nowMs = 1_765_200_000_000;
+  const harness = new SqliteD1Harness();
+  const db = harness.asD1();
+  const owner = keygenUser();
+  const charUuid = crypto.randomUUID();
+  const dek = crypto.randomBytes(32);
+  const claim = signClaim({
+    ownerSkB64: owner.sk_b64,
+    characterUuid: charUuid,
+    policyRevision: 1,
+    activeDekVersion: 1,
+    syncDeviceIds: ["dev-a"],
+    issuedAt: nowMs - 1_000,
+    expiresAt: nowMs + 86_400_000,
+  });
+  harness.seedCharacterAuth({ characterUuid: charUuid, ownerPk: owner.pk, claim });
+  const auth = makeAuthCtx({
+    characterUuid: charUuid,
+    deviceId: "dev-a",
+    ownerUserId: owner.user_id,
+    ownerPkJson: JSON.stringify(owner.pk),
+    syncDeviceIds: ["dev-a"],
+  });
+  const eventFor = (eventType: string) =>
+    encryptEventWire({
+      dek,
+      header: {
+        event_id: crypto.randomUUID(),
+        character_uuid: charUuid,
+        channel: "priority",
+        event_type: eventType,
+        experience_id: null,
+        slot_key: null,
+        base_revision: null,
+        resolves_conflict_id: null,
+        occurred_at: nowMs,
+        source_device_id: "dev-a",
+        dek_version: 1,
+      },
+      plaintextPayload: { type: eventType },
+    });
+  const channelEvent = eventFor("channel");
+  const phoneEvent = eventFor("phone");
+  const boardEvent = eventFor("board");
+
+  const res = await handleSync(
+    db,
+    verifier,
+    auth,
+    {
+      device_id: "dev-a",
+      character_uuid: charUuid,
+      channel: "priority",
+      since_cloud_seq: 0,
+      pending_events: [channelEvent, phoneEvent, boardEvent],
+    },
+    nowMs,
+  );
+  assert.deepEqual(
+    res.acked.map((entry) => entry.event_id),
+    [channelEvent.event_id, phoneEvent.event_id],
+  );
+  assert.deepEqual(res.rejected_event_ids, [boardEvent.event_id]);
+
+  const rows = harness.listRawCloudEvents();
+  assert.equal(
+    rows.find((row) => row.event_id === channelEvent.event_id)?.channel,
+    "priority",
+  );
+  assert.equal(
+    rows.find((row) => row.event_id === phoneEvent.event_id)?.channel,
+    "priority",
+  );
+  assert.equal(rows.find((row) => row.event_id === boardEvent.event_id), undefined);
+});
