@@ -532,6 +532,7 @@ impl SqliteStore {
     pub fn append_local(&mut self, event: &EventEnvelope) -> Result<AppendOutcome, StorageError> {
         event.validate()?;
         let (header, payload_enc) = self.encrypt_envelope(event)?;
+        self.maybe_import_channel_dek(event)?;
 
         let tx = self
             .conn
@@ -634,6 +635,7 @@ impl SqliteStore {
         for event in events {
             event.validate()?;
             encrypted.push(self.encrypt_envelope(event)?);
+            self.maybe_import_channel_dek(event)?;
         }
 
         let tx = self
@@ -733,6 +735,7 @@ impl SqliteStore {
                     "event header does not match decrypted payload".to_string(),
                 ));
             }
+            Self::maybe_import_channel_dek_with_vault(&self.vault, &envelope)?;
         }
 
         let mut conflicts = std::collections::BTreeMap::new();
@@ -1301,6 +1304,33 @@ impl SqliteStore {
 
     fn get_dek(&self, character_uuid: Uuid, dek_version: u32) -> Result<[u8; 32], StorageError> {
         get_dek_from_vault(&self.vault, character_uuid, dek_version)
+    }
+
+    fn maybe_import_channel_dek(&self, event: &EventEnvelope) -> Result<(), StorageError> {
+        Self::maybe_import_channel_dek_with_vault(&self.vault, event)
+    }
+
+    fn maybe_import_channel_dek_with_vault(
+        vault: &Arc<RwLock<LocalVault>>,
+        event: &EventEnvelope,
+    ) -> Result<(), StorageError> {
+        let EventPayload::Phone {
+            action:
+                crate::core::PhoneAction::ChannelTracked {
+                    channel_id,
+                    dek_version,
+                    channel_dek,
+                    ..
+                },
+        } = &event.payload
+        else {
+            return Ok(());
+        };
+        let mut guard = vault
+            .write()
+            .map_err(|_| StorageError::Vault("vault lock poisoned".to_string()))?;
+        guard.put_dek_if_missing(*channel_id, *dek_version, *channel_dek)?;
+        Ok(())
     }
 
     fn encrypt_envelope(

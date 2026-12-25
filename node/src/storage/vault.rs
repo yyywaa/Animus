@@ -378,6 +378,24 @@ impl LocalVault {
         self.save()
     }
 
+    /// Stores a DEK only when that `(character_uuid, dek_version)` is not
+    /// already present, avoiding a redundant vault rewrite on every sync.
+    pub fn put_dek_if_missing(
+        &mut self,
+        character_uuid: Uuid,
+        dek_version: u32,
+        dek: [u8; 32],
+    ) -> Result<bool, StorageError> {
+        if self
+            .character_deks
+            .contains_key(&(character_uuid, dek_version))
+        {
+            return Ok(false);
+        }
+        self.put_dek(character_uuid, dek_version, dek)?;
+        Ok(true)
+    }
+
     /// Returns the active DEK for `character_uuid`, or generates and persists DEK v1 if none exists.
     pub fn ensure_character_dek(
         &mut self,

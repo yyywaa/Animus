@@ -5,12 +5,13 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use animus_crypto::{CharacterAuthClaim, CryptoError, EventHeader, decrypt_payload, encrypt_payload};
 use animus_node::core::{
-    CharacterPolicy, EventEnvelope, EventPayload, InputOrigin, MemorySlot, MemoryUpdateSource,
-    PeerScope, SyncChannel,
+    ChannelAction, ChannelKind, CharacterPolicy, EventEnvelope, EventPayload, InputOrigin,
+    MemorySlot, MemoryUpdateSource, PeerScope, PhoneAction, SyncChannel,
+    participant_character,
 };
 use animus_node::storage::{
-    EncryptedEventRecord, KekProvider, LocalVault, SqliteStore, StorageError, SyncBatch,
-    VaultUnlockMode,
+    EncryptedEventRecord, KekProvider, LocalVault, SqliteStore, StorageError, StoreHandle,
+    SyncBatch, VaultUnlockMode, count_unread, event_header_for_envelope,
 };
 use rusqlite::Connection;
 use uuid::Uuid;
@@ -675,6 +676,242 @@ fn apply_sync_batch_rejects_header_payload_mismatch() {
     assert!(
         matches!(err, StorageError::CorruptData(_)),
         "expected CorruptData, got: {err:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn channel_tracked_auto_imports_dek_for_paired_device_sync() {
+    let dir = temp_dir("channel-dek-import");
+    let vault_path = dir.join("vault.enc");
+    let db_path = dir.join("ledger.db");
+
+    let mut vault = LocalVault::unlock_or_init(
+        &vault_path,
+        VaultUnlockMode::Custom(Arc::new(StaticKekProvider([0x88; 32]))),
+    )
+    .expect("unlock vault");
+
+    let alice = Uuid::now_v7();
+    let channel_id = Uuid::now_v7();
+    let other_channel_id = Uuid::now_v7();
+    let alice_dek = [0xA1u8; 32];
+    let channel_dek = [0xC3u8; 32];
+    let other_channel_dek = [0xD4u8; 32];
+    vault.put_dek(alice, 1, alice_dek).expect("put alice dek");
+    // Device B deliberately does not have either channel DEK yet.
+    let db_key = vault.db_key();
+    let shared_vault = Arc::new(RwLock::new(vault));
+    let mut store = SqliteStore::open_encrypted(&db_path, db_key, Arc::clone(&shared_vault))
+        .expect("open encrypted store");
+
+    let tracked_event = EventEnvelope::new(
+        Uuid::now_v7(),
+        alice,
+        1_733_600_040_000,
+        "device-a",
+        EventPayload::Phone {
+            action: PhoneAction::ChannelTracked {
+                channel_id,
+                channel_kind: ChannelKind::Group,
+                dek_version: 1,
+                channel_dek,
+            },
+        },
+    )
+    .expect("valid channel tracked event");
+    let tracked_header = event_header_for_envelope(&tracked_event, 1);
+    let tracked_ciphertext = encrypt_payload(
+        &alice_dek,
+        &tracked_header,
+        &serde_json::to_vec(&tracked_event.payload).expect("serialize tracked payload"),
+    )
+    .expect("encrypt tracked event");
+    store
+        .apply_sync_batch(&SyncBatch {
+            channel: SyncChannel::Priority,
+            acked: vec![],
+            conflicts: Default::default(),
+            rejected_event_ids: vec![],
+            remote_events: vec![(
+                1,
+                EncryptedEventRecord {
+                    header: tracked_header,
+                    payload_enc: tracked_ciphertext,
+                },
+            )],
+            new_cursor: Some((alice, 1)),
+        })
+        .expect("apply synced channel tracking event");
+
+    {
+        let vault = shared_vault.read().expect("vault read lock");
+        assert_eq!(
+            vault.get_dek(channel_id, 1).expect("channel dek auto-imported"),
+            channel_dek
+        );
+        assert!(
+            vault.get_dek(other_channel_id, 1).is_err(),
+            "another channel's key must remain unavailable"
+        );
+    }
+    assert!(
+        !shared_vault
+            .write()
+            .expect("vault write lock")
+            .put_dek_if_missing(channel_id, 1, channel_dek)
+            .expect("idempotent import"),
+        "existing channel dek must not be rewritten"
+    );
+
+    let created_event = EventEnvelope::new(
+        Uuid::now_v7(),
+        channel_id,
+        1_733_600_040_001,
+        "device-a",
+        EventPayload::Channel {
+            action: ChannelAction::Created {
+                channel_kind: ChannelKind::Group,
+                name: Some("Test Group".to_string()),
+                creator: participant_character("alice"),
+                members: vec![
+                    participant_character("alice"),
+                    participant_character("bob"),
+                ],
+            },
+        },
+    )
+    .expect("valid channel creation");
+    let created_header = event_header_for_envelope(&created_event, 1);
+    let created_ciphertext = encrypt_payload(
+        &channel_dek,
+        &created_header,
+        &serde_json::to_vec(&created_event.payload).expect("serialize created payload"),
+    )
+    .expect("encrypt channel creation");
+    let message_event = EventEnvelope::new(
+        Uuid::now_v7(),
+        channel_id,
+        1_733_600_040_002,
+        "device-a",
+        EventPayload::Channel {
+            action: ChannelAction::MessagePosted {
+                sender: participant_character("alice"),
+                text: "hello from the group".to_string(),
+                mentions: vec![],
+                mention_all: false,
+            },
+        },
+    )
+    .expect("valid channel message");
+    let message_header = event_header_for_envelope(&message_event, 1);
+    let message_ciphertext = encrypt_payload(
+        &channel_dek,
+        &message_header,
+        &serde_json::to_vec(&message_event.payload).expect("serialize message payload"),
+    )
+    .expect("encrypt channel message");
+    store
+        .apply_sync_batch(&SyncBatch {
+            channel: SyncChannel::Priority,
+            acked: vec![],
+            conflicts: Default::default(),
+            rejected_event_ids: vec![],
+            remote_events: vec![
+                (
+                    2,
+                    EncryptedEventRecord {
+                        header: created_header,
+                        payload_enc: created_ciphertext,
+                    },
+                ),
+                (
+                    3,
+                    EncryptedEventRecord {
+                        header: message_header,
+                        payload_enc: message_ciphertext,
+                    },
+                ),
+            ],
+            new_cursor: Some((channel_id, 3)),
+        })
+        .expect("channel message decrypts after auto-imported key");
+
+    let other_event = EventEnvelope::new(
+        Uuid::now_v7(),
+        other_channel_id,
+        1_733_600_040_003,
+        "device-a",
+        EventPayload::Channel {
+            action: ChannelAction::MessagePosted {
+                sender: participant_character("alice"),
+                text: "different channel".to_string(),
+                mentions: vec![],
+                mention_all: false,
+            },
+        },
+    )
+    .expect("valid other channel message");
+    let other_header = event_header_for_envelope(&other_event, 1);
+    let other_ciphertext = encrypt_payload(
+        &other_channel_dek,
+        &other_header,
+        &serde_json::to_vec(&other_event.payload).expect("serialize other payload"),
+    )
+    .expect("encrypt other channel message");
+    let err = store
+        .apply_sync_batch(&SyncBatch {
+            channel: SyncChannel::Priority,
+            acked: vec![],
+            conflicts: Default::default(),
+            rejected_event_ids: vec![],
+            remote_events: vec![(
+                4,
+                EncryptedEventRecord {
+                    header: other_header,
+                    payload_enc: other_ciphertext,
+                },
+            )],
+            new_cursor: Some((other_channel_id, 4)),
+        })
+        .expect_err("another channel must not decrypt with the imported key");
+    assert!(
+        matches!(err, StorageError::MissingDek { character_uuid, .. } if character_uuid == other_channel_id),
+        "expected MissingDek for the other channel, got: {err:?}"
+    );
+
+    let handle = StoreHandle::spawn(store);
+    let phone = handle
+        .load_phone_state(alice)
+        .await
+        .expect("load phone state");
+    let tracked = phone
+        .tracked
+        .get(&channel_id)
+        .expect("channel is tracked");
+    assert_eq!(tracked.channel_kind, ChannelKind::Group);
+    assert_eq!(
+        handle
+            .active_phone_channel_uuids(&[alice, other_channel_id])
+            .await
+            .expect("active channel uuids"),
+        vec![channel_id]
+    );
+    let channel = handle
+        .load_channel_state(channel_id)
+        .await
+        .expect("load channel state")
+        .expect("channel exists");
+    assert_eq!(channel.messages.len(), 1);
+    assert_eq!(channel.messages[0].text, "hello from the group");
+    assert_eq!(
+        count_unread(&channel, tracked, &participant_character("bob")),
+        1
+    );
+    assert_eq!(
+        count_unread(&channel, tracked, &participant_character("alice")),
+        0
     );
 
     let _ = fs::remove_dir_all(&dir);

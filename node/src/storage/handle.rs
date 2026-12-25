@@ -1,4 +1,5 @@
 use super::sqlite::ledger::{Package,Prepare,Preview};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::thread;
@@ -7,7 +8,10 @@ use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::core::{EventEnvelope, MediaAttachment, SyncChannel};
+use crate::core::{
+    ChannelState, EventEnvelope, MediaAttachment, PhoneState, SyncChannel, TrackedChannel,
+    fold_channel, fold_phone_state,
+};
 
 use super::sqlite::{ExperienceQuery, FileChunk, InboxItem, JobHead, PeerFile, SearchHit, SqliteStore};
 use super::types::{
@@ -707,6 +711,34 @@ impl StoreHandle {
             .await
     }
 
+    pub async fn load_channel_state(
+        &self,
+        channel_id: Uuid,
+    ) -> Result<Option<ChannelState>, StorageError> {
+        let events = self.load_events(channel_id).await?;
+        Ok(fold_channel(channel_id, &events))
+    }
+
+    pub async fn load_phone_state(
+        &self,
+        owner_stream_uuid: Uuid,
+    ) -> Result<PhoneState, StorageError> {
+        let events = self.load_events(owner_stream_uuid).await?;
+        Ok(fold_phone_state(owner_stream_uuid, &events))
+    }
+
+    pub async fn active_phone_channel_uuids(
+        &self,
+        owner_stream_uuids: &[Uuid],
+    ) -> Result<Vec<Uuid>, StorageError> {
+        let mut channels = BTreeSet::new();
+        for owner_stream_uuid in owner_stream_uuids {
+            let state = self.load_phone_state(*owner_stream_uuid).await?;
+            channels.extend(state.tracked.keys().copied());
+        }
+        Ok(channels.into_iter().collect())
+    }
+
     pub async fn vault(&self) -> Result<Arc<RwLock<LocalVault>>, StorageError> {
         let (reply, rx) = oneshot::channel();
         self.send(DbCommand::GetVault { reply }, rx).await
@@ -723,4 +755,25 @@ impl StoreHandle {
             .map_err(|_| StorageError::ChannelClosed)?;
         rx.await.map_err(|_| StorageError::ChannelClosed)?
     }
+}
+
+/// Counts messages in `channel` not sent by `self_participant` that are newer
+/// than the tracked `(last_read_at, last_read_event_id)` cursor.
+pub fn count_unread(
+    channel: &ChannelState,
+    tracked: &TrackedChannel,
+    self_participant: &str,
+) -> usize {
+    let cursor = (
+        tracked.last_read_at,
+        tracked.last_read_event_id.unwrap_or_else(Uuid::nil),
+    );
+    channel
+        .messages
+        .iter()
+        .filter(|message| {
+            message.sender != self_participant
+                && (message.occurred_at, message.event_id) > cursor
+        })
+        .count()
 }
