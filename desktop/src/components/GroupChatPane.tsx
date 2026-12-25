@@ -9,6 +9,7 @@ import type { Messages } from "../i18n";
 import { GroupSettingsDrawer } from "./GroupSettingsDrawer";
 
 function shortParticipant(participant: string): string {
+  if (participant.startsWith("user:u1:") && participant.length > 20) return "你";
   return participant.replace(/^(character|user):/, "");
 }
 

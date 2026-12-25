@@ -1018,8 +1018,10 @@ private fun StatusBanners(state: AnimusUiState, vm: AnimusViewModel, modifier: M
     }
 }
 
-private fun participantShort(participant: String): String =
-    participant.removePrefix("character:").removePrefix("user:")
+private fun participantShort(participant: String): String {
+    if (participant.startsWith("user:u1:") && participant.length > 20) return "你"
+    return participant.removePrefix("character:").removePrefix("user:")
+}
 
 private fun memberDisplay(participant: String, characters: List<CharacterItem>): String {
     if (participant.startsWith("user:")) return "你"

@@ -1293,10 +1293,13 @@ pub(crate) async fn phone_list_approvals(
 }
 
 fn short_participant(participant: &str) -> &str {
-    participant
-        .strip_prefix("character:")
-        .or_else(|| participant.strip_prefix("user:"))
-        .unwrap_or(participant)
+    if let Some(rest) = participant.strip_prefix("user:") {
+        if rest.starts_with("u1:") && rest.len() > 16 {
+            return "主人";
+        }
+        return rest;
+    }
+    participant.strip_prefix("character:").unwrap_or(participant)
 }
 
 fn approval_notice_prompt(

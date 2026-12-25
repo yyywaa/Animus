@@ -476,9 +476,13 @@ pub struct PhoneState {
 }
 
 fn participant_short(id: &str) -> &str {
-    id.strip_prefix("character:")
-        .or_else(|| id.strip_prefix("user:"))
-        .unwrap_or(id)
+    if let Some(rest) = id.strip_prefix("user:") {
+        if rest.starts_with("u1:") && rest.len() > 16 {
+            return "主人";
+        }
+        return rest;
+    }
+    id.strip_prefix("character:").unwrap_or(id)
 }
 
 pub fn parse_mentions(
