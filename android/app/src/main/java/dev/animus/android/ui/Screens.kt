@@ -505,7 +505,7 @@ private fun ChatScreen(characterId: String, state: AnimusUiState, vm: AnimusView
                     ChatBubble(msg)
                 }
                 items(approvals, key = { "approval-${it.requestId}" }) { approval ->
-                    PhoneApprovalCard(approval, state.error, vm)
+                    PhoneApprovalCard(approval, state.errorBanner, vm)
                 }
             }
 
@@ -1439,28 +1439,6 @@ private fun GroupTimelineRow(item: PhoneTimelineItem, characters: List<Character
             color = AnimusPalette.TextSecondary,
         )
         Spacer(Modifier.height(2.dp))
-        if (!isUser && message.toolLogs.isNotEmpty()) {
-            Surface(
-                shape = RoundedCornerShape(10.dp),
-                color = AnimusPalette.SurfaceElevated.copy(alpha = 0.7f),
-                border = BorderStroke(1.dp, AnimusPalette.Border),
-                modifier = Modifier
-                    .widthIn(max = 310.dp)
-                    .padding(bottom = 4.dp),
-            ) {
-                Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    message.toolLogs.forEach { log ->
-                        Text(
-                            text = "⚙ $log",
-                            fontSize = 11.sp,
-                            fontFamily = FontFamily.Monospace,
-                            color = AnimusPalette.Accent,
-                        )
-                    }
-                }
-            }
-        }
-
         Surface(
             shape = RoundedCornerShape(14.dp),
             color = if (own) AnimusPalette.UserBubble else AnimusPalette.Surface,
