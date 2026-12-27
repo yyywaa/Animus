@@ -19,6 +19,7 @@ use crate::storage::{StoreEventNotice, StoreHandle};
 pub const DEFAULT_PHONE_DEBOUNCE_MS: u64 = 2_000;
 pub const DEFAULT_PHONE_MAX_WAIT_MS: u64 = 5_000;
 pub const DEFAULT_LONG_CHAT_REMINDER_THRESHOLD: usize = 8;
+pub const DEFAULT_LONG_CHAT_RESET_GAP_MS: i64 = 30 * 60 * 1_000;
 pub const PHONE_WAKE_LEASE_TTL_SECS: u64 = 30;
 
 pub type LocalCharacterResolver = Arc<dyn Fn(&str) -> Option<Uuid> + Send + Sync>;
@@ -415,12 +416,8 @@ impl PhoneRouter {
         if messages.is_empty() {
             return;
         }
-        let consecutive_agent_messages = channel
-            .messages
-            .iter()
-            .rev()
-            .take_while(|message| message.sender.starts_with("character:"))
-            .count();
+        let consecutive_agent_messages =
+            count_consecutive_agent_messages(&channel.messages, DEFAULT_LONG_CHAT_RESET_GAP_MS);
         let owner_display_name = {
             let mut found = None;
             for member in &channel.members {
@@ -560,6 +557,24 @@ fn format_push_prompt(
         "\n提示：你可以用 phone 工具回复、翻看上下文或调整推送设置（若包含图片附件，调用 phone.read_messages 可查看图片；非多模态模型会自动降级为附件元信息）。如果处理完不需要转头向主人私聊汇报，请直接回复 [NO_REPLY] 结束本轮；只有当你确实想跟主人私聊说这件事时，才直接输出对主人说的话。",
     );
     prompt
+}
+
+fn count_consecutive_agent_messages(messages: &[ChannelMessage], reset_gap_ms: i64) -> usize {
+    let mut count = 0usize;
+    let mut newer_at: Option<i64> = None;
+    for message in messages.iter().rev() {
+        if !message.sender.starts_with("character:") {
+            break;
+        }
+        if let Some(next_ts) = newer_at
+            && next_ts.saturating_sub(message.occurred_at) > reset_gap_ms
+        {
+            break;
+        }
+        count += 1;
+        newer_at = Some(message.occurred_at);
+    }
+    count
 }
 
 fn short_participant<'a>(participant: &'a str, owner_display_name: Option<&'a str>) -> &'a str {
