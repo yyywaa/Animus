@@ -190,6 +190,13 @@ async fn slow_bash_transitions_to_background_and_injects_completion_event() {
     assert_eq!(notice.exit_code, Some(0));
     assert!(!notice.killed);
     assert!(notice.tail_output.contains("bg_done_payload"));
+    let event = notice.format_for_event();
+    assert!(!event.contains("sleep 0.25"));
+    assert!(!event.contains(&notice.log_path.display().to_string()));
+    std::fs::remove_file(&notice.log_path).unwrap();
+    let missing = manager.status(&task_id).unwrap();
+    assert!(missing["output_error"].is_string());
+    assert!(missing.get("output_tail").is_none());
 
     // Inject the completion event into CharacterRuntime, waking the agent without mutating prefix.
     let char_cfg = CharacterConfig::new("cloudra", "Cloudra", "Be direct.", "gpt-5");

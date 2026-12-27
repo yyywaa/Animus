@@ -48,6 +48,7 @@ export interface Messages {
 
   // RightInspector
   inspectorHeader: string;
+  save: string;
   savedHint: string;
   characterNameLabel: string;
   modelLabel: string;
@@ -190,6 +191,7 @@ export const MESSAGES: Record<Locale, Messages> = {
     dismiss: "关闭",
 
     inspectorHeader: "角色详情",
+    save: "保存",
     savedHint: "已保存",
     characterNameLabel: "角色名",
     modelLabel: "模型",
@@ -345,6 +347,7 @@ export const MESSAGES: Record<Locale, Messages> = {
     dismiss: "閉じる",
 
     inspectorHeader: "キャラクター情報",
+    save: "保存",
     savedHint: "保存済み",
     characterNameLabel: "名前",
     modelLabel: "モデル",
@@ -500,6 +503,7 @@ export const MESSAGES: Record<Locale, Messages> = {
     dismiss: "Close",
 
     inspectorHeader: "Character details",
+    save: "Save",
     savedHint: "Saved",
     characterNameLabel: "Name",
     modelLabel: "Model",

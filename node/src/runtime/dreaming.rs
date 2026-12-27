@@ -1002,7 +1002,7 @@ impl DreamingEngine {
                                 break;
                             }
                             Some(Ok(value)) => {
-                                let output = truncate_dream_tool_output(value.to_string());
+                                let output = dream_tool_output(value);
                                 ToolCallResult {
                                     call_id: call_id.clone(),
                                     output,
@@ -1324,12 +1324,26 @@ fn estimate_dream_tokens(items: &[ContextItem]) -> u64 {
         .unwrap_or(u64::MAX)
 }
 
-fn truncate_dream_tool_output(text: String) -> String {
-    if text.chars().count() <= MAX_DREAM_TOOL_OUTPUT_CHARS {
-        return text;
+fn dream_tool_output(mut value: Value) -> String {
+    // Only event streams support offset. Keep at least one whole event so
+    // even a single large message can be read without skipping any text.
+    if let Some(events) = value.get_mut("events").and_then(Value::as_array_mut) {
+        let mut chars = 0;
+        let mut count = 0;
+        for event in events.iter() {
+            chars += event.to_string().chars().count();
+            if count > 0 && chars > MAX_DREAM_TOOL_OUTPUT_CHARS {
+                break;
+            }
+            count += 1;
+        }
+        events.truncate(count);
+        let next = value["offset"].as_u64().unwrap_or(0) + count as u64;
+        if count > 0 && next < value["total"].as_u64().unwrap_or(0) {
+            value["next_offset"] = json!(next);
+        }
     }
-    let truncated: String = text.chars().take(MAX_DREAM_TOOL_OUTPUT_CHARS).collect();
-    format!("{truncated}\n…[output truncated; use offset/limit to page through more]")
+    value.to_string()
 }
 
 fn emit_step_deltas(emit: &DreamStreamSink, step: usize, outputs: &[ModelOutputItem]) {

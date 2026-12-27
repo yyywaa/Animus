@@ -15,7 +15,31 @@ use super::bash_guard::{BashCommandGuard, GuardDecision, match_high_risk_command
 use super::guardrails::{
     SecurityGuardrails, build_guarded_shell_command, resolve_guarded_path,
 };
-use super::truncate::{DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, read_tail_from_file};
+use super::truncate::{DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, TailSlice, read_tail_from_file};
+
+fn add_output(result: &mut Value, key: &str, path: &std::path::Path, lines: usize, bytes: usize) {
+    match read_tail_from_file(path, lines, bytes) {
+        Ok(tail) => {
+            result[key] = Value::String(tail.content);
+            if tail.truncated {
+                result["truncated"] = json!(true);
+                result["log_path"] = json!(path);
+            }
+        }
+        Err(error) => result["output_error"] = json!(error),
+    }
+}
+
+fn completion_output(path: &std::path::Path) -> TailSlice {
+    read_tail_from_file(path, DEFAULT_MAX_LINES, DEFAULT_MAX_BYTES).unwrap_or_else(|error| {
+        TailSlice {
+            content: format!("[Output unavailable: {error}]"),
+            total_lines: 0,
+            shown_lines: 0,
+            truncated: false,
+        }
+    })
+}
 
 pub const DEFAULT_BASH_WAIT_MS: u64 = 15_000;
 
@@ -49,11 +73,9 @@ impl TaskCompletionNotice {
             String::new()
         };
         format!(
-            "[background_task_finished] task_id={} status={} command=`{}` log_path={}\n{}{}",
+            "[background_task_finished] task_id={} status={}\n{}{}",
             self.task_id,
             status,
-            self.command,
-            self.log_path.display(),
             self.tail_output,
             trunc_note
         )
@@ -69,7 +91,6 @@ pub enum TaskState {
 }
 
 struct TaskRecord {
-    command: String,
     log_path: PathBuf,
     started_at: Instant,
     state: TaskState,
@@ -234,7 +255,6 @@ impl BackgroundTaskManager {
             guard.insert(
                 task_id.clone(),
                 TaskRecord {
-                    command: command.clone(),
                     log_path: log_path.clone(),
                     started_at: Instant::now(),
                     state: TaskState::Running,
@@ -307,7 +327,7 @@ impl BackgroundTaskManager {
             let _ = done_tx.send((exit_code, killed));
 
             if should_notify && let Some(tx) = completion_tx {
-                let tail = read_tail_from_file(&log_path_bg, DEFAULT_MAX_LINES, DEFAULT_MAX_BYTES);
+                let tail = completion_output(&log_path_bg);
                 let _ = tx
                     .send(TaskCompletionNotice {
                         task_id: task_id_bg,
@@ -327,33 +347,24 @@ impl BackgroundTaskManager {
             return Ok(json!({
                 "status": "running",
                 "task_id": task_id,
-                "log_path": log_path.display().to_string(),
-                "notice": "Command started in background. A completion event will be injected automatically when it finishes.",
             }));
         }
 
         match tokio::time::timeout(Duration::from_millis(wait_ms), done_rx).await {
             Ok(Ok((exit_code, killed))) => {
-                let tail = read_tail_from_file(&log_path, DEFAULT_MAX_LINES, DEFAULT_MAX_BYTES);
-                let notice = if tail.truncated {
-                    Some(format!(
-                        "[Showing last {} of {} lines. Full output saved to: {}]",
-                        tail.shown_lines,
-                        tail.total_lines,
-                        log_path.display()
-                    ))
-                } else {
-                    None
-                };
-                Ok(json!({
+                let mut result = json!({
                     "status": if killed { "killed" } else { "exited" },
                     "task_id": task_id,
                     "exit_code": exit_code,
-                    "output": tail.content,
-                    "truncated": tail.truncated,
-                    "log_path": log_path.display().to_string(),
-                    "notice": notice,
-                }))
+                });
+                add_output(
+                    &mut result,
+                    "output",
+                    &log_path,
+                    DEFAULT_MAX_LINES,
+                    DEFAULT_MAX_BYTES,
+                );
+                Ok(result)
             }
             _ => {
                 // Transition to background cleanly without killing the process.
@@ -375,7 +386,7 @@ impl BackgroundTaskManager {
                         TaskState::Killed => (None, true),
                         TaskState::Running | TaskState::Paused => (None, false),
                     };
-                    let tail = read_tail_from_file(&log_path, DEFAULT_MAX_LINES, DEFAULT_MAX_BYTES);
+                    let tail = completion_output(&log_path);
                     let _ = tx
                         .send(TaskCompletionNotice {
                             task_id: task_id.clone(),
@@ -389,14 +400,9 @@ impl BackgroundTaskManager {
                         })
                         .await;
                 }
-                let partial = read_tail_from_file(&log_path, 80, 16 * 1024);
-                Ok(json!({
-                    "status": "running",
-                    "task_id": task_id,
-                    "log_path": log_path.display().to_string(),
-                    "partial_output": partial.content,
-                    "notice": format!("Command is still running after {wait_ms}ms; moved to background and will inject a completion event when finished."),
-                }))
+                let mut result = json!({"status": "running", "task_id": task_id});
+                add_output(&mut result, "partial_output", &log_path, 80, 16 * 1024);
+                Ok(result)
             }
         }
     }
@@ -410,23 +416,22 @@ impl BackgroundTaskManager {
         let rec = guard
             .get(task_id)
             .ok_or_else(|| format!("unknown task `{task_id}`"))?;
-        let tail = read_tail_from_file(&rec.log_path, 200, 32 * 1024);
         let (status, exit_code) = match rec.state {
             TaskState::Running => ("running", None),
             TaskState::Paused => ("paused", None),
             TaskState::Exited { exit_code } => ("exited", exit_code),
             TaskState::Killed => ("killed", None),
         };
-        Ok(json!({
+        let mut result = json!({
             "task_id": task_id,
-            "command": rec.command,
             "status": status,
-            "exit_code": exit_code,
             "elapsed_ms": rec.started_at.elapsed().as_millis() as u64,
-            "log_path": rec.log_path.display().to_string(),
-            "output_tail": tail.content,
-            "truncated": tail.truncated,
-        }))
+        });
+        if let Some(code) = exit_code {
+            result["exit_code"] = json!(code);
+        }
+        add_output(&mut result, "output_tail", &rec.log_path, 200, 32 * 1024);
+        Ok(result)
     }
 
     pub fn kill(&self, task_id: &str) -> Result<Value, String> {
@@ -472,8 +477,8 @@ impl HostCapability for BashTool {
     fn spec(&self) -> CapabilitySpec {
         CapabilitySpec {
             name: "bash".into(),
-            signature: "{ command: string, cwd?: string, wait_ms?: number, background?: boolean, device?: string } -> { status, task_id, exit_code?, output?, log_path, notice? }".into(),
-            description: "Run a shell command with Pi-style tail truncation (optional `device` runs on a paired peer; slow commands move cleanly to background).".into(),
+            signature: "{ command: string, cwd?: string, wait_ms?: number, background?: boolean, device?: string } -> { status, task_id, exit_code?, output?, partial_output?, output_error?, truncated?, log_path? }".into(),
+            description: "Run a shell command with Pi-style tail truncation (optional `device` runs on a paired peer; slow commands move to background and background completion is reported automatically).".into(),
         }
     }
 
@@ -561,7 +566,7 @@ impl HostCapability for TaskStatusTool {
     fn spec(&self) -> CapabilitySpec {
         CapabilitySpec {
             name: "task.status".into(),
-            signature: "{ task_id: string } -> { status, exit_code?, elapsed_ms, log_path, output_tail }".into(),
+            signature: "{ task_id: string } -> { task_id, status, exit_code?, elapsed_ms, log_path?, truncated?, output_tail?, output_error? }".into(),
             description: "Inspect status and tail output of a background shell task.".into(),
         }
     }

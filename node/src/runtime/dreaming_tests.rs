@@ -1206,3 +1206,16 @@
         assert_eq!(dream.status, ExperienceStatus::Completed);
         let _ = std::fs::remove_dir_all(dir);
     }
+
+#[test]
+fn dream_pages_resume_after_last_whole_event() {
+    let large = "中".repeat(9000);
+    let page = super::dream_tool_output(serde_json::json!({
+        "offset": 5, "total": 7, "events": [large, "next"]
+    }));
+    let result: serde_json::Value = serde_json::from_str(&page).unwrap();
+    assert_eq!(result["events"], serde_json::json!([large]));
+    assert_eq!(result["next_offset"], 6);
+    let other = serde_json::json!({"hits": [large]});
+    assert_eq!(super::dream_tool_output(other.clone()), other.to_string());
+}

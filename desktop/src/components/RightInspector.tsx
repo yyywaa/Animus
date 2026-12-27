@@ -1,3 +1,4 @@
+import type { AnimusClient } from "@animus/client";
 import React, { useState } from "react";
 import type { AnimusShellProps, UiPluginContext, UiPluginDefinition } from "../plugins/types";
 import { PluginSlot } from "../plugins/PluginSlot";
@@ -25,6 +26,7 @@ type Props = Pick<
   onOpenDreams: () => void;
   activePlugin: UiPluginDefinition | null;
   pluginCtx: UiPluginContext;
+  client: AnimusClient;
   assignments: React.ReactNode;
 };
 
@@ -43,6 +45,7 @@ export function RightInspector({
   skillStudio,
   search,
   assignments,
+  client,
   onTriggerCompact,
   onTriggerDream,
   dreaming = false,
@@ -92,6 +95,9 @@ export function RightInspector({
             {search}
             {assignments}
           </div>
+        )}
+        {character && (
+          <WakeWebhooks key={character.character_id} id={character.character_id} client={client} locale={appearance.locale} />
         )}
         <PluginSlot plugin={activePlugin} slot="inspector.extra" ctx={pluginCtx} />
         <form onSubmit={saveCharacter} className="space-y-3">
@@ -222,5 +228,46 @@ export function RightInspector({
         )}
       </div>
     </aside>
+  );
+}
+
+function WakeWebhooks({ client, id, locale }: {
+  client: AnimusClient;
+  id: string;
+  locale: Props["appearance"]["locale"];
+}) {
+  const [hooks, setHooks] = useState<Awaited<ReturnType<AnimusClient["wakeWebhooks"]>>>();
+  const [failed, setFailed] = useState(false);
+  const labels = {
+    zh: ["查看 Webhook 凭证", "隐藏凭证", "没有 Webhook 规则", "无法读取凭证"],
+    ja: ["Webhook 認証情報を表示", "非表示", "ルールがありません", "読み込めませんでした"],
+    en: ["Show webhook credentials", "Hide credentials", "No webhook rules", "Could not load credentials"],
+  }[locale];
+
+  async function toggle() {
+    if (hooks) return setHooks(undefined);
+    setFailed(false);
+    try {
+      setHooks(await client.wakeWebhooks(id));
+    } catch {
+      setFailed(true);
+    }
+  }
+
+  return (
+    <section className="space-y-2">
+      <button type="button" className="text-[var(--accent)]" onClick={toggle} aria-expanded={!!hooks}>
+        {hooks ? labels[1] : labels[0]}
+      </button>
+      {failed && <p role="alert">{labels[3]}</p>}
+      {hooks?.length === 0 && <p>{labels[2]}</p>}
+      {hooks?.map(hook => (
+        <div key={hook.path} className="space-y-1">
+          <strong>{hook.name}</strong>
+          <code className="block break-all select-all">{hook.path}</code>
+          <code className="block break-all select-all">Bearer {hook.token}</code>
+        </div>
+      ))}
+    </section>
   );
 }

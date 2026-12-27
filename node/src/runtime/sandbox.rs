@@ -254,7 +254,16 @@ fn extract_sideband_media(
         Value::Array(arr) => arr,
         other => vec![other],
     };
+    let mut phone_images = obj
+        .get_mut("messages")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+        .filter_map(|msg| msg.get_mut("attachments")?.as_array_mut())
+        .flatten()
+        .filter(|att| att["attached"] == true);
     for media in items {
+        let phone_image = phone_images.next();
         let kind_str = media
             .get("kind")
             .and_then(Value::as_str)
@@ -286,12 +295,17 @@ fn extract_sideband_media(
         let mut guard = sink
             .lock()
             .map_err(|_| "media attachment lock poisoned".to_string())?;
-        if guard.0.len() >= MAX_ATTACHMENTS_PER_EXEC {
-            break;
-        }
         let next_bytes = guard.1.saturating_add(bytes);
-        if next_bytes > MAX_ATTACHMENT_BYTES_PER_EXEC {
-            continue;
+        let fits =
+            guard.0.len() < MAX_ATTACHMENTS_PER_EXEC && next_bytes <= MAX_ATTACHMENT_BYTES_PER_EXEC;
+        if let Some(image) = phone_image {
+            if !fits {
+                image["attached"] = json!(false);
+                continue;
+            }
+            image["image_index"] = json!(guard.0.len() + 1);
+        } else if !fits {
+            return Err("Image attachment limit reached. Read separately.".into());
         }
         guard.1 = next_bytes;
         guard.0.push(MediaAttachment {

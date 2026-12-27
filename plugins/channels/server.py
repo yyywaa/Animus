@@ -173,12 +173,18 @@ def messages(cfg, text=None, target=None):
             return {"sent": True, "chat_id": dest}
         updates = api(base + "getUpdates?limit=100&timeout=0")["result"]
         return [
-            str(m["text"])[:4000]
+            {
+                "message_id": str(m["message_id"]),
+                "sender_id": str(m.get("sender_chat", {}).get("id") or m.get("from", {}).get("id", "")),
+                "sender_name": m.get("sender_chat", {}).get("title") or m.get("from", {}).get("username") or m.get("from", {}).get("first_name"),
+                "sent_at": dt.datetime.fromtimestamp(m["date"], dt.timezone.utc).isoformat(),
+                "text": str(m["text"])[:4000],
+            }
             for u in updates
             for m in [u.get("message", {})]
             if str(m.get("chat", {}).get("id")) == dest
             and m.get("text")
-            and not m.get("from", {}).get("is_bot")
+            and (m.get("sender_chat") or not m.get("from", {}).get("is_bot"))
         ][-20:]
     if kind == "discord":
         if not dest.isdecimal():
@@ -192,7 +198,13 @@ def messages(cfg, text=None, target=None):
             return {"sent": True, "channel_id": dest}
         recent = api(url + "?limit=20", token=auth)
         return [
-            m["content"][:4000]
+            {
+                "message_id": m["id"],
+                "sender_id": m["author"]["id"],
+                "sender_name": m["author"].get("global_name") or m["author"].get("username"),
+                "sent_at": m["timestamp"],
+                "text": m["content"][:4000],
+            }
             for m in reversed(recent)
             if m.get("content") and not m.get("author", {}).get("bot")
         ]
@@ -221,7 +233,12 @@ def messages(cfg, text=None, target=None):
         )
         rows = api(url + "?" + query, token=auth)["data"].get("items", [])
         return [
-            json.loads(m["body"]["content"]).get("text", "")[:4000]
+            {
+                "message_id": m["message_id"],
+                "sender_id": m["sender"]["id"],
+                "sent_at": dt.datetime.fromtimestamp(int(m["create_time"]) / 1000, dt.timezone.utc).isoformat(),
+                "text": json.loads(m["body"]["content"]).get("text", "")[:4000],
+            }
             for m in reversed(rows)
             if m.get("msg_type") == "text" and not m.get("deleted")
         ]
@@ -258,7 +275,13 @@ def mail(cfg, text=None, target=None, subject=""):
                 continue
             part = msg.get_body(preferencelist=("plain",))
             if part is not None:
-                result.append((str(msg.get("Subject", "")) + "\n" + part.get_content())[:4000])
+                result.append({
+                    "id": str(msg.get("Message-ID", "")),
+                    "from": str(msg.get("From", "")),
+                    "date": str(msg.get("Date", "")),
+                    "subject": str(msg.get("Subject", "")),
+                    "text": part.get_content()[:4000],
+                })
     return result
 
 

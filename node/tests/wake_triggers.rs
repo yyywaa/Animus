@@ -241,14 +241,13 @@ async fn webhook_endpoint_respects_peer_target_device_per_rule_token_and_cooldow
         .unwrap();
     let mac_path = mac_hook["webhook_path"].as_str().unwrap().to_string();
     assert!(mac_path.starts_with("/api/v1/webhooks/endra/"));
-    let mac_token = mac_hook["webhook_token"].as_str().unwrap().to_string();
+    assert!(mac_hook.get("webhook_token").is_none());
 
     let listed = plugins
         .invoke("wake.list", json!({}), Some("endra".into()))
         .await
         .unwrap();
     assert!(listed.to_string().contains("github-push"));
-    assert!(!listed.to_string().contains(&mac_token));
 
     // Webhook 2: targeted to `vps` (a different peer) -> must 404 on `mac`.
     let vps_hook = plugins
@@ -265,7 +264,7 @@ async fn webhook_endpoint_respects_peer_target_device_per_rule_token_and_cooldow
         .await
         .unwrap();
     let vps_path = vps_hook["webhook_path"].as_str().unwrap().to_string();
-    let vps_token = vps_hook["webhook_token"].as_str().unwrap().to_string();
+    assert!(vps_hook.get("webhook_token").is_none());
 
     let mut events_rx = state.subscribe_events();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -277,6 +276,28 @@ async fn webhook_endpoint_respects_peer_target_device_per_rule_token_and_cooldow
 
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
     let base = format!("http://{addr}");
+
+    let url = format!("{base}/api/v1/characters/endra/wake-webhooks");
+    assert_eq!(http.get(&url).send().await.unwrap().status(), 401);
+    let hooks: Vec<Value> = http
+        .get(url)
+        .bearer_auth("node-master-secret")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let token = |path: &str| {
+        hooks.iter().find(|h| h["path"] == path).unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let mac_token = token(&mac_path);
+    let vps_token = token(&vps_path);
+    assert!(!listed.to_string().contains(&mac_token));
+    assert!(!mac_hook.to_string().contains(&mac_token));
 
     // Wrong token -> 401 (bypasses master node token, uses per-rule secret).
     let unauth = http

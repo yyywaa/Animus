@@ -236,7 +236,7 @@ impl HostCapability for WakeCreateTool {
         CapabilitySpec {
             name: "wake.create".into(),
             signature: "{ name: string, prompt: string, kind: 'once'|'interval'|'webhook'|'bash_condition'|'plugin_event', delay_secs?: number, fire_at_ms?: number, every_secs?: number, command?: string, interval_secs?: number, match_mode?: 'contains'|'not_contains'|'equals'|'non_empty'|'glob', pattern?: string, edge_triggered?: boolean, plugin_id?: string, event_type?: string, source?: string, channel?: string, filters?: Record<string,string>, target_device?: string, cooldown_secs?: number } -> { rule_id, ... }".into(),
-            description: "Create a cloud-synced self-wakeup rule: one-shot/interval timer, incoming webhook, plugin event subscription, or read-only bash stdout polling condition.".into(),
+            description: "Create a cloud-synced self-wakeup rule: one-shot/interval timer, incoming webhook, plugin event subscription, or read-only bash stdout polling condition. Webhook credentials are available in the desktop character panel.".into(),
         }
     }
 
@@ -284,7 +284,6 @@ impl HostCapability for WakeCreateTool {
                 .ok_or_else(|| "missing string `kind`".to_string())?;
 
             let now_ms = WakeToolContext::now_ms();
-            let mut webhook_token_out: Option<String> = None;
 
             let kind = match kind_str {
                 "once" => {
@@ -315,7 +314,6 @@ impl HostCapability for WakeCreateTool {
                 }
                 "webhook" => {
                     let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-                    webhook_token_out = Some(token.clone());
                     WakeTriggerKind::Webhook {
                         secret_token: token,
                     }
@@ -452,14 +450,13 @@ impl HostCapability for WakeCreateTool {
                 "created": true,
                 "target_device": target_device,
             });
-            if let Some(token) = webhook_token_out
+            if kind_str == "webhook"
                 && let Some(obj) = out.as_object_mut()
             {
                 obj.insert(
                     "webhook_path".to_string(),
                     Value::String(ctx.webhook_path(rule_id)),
                 );
-                obj.insert("webhook_token".to_string(), Value::String(token));
             }
             Ok(out)
         })

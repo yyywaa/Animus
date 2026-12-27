@@ -169,7 +169,7 @@ impl HostCapability for SkillListTool {
         CapabilitySpec {
             name: "skill.list".into(),
             signature: "{} -> { skills }".into(),
-            description: "List all available skills (read-only plugin skills and character self-maintained skills) along with their files.".into(),
+            description: "List all available skills (read-only plugin skills and character self-maintained skills) by slug. Use skill.read for the file list.".into(),
         }
     }
 
@@ -190,36 +190,26 @@ impl HostCapability for SkillListTool {
             let mut merged: BTreeMap<String, Value> = BTreeMap::new();
 
             for ps in ctx.plugins.list_plugin_skills(Some(&ctx.scope_key)) {
-                let files: Vec<String> = ps.files.keys().cloned().collect();
                 merged.insert(
                     ps.slug.clone(),
                     json!({
                         "slug": ps.slug,
-                        "uri": format!("skill://{}", ps.slug),
                         "name": ps.name,
                         "description": ps.description,
-                        "source": format!("plugin:{}", ps.plugin_id),
                         "readonly": true,
-                        "files": files,
                     }),
                 );
             }
 
             if allow_self {
                 for doc in state.skills.values() {
-                    let files: Vec<String> = doc.files.keys().cloned().collect();
                     merged.insert(
                         doc.slug.clone(),
                         json!({
                             "slug": doc.slug,
-                            "uri": format!("skill://{}", doc.slug),
                             "name": doc.name,
                             "description": doc.description,
-                            "source": "self",
                             "readonly": false,
-                            "files": files,
-                            "updated_at": doc.updated_at,
-                            "updated_by": doc.updated_by,
                         }),
                     );
                 }

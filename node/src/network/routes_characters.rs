@@ -63,6 +63,7 @@ pub fn router() -> Router<ApiState> {
             get(get_device_grants),
         )
         .route("/api/v1/characters/{id}/memory", get(get_memory))
+        .route("/api/v1/characters/{id}/wake-webhooks", get(wake_webhooks))
         .route("/api/v1/characters/{id}/memory/history", get(memory_history))
         .route("/api/v1/characters/{id}/memory/slot", put(put_memory_slot))
         .route(
@@ -114,6 +115,49 @@ fn now_unix_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+// Only on the authenticated local router, never shared sessions or public webhook ingress.
+async fn wake_webhooks(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+) -> Result<impl axum::response::IntoResponse, StatusCode> {
+    if state.api_token().is_none() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let character = state
+        .load_character(&id)
+        .map_err(|_| StatusCode::NOT_FOUND)?;
+    let core = state
+        .store
+        .load_core_state(character.resolved_uuid())
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if !core.policy.owner_user_id.is_empty() {
+        let vault = state
+            .store
+            .vault()
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let uid = vault.read().unwrap().user_id();
+        if uid.as_deref() != Some(core.policy.owner_user_id.as_str()) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+    }
+    let mut hooks = Vec::new();
+    for rule in core.wake_rules.values() {
+        if let crate::core::WakeTriggerKind::Webhook { secret_token } = &rule.kind {
+            hooks.push(json!({
+                "name": rule.name,
+                "path": format!("/api/v1/webhooks/{id}/{}", rule.rule_id),
+                "token": secret_token,
+            }));
+        }
+    }
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(hooks),
+    ))
 }
 
 fn resolve_character_uuid(state: &ApiState, id: &str) -> Uuid {

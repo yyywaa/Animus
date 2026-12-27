@@ -1450,6 +1450,12 @@ impl CharacterRuntime {
             Ok(mut out) => {
                 let text = if out.logs.is_empty() {
                     out.value_json
+                } else if out.value_json == "null"
+                    || out.logs.iter().any(|line| line == &out.value_json)
+                    || serde_json::from_str::<String>(&out.value_json)
+                        .is_ok_and(|value| out.logs.contains(&value))
+                {
+                    out.logs.join("\n")
                 } else {
                     format!("logs:\n{}\nresult:\n{}", out.logs.join("\n"), out.value_json)
                 };

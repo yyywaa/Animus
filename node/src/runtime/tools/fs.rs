@@ -182,15 +182,17 @@ impl HostCapability for ReadTool {
                 .map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
             let slice = slice_head(&content, offset, limit, DEFAULT_MAX_BYTES);
 
-            Ok(json!({
-                "path": path.display().to_string(),
+            let mut result = json!({
                 "content": slice.content,
                 "start_line": slice.start_line,
                 "end_line": slice.end_line,
                 "total_lines": slice.total_lines,
                 "truncated": slice.truncated,
-                "notice": slice.notice,
-            }))
+            });
+            if let Some(notice) = slice.notice {
+                result["notice"] = json!(notice);
+            }
+            Ok(result)
         })
     }
 }
@@ -217,7 +219,7 @@ impl HostCapability for WriteTool {
     fn spec(&self) -> CapabilitySpec {
         CapabilitySpec {
             name: "write".into(),
-            signature: "{ path: string, content: string, device?: string } -> { path, bytes, lines }".into(),
+            signature: "{ path: string, content: string, device?: string } -> { written: true }".into(),
             description: "Atomically create or overwrite a text file (optional `device` targets a paired peer).".into(),
         }
     }
@@ -238,11 +240,7 @@ impl HostCapability for WriteTool {
             let path = resolve_guarded_path(&cwd, raw_path, &guardrails)?;
             atomic_write(&path, content)?;
 
-            Ok(json!({
-                "path": path.display().to_string(),
-                "bytes": content.len(),
-                "lines": content.lines().count(),
-            }))
+            Ok(json!({"written": true}))
         })
     }
 }
@@ -269,7 +267,7 @@ impl HostCapability for EditTool {
     fn spec(&self) -> CapabilitySpec {
         CapabilitySpec {
             name: "edit".into(),
-            signature: "{ path: string, oldText: string, newText: string, device?: string } -> { path, replaced: true }".into(),
+            signature: "{ path: string, oldText: string, newText: string, device?: string } -> { replaced: true }".into(),
             description: "Replace a single exact, unique occurrence of `oldText` with `newText` atomically (optional `device` targets a paired peer).".into(),
         }
     }
@@ -316,10 +314,7 @@ impl HostCapability for EditTool {
             let updated = existing.replacen(old_text, new_text, 1);
             atomic_write(&path, &updated)?;
 
-            Ok(json!({
-                "path": path.display().to_string(),
-                "replaced": true,
-            }))
+            Ok(json!({"replaced": true}))
         })
     }
 }

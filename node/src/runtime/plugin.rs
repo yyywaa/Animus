@@ -504,7 +504,7 @@ impl HostCapability for GetToolDocsCapability {
     fn spec(&self) -> CapabilitySpec {
         CapabilitySpec {
             name: GET_TOOL_DOCS_NAME.into(),
-            signature: "{ names?: string[] } -> { tools: [{ name, signature, description }], missing: string[] }".into(),
+            signature: "{ names?: string[] } -> { tools: [{ name, signature, description }], missing?: string[] }".into(),
             description: "Inspect full parameter signatures and usage docs for dynamically loaded tools.".into(),
         }
     }
@@ -558,8 +558,9 @@ fn render_tool_docs(
         }
     }
 
-    serde_json::json!({
-        "tools": docs,
-        "missing": missing,
-    })
+    let mut result = serde_json::json!({ "tools": docs });
+    if !missing.is_empty() {
+        result["missing"] = serde_json::json!(missing);
+    }
+    result
 }

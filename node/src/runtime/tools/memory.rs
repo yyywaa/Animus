@@ -127,7 +127,7 @@ pub(crate) fn dream_read_tool_definitions() -> Vec<Value> {
         json!({
             "type": "function",
             "name": DREAM_READ_TOOL_NAMES[2],
-            "description": "Read events from one allowed past experience (local cache, then cloud, then paired device).",
+            "description": "Read past events. If next_offset is present, pass it as offset to continue.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -142,7 +142,7 @@ pub(crate) fn dream_read_tool_definitions() -> Vec<Value> {
         json!({
             "type": "function",
             "name": DREAM_READ_TOOL_NAMES[3],
-            "description": "Read messages and tool statuses covered by a compact summary.",
+            "description": "Read messages and tool statuses covered by a compact summary. Pass next_offset as offset to continue.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -378,7 +378,7 @@ pub(crate) async fn read_experience_list(
     let items: Vec<Value> = list
         .into_iter()
         .map(|exp| {
-            json!({
+            let mut entry = json!({
                 "experience_id": exp.experience_id,
                 "title": exp.title,
                 "summary": exp.summary,
@@ -386,10 +386,14 @@ pub(crate) async fn read_experience_list(
                 "category": exp.category,
                 "status": exp.status,
                 "source_device_id": exp.source_device_id,
-                "created_at": exp.created_at,
                 "last_active_at": exp.last_active_at,
                 "latest_checkpoint_id": exp.latest_checkpoint_id,
-            })
+            });
+            entry
+                .as_object_mut()
+                .unwrap()
+                .retain(|_, v| !v.is_null() && !v.as_array().is_some_and(Vec::is_empty));
+            entry
         })
         .collect();
 
@@ -1044,7 +1048,7 @@ impl HostCapability for ExperienceUpdateTool {
     fn spec(&self) -> CapabilitySpec {
         CapabilitySpec {
             name: "experience.update".into(),
-            signature: "{ experience_id?: string, title?: string, summary?: string, status?: 'active'|'completed', tags?: string[], add_tags?: string[], remove_tags?: string[] } -> { experience_id, title, summary, tags, updated: true }".into(),
+            signature: "{ experience_id?: string, title?: string, summary?: string, status?: 'active'|'completed', tags?: string[], add_tags?: string[], remove_tags?: string[] } -> { experience_id, updated: true }".into(),
             description: "Maintain title, concise summary (for future recall/search), status, or tags on a visible Experience (defaults to current active Experience; pass empty string to clear title/summary; cannot modify participants).".into(),
         }
     }
@@ -1126,18 +1130,6 @@ impl HostCapability for ExperienceUpdateTool {
                 next_tags = Some(merged);
             }
 
-            let existing_exp = state.experiences.get(&exp_id);
-            let resulting_title = match &title {
-                Some(t) if t.trim().is_empty() => None,
-                Some(t) => Some(t.trim().to_string()),
-                None => existing_exp.and_then(|e| e.title.clone()),
-            };
-            let resulting_summary = match &summary {
-                Some(s) if s.trim().is_empty() => None,
-                Some(s) => Some(s.trim().to_string()),
-                None => existing_exp.and_then(|e| e.summary.clone()),
-            };
-            let resulting_tags = next_tags.clone().unwrap_or(existing_tags);
             let envelope = ctx.make_envelope(EventPayload::ExperienceUpdated {
                 stream_tip: None,
                 source_endpoint: None,
@@ -1154,9 +1146,6 @@ impl HostCapability for ExperienceUpdateTool {
                 .map_err(|e| format!("failed to update experience: {e}"))?;
             Ok(json!({
                 "experience_id": exp_id,
-                "title": resulting_title,
-                "summary": resulting_summary,
-                "tags": resulting_tags,
                 "updated": true
             }))
         })

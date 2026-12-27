@@ -12,7 +12,7 @@ use animus_node::runtime::{
     BoxFuture, CapabilitySpec, CharacterConfig, CharacterRuntime, HostCapability, JsSandbox,
     LlmProvider, ModelCompletion, ModelRequest, PhoneEventCallback, PhoneRuntimeNotice,
     PluginRegistry, RUN_JS_TOOL_NAME, ResponsesClient, RuntimeStreamEvent, SandboxConfig,
-    StreamDelta, register_phone_tools_for_uuid,
+    StreamDelta, register_phone_tools_for_uuid_with_display_names,
 };
 use animus_node::storage::{DataPaths, SqliteStore, StoreHandle};
 use axum::extract::State;
@@ -1036,7 +1036,7 @@ async fn phone_tools_list_read_send_direct_policy_and_approval_gate() {
         let notices = Arc::clone(&notices);
         move |notice| notices.lock().unwrap().push(notice)
     });
-    register_phone_tools_for_uuid(
+    register_phone_tools_for_uuid_with_display_names(
         &plugins,
         alice.character_uuid,
         "alice",
@@ -1044,9 +1044,11 @@ async fn phone_tools_list_read_send_direct_policy_and_approval_gate() {
         store.clone(),
         Some(callback.clone()),
         None,
+        None,
+        Some(dir.path.join("media")),
     )
     .unwrap();
-    register_phone_tools_for_uuid(
+    register_phone_tools_for_uuid_with_display_names(
         &plugins,
         bob.character_uuid,
         "bob",
@@ -1054,6 +1056,8 @@ async fn phone_tools_list_read_send_direct_policy_and_approval_gate() {
         store.clone(),
         Some(callback),
         None,
+        None,
+        Some(dir.path.join("media")),
     )
     .unwrap();
 
@@ -1159,6 +1163,35 @@ async fn phone_tools_list_read_send_direct_policy_and_approval_gate() {
         bob_chats["chats"][0]["policy"].as_str(),
         Some("do_not_disturb")
     );
+
+    // Five messages exceed the four-image phone page budget. Keep the newest
+    // four and bind each delivered image to its own message, in display order.
+    for i in 0..5 {
+        let path = dir.path.join(format!("{i}.png"));
+        fs::write(&path, [i]).unwrap();
+        plugins
+            .invoke(
+                "phone.send_message",
+                json!({
+                    "channel_id": channel_id, "text": format!("image {i}"), "file_paths": [path]
+                }),
+                Some("alice".into()),
+            )
+            .await
+            .unwrap();
+    }
+    let output = JsSandbox::new(SandboxConfig::default()).execute(
+        &format!(r#"return await callTool("phone.read_messages", {{channel_id:"{channel_id}",mode:"recent",limit:5}})"#),
+        plugins.clone(), Some("bob".into()),
+    ).await.unwrap();
+    let page: Value = serde_json::from_str(&output.value_json).unwrap();
+    assert_eq!(page["messages"][0]["attachments"][0]["attached"], false);
+    assert_eq!(output.attachments.len(), 4);
+    for (i, image) in output.attachments.iter().enumerate() {
+        let message = &page["messages"][i + 1];
+        assert_eq!(message["attachments"][0]["image_index"], i + 1);
+        assert!(image.source_path.ends_with(&format!("_{}.png", i + 1)));
+    }
 
     let pending = plugins
         .invoke(

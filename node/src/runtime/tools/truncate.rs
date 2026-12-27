@@ -93,7 +93,7 @@ pub fn slice_head(
     let notice = if truncated {
         let next_offset = end_line + 1;
         Some(format!(
-            "[Showing lines {start_line}-{end_line} of {total_lines}. Use offset={next_offset} to continue.]"
+            "Use offset={next_offset} to continue."
         ))
     } else {
         None
@@ -161,16 +161,17 @@ pub fn slice_tail(raw: &str, max_lines: usize, max_bytes: usize) -> TailSlice {
     }
 }
 
-pub fn read_tail_from_file(path: &Path, max_lines: usize, max_bytes: usize) -> TailSlice {
-    match fs::read_to_string(path) {
-        Ok(raw) => slice_tail(&raw, max_lines, max_bytes),
-        Err(_) => TailSlice {
-            content: String::new(),
-            total_lines: 0,
-            shown_lines: 0,
-            truncated: false,
-        },
-    }
+pub fn read_tail_from_file(
+    path: &Path,
+    max_lines: usize,
+    max_bytes: usize,
+) -> Result<TailSlice, &'static str> {
+    let bytes = fs::read(path).map_err(|_| "Task log could not be read")?;
+    Ok(slice_tail(
+        &String::from_utf8_lossy(&bytes),
+        max_lines,
+        max_bytes,
+    ))
 }
 
 fn floor_char_boundary(s: &str, mut idx: usize) -> usize {

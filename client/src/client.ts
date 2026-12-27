@@ -899,6 +899,13 @@ export class AnimusClient {
     );
   }
 
+  async wakeWebhooks(characterId: string) {
+    return this.jsonRequest<Array<{ name: string; path: string; token: string }>>(
+      "GET",
+      `/api/v1/characters/${encodeURIComponent(characterId)}/wake-webhooks`,
+    );
+  }
+
   async memoryHistory(characterId: string) {
     return this.jsonRequest<
       Array<{

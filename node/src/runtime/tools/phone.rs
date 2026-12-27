@@ -172,6 +172,7 @@ impl PhoneToolContext {
             return Err("`kind` must be one of all, group, direct".into());
         }
         let unread_only = bool_arg(args, "unread_only", false)?;
+        let include_members = bool_arg(args, "include_members", false)?;
         let include_muted = bool_arg(args, "include_muted", false)?;
         let phone = self.phone_state().await?;
         let self_participant = self.self_participant();
@@ -209,21 +210,25 @@ impl PhoneToolContext {
                 .last()
                 .map(|message| message.occurred_at)
                 .unwrap_or(channel.updated_at);
-            chats.push((
-                sort_time,
-                channel.updated_at,
-                json!({
-                    "channel_id": channel_id,
-                    "kind": channel.kind,
-                    "name": channel.name,
-                    "members": channel.members,
-                    "admin": channel.admin,
-                    "is_admin": channel.admin.as_deref() == Some(self_participant.as_str()),
-                    "policy": tracked.policy,
-                    "unread_count": unread_count,
-                    "last_message": last_message,
-                }),
-            ));
+            let mut chat = json!({
+                "channel_id": channel_id,
+                "kind": channel.kind,
+                "policy": tracked.policy,
+                "unread_count": unread_count,
+            });
+            if let Some(name) = channel.name {
+                chat["name"] = json!(name);
+            }
+            if let Some(last) = last_message {
+                chat["last_message"] = last;
+            }
+            if include_members || channel.kind == ChannelKind::Direct {
+                chat["members"] = json!(channel.members);
+            }
+            if include_members {
+                chat["admin"] = json!(channel.admin);
+            }
+            chats.push((sort_time, channel.updated_at, chat));
         }
         chats.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
         let chats: Vec<Value> = chats.into_iter().map(|(_, _, value)| value).collect();
@@ -307,52 +312,52 @@ impl PhoneToolContext {
                 break;
             }
         }
-        let messages: Vec<Value> = page
-            .iter()
-            .map(|msg| message_json(msg, owner_display_name.as_deref(), self.attachments_root.as_deref(), channel_id))
-            .collect();
-        let mut media_items: Vec<Value> = Vec::new();
-        if let Some(root) = &self.attachments_root {
-            for msg in page.iter().rev() {
-                for att in &msg.attachments {
-                    if media_items.len() >= 4 {
-                        break;
-                    }
-                    if !matches!(att.kind, AttachmentKind::Image | AttachmentKind::Sticker) {
-                        continue;
-                    }
-                    let Some(key) = &att.storage_key else {
-                        continue;
-                    };
-                    let path = root.join(channel_id.to_string()).join(key);
-                    let Ok(bytes) = std::fs::read(&path) else {
-                        continue;
-                    };
-                    if bytes.len() > 4 * 1024 * 1024 {
-                        continue;
-                    }
-                    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-                    let data_url = format!("data:{};base64,{b64}", att.mime_type);
-                    media_items.push(json!({
-                        "kind": "image",
-                        "mime_type": att.mime_type,
-                        "bytes": bytes.len() as u64,
-                        "source_path": path.to_string_lossy().to_string(),
-                        "data_url": data_url,
-                    }));
+        let mut messages = Vec::new();
+        let mut media_items = Vec::new();
+        // Prefer recent images, then restore message order before attaching them.
+        for msg in page.iter().rev() {
+            let mut item = message_json(
+                msg,
+                owner_display_name.as_deref(),
+                self.attachments_root.as_deref(),
+                channel_id,
+            );
+            let mut images = Vec::new();
+            for (i, attachment) in msg.attachments.iter().enumerate() {
+                if !matches!(
+                    attachment.kind,
+                    AttachmentKind::Image | AttachmentKind::Sticker
+                ) {
+                    continue;
                 }
+                let att = &mut item["attachments"][i];
+                att["attached"] = json!(false);
+                if media_items.len() + images.len() >= 4 {
+                    continue;
+                }
+                let Some(path) = att["local_path"].as_str() else {
+                    continue;
+                };
+                let Ok(bytes) = std::fs::read(path) else {
+                    continue;
+                };
+                if bytes.len() > 4 * 1024 * 1024 {
+                    continue;
+                }
+                let mime = &attachment.mime_type;
+                let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                images.push(json!({
+                    "kind": "image", "mime_type": mime, "bytes": bytes.len(),
+                    "source_path": path, "data_url": format!("data:{mime};base64,{b64}"),
+                }));
+                att["attached"] = json!(true);
             }
+            media_items.extend(images.into_iter().rev());
+            messages.push(item);
         }
-        let mut out = json!({
-            "channel_id": channel_id,
-            "kind": channel.kind,
-            "name": channel.name,
-            "members": channel.members,
-            "admin": channel.admin,
-            "owner_display_name": owner_display_name,
-            "messages": messages,
-            "has_more": has_more,
-        });
+        messages.reverse();
+        media_items.reverse();
+        let mut out = json!({ "messages": messages, "has_more": has_more });
         if !media_items.is_empty() {
             out["__animus_media"] = Value::Array(media_items);
         }
@@ -941,15 +946,6 @@ fn message_json(
     attachments_root: Option<&std::path::Path>,
     channel_id: Uuid,
 ) -> Value {
-    let sender_name = if message.sender.starts_with("user:") {
-        owner_display_name.unwrap_or("主人").to_string()
-    } else {
-        message
-            .sender
-            .strip_prefix("character:")
-            .unwrap_or(&message.sender)
-            .to_string()
-    };
     let attachments: Vec<Value> = message
         .attachments
         .iter()
@@ -957,7 +953,8 @@ fn message_json(
             let local_path = attachments_root.and_then(|root| {
                 att.storage_key
                     .as_ref()
-                    .map(|k| root.join(channel_id.to_string()).join(k).to_string_lossy().to_string())
+                    .map(|k| root.join(channel_id.to_string()).join(k))
+                    .filter(|path| path.is_file())
             });
             json!({
                 "attachment_id": att.attachment_id,
@@ -969,16 +966,25 @@ fn message_json(
             })
         })
         .collect();
-    json!({
+    let mut result = json!({
         "event_id": message.event_id,
         "sender": message.sender,
-        "sender_name": sender_name,
         "text": message.text,
-        "mentions": message.mentions,
-        "mention_all": message.mention_all,
-        "attachments": attachments,
         "occurred_at": message.occurred_at,
-    })
+    });
+    if !attachments.is_empty() {
+        result["attachments"] = Value::Array(attachments);
+    }
+    if message.sender.starts_with("user:") {
+        result["sender_name"] = json!(owner_display_name.unwrap_or("主人"));
+    }
+    if !message.mentions.is_empty() {
+        result["mentions"] = json!(message.mentions);
+    }
+    if message.mention_all {
+        result["mention_all"] = json!(true);
+    }
+    result
 }
 
 fn normalize_participant(raw: &str) -> String {
@@ -1048,13 +1054,13 @@ impl HostCapability for PhoneTool {
         let (name, signature, description) = match self.kind {
             PhoneToolKind::ListChats => (
                 "phone.list_chats",
-                "{ kind?: 'all'|'group'|'direct', unread_only?: boolean, include_muted?: boolean } -> { chats: [...] }",
-                "List your tracked group chats and character DMs with policy and unread count.",
+                "{ kind?: 'all'|'group'|'direct', unread_only?: boolean, include_muted?: boolean, include_members?: boolean } -> { chats: [...] }",
+                "List your tracked group chats and character DMs with policy and unread count. Set include_members for group rosters and admins.",
             ),
             PhoneToolKind::ReadMessages => (
                 "phone.read_messages",
                 "{ channel_id: string, mode?: 'unread'|'recent'|'before', before_event_id?: string, limit?: number, mark_read?: boolean } -> { ... }",
-                "Read messages from a tracked channel. Unread is the default and advances your read cursor.",
+                "Read messages from a tracked channel. image_index identifies the 1-based image in this tool run. attached=false means unavailable. Unread is the default and advances your read cursor.",
             ),
             PhoneToolKind::SendMessage => (
                 "phone.send_message",

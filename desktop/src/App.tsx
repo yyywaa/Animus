@@ -534,7 +534,7 @@ export const App: React.FC = () => {
     if (id) {
       setSelectedCharId(null);
       void refreshPhoneChats();
-    } else if (!selectedCharId && characters.length > 0) {
+    } else if (!selectedCharId && characters[0]) {
       setSelectedCharId(characters[0].character_id);
     }
   }
