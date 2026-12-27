@@ -260,7 +260,7 @@ async fn lossless_chained_compact_exposes_index_and_expands_for_js_filtering() {
             include_previous: true
         }});
         const filtered = full.events.filter(e =>
-            e.payload.type === "input_recorded" && e.payload.content.includes("ALPHA")
+            e.type === "user_client" && e.content.includes("ALPHA")
         );
         const dir = await callTool("experience.list", {{ since: 50, until: 200 }});
         await callTool("memory.update_private", {{ user_id: "owner", layer: "recent", content: "User prefers concise code." }});

@@ -243,6 +243,13 @@ async fn webhook_endpoint_respects_peer_target_device_per_rule_token_and_cooldow
     assert!(mac_path.starts_with("/api/v1/webhooks/endra/"));
     let mac_token = mac_hook["webhook_token"].as_str().unwrap().to_string();
 
+    let listed = plugins
+        .invoke("wake.list", json!({}), Some("endra".into()))
+        .await
+        .unwrap();
+    assert!(listed.to_string().contains("github-push"));
+    assert!(!listed.to_string().contains(&mac_token));
+
     // Webhook 2: targeted to `vps` (a different peer) -> must 404 on `mac`.
     let vps_hook = plugins
         .invoke(

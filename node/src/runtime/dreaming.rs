@@ -23,7 +23,7 @@ use super::engine::RuntimeStreamEvent;
 use super::llm::{LlmProvider, ModelRequest, StreamDeltaField};
 use super::tools::memory::{
     dream_tool_definitions, read_experience_expand_compact, read_experience_list,
-    read_experience_open, read_experience_search,
+    read_experience_open, read_experience_search, readable_event,
 };
 
 /// Privacy boundary for one continuous Dream experience. Every changed
@@ -293,8 +293,10 @@ pub(crate) fn build_scope_manifest(
             "## New events (inline; {total_new_events} total)"
         ));
         for event in inline_events {
-            let rendered = serde_json::to_string(event).unwrap_or_else(|_| "{}".to_string());
-            lines.push(format!("[NEW] {rendered}"));
+            if let Some(mut item) = readable_event(event) {
+                item["experience_id"] = json!(event.payload.experience_id());
+                lines.push(format!("[NEW] {item}"));
+            }
         }
     } else {
         lines.push(format!(

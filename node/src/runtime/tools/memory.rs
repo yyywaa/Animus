@@ -7,8 +7,9 @@ use uuid::Uuid;
 
 use crate::core::{
     CoreState, EventEnvelope, EventPayload, ExperienceCategory, ExperienceKind, ExperienceStatus,
-    ExperienceVisibilityScope, MemorySlot, MemoryUpdateSource, is_experience_visible,
-    normalize_experience_summary, normalize_experience_tag, normalize_experience_tags,
+    ExperienceVisibilityScope, InputOrigin, MemorySlot, MemoryUpdateSource, ModelOutputItem,
+    is_experience_visible, normalize_experience_summary, normalize_experience_tag,
+    normalize_experience_tags,
 };
 use crate::network::P2pNode;
 use crate::runtime::plugin::{BoxFuture, CapabilitySpec, HostCapability, PluginRegistry};
@@ -108,7 +109,7 @@ pub(crate) fn dream_read_tool_definitions() -> Vec<Value> {
         json!({
             "type": "function",
             "name": DREAM_READ_TOOL_NAMES[1],
-            "description": "Search allowed past experience text, titles, summaries, and tags.",
+            "description": "Search visible history. With no exact hits, queries of 4+ characters allow one typo.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -141,7 +142,7 @@ pub(crate) fn dream_read_tool_definitions() -> Vec<Value> {
         json!({
             "type": "function",
             "name": DREAM_READ_TOOL_NAMES[3],
-            "description": "Expand the original raw events covered by an allowed CompactCheckpoint.",
+            "description": "Read messages and tool statuses covered by a compact summary.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -433,16 +434,125 @@ pub(crate) async fn read_experience_search(
     query.allowed_experience_ids = Some(allowed_ids);
     query.limit = Some(desired_limit);
     let mut hits = store
-        .search_experiences(character_uuid, query)
+        .search_experiences(character_uuid, query.clone())
         .await
         .map_err(|e| e.to_string())?;
-    for hit in &mut hits {
-        hit.text = hit.text.chars().take(1000).collect();
+    let fuzzy = hits.is_empty() && query.query.trim().chars().count() >= 4;
+    if fuzzy {
+        query.fuzzy = true;
+        hits = store
+            .search_experiences(character_uuid, query)
+            .await
+            .map_err(|e| e.to_string())?;
     }
-    Ok(json!({ "hits": hits }))
+    let hits: Vec<_> = hits
+        .into_iter()
+        .map(|hit| {
+            json!({
+                "experience_id": hit.experience_id,
+                "occurred_at": hit.cursor.0,
+                "kind": hit.kind,
+                "text": hit.text.chars().take(1000).collect::<String>(),
+                "tags": hit.tags,
+            })
+        })
+        .collect();
+    Ok(json!({ "hits": hits, "fuzzy": fuzzy }))
 }
 
-#[allow(clippy::too_many_arguments)]
+// Only expose readable history. Raw tool results can contain secrets or entire nested histories.
+pub(crate) fn readable_event(event: &EventEnvelope) -> Option<Value> {
+    let mut item = match &event.payload {
+        EventPayload::InputRecorded {
+            origin,
+            content,
+            speaker_user_id,
+            ..
+        } => {
+            if matches!(
+                origin,
+                InputOrigin::SystemPrompt
+                    | InputOrigin::PostToolGuidance
+                    | InputOrigin::SyncDirectoryHint
+                    | InputOrigin::RuntimeNotice
+            ) {
+                return None;
+            }
+            let mut input = json!({"type": origin, "content": content});
+            if let Some(id) = speaker_user_id {
+                input["speaker_user_id"] = json!(id);
+            }
+            input
+        }
+        EventPayload::AgentStepCompleted {
+            outputs,
+            tool_results,
+            ..
+        } => {
+            let mut messages = Vec::new();
+            let mut tools = Vec::new();
+            for output in outputs {
+                match output {
+                    ModelOutputItem::Message { text } => messages.push(text.as_str()),
+                    ModelOutputItem::ToolCall {
+                        call_id,
+                        tool_name,
+                        arguments_json,
+                    } => {
+                        let name =
+                            crate::runtime::engine::describe_tool_call(tool_name, arguments_json);
+                        let failed = tool_results
+                            .iter()
+                            .any(|r| r.call_id == *call_id && r.is_error);
+                        tools.push(json!({"name": name, "failed": failed}));
+                    }
+                    ModelOutputItem::Reasoning { .. } => {}
+                }
+            }
+            if messages.is_empty() && tools.is_empty() {
+                return None;
+            }
+            let mut step = json!({"type": "assistant"});
+            if !messages.is_empty() {
+                step["content"] = json!(messages.join("\n"));
+            }
+            if !tools.is_empty() {
+                step["tools"] = json!(tools);
+            }
+            step
+        }
+        EventPayload::CompactCheckpoint { summary, .. } => json!({
+            "type": "compact", "checkpoint_id": event.event_id, "summary": summary
+        }),
+        _ => return None,
+    };
+    item["occurred_at"] = json!(event.occurred_at);
+    Some(item)
+}
+
+fn history_page(
+    stream: &[EventEnvelope],
+    offset: usize,
+    limit: usize,
+    provisional: &BTreeSet<Uuid>,
+) -> Value {
+    let mut events = Vec::new();
+    let mut total = 0;
+    for event in stream {
+        let Some(mut item) = readable_event(event) else {
+            continue;
+        };
+        if total >= offset && events.len() < limit {
+            if provisional.contains(&event.event_id) {
+                item["provisional"] = json!(true);
+            }
+            events.push(item);
+        }
+        total += 1;
+    }
+    json!({"offset": offset, "total": total, "events": events})
+}
+
 pub(crate) async fn read_experience_open(
     store: &StoreHandle,
     peer: Option<&P2pNode>,
@@ -480,7 +590,6 @@ pub(crate) async fn read_experience_open(
         .map_err(|e| format!("failed to load stream: {e}"))?;
 
     // Tier 2: on-demand pull from Cloudflare D1 (always check for newer cloud events when configured).
-    let mut pulled_from_cloud = false;
     let mut cloud_warning: Option<String> = None;
     if let Some(client) = cloud {
         match client
@@ -488,21 +597,20 @@ pub(crate) async fn read_experience_open(
             .await
         {
             Ok(pulled) if pulled > 0 => {
-                pulled_from_cloud = true;
                 stream = store
                     .load_experience_stream(&character_key, exp_id)
                     .await
                     .map_err(|e| format!("failed to reload cached stream: {e}"))?;
             }
             Ok(_) => {}
-            Err(err) => {
-                cloud_warning = Some(err);
+            Err(_) => {
+                cloud_warning = Some("Cloud unavailable. History may be incomplete.".into());
             }
         }
     }
 
     // Tier 3: optional Iroh direct pull for unsynced provisional tail from source peer.
-    let mut provisional_ids = Vec::new();
+    let mut provisional_ids = BTreeSet::new();
     let mut peer_warning: Option<String> = None;
     let requested = if scope == ExperienceVisibilityScope::Dream {
         None
@@ -539,18 +647,16 @@ pub(crate) async fn read_experience_open(
                             stream.iter().map(|event| event.event_id).collect();
                         for event in tail {
                             if seen.insert(event.event_id) {
-                                provisional_ids.push(event.event_id);
+                                provisional_ids.insert(event.event_id);
                                 stream.push(event);
                             }
                         }
                     }
-                    Err(err) => {
+                    Err(_) => {
                         if stream.is_empty() {
-                            return Err(err);
+                            return Err("Source device unavailable and no cached history.".into());
                         }
-                        peer_warning = Some(format!(
-                            "source peer `{source}` unreachable (returning cached events only): {err}"
-                        ));
+                        peer_warning = Some("Source device unavailable. Showing cached history.".into());
                     }
                 }
             }
@@ -564,27 +670,13 @@ pub(crate) async fn read_experience_open(
         peer_warning = Some("Latest stream events are not yet available on this device".into());
     }
     state.retain_visible_stream(&mut stream);
-    let total = stream.len();
-    let page: Vec<_> = stream.into_iter().skip(offset).take(limit).collect();
-
-    let mut result = json!({
-        "experience_id": exp_id,
-        "offset": offset,
-        "total": total,
-        "events": page,
-    });
+    let mut result = history_page(&stream, offset, limit, &provisional_ids);
+    result["experience_id"] = json!(exp_id);
     if state.experiences.get(&exp_id).is_some_and(|exp|exp.stream_archived) {
         result["archived"]=json!(true);
-        result["archive_ref"]=json!(format!("archives/{character_uuid}/"));
-    }
-    if pulled_from_cloud {
-        result["fetched_from_cloud"] = json!(true);
     }
     if let Some(warn) = cloud_warning {
         result["cloud_warning"] = json!(warn);
-    }
-    if requested.or(inferred).is_some() {
-        result["provisional_event_ids"] = json!(provisional_ids);
     }
     if let Some(warn) = peer_warning {
         result["peer_warning"] = json!(warn);
@@ -653,18 +745,10 @@ pub(crate) async fn read_experience_expand_compact(
         .into_iter()
         .filter(|ev| target_ids.contains(&ev.event_id))
         .collect();
-    let total = matched.len();
-    let page: Vec<_> = matched.into_iter().skip(offset).take(limit).collect();
-
-    Ok(json!({
-        "checkpoint_id": record.checkpoint_event_id,
-        "experience_id": record.experience_id,
-        "previous_checkpoint_id": record.previous_checkpoint_id,
-        "include_previous": include_previous,
-        "offset": offset,
-        "total": total,
-        "events": page,
-    }))
+    let mut result = history_page(&matched, offset, limit, &BTreeSet::new());
+    result["experience_id"] = json!(record.experience_id);
+    result["previous_checkpoint_id"] = json!(record.previous_checkpoint_id);
+    Ok(result)
 }
 
 async fn load_read_state(store: &StoreHandle, character_uuid: Uuid) -> Result<CoreState, String> {
@@ -773,7 +857,7 @@ impl HostCapability for ExperienceSearchTool {
         CapabilitySpec {
             name: "experience.search".into(),
             signature: "{ query?: string, category?: 'conversation'|'dream', tags?: string[], source_device_id?: string, since?: number, until?: number, limit?: number } -> { hits }".into(),
-            description: "Full-text and tag search in this character's locally available visible experience titles, summaries, tags, and messages, newest first. Without a category, searches daytime conversations plus Dream summaries. Times in Unix ms. Use experience.open for context.".into(),
+            description: "Full-text and tag search in this character's locally available visible experience titles, summaries, tags, and messages, newest first. Without a category, searches daytime conversations plus Dream summaries. With no exact hits, queries of 4+ characters allow one typo. Times in Unix ms. Use experience.open for context.".into(),
         }
     }
 
@@ -810,7 +894,7 @@ impl HostCapability for ExperienceOpenTool {
         CapabilitySpec {
             name: "experience.open".into(),
             signature: "{ experience_id: string, source_peer?: string, offset?: number, limit?: number } -> { experience_id, total, events }".into(),
-            description: "Read events for a visible experience (local cache -> cloud D1 -> Iroh peer tail).".into(),
+            description: "Read chronological messages (type, occurred_at, content, optional speaker_user_id or tools) and compact summaries (checkpoint_id, summary). Provisional entries may change.".into(),
         }
     }
 
@@ -848,8 +932,8 @@ impl HostCapability for ExperienceExpandCompactTool {
     fn spec(&self) -> CapabilitySpec {
         CapabilitySpec {
             name: "experience.expand_compact".into(),
-            signature: "{ checkpoint_id: string, include_previous?: boolean, offset?: number, limit?: number } -> { checkpoint_id, experience_id, previous_checkpoint_id, total, events }".into(),
-            description: "Losslessly expand the original raw events covered by a visible CompactCheckpoint for JS filtering.".into(),
+            signature: "{ checkpoint_id: string, include_previous?: boolean, offset?: number, limit?: number } -> { experience_id, previous_checkpoint_id, offset, total, events }".into(),
+            description: "Read messages and tool statuses covered by a compact summary. Same event format as experience.open.".into(),
         }
     }
 
@@ -1433,6 +1517,47 @@ mod tests {
         .expect("valid test event")
     }
 
+    #[test]
+    fn history_keeps_messages_and_tool_status_without_replaying_secrets() {
+        use crate::core::{ModelOutputItem, ToolCallResult};
+        let step = env(
+            Uuid::now_v7(),
+            1,
+            EventPayload::AgentStepCompleted {
+                experience_id: Uuid::now_v7(),
+                model: "internal".into(),
+                outputs: vec![
+                    ModelOutputItem::Reasoning {
+                        item_id: None,
+                        summary: vec!["private".into()],
+                        encrypted_content: Some("ciphertext".into()),
+                    },
+                    ModelOutputItem::ToolCall {
+                        call_id: "hidden".into(),
+                        tool_name: "wake.create".into(),
+                        arguments_json: "{}".into(),
+                    },
+                    ModelOutputItem::Message {
+                        text: "Done".into(),
+                    },
+                ],
+                tool_results: vec![ToolCallResult {
+                    call_id: "hidden".into(),
+                    output: "webhook secret".into(),
+                    is_error: false,
+                    attachments: vec![],
+                }],
+            },
+        );
+        assert_eq!(
+            super::readable_event(&step).unwrap(),
+            json!({
+                "occurred_at": 1, "type": "assistant", "content": "Done",
+                "tools": [{"name": "wake.create", "failed": false}]
+            })
+        );
+    }
+
     fn ids_from_list(value: &serde_json::Value) -> Vec<Uuid> {
         value["experiences"]
             .as_array()
@@ -1736,6 +1861,22 @@ mod tests {
         assert!(chat_owner_hits.contains(&exp_letter));
         assert!(chat_owner_hits.contains(&exp_group));
         assert!(!chat_owner_hits.contains(&exp_other_character));
+        let typo = read_experience_search(
+            &store,
+            character_a,
+            Some(exp_owner),
+            ExperienceVisibilityScope::Chat,
+            ExperienceQuery {
+                query: "MARXER".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(typo["fuzzy"], true);
+        assert!(ids_from_hits(&typo).contains(&exp_owner));
+        assert!(!typo.to_string().contains("cursor"));
+        assert!(!typo.to_string().contains("event_id"));
         let opened_friend = read_experience_open(
             &store,
             None,

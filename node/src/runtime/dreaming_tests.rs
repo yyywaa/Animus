@@ -248,6 +248,8 @@
         assert!(manifest.contains("new_count=20"));
         assert!(manifest.contains("inline; 20 total"));
         assert!(manifest.contains("[NEW]"));
+        assert!(!manifest.contains("character_uuid"));
+        assert!(!manifest.contains("source_device_id"));
         assert!(manifest.contains("INLINE_MARKER_0"));
         assert!(manifest.contains("INLINE_MARKER_19"));
     }

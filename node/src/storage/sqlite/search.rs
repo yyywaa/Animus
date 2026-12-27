@@ -7,10 +7,12 @@ use crate::core::{
     EventPayload, ExperienceCategory, InputOrigin, ModelOutputItem, normalize_experience_tag,
 };
 
-#[derive(Default, Debug, Deserialize)]
+#[derive(Clone, Default, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ExperienceQuery {
     pub query: String,
+    #[serde(skip)]
+    pub fuzzy: bool,
     pub tags: Vec<String>,
     pub source_device_id: Option<String>,
     pub experience_id: Option<Uuid>,
@@ -50,6 +52,23 @@ pub struct SearchHit {
     pub text: String,
     pub tags: Vec<String>,
     pub cursor: (i64, i64),
+}
+
+// After the first mismatch, the rest must agree after one insertion,
+// deletion or substitution. Compare characters, not UTF-8 bytes.
+fn matches_typo(text: &str, query: &[char]) -> bool {
+    let text: Vec<_> = text.to_lowercase().chars().collect();
+    (0..text.len()).any(|i| {
+        let tail = &text[i..];
+        let same = tail.iter().zip(query).take_while(|(a, b)| a == b).count();
+        let rest = &tail[same..];
+        let wanted = &query[same..];
+        wanted.is_empty()
+            || rest.starts_with(&wanted[1..])
+            || rest
+                .get(1..)
+                .is_some_and(|next| next.starts_with(wanted) || next.starts_with(&wanted[1..]))
+    })
 }
 
 impl SqliteStore {
@@ -258,7 +277,27 @@ impl SqliteStore {
         let literal = query.query.trim();
         // FTS5 trigram MATCH cannot find one- or two-character Chinese words.
         // The short-query path treats wildcard and operator characters literally too.
-        let (predicate, needle) = if literal.is_empty() {
+        let fuzzy = query.fuzzy && literal.chars().count() >= 4;
+        let (predicate, needle) = if fuzzy && literal.chars().count() >= 6 {
+            // One edit leaves at least one half intact. Both halves fit the trigram index.
+            let mid = literal
+                .char_indices()
+                .nth(literal.chars().count() / 2)
+                .unwrap()
+                .0;
+            let (left, right) = literal.split_at(mid);
+            let quote = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+            (
+                "f.body MATCH ?2",
+                format!("{} OR {}", quote(left), quote(right)),
+            )
+        } else if fuzzy {
+            // Four or five characters: each side of the split has at least two.
+            (
+                "(instr(lower(f.body), lower(substr(?2,1,2))) > 0 OR instr(lower(f.body), lower(substr(?2,3))) > 0)",
+                literal.to_string(),
+            )
+        } else if literal.is_empty() {
             ("?2 = ''", String::new())
         } else if literal.chars().count() < 3 {
             ("instr(lower(f.body), lower(?2)) > 0", literal.to_string())
@@ -332,6 +371,7 @@ impl SqliteStore {
         let before_ts = query.before.map(|v| v.0);
         let before_seq = query.before.map(|v| v.1);
         let limit_i64 = query.limit.unwrap_or(40).clamp(1, 100) as i64;
+        let sql_limit = if fuzzy { -1 } else { limit_i64 };
         let mut bound_params: Vec<&dyn rusqlite::ToSql> = vec![
             &char_str,
             &needle,
@@ -341,7 +381,7 @@ impl SqliteStore {
             &query.until,
             &before_ts,
             &before_seq,
-            &limit_i64,
+            &sql_limit,
         ];
         for tag in &norm_tags {
             bound_params.push(tag);
@@ -362,7 +402,17 @@ impl SqliteStore {
                 cursor: (row.get(5)?, row.get(6)?),
             })
         })?;
-        let mut hits: Vec<SearchHit> = rows.collect::<Result<_, _>>()?;
+        let mut hits = Vec::new();
+        let pattern: Vec<_> = literal.to_lowercase().chars().collect();
+        for row in rows {
+            let hit = row?;
+            if !fuzzy || matches_typo(&hit.text, &pattern) {
+                hits.push(hit);
+                if hits.len() == limit_i64 as usize {
+                    break;
+                }
+            }
+        }
         if !hits.is_empty() {
             let mut tag_stmt = self.conn.prepare(
                 "SELECT tag FROM experience_tags WHERE character_uuid = ?1 AND experience_id = ?2 ORDER BY tag ASC",
@@ -480,6 +530,21 @@ mod tests {
         store
             .append_local_batch(&[msg_1, msg_2, msg_3, other_char_msg])
             .unwrap();
+
+        for typo in ["量子花学", "量子化学讨伦", "B3LYXP", "色散校正方安"] {
+            let hits = store
+                .search_experiences(
+                    char_a,
+                    ExperienceQuery {
+                        query: typo.into(),
+                        fuzzy: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            assert!(!hits.is_empty(), "{typo}");
+            assert!(hits.iter().all(|h| h.experience_id == exp_a.to_string()));
+        }
 
         // 2-char Chinese query hits only char_a, not char_b.
         let hits = store

@@ -205,7 +205,10 @@ impl HostCapability for WakeListTool {
                         "rule_id": r.rule_id,
                         "name": r.name,
                         "prompt": r.prompt,
-                        "kind": r.kind,
+                        "kind": match &r.kind {
+                            WakeTriggerKind::Webhook { .. } => json!({"type": "webhook"}),
+                            kind => json!(kind),
+                        },
                         "target_device": r.target_device,
                         "cooldown_secs": r.cooldown_secs,
                         "enabled": r.enabled,

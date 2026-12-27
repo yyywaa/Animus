@@ -1102,10 +1102,9 @@ async fn experience_open_pulls_from_cloud_d1_on_demand_without_advancing_global_
         )
         .await
         .unwrap();
-    assert_eq!(opened["fetched_from_cloud"], serde_json::json!(true));
     assert_eq!(opened["total"], serde_json::json!(1));
     assert!(
-        opened["events"][0]["payload"]["content"]
+        opened["events"][0]["content"]
             .as_str()
             .unwrap()
             .contains("CLOUD_ARCHIVED_SECRET_LINE")

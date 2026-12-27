@@ -1947,8 +1947,10 @@ async fn p2p_remote_read_image_and_provisional_tail_work_over_animus_rpc_2() {
         )
         .await
         .expect("experience.open pulls provisional tail over animus/rpc/2");
-    assert_eq!(opened["events"], json!([tail_e1, tail_e2]));
-    assert_eq!(opened["provisional_event_ids"], json!([tail_e2.event_id]));
+    assert_eq!(opened["events"][0]["content"], "first synced line");
+    assert!(opened["events"][0].get("provisional").is_none());
+    assert_eq!(opened["events"][1]["content"], "unsynced provisional tail");
+    assert_eq!(opened["events"][1]["provisional"], true);
 
     let reloaded_b = CharacterRuntime::load(
         config,

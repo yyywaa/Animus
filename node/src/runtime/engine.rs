@@ -221,7 +221,7 @@ async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
     std::future::pending::<()>().await;
 }
 
-fn describe_tool_call(tool_name: &str, arguments_json: &str) -> String {
+pub(crate) fn describe_tool_call(tool_name: &str, arguments_json: &str) -> String {
     if tool_name != RUN_JS_TOOL_NAME {
         return tool_name.to_string();
     }

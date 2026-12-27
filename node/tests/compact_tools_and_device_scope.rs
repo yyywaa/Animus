@@ -336,7 +336,7 @@ async fn compact_engine_auto_extracts_skill_refs_rebuilds_context_and_stays_loss
     let expand_script = format!(
         r#"
         const res = await callTool("experience.expand_compact", {{ checkpoint_id: "{checkpoint_id}" }});
-        return res.events.some(e => e.payload.content === "ORIGINAL_PRE_COMPACT_USER_MESSAGE");
+        return res.events.some(e => e.content === "ORIGINAL_PRE_COMPACT_USER_MESSAGE");
         "#
     );
     let expanded = sandbox
@@ -382,7 +382,7 @@ async fn compact_engine_auto_extracts_skill_refs_rebuilds_context_and_stays_loss
         const opened = await callTool("experience.open", {{ experience_id: "{exp_id}" }});
         const expanded = await callTool("experience.expand_compact", {{ checkpoint_id: "{checkpoint_id}" }});
         return [...opened.events, ...expanded.events].some(e =>
-            e.payload.content === "ORIGINAL_PRE_COMPACT_USER_MESSAGE" || e.event_id === "{checkpoint_id}");
+            e.content === "ORIGINAL_PRE_COMPACT_USER_MESSAGE" || e.checkpoint_id === "{checkpoint_id}");
     "#
     );
     let result = sandbox

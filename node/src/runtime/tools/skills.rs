@@ -136,7 +136,7 @@ impl SkillToolContext {
         }
     }
 
-    async fn append_change(&self, op: SkillChangeOp, reason: String) -> Result<Uuid, String> {
+    async fn append_change(&self, op: SkillChangeOp, reason: String) -> Result<(), String> {
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
@@ -158,7 +158,7 @@ impl SkillToolContext {
             .append_local(envelope)
             .await
             .map_err(|e| format!("failed to persist skill change: {e}"))?;
-        Ok(event_id)
+        Ok(())
     }
 }
 
@@ -310,7 +310,7 @@ impl HostCapability for SkillUpsertFileTool {
     fn spec(&self) -> CapabilitySpec {
         CapabilitySpec {
             name: "skill.upsert_file".into(),
-            signature: "{ slug: string, path?: 'SKILL.md'|'refs/...', name?: string, description?: string, content: string, reason: string } -> { event_id, slug, path }".into(),
+            signature: "{ slug: string, path?: 'SKILL.md'|'refs/...', name?: string, description?: string, content: string, reason: string } -> { slug, path, updated: true }".into(),
             description: "Create or update `SKILL.md` or a `refs/` file in one of your own skills. Always provide a concise `reason` for user audit logs. Cannot modify read-only plugin skills.".into(),
         }
     }
@@ -371,19 +371,18 @@ impl HostCapability for SkillUpsertFileTool {
                 .map(|s| s.trim().to_string())
                 .or(fm_desc);
 
-            let event_id = ctx
-                .append_change(
-                    SkillChangeOp::UpsertFile {
-                        slug: slug.clone(),
-                        path: path.clone(),
-                        name,
-                        description,
-                        content,
-                    },
-                    reason,
-                )
-                .await?;
-            Ok(json!({ "event_id": event_id, "slug": slug, "path": path, "updated": true }))
+            ctx.append_change(
+                SkillChangeOp::UpsertFile {
+                    slug: slug.clone(),
+                    path: path.clone(),
+                    name,
+                    description,
+                    content,
+                },
+                reason,
+            )
+            .await?;
+            Ok(json!({ "slug": slug, "path": path, "updated": true }))
         })
     }
 }
@@ -394,7 +393,7 @@ impl HostCapability for SkillDeleteFileTool {
     fn spec(&self) -> CapabilitySpec {
         CapabilitySpec {
             name: "skill.delete_file".into(),
-            signature: "{ slug: string, path: 'refs/...', reason: string } -> { event_id, deleted: true }".into(),
+            signature: "{ slug: string, path: 'refs/...', reason: string } -> { deleted: true }".into(),
             description: "Delete a `refs/` reference file from one of your own skills with an audit `reason`.".into(),
         }
     }
@@ -433,10 +432,9 @@ impl HostCapability for SkillDeleteFileTool {
                 .trim()
                 .to_string();
 
-            let event_id = ctx
-                .append_change(SkillChangeOp::DeleteFile { slug, path }, reason)
+            ctx.append_change(SkillChangeOp::DeleteFile { slug, path }, reason)
                 .await?;
-            Ok(json!({ "event_id": event_id, "deleted": true }))
+            Ok(json!({ "deleted": true }))
         })
     }
 }
@@ -447,7 +445,7 @@ impl HostCapability for SkillDeleteTool {
     fn spec(&self) -> CapabilitySpec {
         CapabilitySpec {
             name: "skill.delete".into(),
-            signature: "{ slug: string, reason: string } -> { event_id, deleted: true }".into(),
+            signature: "{ slug: string, reason: string } -> { deleted: true }".into(),
             description: "Delete an entire self-maintained skill when it is obsolete, with an audit `reason`.".into(),
         }
     }
@@ -481,10 +479,9 @@ impl HostCapability for SkillDeleteTool {
                 .trim()
                 .to_string();
 
-            let event_id = ctx
-                .append_change(SkillChangeOp::DeleteSkill { slug }, reason)
+            ctx.append_change(SkillChangeOp::DeleteSkill { slug }, reason)
                 .await?;
-            Ok(json!({ "event_id": event_id, "deleted": true }))
+            Ok(json!({ "deleted": true }))
         })
     }
 }
