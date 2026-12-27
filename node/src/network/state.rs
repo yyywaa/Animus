@@ -43,6 +43,16 @@ struct WakeEphemeralState {
     last_slot: Option<i64>,
 }
 
+fn due_interval_slot(anchor_ms: i64, period_ms: i64, started_ms: i64, now_ms: i64) -> Option<i64> {
+    let elapsed = now_ms.saturating_sub(anchor_ms);
+    if period_ms <= 0 || elapsed < period_ms {
+        return None;
+    }
+    // A restart clears last_slot. Only handle ticks reached during this run.
+    let tick_ms = now_ms - elapsed % period_ms;
+    (tick_ms >= started_ms).then_some(elapsed / period_ms)
+}
+
 /// Server-pushed proactive events streamed to connected clients via
 /// `GET /api/v1/events/stream`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -129,7 +139,7 @@ pub struct ApiState {
     personal_node: bool,
     /// Ephemeral per-rule wake scheduler & cooldown state (in-memory only).
     wake_state: Arc<Mutex<HashMap<Uuid, WakeEphemeralState>>>,
-    /// Startup timestamp used to avoid retroactively firing stale `Once` timers.
+    /// Startup timestamp for deciding which timer ticks were missed.
     started_at_ms: i64,
 }
 
@@ -1579,10 +1589,11 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
                         anchor_ms,
                     } => {
                         let period_ms = (*every_secs as i64).saturating_mul(1000);
-                        if period_ms <= 0 || now_ms < *anchor_ms + period_ms {
+                        let Some(slot) =
+                            due_interval_slot(*anchor_ms, period_ms, self.started_at_ms, now_ms)
+                        else {
                             continue;
-                        }
-                        let slot = (now_ms - *anchor_ms) / period_ms;
+                        };
                         let already_ran_slot = {
                             let guard = self.wake_state.lock().unwrap();
                             guard
@@ -3304,6 +3315,15 @@ mod tests {
 
     fn make(cid: Uuid, ts: i64, payload: EventPayload) -> EventEnvelope {
         EventEnvelope::new(Uuid::now_v7(), cid, ts, "mac", payload).unwrap()
+    }
+
+    #[test]
+    fn interval_restart_skips_previous_tick_and_keeps_original_schedule() {
+        let due = |now| due_interval_slot(5_000, 60_000, 90_000, now);
+        assert_eq!(due(91_000), None);
+        assert_eq!(due(124_999), None);
+        assert_eq!(due(125_000), Some(2));
+        assert_eq!(due_interval_slot(5_000, 60_000, 124_999, 127_000), Some(2));
     }
 
     #[test]
