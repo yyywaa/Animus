@@ -953,6 +953,58 @@ impl LlmProvider for EchoLlm {
     }
 }
 
+async fn setup_echo_character(
+    api_host: &ApiState, node_host: &P2pNode, store_host: &StoreHandle,
+    vault_host: &Arc<RwLock<LocalVault>>, owner_user: &HybridSigningKey, ts: i64,
+) -> (Uuid, CharacterPolicy) {
+    let char_uuid = Uuid::now_v7();
+    vault_host.write().unwrap().put_dek(char_uuid, 1, [0x44; 32]).unwrap();
+    api_host
+        .save_character(&CharacterConfig::new_with_uuid(
+            char_uuid,
+            "Endra",
+            "You are Endra.",
+            "mock-model",
+        ))
+        .unwrap();
+
+    let initial_policy = CharacterPolicy {
+        owner_user_id: owner_user.user_id(),
+        sync_device_ids: BTreeSet::from([node_host.endpoint_id()]),
+        active_dek_version: 1,
+        ..CharacterPolicy::default()
+    };
+    let initial_claim = CharacterAuthClaim::sign_with_default_expiry(
+        owner_user,
+        char_uuid,
+        1,
+        1,
+        initial_policy.sync_device_ids.clone(),
+        BTreeMap::new(),
+        ts,
+    )
+    .unwrap();
+    store_host
+        .append_local(
+            EventEnvelope::new(
+                Uuid::now_v7(),
+                char_uuid,
+                ts,
+                "mac-host",
+                EventPayload::CharacterPolicyUpdated {
+                    policy: initial_policy.clone(),
+                    base_revision: 0,
+                    auth_claim: Some(initial_claim),
+                },
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    (char_uuid, initial_policy)
+}
+
 #[tokio::test]
 async fn standard_device_of_owner_can_chat_but_rejected_on_admin_and_policy_mutations() {
     let dir_host = TempDir::new("t4-host");
@@ -1060,50 +1112,9 @@ async fn standard_device_of_owner_can_chat_but_rejected_on_admin_and_policy_muta
         .with_llm_override(Arc::new(EchoLlm))
         .with_p2p(node_host.clone());
 
-    let char_uuid = Uuid::now_v7();
-    vault_host.write().unwrap().put_dek(char_uuid, 1, [0x44; 32]).unwrap();
-    api_host
-        .save_character(&CharacterConfig::new_with_uuid(
-            char_uuid,
-            "Endra",
-            "You are Endra.",
-            "mock-model",
-        ))
-        .unwrap();
-
-    let initial_policy = CharacterPolicy {
-        owner_user_id: owner_user.user_id(),
-        sync_device_ids: BTreeSet::from([node_host.endpoint_id()]),
-        active_dek_version: 1,
-        ..CharacterPolicy::default()
-    };
-    let initial_claim = CharacterAuthClaim::sign_with_default_expiry(
-        &owner_user,
-        char_uuid,
-        1,
-        1,
-        initial_policy.sync_device_ids.clone(),
-        BTreeMap::new(),
-        ts,
-    )
-    .unwrap();
-    store_host
-        .append_local(
-            EventEnvelope::new(
-                Uuid::now_v7(),
-                char_uuid,
-                ts,
-                "mac-host",
-                EventPayload::CharacterPolicyUpdated {
-                    policy: initial_policy.clone(),
-                    base_revision: 0,
-                    auth_claim: Some(initial_claim),
-                },
-            )
-            .unwrap(),
-        )
-        .await
-        .unwrap();
+    let (char_uuid, initial_policy) = setup_echo_character(
+        &api_host, &node_host, &store_host, &vault_host, &owner_user, ts,
+    ).await;
 
     // 1. StandardDevice of owner CAN chat via ClientChatStream.
     let req_id = Uuid::now_v7();
@@ -3300,7 +3311,7 @@ async fn android_upload_stream_resumes_and_replays_receipt() {
         users,
         territory.clone(),
         Some(store.clone()),
-        Some(vault),
+        Some(vault.clone()),
         PluginRegistry::new(),
         None,
         &P2pSettings {
@@ -3311,13 +3322,17 @@ async fn android_upload_stream_resumes_and_replays_receipt() {
     )
     .await
     .unwrap();
-    let _api = ApiState::new(
+    let api = ApiState::new(
         paths,
         store.clone(),
         PluginRegistry::new(),
         NodeConfig::default_for_root(dir.path.clone()),
     )
+    .with_llm_override(Arc::new(EchoLlm))
     .with_p2p(host.clone());
+    let (character, _) = setup_echo_character(
+        &api, &host, &store, &vault, &owner, now_ms(),
+    ).await;
     let addr = iroh::EndpointAddr::new(host.endpoint_addr().id)
         .with_ip_addr(([127, 0, 0, 1], port).into());
     let mut phone = BridgeIdentityStore::load_or_create(&phone_dir.path).unwrap();
@@ -3338,7 +3353,18 @@ async fn android_upload_stream_resumes_and_replays_receipt() {
     phone
         .import_device_delegation(delegation, now_ms())
         .unwrap();
+    #[derive(Debug)]
+    struct CountConnections(Arc<AtomicUsize>);
+    impl iroh::endpoint::EndpointHooks for CountConnections {
+        async fn after_handshake<'a>(&'a self, _: &'a iroh::endpoint::Connection)
+            -> iroh::endpoint::AfterHandshakeOutcome {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            iroh::endpoint::AfterHandshakeOutcome::Accept
+        }
+    }
+    let count = Arc::new(AtomicUsize::new(0));
     let ep = Endpoint::builder(presets::Minimal)
+        .hooks(CountConnections(count.clone()))
         .secret_key(phone.iroh_secret_key().clone())
         .relay_mode(RelayMode::Disabled)
         .bind()
@@ -3363,17 +3389,25 @@ async fn android_upload_stream_resumes_and_replays_receipt() {
             [PeerScope::ClientChat, PeerScope::FileReceive],
         )
         .unwrap();
-    let err = upload_file(
-        &ep,
-        &phone,
-        addr.clone(),
-        open(),
-        meta.clone(),
-        |sent, _| sent == 0,
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(err, "Cancelled");
+    // Cancel one upload while a second file and a chat use sibling streams.
+    let mut events = Vec::new();
+    let second = json!({"name":"second.jpg","chat":false,"transfer_id":Uuid::new_v4()});
+    let (cancelled, chat, sibling) = tokio::join!(
+        upload_file(&ep, &phone, addr.clone(), open(), meta.clone(), |sent, _| sent == 0),
+        animus_iroh::stream_chat_v2_over_endpoint(
+            &ep, &phone, addr.clone(), character, None, "hello", Some(Uuid::now_v7()),
+            |event| events.push(event),
+        ),
+        upload_file(&ep, &phone, addr.clone(), open(), second, |_, _| true),
+    );
+    assert_eq!(cancelled.unwrap_err(), "Cancelled");
+    chat.unwrap();
+    assert!(events.iter().any(|v| v["final_message"] == "reply from host"), "{events:?}");
+    assert_eq!(sibling.unwrap()["next"], data.len());
+    let inbox = store.files().await.unwrap();
+    assert_eq!(inbox.len(), 1);
+    assert_eq!(inbox[0].name, "second.jpg");
+    store.delete_file(inbox[0].id).await.unwrap();
     let mut offsets = vec![];
     let result = upload_file(
         &ep,
@@ -3407,6 +3441,7 @@ async fn android_upload_stream_resumes_and_replays_receipt() {
         .await
         .unwrap();
     assert_eq!(store.files().await.unwrap()[0].size, 0);
+    assert_eq!(count.load(Ordering::SeqCst), 1, "expected one QUIC connection");
     ep.close().await;
     host.shutdown().await;
 }
