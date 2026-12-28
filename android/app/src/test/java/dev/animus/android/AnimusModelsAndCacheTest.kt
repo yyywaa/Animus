@@ -12,6 +12,58 @@ import java.nio.file.Files
 class AnimusModelsAndCacheTest {
 
     @Test
+    fun retryAcknowledgementKeepsNewerAttachmentOnlyMessage() {
+        val dir = Files.createTempDirectory("outbox").toFile()
+        try {
+            val cache = ChatCache(dir, Aes256GcmCipher(ByteArray(32)))
+            val old = PendingGroupMessage("old", "group", "first", 1)
+            val next = PendingGroupMessage("new", "group", "", 2, """[{"filename":"a.jpg"}]""")
+            cache.savePendingGroupMessages("host", listOf(old, next))
+            cache.acknowledgeGroupMessage("host", old.id)
+            cache.clearAll()
+            assertEquals(listOf(next), cache.loadPendingGroupMessages("host"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun returningToChatKeepsLiveReplyAndOnlyOneCopyOfInput() {
+        val input = ChatMessage("local-1", "user", "hello")
+        val reply = ChatMessage("reply-1", "assistant", "partial", isStreaming = true)
+        val turn = listOf(input, reply)
+        assertEquals(turn, (turn + reply).withLiveTurn(turn))
+        assertEquals(turn, emptyList<ChatMessage>().withLiveTurn(turn))
+    }
+
+    @Test
+    fun completedReplySurvivesRestartBeforeHistoryRefresh() {
+        val dir = Files.createTempDirectory("chat").toFile()
+        try {
+            val cipher = Aes256GcmCipher(ByteArray(32))
+            val turn = listOf(ChatMessage("local-1", "user", "hello"), ChatMessage("reply-1", "assistant", "hi"))
+            ChatCache(dir, cipher).saveStream("host", "alice", turn, false)
+            assertEquals(turn, ChatCache(dir, cipher).loadStream("host", "alice")?.messages)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun steeringKeepsPartialReplyAndRepeatedIdenticalInputsDistinct() {
+        val reply = ChatMessage("reply-1", "assistant", "first", isStreaming = true)
+        val a = ChatMessage("local-a", "user", "more")
+        val b = a.copy(id = "local-b")
+        val next = reply.copy(content = "second")
+        val updated = listOf(reply, a, b).updateReply(next)
+        assertEquals(listOf(next, a, b), updated)
+        val injected = updated.injectInput(a, next)
+        assertEquals(listOf("second", "more", "", "more"), injected.map { it.content })
+        assertEquals(1, injected.count { it.isStreaming })
+        assertEquals(4, injected.distinctBy { it.id }.size)
+    }
+
+    @Test
     fun switchingHostDropsPreviousSnapshotButKeepsLocalEndpoint() {
         val old = AnimusUiState(
             localEndpointId = "phone", irohReady = true, activeHostId = "pc",

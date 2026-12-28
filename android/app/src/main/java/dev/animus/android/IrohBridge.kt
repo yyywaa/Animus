@@ -2,6 +2,8 @@ package dev.animus.android
 
 import android.content.Context
 import android.util.Log
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
@@ -166,7 +168,6 @@ object IrohBridge {
     ): Result<JSONObject> = withContext(Dispatchers.IO) {
         runCatching {
             val raw = nativeClientCall(peerEndpointId, directAddr, action, payload.toString())
-            Log.i("AnimusIroh", "call($action) -> ${raw.take(400)}")
             unwrapOk(raw, "P2P request failed")
         }
     }
@@ -179,20 +180,23 @@ object IrohBridge {
         requestId: String = "",
         experienceId: String = "",
         onEvent: (JSONObject) -> Unit,
-    ): Result<Unit> = withContext(Dispatchers.IO) {
-        runCatching {
-            val raw = nativeChatStream(
-                peerEndpointId,
-                directAddr,
-                characterUuid,
-                experienceId,
-                content,
-                requestId,
-            ) { line ->
-                runCatching { JSONObject(line) }.getOrNull()?.let(onEvent)
+    ): Result<Unit> = coroutineScope {
+        val consumer = this
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val raw = nativeChatStream(
+                    peerEndpointId,
+                    directAddr,
+                    characterUuid,
+                    experienceId,
+                    content,
+                    requestId,
+                ) { line ->
+                    runCatching { JSONObject(line) }.getOrNull()?.let { event -> consumer.launch { onEvent(event) } }
+                }
+                unwrapOk(raw, "Chat stream failed")
+                Unit
             }
-            unwrapOk(raw, "Chat stream failed")
-            Unit
         }
     }
 
@@ -239,6 +243,7 @@ object IrohBridge {
         channelId: String,
         id: String,
         text: String,
+        attachments: String = "[]",
         mentions: List<String> = emptyList(),
         mentionAll: Boolean = false,
         directAddr: String = "",
@@ -249,6 +254,7 @@ object IrohBridge {
             .put("channel_id", channelId)
             .put("id", id)
             .put("text", text)
+            .put("attachments", org.json.JSONArray(attachments))
             .put("mentions", org.json.JSONArray(mentions))
             .put("mention_all", mentionAll),
         directAddr,

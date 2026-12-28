@@ -8,6 +8,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
@@ -70,10 +71,39 @@ data class AnimusUiState(
         characters.firstOrNull { it.characterId == id }
 }
 
+internal fun List<ChatMessage>.withLiveTurn(turn: List<ChatMessage>): List<ChatMessage> =
+    filterNot { message -> turn.any { it.id == message.id } } + turn
+
+internal fun List<ChatMessage>.updateReply(reply: ChatMessage): List<ChatMessage> =
+    map { if (it.id == reply.id) reply else it }
+
+internal fun List<ChatMessage>.injectInput(input: ChatMessage, reply: ChatMessage): List<ChatMessage> =
+    filterNot { it.id == input.id }.flatMap { message ->
+        if (message.id != reply.id) listOf(message)
+        else buildList {
+            if (reply.content.isNotBlank() || reply.reasoning.isNotBlank() || reply.toolLogs.isNotEmpty()) {
+                add(reply.copy(id = "reply-before-${input.id}", isStreaming = false))
+            }
+            add(input)
+            add(ChatMessage(reply.id, "assistant", "", isStreaming = true))
+        }
+    }
+
+private fun groupText(text: String, attachments: JSONArray?): String = buildList {
+    if (text.isNotBlank()) add(text)
+    if (attachments != null) for (i in 0 until attachments.length()) {
+        add("📎 " + attachments.getJSONObject(i).optString("filename"))
+    }
+}.joinToString("\n")
+
 class AnimusViewModel(application: Application) : AndroidViewModel(application) {
     private val prefs = NodePrefs(application)
     private val cache = ChatCache(application)
-    private val activeSends = mutableSetOf<Pair<String, String>>()
+    // Wait only for the previous input receipt, never for its whole reply.
+    private val activeSends = mutableMapOf<Pair<String, String>, MutableList<CompletableDeferred<Unit>>>()
+    private val groupSends = mutableSetOf<String>()
+    private val groupReads = mutableMapOf<Pair<String, String>, Job>()
+    private val streamReads = mutableMapOf<String, Job>()
     private val legacyHosts = mutableSetOf<String>()
     private fun showing(host: PairedHost, id: String) =
         _ui.value.activeHost?.endpointId == host.endpointId && _ui.value.route == ScreenRoute.Chat(id)
@@ -99,8 +129,8 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
     val ui: StateFlow<AnimusUiState> = _ui.asStateFlow()
 
     init {
-        for (id in prefs.pendingDestinations().keys) {
-            if (!prefs.accepted(id)) ChatDeliveryWorker.schedule(application, id)
+        for (message in prefs.pendingChats()) {
+            if (!prefs.accepted(message.id)) ChatDeliveryWorker.schedule(application, message.id)
         }
         startEmbeddedNode()
     }
@@ -299,7 +329,7 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
                         eventId = obj.optString("event_id"),
                         occurredAt = obj.optLong("occurred_at"),
                         sender = obj.optString("sender"),
-                        text = obj.optString("text"),
+                        text = groupText(obj.optString("text"), obj.optJSONArray("attachments")),
                         mentions = stringList(obj.optJSONArray("mentions")),
                         mentionAll = obj.optBoolean("mention_all"),
                     )
@@ -413,8 +443,8 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun mergePendingIntoDetail(hostId: String, detail: PhoneChatDetail): PhoneChatDetail {
         val pending = cache.loadPendingGroupMessages(hostId).filter { it.channelId == detail.channelId }
-        if (pending.isEmpty()) return detail
-        val existingIds = detail.timeline.mapTo(mutableSetOf()) { it.eventId }
+        val confirmed = detail.timeline.filterNot { it.sender == "user:local" }
+        val existingIds = confirmed.mapTo(mutableSetOf()) { it.eventId }
         val extra = pending
             .filter { !existingIds.contains(it.id) }
             .map { item ->
@@ -423,12 +453,12 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
                     eventId = item.id,
                     occurredAt = item.createdAt,
                     sender = "user:local",
-                    text = "${item.text}\n[待发送 · 点击主机设置重试]",
+                    text = "${groupText(item.text, JSONArray(item.attachments))}\n[待发送]",
                     mentions = emptyList(),
                     mentionAll = false,
                 )
             }
-        return if (extra.isEmpty()) detail else detail.copy(timeline = detail.timeline + extra)
+        return detail.copy(timeline = confirmed + extra)
     }
 
     fun openGroup(groupId: String) {
@@ -437,13 +467,13 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
         _ui.update {
             it.copy(
                 route = ScreenRoute.GroupChat(groupId),
+                statusBanner = null,
                 activeGroupChat = cached,
                 groupLoading = cached == null,
                 mainTab = 1,
                 errorBanner = null,
             )
         }
-        loadGroupChat(groupId, silent = cached != null)
     }
 
     fun openGroupSettings(groupId: String) {
@@ -453,7 +483,9 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
 
     fun loadGroupChat(groupId: String, silent: Boolean = false) {
         val host = _ui.value.activeHost ?: return
-        viewModelScope.launch {
+        val key = host.endpointId to groupId
+        groupReads[key]?.cancel()
+        groupReads[key] = viewModelScope.launch {
             if (!silent) _ui.update { it.copy(groupLoading = true) }
             IrohBridge.phoneGetChat(host.endpointId, groupId, directAddr = host.directAddr)
                 .onSuccess { data ->
@@ -465,7 +497,7 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
                         is ScreenRoute.GroupSettings -> route.channelId
                         else -> null
                     }
-                    if (activeId == groupId) {
+                    if (activeId == groupId && _ui.value.activeHost == host) {
                         _ui.update {
                             it.copy(
                                 activeGroupChat = merged,
@@ -502,15 +534,18 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun sendGroupMessage(groupId: String, rawText: String): Boolean {
+    fun sendGroupMessage(groupId: String, rawText: String, attachments: JSONArray): Boolean {
         val text = rawText.trim()
-        if (text.isEmpty()) return false
+        if (text.isEmpty() && attachments.length() == 0) return false
         val host = _ui.value.activeHost ?: return false
         val msgId = UUID.randomUUID().toString()
         val now = System.currentTimeMillis()
-        val item = PendingGroupMessage(id = msgId, channelId = groupId, text = text, createdAt = now)
+        val item = PendingGroupMessage(id = msgId, channelId = groupId, text = text, createdAt = now, attachments = attachments.toString())
         val queue = cache.loadPendingGroupMessages(host.endpointId) + item
-        cache.savePendingGroupMessages(host.endpointId, queue)
+        if (!cache.savePendingGroupMessages(host.endpointId, queue)) {
+            _ui.update { it.copy(errorBanner = "无法保存待发消息，请检查手机存储") }
+            return false
+        }
         _ui.update { state ->
             val updatedDetail = state.activeGroupChat?.takeIf { it.channelId == groupId }?.let {
                 mergePendingIntoDetail(host.endpointId, it)
@@ -521,27 +556,7 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
                 errorBanner = null,
             )
         }
-        viewModelScope.launch {
-            IrohBridge.phoneSendMessage(
-                host.endpointId,
-                groupId,
-                msgId,
-                text,
-                directAddr = host.directAddr,
-            ).onSuccess {
-                val remaining = cache.loadPendingGroupMessages(host.endpointId).filterNot { it.id == msgId }
-                cache.savePendingGroupMessages(host.endpointId, remaining)
-                _ui.update { it.copy(pendingGroupCount = remaining.size) }
-                loadGroupChat(groupId, silent = true)
-                refreshPhoneChats()
-            }.onFailure { err ->
-                _ui.update {
-                    it.copy(
-                        errorBanner = "发送暂存本地，待网络恢复自动重试：${err.message ?: "offline"}",
-                    )
-                }
-            }
-        }
+        sendQueued(host, listOf(item), silent = false)
         return true
     }
 
@@ -552,30 +567,28 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
             if (!silent) _ui.update { it.copy(statusBanner = "没有待重发的离线群消息") }
             return
         }
+        sendQueued(host, pending, silent)
+    }
+
+    private fun sendQueued(host: PairedHost, pending: List<PendingGroupMessage>, silent: Boolean) {
         viewModelScope.launch {
-            var remaining = pending.toMutableList()
-            var delivered = 0
-            for (item in pending) {
-                val res = IrohBridge.phoneSendMessage(
-                    host.endpointId,
-                    item.channelId,
-                    item.id,
-                    item.text,
+            var delivered = false
+            val outgoing = pending.filter { groupSends.add(it.id) }
+            for (item in outgoing) {
+                val result = IrohBridge.phoneSendMessage(
+                    host.endpointId, item.channelId, item.id, item.text, item.attachments,
                     directAddr = host.directAddr,
                 )
-                if (res.isSuccess) {
-                    remaining = remaining.filterNot { it.id == item.id }.toMutableList()
-                    cache.savePendingGroupMessages(host.endpointId, remaining)
-                    delivered++
+                groupSends.remove(item.id)
+                if (result.isSuccess) {
+                    val count = cache.acknowledgeGroupMessage(host.endpointId, item.id)
+                    delivered = true
+                    if (_ui.value.activeHost == host) _ui.update { it.copy(pendingGroupCount = count) }
+                } else if (!silent && _ui.value.activeHost == host) {
+                    _ui.update { it.copy(errorBanner = "群消息已暂存，等待重试 · ${result.exceptionOrNull()?.message}") }
                 }
             }
-            _ui.update {
-                it.copy(
-                    pendingGroupCount = remaining.size,
-                    statusBanner = if (!silent && delivered > 0) "已补发 $delivered 条离线消息" else it.statusBanner,
-                )
-            }
-            if (delivered > 0) {
+            if (delivered && _ui.value.activeHost == host) {
                 refreshPhoneChats()
                 val route = _ui.value.route
                 if (route is ScreenRoute.GroupChat) loadGroupChat(route.channelId, silent = true)
@@ -587,7 +600,6 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
         cache.clearAll()
         _ui.update {
             it.copy(
-                pendingGroupCount = 0,
                 statusBanner = "已清除本地加密缓存",
             )
         }
@@ -726,6 +738,12 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun streamCacheKey(hostId: String, characterId: String): String = "$hostId::$characterId"
 
+    fun lastMessage(characterId: String): ChatMessage? {
+        val host = _ui.value.activeHost ?: return null
+        val key = streamCacheKey(host.endpointId, characterId)
+        return memoryStreams[key]?.messages?.lastOrNull { it.content.isNotBlank() }
+    }
+
     private fun parseMessages(arr: org.json.JSONArray?): List<ChatMessage> {
         if (arr == null) return emptyList()
         return buildList {
@@ -757,6 +775,7 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
         _ui.update {
             it.copy(
                 route = ScreenRoute.Chat(characterId),
+                statusBanner = null,
                 pendingRetry = false,
                 isStreaming = false,
                 messages = cached?.messages.orEmpty(),
@@ -776,11 +795,11 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
             _ui.update { it.copy(isStreaming = true) }
             return
         }
-        val pending = prefs.pendingChat(host.endpointId, id)
-        if (pending == null) {
+        val pending = prefs.pendingChats(host.endpointId, id)
+        if (pending.isEmpty()) {
             loadActiveStream(id, silent = silentIfCached)
         } else {
-            deliver(host, id, pending, true)
+            pending.forEach { deliver(host, id, it, true) }
         }
     }
 
@@ -789,7 +808,7 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
         val id = (state.route as? ScreenRoute.Chat)?.characterId ?: return
         val host = state.activeHost ?: return
         if ((host.endpointId to id) in activeSends) return
-        prefs.pendingChat(host.endpointId, id)?.let { prefs.clearPending(host.endpointId, id, it.id) }
+        prefs.pendingChats(host.endpointId, id).forEach { prefs.clearPending(host.endpointId, id, it.id) }
         _ui.update { it.copy(pendingRetry = false) }
         loadActiveStream(id)
     }
@@ -800,9 +819,14 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun navigateBack() {
+        val previous = _ui.value.route
+        if (previous is ScreenRoute.CharacterSettings) {
+            openCharacter(previous.characterId)
+            return
+        }
         _ui.update { state ->
             when (val r = state.route) {
-                is ScreenRoute.CharacterSettings -> state.copy(route = ScreenRoute.Chat(r.characterId))
+                is ScreenRoute.CharacterSettings -> state
                 is ScreenRoute.Chat -> state.copy(route = ScreenRoute.CharacterList, isStreaming = false)
                 is ScreenRoute.GroupSettings -> state.copy(route = ScreenRoute.GroupChat(r.channelId))
                 is ScreenRoute.GroupChat -> state.copy(
@@ -823,8 +847,10 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
     ) {
         val host = _ui.value.activeHost ?: return
         val key = streamCacheKey(host.endpointId, characterId)
-        val existing = memoryStreams[key]?.messages ?: _ui.value.messages
-        val lastServerId = if (experienceId == null) {
+        if ((host.endpointId to characterId) in activeSends) return
+        streamReads[key]?.cancel()
+        val existing = memoryStreams[key]?.messages.orEmpty()
+        val lastServerId = if (recoveredId == null) {
             existing.lastOrNull {
                 !it.id.startsWith("local-") && !it.id.startsWith("reply-") && !it.isStreaming
             }?.id
@@ -832,7 +858,7 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
             null
         }
 
-        viewModelScope.launch {
+        streamReads[key] = viewModelScope.launch {
             if (!silent) {
                 _ui.update { it.copy(loading = true) }
             }
@@ -855,18 +881,17 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
                 val incremental = data.optBoolean("incremental", false)
                 val serverHasMore = data.optBoolean("has_more", false)
 
-                val currentState = _ui.value
                 val removed = data.optJSONArray("revoked_event_ids")?.let { ids ->
                     (0 until ids.length()).mapTo(mutableSetOf()) { ids.getString(it) }
                 }.orEmpty()
-                val baseMessages = (memoryStreams[key]?.messages ?: currentState.messages)
+                val baseMessages = memoryStreams[key]?.messages.orEmpty()
                     .filterNot { it.id in removed || it.id.startsWith("local-") || it.id.startsWith("reply-") }
                 val merged: List<ChatMessage>
                 val nextHasMore: Boolean
                 if (incremental) {
                     val seen = baseMessages.mapTo(HashSet()) { it.id }
                     merged = baseMessages + incoming.filter { seen.add(it.id) }
-                    nextHasMore = memoryStreams[key]?.hasMore ?: currentState.hasMoreMessages
+                    nextHasMore = memoryStreams[key]?.hasMore ?: false
                 } else {
                     merged = incoming
                     nextHasMore = serverHasMore
@@ -931,7 +956,7 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
                 val older = parseMessages(data.optJSONArray("messages"))
                 val hasMore = data.optBoolean("has_more", false)
                 _ui.update { cur ->
-                    val onSameChat = (cur.route as? ScreenRoute.Chat)?.characterId == characterId
+                    val onSameChat = showing(host, characterId) && !cur.isStreaming
                     if (!onSameChat) {
                         cur.copy(loadingOlder = false)
                     } else {
@@ -954,14 +979,10 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
         val text = rawText.trim()
         val host = _ui.value.activeHost ?: return false
         if (_ui.value.characterById(characterId)?.canSendMessage() != true) return false
-        if (text.isEmpty() || (host.endpointId to characterId) in activeSends) return false
-        if (prefs.pendingChat(host.endpointId, characterId) != null) {
-            _ui.update { it.copy(pendingRetry = true) }
-            return false
-        }
-        val pending = PendingChat(UUID.randomUUID().toString(), text)
+        if (text.isEmpty()) return false
+        val pending = PendingChat(UUID.randomUUID().toString(), text, host.endpointId, characterId)
         val durable = host.endpointId !in legacyHosts
-        if (durable && !prefs.savePending(host.endpointId, characterId, pending)) {
+        if (durable && !prefs.savePending(pending)) {
             _ui.update { it.copy(errorBanner = "Could not save outgoing message") }
             return false
         }
@@ -972,150 +993,129 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun deliver(host: PairedHost, characterId: String, pending: PendingChat, durable: Boolean) {
         val scope = host.endpointId to characterId
-        if (!activeSends.add(scope)) return
-        val userMsgId = pending.id
+        val sends = activeSends.getOrPut(scope) { mutableListOf() }
+        val previous = sends.lastOrNull()
+        val received = CompletableDeferred<Unit>()
+        sends.add(received)
+        val key = streamCacheKey(host.endpointId, characterId)
+        streamReads.remove(key)?.cancel()
+        val userMsgId = "local-${pending.id}"
         val text = pending.text
-        val assistantMsgId = "reply-$userMsgId"
+        val assistantMsgId = "reply-${pending.id}"
         val now = System.currentTimeMillis()
+        val input = ChatMessage(userMsgId, "user", text, occurredAt = now)
+        var reply = ChatMessage(assistantMsgId, "assistant", "", occurredAt = now, isStreaming = true)
+        fun messages() = memoryStreams[key]?.messages.orEmpty()
+        fun publish(items: List<ChatMessage>) {
+            memoryStreams[key] = CachedStream(items, memoryStreams[key]?.hasMore ?: false)
+            if (showing(host, characterId)) _ui.update { it.copy(messages = items) }
+        }
+        publish(messages().withLiveTurn(listOf(input, reply)))
         _ui.update {
-            it.copy(
-                isStreaming = true,
-                statusBanner = if (durable && !prefs.accepted(userMsgId)) "Saved on phone · sending to host" else null,
-                errorBanner = null,
-                pendingRetry = false,
-                messages = it.messages.filterNot { m -> m.id == userMsgId || m.id == assistantMsgId } +
-                    ChatMessage(id = userMsgId, role = "user", content = text, occurredAt = now) +
-                    ChatMessage(
-                        id = assistantMsgId,
-                        role = "assistant",
-                        content = "",
-                        reasoning = "",
-                        occurredAt = now,
-                        isStreaming = true,
-                    ),
-            )
+            it.copy(isStreaming = true, loading = false, pendingRetry = false,
+                statusBanner = null, errorBanner = null)
         }
 
         viewModelScope.launch {
             var completed = false
             var accepted = false
-            var failed = false
+            var failure: String? = null
+            var queued = false
             var replay: String? = null
+            var experience: String? = null
             val targetUuid = _ui.value
                 .characterById(characterId)
                 ?.characterUuid
                 ?.ifBlank { characterId }
                 ?: characterId
+            previous?.await()
             val result = IrohBridge.chatStream(host.endpointId, targetUuid, text,
                 directAddr = host.directAddr, requestId = if (durable) pending.id else "") { ev ->
                 when (ev.optString("type")) {
-                    "input_already_recorded" -> replay = ev.getString("experience_id")
+                    "input_already_recorded" -> replay = ev.optString("experience_id").ifBlank { null }
+                    "input_queued" -> {
+                        queued = true
+                        received.complete(Unit)
+                        publish(messages().filterNot { it.id == assistantMsgId })
+                        if (showing(host, characterId)) _ui.update { it.copy(statusBanner = "已排队，当前步骤结束后会读到") }
+                        return@chatStream
+                    }
+                    "input_injected" -> {
+                        val id = ev.getString("event_id")
+                        val injected = ChatMessage("local-$id", "user", ev.getString("text"))
+                        if (durable && prefs.pendingChats().any { it.id == id }) prefs.markAccepted(id)
+                        val items = messages().injectInput(injected, reply)
+                        reply = items.first { it.id == assistantMsgId }
+                        publish(items)
+                        if (showing(host, characterId)) _ui.update { it.copy(statusBanner = null) }
+                        return@chatStream
+                    }
                     "turn_started" -> {
+                        if (messages().none { it.id == assistantMsgId }) publish(messages() + reply)
+                        received.complete(Unit)
                         accepted = true
+                        experience = ev.optString("experience_id").ifBlank { null }
                         if (durable) prefs.markAccepted(pending.id)
                     }
-                    "turn_completed" -> completed = true
-                    "error" -> failed = true
-                }
-                if (!showing(host, characterId)) return@chatStream
-                when (ev.optString("type")) {
-                    "turn_started" -> _ui.update { it.copy(statusBanner = "Received by host") }
                     "delta" -> {
-                        val field = ev.optString("field")
                         val delta = ev.optString("delta")
-                        _ui.update { state ->
-                            val updated = state.messages.map { msg ->
-                                if (msg.id != assistantMsgId) {
-                                    msg
-                                } else if (field == "reasoning_summary") {
-                                    msg.copy(reasoning = msg.reasoning + delta)
-                                } else if (field == "message") {
-                                    msg.copy(content = msg.content + delta)
-                                } else {
-                                    msg
-                                }
-                            }
-                            state.copy(messages = updated)
+                        reply = when (ev.optString("field")) {
+                            "reasoning_summary" -> reply.copy(reasoning = reply.reasoning + delta)
+                            "message" -> reply.copy(content = reply.content + delta)
+                            else -> reply
                         }
                     }
-                    "tool_started" -> {
-                        val toolName = ev.optString("tool_name", "tool")
-                        _ui.update { state ->
-                            val updated = state.messages.map { msg ->
-                                if (msg.id != assistantMsgId) msg
-                                else msg.copy(toolLogs = msg.toolLogs + "running $toolName…")
-                            }
-                            state.copy(messages = updated)
-                        }
-                    }
+                    "tool_started" -> reply = reply.copy(
+                        toolLogs = reply.toolLogs + "正在运行 ${ev.optString("tool_name", "工具")}"
+                    )
                     "tool_finished" -> {
-                        val isError = ev.optBoolean("is_error", false)
-                        _ui.update { state ->
-                            val updated = state.messages.map { msg ->
-                                if (msg.id != assistantMsgId || msg.toolLogs.isEmpty()) msg
-                                else {
-                                    val last = msg.toolLogs.last()
-                                    val replaced = if (last.startsWith("running ")) {
-                                        val name = last.removePrefix("running ").removeSuffix("…")
-                                        if (isError) "failed $name" else "done $name"
-                                    } else {
-                                        last
-                                    }
-                                    msg.copy(toolLogs = msg.toolLogs.dropLast(1) + replaced)
-                                }
-                            }
-                            state.copy(messages = updated)
-                        }
+                        val status = if (ev.optBoolean("is_error")) "失败" else "完成"
+                        val logs = reply.toolLogs
+                        if (logs.isNotEmpty()) reply = reply.copy(
+                            toolLogs = logs.dropLast(1) + logs.last().replaceFirst("正在运行", status)
+                        )
                     }
                     "turn_completed" -> {
-                        val finalMsg = ev.optString("final_message", "")
-                        _ui.update { state ->
-                            val updated = state.messages.map { msg ->
-                                if (msg.id != assistantMsgId) {
-                                    msg
-                                } else {
-                                    msg.copy(
-                                        content = if (msg.content.isBlank()) finalMsg else msg.content,
-                                        isStreaming = false,
-                                    )
-                                }
-                            }
-                            state.copy(messages = updated, isStreaming = false)
+                        completed = true
+                        if (!ev.isNull("final_message")) {
+                            reply = reply.copy(content = ev.optString("final_message").ifBlank { reply.content })
                         }
                     }
-                    "error" -> {
-                        val errMsg = ev.optString("message", "Stream error")
-                        _ui.update { state ->
-                            state.copy(
-                                isStreaming = false,
-                                errorBanner = errMsg,
-                                messages = state.messages.map {
-                                    if (it.id == assistantMsgId) it.copy(isStreaming = false) else it
-                                },
-                            )
-                        }
-                    }
+                    "turn_cancelled" -> failure = "回复已取消"
+                    "error" -> failure = ev.optString("message", "回复中断")
                 }
+                publish(messages().updateReply(reply))
             }
 
-            activeSends.remove(scope)
-            if (durable && (completed || (accepted && failed))) {
-                prefs.clearPending(host.endpointId, characterId, pending.id)
+            received.complete(Unit)
+            sends.remove(received)
+            if (sends.isEmpty()) activeSends.remove(scope)
+            val reconcile = replay != null && sends.isEmpty() && !queued
+            val acknowledged = completed || (accepted && failure != null) || (replay != null && !reconcile)
+            val error = failure ?: result.exceptionOrNull()?.message
+            reply = reply.copy(isStreaming = false)
+            val items = if (reply.content.isBlank() && reply.reasoning.isBlank()) {
+                messages().filterNot { it.id == assistantMsgId }
+            } else messages().updateReply(reply)
+            publish(items)
+            if (completed || (queued && replay != null)) {
+                cache.saveStream(host.endpointId, characterId, items, memoryStreams[key]?.hasMore ?: false)
             }
+            if (durable && acknowledged) prefs.clearPending(host.endpointId, characterId, pending.id)
             if (!showing(host, characterId)) return@launch
-            val retry = durable && !completed && !(accepted && failed)
-            _ui.update { state -> state.copy(
-                isStreaming = false, pendingRetry = retry,
-                errorBanner = result.exceptionOrNull()?.message ?: state.errorBanner,
-                messages = state.messages.map {
-                    if (it.id == assistantMsgId) it.copy(isStreaming = false) else it
-                },
+            val pendingRetry = sends.isEmpty() && prefs.pendingChats(host.endpointId, characterId)
+                .any { !reconcile || it.id != pending.id }
+            _ui.update { it.copy(
+                isStreaming = sends.isNotEmpty(), pendingRetry = pendingRetry,
+                statusBanner = if (sends.isEmpty()) null else it.statusBanner,
+                errorBanner = error ?: it.errorBanner,
             ) }
-            if (replay != null) {
-                loadActiveStream(characterId, replay, pending.id)
-            } else if (completed) {
-                // Reconcile optimistic reply-* placeholder with authoritative server event IDs and persist cache.
-                loadActiveStream(characterId, silent = true)
+            if (sends.isEmpty() && !pendingRetry && (completed || replay != null)) {
+                loadActiveStream(
+                    characterId, replay ?: experience,
+                    recoveredId = if (reconcile) pending.id else null,
+                    silent = completed || queued,
+                )
             }
         }
     }

@@ -18,14 +18,18 @@ class ChatDeliveryWorker(context: Context, params: WorkerParameters) : Coroutine
     override suspend fun doWork(): Result {
         val id = inputData.getString("id") ?: return Result.failure()
         val prefs = NodePrefs(applicationContext)
-        val (hostId, character) = prefs.pendingDestinations()[id] ?: return Result.success()
-        val pending = prefs.pendingChat(hostId, character) ?: return Result.success()
-        if (pending.id != id || prefs.accepted(id)) return Result.success()
+        val pending = prefs.pendingChats().find { it.id == id } ?: return Result.success()
+        if (prefs.accepted(id)) return Result.success()
+        val hostId = pending.host
+        val character = pending.character
+        if (prefs.pendingChats(hostId, character).takeWhile { it.id != id }.any { !prefs.accepted(it.id) }) {
+            return Result.retry()
+        }
         val host = prefs.loadHosts().find { it.endpointId == hostId } ?: return Result.success()
         val key = File(applicationContext.filesDir, "device.key")
         try {
             return IrohBridge.withEndpoint(applicationContext, key.absolutePath, host.relayUrl) {
-                if (prefs.pendingChat(hostId, character)?.id != id || prefs.accepted(id)) {
+                if (prefs.pendingChats().none { it.id == id } || prefs.accepted(id)) {
                     return@withEndpoint Result.success()
                 }
                 val cachedUuid = ChatCache(applicationContext)
@@ -43,7 +47,7 @@ class ChatDeliveryWorker(context: Context, params: WorkerParameters) : Coroutine
                     body.put("experience_id", pending.experienceId)
                 }
                 IrohBridge.clientCall(hostId, "accept_mobile_chat", body, host.directAddr).getOrThrow()
-                if (prefs.pendingChat(hostId, character)?.id == id) prefs.markAccepted(id)
+                if (prefs.pendingChats().any { it.id == id }) prefs.markAccepted(id)
                 Result.success()
             }
         } catch (cancel: CancellationException) {

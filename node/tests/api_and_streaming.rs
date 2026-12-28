@@ -561,8 +561,10 @@ async fn mobile_disconnect_and_retry_runs_one_turn_and_recovers_reply() {
         fn complete_stream<'a>(&'a self, _: ModelRequest<'a>, tx: mpsc::Sender<StreamDelta>)
             -> BoxFuture<'a, Result<Vec<ModelOutputItem>, String>> {
             Box::pin(async move {
-                self.calls.fetch_add(1, Ordering::SeqCst);
-                self.disconnected.notified().await;
+                let step = self.calls.fetch_add(1, Ordering::SeqCst);
+                if step < 2 {
+                    self.disconnected.notified().await;
+                }
                 // More than the combined forwarding buffers: a stranded receiver
                 // would prevent the engine from ever committing the final step.
                 for _ in 0..512 {
@@ -695,6 +697,36 @@ async fn mobile_disconnect_and_retry_runs_one_turn_and_recovers_reply() {
     assert_eq!(messages[0]["id"], id.to_string());
     assert_eq!(messages.last().unwrap()["content"], "saved reply");
     assert_eq!(model.calls.load(Ordering::SeqCst), 1);
+
+    // A phone can steer the next running turn without waiting for its model call.
+    let (tx, mut rx) = mpsc::channel(1024);
+    let host = state.clone();
+    let phone = caller.clone();
+    let running = tokio::spawn(async move {
+        host.handle_chat_stream(&phone, char_uuid, None, "start", Some(Uuid::new_v4()), tx).await
+    });
+    assert!(matches!(rx.recv().await, Some(RuntimeStreamEvent::TurnStarted { .. })));
+    let steer_id = Uuid::new_v4();
+    let (tx, mut receipt) = mpsc::channel(8);
+    let host = state.clone();
+    let phone = caller.clone();
+    let steering = tokio::spawn(async move {
+        host.handle_chat_stream(&phone, char_uuid, None, "change plan", Some(steer_id), tx).await
+    });
+    let queued = tokio::time::timeout(Duration::from_secs(2), receipt.recv()).await.unwrap();
+    assert!(matches!(queued, Some(RuntimeStreamEvent::InputQueued { .. })));
+    model.disconnected.notify_one();
+    let mut injected = Vec::new();
+    while let Some(event) = rx.recv().await {
+        if let RuntimeStreamEvent::InputInjected { event_id, .. } = event {
+            injected.push(event_id);
+        }
+    }
+    running.await.unwrap().unwrap();
+    steering.await.unwrap().unwrap();
+    assert_eq!(injected, vec![steer_id]);
+    assert!(matches!(receipt.recv().await, Some(RuntimeStreamEvent::InputAlreadyRecorded { .. })));
+    assert_eq!(model.calls.load(Ordering::SeqCst), 3);
 }
 
 #[tokio::test]

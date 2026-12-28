@@ -46,11 +46,20 @@ class PeerTransfers(private val context: Context, private val host: PairedHost) 
         return sha.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
     }
 
-    suspend fun send(uri: Uri, progress: (Long, Long) -> Unit) = withContext(Dispatchers.IO) {
+    suspend fun send(uri: Uri, progress: (Long, Long) -> Unit) {
+        upload(uri, "file_upload", null, progress)
+    }
+
+    suspend fun attach(uri: Uri, channel: String?, progress: (Long, Long) -> Unit): JSONObject =
+        upload(uri, "phone_upload_attachment", channel, progress).getJSONObject("attachment")
+
+    private suspend fun upload(uri: Uri, action: String, channel: String?, progress: (Long, Long) -> Unit) = withContext(Dispatchers.IO) {
         val resolver = context.contentResolver
         val name = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
             if (it.moveToFirst()) it.getString(0) else null
         } ?: "upload.bin"
+        val chat = action == "phone_upload_attachment"
+        val mime = resolver.getType(uri)
         val temp = File.createTempFile("transfer", ".part", context.cacheDir)
         try {
             requireNotNull(resolver.openInputStream(uri)).use { input ->
@@ -62,6 +71,7 @@ class PeerTransfers(private val context: Context, private val host: PairedHost) 
                         val count = input.read(buffer)
                         if (count < 0) break
                         total += count
+                        if (chat) require(total <= 15L * CHUNK) { "附件不能超过 15 MiB" }
                         require(total <= MAX_FILE) { "Maximum file size is 128 MiB" }
                         output.write(buffer, 0, count)
                     }
@@ -69,7 +79,9 @@ class PeerTransfers(private val context: Context, private val host: PairedHost) 
             }
             val digest = hash(temp)
             val size = temp.length()
+            require(!chat || size > 0) { "不能发送空附件" }
             RandomAccessFile(temp, "r").use { file ->
+                var response: JSONObject
                 var offset = 0L
                 do {
                     currentCoroutineContext().ensureActive()
@@ -79,11 +91,14 @@ class PeerTransfers(private val context: Context, private val host: PairedHost) 
                     val payload = JSONObject().put("name", name).put("size", size)
                         .put("digest", digest).put("offset", offset)
                         .put("data", Base64.encodeToString(bytes, Base64.NO_WRAP))
-                    val next = rpc("file_upload", payload).getLong("next")
+                    if (chat) payload.put("channel_id", channel).put("mime_type", mime)
+                    response = rpc(action, payload)
+                    val next = response.getLong("next")
                     check(next in 0..size && (next > offset || size == 0L)) { "Transfer interrupted. Select the file again." }
                     offset = next
                     progress(offset, size)
                 } while (offset < size)
+                response
             }
         } finally {
             temp.delete()

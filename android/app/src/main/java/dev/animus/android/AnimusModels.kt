@@ -92,42 +92,41 @@ data class MemorySnapshot(
     val slots: List<MemorySlotItem> = emptyList(),
 )
 
-data class PendingChat(val id: String, val text: String, val experienceId: String = "")
-data class ChatDestination(val host: String, val character: String)
+data class PendingChat(
+    val id: String,
+    val text: String,
+    val host: String,
+    val character: String,
+    val experienceId: String = "",
+    val createdAt: Long = System.currentTimeMillis(),
+)
 
 class NodePrefs(context: Context) {
     private val prefs = context.getSharedPreferences("animus_node_prefs", Context.MODE_PRIVATE)
 
-    private fun pendingKey(host: String, character: String) =
-        "pending_chat:" + JSONArray().put(host).put(character)
-
-    fun pendingDestinations(): Map<String, ChatDestination> =
-        prefs.all.entries.filter { it.key.startsWith("pending_chat:") }.associate {
-            val message = JSONObject(it.value as String)
-            message.getString("id") to ChatDestination(
-                message.getString("host"),
-                message.getString("character"),
+    // Read both the original per-chat records and new per-message records.
+    fun pendingChats(): List<PendingChat> =
+        prefs.all.entries.filter { it.key.startsWith("pending_chat:") }.map {
+            val json = JSONObject(it.value as String)
+            PendingChat(
+                json.getString("id"), json.getString("text"),
+                json.getString("host"), json.getString("character"),
+                json.optString("experience_id"), json.optLong("created_at"),
             )
-        }
+        }.sortedBy { it.createdAt }
 
-    fun pendingChat(host: String, character: String): PendingChat? {
-        val raw = prefs.getString(pendingKey(host, character), null) ?: return null
-        val json = JSONObject(raw)
-        return PendingChat(
-            id = json.getString("id"),
-            text = json.getString("text"),
-            experienceId = json.optString("experience_id", ""),
-        )
-    }
+    fun pendingChats(host: String, character: String) =
+        pendingChats().filter { it.host == host && it.character == character }
 
-    fun savePending(host: String, character: String, message: PendingChat): Boolean {
+    fun savePending(message: PendingChat): Boolean {
         val json = JSONObject()
             .put("id", message.id)
             .put("text", message.text)
-            .put("host", host)
-            .put("character", character)
+            .put("host", message.host)
+            .put("character", message.character)
+            .put("created_at", message.createdAt)
             .put("experience_id", message.experienceId)
-        return prefs.edit().putString(pendingKey(host, character), json.toString()).commit()
+        return prefs.edit().putString("pending_chat:${message.id}", json.toString()).commit()
     }
 
     fun markAccepted(id: String) {
@@ -137,9 +136,10 @@ class NodePrefs(context: Context) {
     fun accepted(id: String) = prefs.getBoolean("accepted:$id", false)
 
     fun clearPending(host: String, character: String, id: String) {
-        if (pendingChat(host, character)?.id == id) {
-            prefs.edit().remove(pendingKey(host, character)).remove("accepted:$id").commit()
-        }
+        val oldKey = "pending_chat:" + JSONArray().put(host).put(character)
+        val editor = prefs.edit().remove("pending_chat:$id").remove("accepted:$id")
+        prefs.getString(oldKey, null)?.let { if (JSONObject(it).getString("id") == id) editor.remove(oldKey) }
+        editor.commit()
     }
 
     fun loadHosts(): List<PairedHost> {

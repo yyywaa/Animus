@@ -2264,7 +2264,11 @@ impl ClientRpcHandler for ApiState {
                     });
                     // Only wait for the durable input receipt. Dropping this receiver
                     // detaches delivery; the host still runs and records the turn.
-                    match rx.recv().await {
+                    let mut receipt = rx.recv().await;
+                    if matches!(receipt, Some(RuntimeStreamEvent::InputQueued { .. })) {
+                        receipt = rx.recv().await;
+                    }
+                    match receipt {
                         Some(RuntimeStreamEvent::TurnStarted { experience_id, .. })
                         | Some(RuntimeStreamEvent::InputAlreadyRecorded { experience_id }) => {
                             serde_json::json!({ "experience_id": experience_id })
@@ -3073,6 +3077,11 @@ impl ClientRpcHandler for ApiState {
                     .await
                     .map_err(|error| error.message)?
                 }
+                "phone_upload_attachment" => {
+                    super::routes_phone::upload_mobile_attachment(
+                        self, &caller.user_id, &caller.device_id, payload,
+                    ).await?
+                }
                 "phone_send_message" => {
                     let channel_id = phone_payload_uuid(&payload, "channel_id")?;
                     super::routes_phone::phone_send_message(
@@ -3262,6 +3271,26 @@ impl ClientRpcHandler for ApiState {
                     }
                 }
             };
+
+            // Never inject an unscoped mobile message into another user's active turn.
+            let direct = target_exp_id.or_else(|| {
+                core.resolve_active_experience_for_device(&self.config_snapshot().device_id)
+            });
+            if let (Some(id), Some(exp_id)) = (request_id, direct)
+                && self.try_enqueue_mid_turn_input(&scope_key, PendingInput {
+                    experience_id: Some(exp_id),
+                    speaker_user_id: caller.user_id.clone(),
+                    text: content.to_owned(),
+                    request_id: Some(id),
+                })
+            {
+                let _ = event_tx.send(RuntimeStreamEvent::InputQueued {
+                    text: content.to_owned(),
+                }).await;
+                // Queueing is not a durable receipt. After the running turn releases
+                // the lock, the same request ID recovers the committed input or
+                // delivers it normally if that turn stopped before injection.
+            }
 
             let rt_arc = self.get_or_load_runtime(&scope_key).await?;
             let (tee_tx, mut tee_rx) = mpsc::channel::<RuntimeStreamEvent>(64);

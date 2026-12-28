@@ -213,6 +213,7 @@ impl RpcRequest {
                 | "phone_create_group"
                 | "phone_get_chat"
                 | "phone_send_message"
+                | "phone_upload_attachment"
                 | "phone_mark_read"
                 | "phone_set_policy"
                 | "phone_manage_group"

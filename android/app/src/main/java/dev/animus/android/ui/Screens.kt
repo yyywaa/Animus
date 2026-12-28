@@ -1,5 +1,8 @@
 package dev.animus.android.ui
 
+import androidx.activity.compose.BackHandler
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -14,7 +17,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -29,7 +32,6 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
@@ -66,6 +68,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
@@ -88,26 +91,36 @@ fun AnimusApp(viewModel: AnimusViewModel) {
     val state by viewModel.ui.collectAsState()
 
     val proactive = rememberProactiveMessages(state)
+    val drafts = rememberSaveableStateHolder()
+    BackHandler(state.route != ScreenRoute.CharacterList) { viewModel.navigateBack() }
     AnimusTheme {
         Surface(modifier = Modifier.fillMaxSize(), color = AnimusPalette.Bg) {
             when (val route = state.route) {
                 ScreenRoute.CharacterList -> CharacterListScreen(state, viewModel, proactive)
-                is ScreenRoute.Chat -> ChatScreen(
-                    proactive = proactive,
-                    characterId = route.characterId,
-                    state = state,
-                    vm = viewModel,
-                )
+                is ScreenRoute.Chat -> drafts.SaveableStateProvider(
+                    "${state.activeHostId}:Chat:${route.characterId}"
+                ) {
+                    ChatScreen(
+                        proactive = proactive,
+                        characterId = route.characterId,
+                        state = state,
+                        vm = viewModel,
+                    )
+                }
                 is ScreenRoute.CharacterSettings -> CharacterSettingsScreen(
                     characterId = route.characterId,
                     state = state,
                     vm = viewModel,
                 )
-                is ScreenRoute.GroupChat -> GroupChatScreen(
-                    channelId = route.channelId,
-                    state = state,
-                    vm = viewModel,
-                )
+                is ScreenRoute.GroupChat -> drafts.SaveableStateProvider(
+                    "${state.activeHostId}:GroupChat:${route.channelId}"
+                ) {
+                    GroupChatScreen(
+                        channelId = route.channelId,
+                        state = state,
+                        vm = viewModel,
+                    )
+                }
                 is ScreenRoute.GroupSettings -> GroupSettingsScreen(
                     channelId = route.channelId,
                     state = state,
@@ -160,9 +173,9 @@ private fun CharacterListScreen(state: AnimusUiState, vm: AnimusViewModel, proac
                             Spacer(Modifier.width(6.dp))
                             Text(
                                 text = when {
-                                    state.loading && !state.hostOnline -> "Connecting…"
-                                    state.hostOnline -> "P2P · ${state.remoteDeviceId.ifBlank { state.activeHost?.label.orEmpty() }}"
-                                    state.activeHost != null -> "Offline · ${state.activeHost?.label}"
+                                    state.loading && !state.hostOnline -> "连接中…"
+                                    state.hostOnline -> "在线 · ${state.activeHost?.label}"
+                                    state.activeHost != null -> "离线 · ${state.activeHost?.label}"
                                     state.irohReady -> "Iroh ready · Tap node icon to pair"
                                     else -> "Starting Iroh node..."
                                 },
@@ -173,6 +186,7 @@ private fun CharacterListScreen(state: AnimusUiState, vm: AnimusViewModel, proac
                     }
                 },
                 actions = {
+                    state.activeHost?.let { FileCenter(it) }
                     IconButton(onClick = { vm.refreshHostAndCharacters() }) {
                         Icon(Icons.Default.Refresh, contentDescription = "Refresh", tint = AnimusPalette.TextSecondary)
                     }
@@ -195,7 +209,6 @@ private fun CharacterListScreen(state: AnimusUiState, vm: AnimusViewModel, proac
                 .padding(horizontal = 16.dp),
         ) {
             StatusBanners(state = state, vm = vm)
-            state.activeHost?.let { FileCenter(it) }
 
             if (state.activeHost != null) {
                 Row(
@@ -208,7 +221,7 @@ private fun CharacterListScreen(state: AnimusUiState, vm: AnimusViewModel, proac
                     FilterChip(
                         selected = state.mainTab == 0,
                         onClick = { vm.setMainTab(0) },
-                        label = { Text("角色") },
+                        label = { Text("私聊") },
                     )
                     FilterChip(
                         selected = state.mainTab == 1,
@@ -311,7 +324,11 @@ private fun CharacterListScreen(state: AnimusUiState, vm: AnimusViewModel, proac
                 ) {
                     items(state.characters, key = { it.characterId }) { ch ->
                         val unread = proactive.count { it.unread && it.uuid == ch.characterUuid }
-                        CharacterCard(ch, unread) { vm.openCharacter(ch.characterId) }
+                        val latest = listOfNotNull(
+                            vm.lastMessage(ch.characterId),
+                            proactive.firstOrNull { it.uuid == ch.characterUuid }?.message,
+                        ).maxByOrNull { it.occurredAt }
+                        CharacterCard(ch, unread, latest) { vm.openCharacter(ch.characterId) }
                     }
                 }
             }
@@ -320,7 +337,7 @@ private fun CharacterListScreen(state: AnimusUiState, vm: AnimusViewModel, proac
 }
 
 @Composable
-private fun CharacterCard(character: CharacterItem, unread: Int, onClick: () -> Unit) {
+private fun CharacterCard(character: CharacterItem, unread: Int, latest: ChatMessage?, onClick: () -> Unit) {
     Surface(
         shape = RoundedCornerShape(14.dp),
         color = AnimusPalette.Surface,
@@ -347,7 +364,6 @@ private fun CharacterCard(character: CharacterItem, unread: Int, onClick: () -> 
                     fontSize = 18.sp,
                 )
             }
-            if (unread > 0) Badge { Text(unread.toString()) }
             Spacer(Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -359,24 +375,17 @@ private fun CharacterCard(character: CharacterItem, unread: Int, onClick: () -> 
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    Text(
-                        text = character.model,
-                        fontSize = 11.sp,
-                        fontFamily = FontFamily.Monospace,
-                        color = AnimusPalette.TextSecondary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
                 }
                 Spacer(Modifier.height(3.dp))
                 Text(
-                    text = character.soulPreview.ifBlank { character.baseInstructions }.replace("\n", " "),
+                    text = latest?.let { bubbleText(it) } ?: character.model,
                     fontSize = 13.sp,
                     color = AnimusPalette.TextSecondary,
-                    maxLines = 2,
+                    maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
+            if (unread > 0) Badge(containerColor = AnimusPalette.Accent) { Text(unread.toString()) }
         }
     }
 }
@@ -385,8 +394,9 @@ private fun CharacterCard(character: CharacterItem, unread: Int, onClick: () -> 
 @Composable
 private fun ChatScreen(characterId: String, state: AnimusUiState, vm: AnimusViewModel, proactive: List<ProactiveMessage>) {
     val character = state.characterById(characterId)
-    var input by remember { mutableStateOf("") }
+    val input = rememberSaveable { mutableStateOf("") }
     val listState = rememberLazyListState()
+    var listHeight by remember { mutableStateOf(0) }
 
     val incoming = proactive.filter { it.uuid == character?.characterUuid }
     val approvals = state.phoneApprovals.filter { approval ->
@@ -406,11 +416,11 @@ private fun ChatScreen(characterId: String, state: AnimusUiState, vm: AnimusView
         items
     }
     val lastMsg = displayed.lastOrNull()
-    LaunchedEffect(characterId, lastMsg?.id, lastMsg?.content?.length, approvals.size) {
+    LaunchedEffect(characterId, lastMsg?.id, lastMsg?.content?.length, approvals.size, listHeight) {
         val total = displayed.size + approvals.size
         if (total > 0) {
             val leading = if (state.hasMoreMessages || state.loadingOlder) 1 else 0
-            listState.animateScrollToItem(total - 1 + leading)
+            listState.scrollToItem(total - 1 + leading)
         }
     }
 
@@ -443,7 +453,7 @@ private fun ChatScreen(characterId: String, state: AnimusUiState, vm: AnimusView
                             overflow = TextOverflow.Ellipsis,
                         )
                         Text(
-                            text = if (state.isStreaming) "thinking..." else (character?.model ?: ""),
+                            text = if (state.isStreaming) "正在输入…" else if (state.hostOnline) "在线" else "离线",
                             fontSize = 11.sp,
                             fontFamily = FontFamily.Monospace,
                             color = if (state.isStreaming) AnimusPalette.Accent else AnimusPalette.TextSecondary,
@@ -462,14 +472,15 @@ private fun ChatScreen(characterId: String, state: AnimusUiState, vm: AnimusView
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
-                .imePadding()
-                .navigationBarsPadding(),
+                .consumeWindowInsets(innerPadding)
+                .imePadding(),
         ) {
             StatusBanners(state = state, vm = vm, modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp))
 
             LazyColumn(
                 state = listState,
                 modifier = Modifier
+                    .onSizeChanged { listHeight = it.height }
                     .weight(1f)
                     .fillMaxWidth(),
                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
@@ -492,7 +503,7 @@ private fun ChatScreen(characterId: String, state: AnimusUiState, vm: AnimusView
                             } else {
                                 TextButton(onClick = { vm.loadOlderMessages(characterId) }) {
                                     Text(
-                                        text = "Load earlier messages",
+                                        text = "查看更早消息",
                                         fontSize = 12.sp,
                                         color = AnimusPalette.TextSecondary,
                                     )
@@ -516,60 +527,32 @@ private fun ChatScreen(characterId: String, state: AnimusUiState, vm: AnimusView
             }
             if (state.pendingRetry) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                    TextButton(onClick = { vm.resumeChat() }) { Text("Retry sync") }
-                    TextButton(onClick = { vm.forgetPending() }) { Text("Stop retrying") }
+                    TextButton(onClick = { vm.resumeChat() }) { Text("重试同步") }
+                    TextButton(onClick = { vm.forgetPending() }) { Text("停止重试") }
                 }
             }
-            HorizontalDivider(color = AnimusPalette.Border, thickness = 1.dp)
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(AnimusPalette.Surface)
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.Bottom,
-            ) {
-                OutlinedTextField(
-                    value = input,
-                    onValueChange = { input = it },
-                    placeholder = { Text("Message...", color = AnimusPalette.TextSecondary, fontSize = 14.sp) },
-                    maxLines = 5,
-                    modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(14.dp),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = AnimusPalette.Accent,
-                        unfocusedBorderColor = AnimusPalette.Border,
-                        focusedContainerColor = AnimusPalette.Bg,
-                        unfocusedContainerColor = AnimusPalette.Bg,
-                        focusedTextColor = AnimusPalette.TextPrimary,
-                        unfocusedTextColor = AnimusPalette.TextPrimary,
-                    ),
-                )
-                Spacer(Modifier.width(8.dp))
-                IconButton(
-                    onClick = {
-                        val toSend = input.trim()
-                        if (toSend.isNotEmpty() && vm.sendMessage(characterId, toSend)) {
-                            input = ""
-                        }
-                    },
-                    enabled = !state.isStreaming && !state.pendingRetry && input.isNotBlank(),
-                    modifier = Modifier
-                        .size(46.dp)
-                        .clip(CircleShape)
-                        .background(
-                            if (!state.isStreaming && !state.pendingRetry && input.isNotBlank()) AnimusPalette.Accent
-                            else AnimusPalette.SurfaceElevated
-                        ),
-                ) {
-                    Icon(
-                        Icons.AutoMirrored.Filled.Send,
-                        contentDescription = "Send",
-                        tint = if (!state.isStreaming && !state.pendingRetry && input.isNotBlank()) AnimusPalette.Bg else AnimusPalette.TextSecondary,
-                    )
+            state.activeHost?.let { host ->
+                MessageComposer(
+                    host, input, enabled = !state.pendingRetry,
+                    placeholder = if (state.isStreaming) "补充消息…" else "发消息…",
+                ) { text, uploads ->
+                    val paths = List(uploads.length()) { uploads.getJSONObject(it).getString("path") }
+                    val block = if (paths.isEmpty()) "" else paths.joinToString("\n", "[Attached files]\n") { "- $it" }
+                    vm.sendMessage(characterId, listOf(text.trim(), block).filter { it.isNotEmpty() }.joinToString("\n\n"))
                 }
             }
         }
     }
+}
+
+private fun bubbleText(message: ChatMessage): String {
+    val marker = "[Attached files]\n"
+    if (message.role != "user" || marker !in message.content) return message.content
+    val files = message.content.substringAfterLast(marker).lines()
+    if (files.any { !it.startsWith("- /") }) return message.content
+    val caption = message.content.substringBeforeLast(marker).trimEnd()
+    return (listOf(caption) + files.map { "📎 " + it.substringAfterLast('/') })
+        .filter { it.isNotBlank() }.joinToString("\n")
 }
 
 @Composable
@@ -653,7 +636,7 @@ private fun ChatBubble(message: ChatMessage) {
                 )
             } else {
                 MarkdownText(
-                    markdown = message.content,
+                    markdown = bubbleText(message),
                     textColor = AnimusPalette.TextPrimary,
                     modifier = Modifier.padding(horizontal = 13.dp, vertical = 10.dp),
                 )
@@ -1257,14 +1240,15 @@ private fun CreateGroupDialog(state: AnimusUiState, vm: AnimusViewModel) {
 @Composable
 private fun GroupChatScreen(channelId: String, state: AnimusUiState, vm: AnimusViewModel) {
     val detail = state.activeGroupChat?.takeIf { it.channelId == channelId }
-    var input by remember { mutableStateOf("") }
+    val input = rememberSaveable { mutableStateOf("") }
     var showMentions by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
+    var listHeight by remember { mutableStateOf(0) }
 
     LaunchedEffect(channelId) { vm.loadGroupChat(channelId, silent = true) }
     val timelineCount = detail?.timeline?.size ?: 0
-    LaunchedEffect(timelineCount) {
-        if (timelineCount > 0) listState.animateScrollToItem(timelineCount - 1)
+    LaunchedEffect(timelineCount, listHeight) {
+        if (timelineCount > 0) listState.scrollToItem(timelineCount - 1)
     }
 
     Scaffold(
@@ -1308,8 +1292,8 @@ private fun GroupChatScreen(channelId: String, state: AnimusUiState, vm: AnimusV
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
-                .imePadding()
-                .navigationBarsPadding(),
+                .consumeWindowInsets(innerPadding)
+                .imePadding(),
         ) {
             StatusBanners(state = state, vm = vm, modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp))
 
@@ -1321,6 +1305,7 @@ private fun GroupChatScreen(channelId: String, state: AnimusUiState, vm: AnimusV
                 LazyColumn(
                     state = listState,
                     modifier = Modifier
+                        .onSizeChanged { listHeight = it.height }
                         .weight(1f)
                         .fillMaxWidth(),
                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
@@ -1343,7 +1328,7 @@ private fun GroupChatScreen(channelId: String, state: AnimusUiState, vm: AnimusV
                     FilterChip(
                         selected = false,
                         onClick = {
-                            input = "${input.trimEnd()} @所有人 "
+                            input.value = "${input.value.trimEnd()} @所有人 "
                             showMentions = false
                         },
                         label = { Text("所有人") },
@@ -1353,7 +1338,7 @@ private fun GroupChatScreen(channelId: String, state: AnimusUiState, vm: AnimusV
                         FilterChip(
                             selected = false,
                             onClick = {
-                                input = "${input.trimEnd()} @$token "
+                                input.value = "${input.value.trimEnd()} @$token "
                                 showMentions = false
                             },
                             label = { Text(memberDisplay(member, state.characters)) },
@@ -1362,54 +1347,9 @@ private fun GroupChatScreen(channelId: String, state: AnimusUiState, vm: AnimusV
                 }
             }
 
-            HorizontalDivider(color = AnimusPalette.Border, thickness = 1.dp)
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(AnimusPalette.Surface)
-                    .padding(horizontal = 8.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.Bottom,
-            ) {
-                IconButton(
-                    onClick = { showMentions = !showMentions },
-                    modifier = Modifier.size(42.dp),
-                ) {
-                    Text("@", color = AnimusPalette.Accent, fontWeight = FontWeight.Bold, fontSize = 18.sp)
-                }
-                OutlinedTextField(
-                    value = input,
-                    onValueChange = { input = it },
-                    placeholder = { Text("发消息…", color = AnimusPalette.TextSecondary, fontSize = 14.sp) },
-                    maxLines = 5,
-                    modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(14.dp),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = AnimusPalette.Accent,
-                        unfocusedBorderColor = AnimusPalette.Border,
-                        focusedContainerColor = AnimusPalette.Bg,
-                        unfocusedContainerColor = AnimusPalette.Bg,
-                        focusedTextColor = AnimusPalette.TextPrimary,
-                        unfocusedTextColor = AnimusPalette.TextPrimary,
-                    ),
-                )
-                Spacer(Modifier.width(6.dp))
-                IconButton(
-                    onClick = {
-                        if (vm.sendGroupMessage(channelId, input)) input = ""
-                    },
-                    enabled = input.isNotBlank(),
-                    modifier = Modifier
-                        .size(46.dp)
-                        .clip(CircleShape)
-                        .background(
-                            if (input.isNotBlank()) AnimusPalette.Accent else AnimusPalette.SurfaceElevated
-                        ),
-                ) {
-                    Icon(
-                        Icons.AutoMirrored.Filled.Send,
-                        contentDescription = "Send",
-                        tint = if (input.isNotBlank()) AnimusPalette.Bg else AnimusPalette.TextSecondary,
-                    )
+            state.activeHost?.let { host ->
+                MessageComposer(host, input, channelId, { showMentions = !showMentions }) { text, uploads ->
+                    vm.sendGroupMessage(channelId, text, uploads)
                 }
             }
         }

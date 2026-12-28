@@ -212,7 +212,67 @@ async fn upload_attachment(
 ) -> PhoneResult<Json<Value>> {
     let owner = owner_user_id(&state).await?;
     let _ = human_channel_context(&state, &owner, channel_id).await?;
-    let filename = string_field(&body, "filename")?.trim().to_string();
+    let data_b64 = string_field(&body, "data_base64")?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data_b64)
+        .map_err(|_| PhoneApiError::bad_request("invalid `data_base64`"))?;
+    store_attachment(&state, channel_id, &body, bytes)
+}
+
+pub(super) async fn upload_mobile_attachment(
+    state: &ApiState,
+    user: &str,
+    device: &str,
+    body: Value,
+) -> Result<Value, String> {
+    let size = body["size"].as_i64().ok_or("Missing size")?;
+    if !(1..=15 * 1024 * 1024).contains(&size) {
+        return Err("Attachment must be between 1 byte and 15 MiB".into());
+    }
+    let channel = if let Some(id) = body.get("channel_id") {
+        let id = serde_json::from_value(id.clone()).map_err(|_| "Invalid channel")?;
+        human_channel_context(state, user, id).await.map_err(|e| e.message)?;
+        Some(id)
+    } else {
+        let vault = state.store.vault().await.map_err(|e| e.to_string())?;
+        if vault.read().map_err(|_| "Vault unavailable")?.user_id().as_deref() != Some(user) {
+            return Err("forbidden: only the node owner can mount workspace files".into());
+        }
+        None
+    };
+    let sender = format!("attachment:{device}");
+    let progress = super::routes_files::remote(
+        &state.store, &sender, "file_upload", &body.to_string(),
+    ).await?;
+    if progress["next"] != size {
+        return Ok(progress);
+    }
+    let name = body["name"].as_str().ok_or("Missing filename")?;
+    let digest = body["digest"].as_str().ok_or("Missing digest")?;
+    let bytes = super::routes_files::read_upload(&state.store, &sender, name, digest).await?;
+    let attachment = if let Some(id) = channel {
+        let metadata = json!({"filename": name, "mime_type": body["mime_type"]});
+        store_attachment(state, id, &metadata, bytes).map_err(|e| e.message)?.0
+    } else {
+        let root = state.config_snapshot().workspace_root;
+        std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+        let dir = root.canonicalize().map_err(|e| e.to_string())?
+            .join(format!("attachment-{}", Uuid::now_v7()));
+        std::fs::create_dir(&dir).map_err(|e| e.to_string())?;
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+        json!({"path": path})
+    };
+    Ok(json!({"next": size, "attachment": attachment}))
+}
+
+fn store_attachment(
+    state: &ApiState,
+    channel_id: Uuid,
+    body: &Value,
+    bytes: Vec<u8>,
+) -> PhoneResult<Json<Value>> {
+    let filename = string_field(body, "filename")?.trim().to_string();
     if filename.is_empty() || filename.len() > 256 {
         return Err(PhoneApiError::bad_request("invalid `filename`"));
     }
@@ -223,10 +283,6 @@ async fn upload_attachment(
         .filter(|s| !s.is_empty())
         .unwrap_or("application/octet-stream")
         .to_string();
-    let data_b64 = string_field(&body, "data_base64")?;
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(data_b64)
-        .map_err(|_| PhoneApiError::bad_request("invalid `data_base64`"))?;
     if bytes.is_empty() || bytes.len() > 15 * 1024 * 1024 {
         return Err(PhoneApiError::bad_request(
             "attachment must be between 1 byte and 15 MiB",
@@ -1925,4 +1981,43 @@ pub(crate) async fn phone_deliver_invite(
         .await
         .map_err(|error| PhoneApiError::internal(error.to_string()))?;
     Ok(json!({ "ok": true, "delivered": true }))
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn mobile_files_reach_the_workspace_or_channel() {
+    use crate::runtime::{NodeConfig, PluginRegistry};
+    use crate::storage::{DataPaths, SqliteStore, StoreHandle};
+    use sha2::{Digest, Sha256};
+
+    let dir = std::env::temp_dir().join(format!("animus-mobile-{}", Uuid::new_v4()));
+    let paths = DataPaths::from_root(&dir);
+    paths.ensure_dirs().unwrap();
+    let store = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths).unwrap());
+    let cfg = NodeConfig::default_for_root(dir.join("workspace"));
+    let state = ApiState::new(paths, store, PluginRegistry::new(), cfg);
+    let owner = state.store.vault().await.unwrap().read().unwrap().user_id().unwrap();
+    let mut body = json!({
+        "name": "sample.png", "size": 3, "offset": 0, "mime_type": "image/png",
+        "digest": Sha256::digest(b"abc").iter().map(|b| format!("{b:02x}")).collect::<String>(), "data": "YWJj"
+    });
+    assert!(upload_mobile_attachment(&state, "other", "phone", body.clone()).await.is_err());
+    let mounted = upload_mobile_attachment(&state, &owner, "phone", body.clone()).await.unwrap();
+    let path = mounted["attachment"]["path"].as_str().unwrap();
+    assert_eq!(std::fs::read(path).unwrap(), b"abc");
+
+    let group = phone_create_group(&state, &owner, &json!({
+        "name": "Photos", "members": ["user:guest"]
+    })).await.map_err(|e| e.message).unwrap();
+    body["channel_id"] = group["channel_id"].clone();
+    let uploaded = upload_mobile_attachment(&state, &owner, "phone", body).await.unwrap();
+    let id = serde_json::from_value(group["channel_id"].clone()).unwrap();
+    phone_send_message(&state, &owner, id, &json!({
+        "id": Uuid::now_v7(), "text": "", "attachments": [uploaded["attachment"]]
+    })).await.map_err(|e| e.message).unwrap();
+    let chat = phone_get_chat(&state, &owner, id, None, None).await.map_err(|e| e.message).unwrap();
+    let last = chat["timeline"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["attachments"][0]["filename"], "sample.png");
+    assert!(state.store.files().await.unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(dir);
 }

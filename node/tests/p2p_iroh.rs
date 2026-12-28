@@ -3163,6 +3163,7 @@ fn phone_rpc_scope_checks() {
         "phone_create_group",
         "phone_get_chat",
         "phone_send_message",
+        "phone_upload_attachment",
         "phone_mark_read",
         "phone_set_policy",
         "phone_manage_group",
@@ -3229,4 +3230,13 @@ fn phone_rpc_scope_checks() {
         "phone_list_chats",
         PeerScope::ClientChat,
     ));
+    let can_attach = || phone_action_scope_allowed(
+        &territory, "usr_phone", "dev_phone", "phone_upload_attachment", PeerScope::ClientChat,
+    );
+    assert!(!can_attach());
+    territory.set_inbound_rule(
+        "usr_phone", Some("dev_phone".into()), CharacterTarget::AnyCharacter,
+        [PeerScope::ClientChat, PeerScope::FileReceive],
+    ).unwrap();
+    assert!(can_attach());
 }

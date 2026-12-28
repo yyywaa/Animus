@@ -1473,6 +1473,7 @@ async fn dispatch_client_call(
             | "phone_create_group"
             | "phone_get_chat"
             | "phone_send_message"
+            | "phone_upload_attachment"
             | "phone_mark_read"
             | "phone_set_policy"
             | "phone_manage_group"
@@ -1501,6 +1502,7 @@ async fn dispatch_client_call(
             | "phone_create_group"
             | "phone_get_chat"
             | "phone_send_message"
+            | "phone_upload_attachment"
             | "phone_mark_read"
             | "phone_set_policy"
             | "phone_manage_group"
@@ -1528,6 +1530,12 @@ async fn dispatch_client_call(
             action,
             required,
         ) {
+            if action == "phone_upload_attachment" {
+                return RpcResponse::Error {
+                    code: "forbidden".into(),
+                    message: "Chat attachments require client_chat and file_receive".into(),
+                };
+            }
             return forbidden_scope_resp(caller, required);
         }
     } else if matches!(
@@ -1717,6 +1725,12 @@ pub fn phone_action_scope_allowed(
     action: &str,
     required: PeerScope,
 ) -> bool {
+    if action == "phone_upload_attachment"
+        && territory.check_user_device_scope(user_id, device_id, PeerScope::FileReceive)
+            != AuthResult::Allowed
+    {
+        return false;
+    }
     if territory.check_user_device_scope(user_id, device_id, required) == AuthResult::Allowed {
         return true;
     }

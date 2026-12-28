@@ -104,6 +104,7 @@ data class PendingGroupMessage(
     val channelId: String,
     val text: String,
     val createdAt: Long,
+    val attachments: String = "[]",
 )
 
 class ChatCache(
@@ -130,13 +131,14 @@ class ChatCache(
         }.getOrNull()
     }
 
-    private fun writeEncryptedText(file: File, plaintext: String) {
+    private fun writeEncryptedText(file: File, plaintext: String): Boolean =
         runCatching {
             val aad = file.name.toByteArray(Charsets.UTF_8)
             val enc = cipher.encrypt(aad, plaintext.toByteArray(Charsets.UTF_8))
-            file.writeBytes(enc)
-        }
-    }
+            val temp = File(file.path + ".tmp")
+            temp.writeBytes(enc)
+            check(temp.renameTo(file))
+        }.isSuccess
 
     fun loadCharacters(hostId: String): List<CharacterItem> {
         val file = File(dir, "chars_${safeKey(hostId)}.enc")
@@ -234,7 +236,7 @@ class ChatCache(
     ) {
         val file = streamFile(hostId, characterUuid, experienceId)
         val persisted = messages
-            .filter { !it.isStreaming && !it.id.startsWith("local-") && !it.id.startsWith("reply-") }
+            .filterNot { it.isStreaming }
             .takeLast(200)
         val arr = JSONArray()
         for (msg in persisted) {
@@ -421,13 +423,15 @@ class ChatCache(
                     val id = obj.optString("id")
                     val channelId = obj.optString("channel_id")
                     val text = obj.optString("text")
-                    if (id.isNotBlank() && channelId.isNotBlank() && text.isNotBlank()) {
+                    val attachments = obj.optJSONArray("attachments") ?: JSONArray()
+                    if (id.isNotBlank() && channelId.isNotBlank() && (text.isNotBlank() || attachments.length() > 0)) {
                         add(
                             PendingGroupMessage(
                                 id = id,
                                 channelId = channelId,
                                 text = text,
                                 createdAt = obj.optLong("created_at"),
+                                attachments = attachments.toString(),
                             )
                         )
                     }
@@ -438,7 +442,7 @@ class ChatCache(
         }
     }
 
-    fun savePendingGroupMessages(hostId: String, items: List<PendingGroupMessage>) {
+    fun savePendingGroupMessages(hostId: String, items: List<PendingGroupMessage>): Boolean {
         val file = File(dir, "phone_pending_${safeKey(hostId)}.enc")
         val arr = JSONArray()
         for (item in items) {
@@ -448,14 +452,21 @@ class ChatCache(
                     .put("channel_id", item.channelId)
                     .put("text", item.text)
                     .put("created_at", item.createdAt)
+                    .put("attachments", JSONArray(item.attachments))
             )
         }
-        writeEncryptedText(file, arr.toString())
+        return writeEncryptedText(file, arr.toString())
+    }
+
+    fun acknowledgeGroupMessage(hostId: String, id: String): Int {
+        val current = loadPendingGroupMessages(hostId)
+        val remaining = current.filterNot { it.id == id }
+        return if (savePendingGroupMessages(hostId, remaining)) remaining.size else current.size
     }
 
     fun clearAll() {
         runCatching {
-            dir.listFiles()?.forEach { it.delete() }
+            dir.listFiles()?.filterNot { it.name.startsWith("phone_pending_") }?.forEach { it.delete() }
         }
     }
 }

@@ -403,6 +403,28 @@ impl crate::runtime::HostCapability for Publish {
     }
 }
 
+pub(super) async fn read_upload(
+    store: &StoreHandle,
+    sender: &str,
+    name: &str,
+    digest: &str,
+) -> Result<Vec<u8>, String> {
+    let file = store.files().await.map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|f| f.sender == sender && f.name == name && f.digest == digest)
+        .ok_or("Attachment unavailable")?;
+    let mut bytes = Vec::with_capacity(file.size as usize);
+    while bytes.len() < file.size as usize {
+        let chunk = store.file_part(file.id, bytes.len() as i64, None)
+            .await.map_err(|e| e.to_string())?
+            .filter(|part| !part.is_empty())
+            .ok_or("Incomplete attachment")?;
+        bytes.extend(chunk);
+    }
+    store.delete_file(file.id).await.map_err(|e| e.to_string())?;
+    Ok(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -461,6 +483,9 @@ mod tests {
         let listed = store.files().await.unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].name, "report.txt");
+
+        assert!(read_upload(&store, "dev-bob", "report.txt", &digest).await.is_err());
+        assert_eq!(read_upload(&store, "dev-alice", "report.txt", &digest).await.unwrap(), payload);
 
         // Directed offer for dev-phone is visible ONLY to dev-phone, never to dev-other.
         store
