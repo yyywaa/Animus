@@ -1597,6 +1597,8 @@ async fn model_connections_are_scoped_and_switch_on_the_next_cached_turn() {
     rt.lock().await.handle_user_input("one").await.unwrap();
     let local = patch(&app, "characters/endra", json!({"connection_id":"second","model":"local","max_steps":7,"reasoning_effort":"high"}), 200).await;
     assert_eq!(local["max_steps"], 7);
+    let unlimited = patch(&app, "characters/endra", json!({"max_steps":0}), 200).await;
+    assert_eq!(unlimited["max_steps"], 0);
     assert_eq!(state.load_character("cloudra").unwrap().model, "main");
     patch(&app, "config", json!({"llm":{"delete_connection":"second"}}), 400).await;
     let mut resolved = state.config_snapshot().llm;

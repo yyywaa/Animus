@@ -23,7 +23,8 @@ pub struct CharacterConfig {
     pub background: String,
     #[serde(default)]
     pub fallback: String,
-    #[serde(default = "default_max_steps")]
+    /// Maximum model steps per input. Zero disables the limit.
+    #[serde(default)]
     pub max_steps: usize,
     #[serde(default = "default_max_recent_experiences")]
     pub max_recent_experiences: usize,
@@ -34,10 +35,6 @@ pub struct CharacterConfig {
     /// Supported values: `none`, `minimal`, `light`, `low`, `medium`, `high`, `xhigh`, `max`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
-}
-
-fn default_max_steps() -> usize {
-    12
 }
 
 fn default_max_recent_experiences() -> usize {
@@ -66,7 +63,7 @@ impl CharacterConfig {
             connection_id: None,
             background: String::new(),
             fallback: String::new(),
-            max_steps: default_max_steps(),
+            max_steps: 0,
             max_recent_experiences: default_max_recent_experiences(),
             auto_compact_threshold_tokens: default_auto_compact_threshold_tokens(),
             reasoning_effort: None,
@@ -88,7 +85,7 @@ impl CharacterConfig {
             connection_id: None,
             background: String::new(),
             fallback: String::new(),
-            max_steps: default_max_steps(),
+            max_steps: 0,
             max_recent_experiences: default_max_recent_experiences(),
             auto_compact_threshold_tokens: default_auto_compact_threshold_tokens(),
             reasoning_effort: None,

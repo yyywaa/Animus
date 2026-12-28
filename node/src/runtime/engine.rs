@@ -1112,10 +1112,10 @@ impl CharacterRuntime {
         let mut final_message = None;
         let mut final_event_id = None;
         let mut compacted_prev_step = false;
-        let mut remaining_steps = self.config.max_steps.max(1);
+        let mut steps_since_input = 0usize;
         let mut step_idx = 0usize;
 
-        while remaining_steps > 0 {
+        loop {
             if *cancel_rx.borrow() {
                 if let Some(tx) = &event_tx {
                     let _ = tx
@@ -1127,7 +1127,13 @@ impl CharacterRuntime {
                 }
                 break;
             }
-            remaining_steps -= 1;
+            if self.config.max_steps != 0 && steps_since_input >= self.config.max_steps {
+                return Err(format!(
+                    "Turn stopped after {} steps (max_steps). Tool results saved. Send a message to continue.",
+                    self.config.max_steps
+                ));
+            }
+            steps_since_input += 1;
 
             self.ensure_context_for_experience(exp_id).await?;
             if !compacted_prev_step {
@@ -1364,7 +1370,7 @@ impl CharacterRuntime {
                         .commit_pending_inputs(exp_id, queued, event_tx.as_ref())
                         .await?;
                     if injected > 0 {
-                        remaining_steps = self.config.max_steps.max(1);
+                        steps_since_input = 0;
                     }
                 }
             } else {
@@ -1374,7 +1380,7 @@ impl CharacterRuntime {
                         .commit_pending_inputs(exp_id, queued, event_tx.as_ref())
                         .await?;
                     if injected > 0 {
-                        remaining_steps = self.config.max_steps.max(1);
+                        steps_since_input = 0;
                         continue;
                     }
                 }

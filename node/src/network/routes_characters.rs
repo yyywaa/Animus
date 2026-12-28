@@ -291,7 +291,7 @@ async fn patch_character(
         cfg.model = v;
     }
     if let Some(v) = patch.max_steps {
-        cfg.max_steps = v.max(1);
+        cfg.max_steps = v;
     }
     if let Some(v) = patch.max_recent_experiences {
         cfg.max_recent_experiences = v.max(1);
