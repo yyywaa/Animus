@@ -1124,7 +1124,15 @@ pub extern "system" fn Java_dev_animus_android_IrohBridge_nativeClientCall(
                 .await
                 .clone()
                 .ok_or_else(|| "identity store not started".to_string())?;
-            client_call_v2_over_endpoint(&ep, &store, addr, &action, payload).await
+            let call = client_call_v2_over_endpoint(&ep, &store, addr, &action, payload);
+            // A blocking JNI call cannot be interrupted by a Kotlin coroutine timeout.
+            if matches!(action.as_str(), "file_upload" | "phone_upload_attachment") {
+                tokio::time::timeout(Duration::from_secs(45), call)
+                    .await
+                    .map_err(|_| "upload timed out".to_string())?
+            } else {
+                call.await
+            }
         })
     })();
 

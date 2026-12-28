@@ -81,24 +81,13 @@ class PeerTransfers(private val context: Context, private val host: PairedHost) 
             val size = temp.length()
             require(!chat || size > 0) { "不能发送空附件" }
             RandomAccessFile(temp, "r").use { file ->
-                var response: JSONObject
-                var offset = 0L
-                do {
-                    currentCoroutineContext().ensureActive()
-                    val bytes = ByteArray(minOf(CHUNK.toLong(), size - offset).toInt())
-                    file.seek(offset)
-                    file.readFully(bytes)
+                uploadChunks(file, chat, progress) { offset, bytes ->
                     val payload = JSONObject().put("name", name).put("size", size)
                         .put("digest", digest).put("offset", offset)
                         .put("data", Base64.encodeToString(bytes, Base64.NO_WRAP))
                     if (chat) payload.put("channel_id", channel).put("mime_type", mime)
-                    response = rpc(action, payload)
-                    val next = response.getLong("next")
-                    check(next in 0..size && (next > offset || size == 0L)) { "Transfer interrupted. Select the file again." }
-                    offset = next
-                    progress(offset, size)
-                } while (offset < size)
-                response
+                    rpc(action, payload)
+                }
             }
         } finally {
             temp.delete()
