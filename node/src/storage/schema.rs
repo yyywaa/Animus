@@ -93,6 +93,16 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(), StorageError> {
             UNIQUE(sender, name, digest)
         );
 
+        CREATE TABLE IF NOT EXISTS upload_sessions (
+            key TEXT PRIMARY KEY,
+            metadata TEXT NOT NULL,
+            sender TEXT NOT NULL,
+            chat INTEGER NOT NULL,
+            id TEXT NOT NULL,
+            receipt TEXT,
+            touched INTEGER NOT NULL DEFAULT (unixepoch())
+        );
+
         CREATE TABLE IF NOT EXISTS file_progress (
             file_id INTEGER PRIMARY KEY REFERENCES peer_files(id) ON DELETE CASCADE,
             received INTEGER NOT NULL,

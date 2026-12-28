@@ -1,3 +1,4 @@
+use super::sqlite::uploads::{Upload, UploadState};
 use super::sqlite::ledger::{Package,Prepare,Preview};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -98,6 +99,11 @@ enum DbCommand {
     },
     Inbox {
         reply: oneshot::Sender<Result<Vec<InboxItem>, StorageError>>,
+    },
+    UploadState {
+        upload: Arc<Upload>,
+        complete: Option<String>,
+        reply: oneshot::Sender<Result<UploadState, StorageError>>,
     },
     AppendFile {
         part: FileChunk,
@@ -369,6 +375,9 @@ impl StoreHandle {
                         DbCommand::Inbox { reply } => {
                             let _ = reply.send(store.inbox());
                         }
+                        DbCommand::UploadState { upload, complete, reply } => {
+                            let _ = reply.send(store.upload_state(&upload, complete));
+                        }
                         DbCommand::AppendFile { part, reply } => {
                             let _ = reply.send(store.append_file(part));
                         }
@@ -638,6 +647,13 @@ impl StoreHandle {
     pub async fn inbox(&self) -> Result<Vec<InboxItem>, StorageError> {
         let (reply, rx) = oneshot::channel();
         self.send(DbCommand::Inbox { reply }, rx).await
+    }
+
+    pub(crate) async fn upload_state(
+        &self, upload: Arc<Upload>, complete: Option<String>,
+    ) -> Result<UploadState, StorageError> {
+        let (reply, rx) = oneshot::channel();
+        self.send(DbCommand::UploadState { upload, complete, reply }, rx).await
     }
 
     pub async fn append_file(&self, part: FileChunk) -> Result<i64, StorageError> {

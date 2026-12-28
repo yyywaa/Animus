@@ -216,7 +216,7 @@ async fn upload_attachment(
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(data_b64)
         .map_err(|_| PhoneApiError::bad_request("invalid `data_base64`"))?;
-    store_attachment(&state, channel_id, &body, bytes)
+    store_attachment(&state, channel_id, &body, bytes, Uuid::now_v7())
 }
 
 pub(super) async fn upload_mobile_attachment(
@@ -229,6 +229,23 @@ pub(super) async fn upload_mobile_attachment(
     if !(1..=15 * 1024 * 1024).contains(&size) {
         return Err("Attachment must be between 1 byte and 15 MiB".into());
     }
+    let channel = attachment_channel(state, user, &body).await?;
+    let sender = format!("attachment:{device}");
+    let progress = super::routes_files::remote(
+        &state.store, &sender, "file_upload", &body.to_string(),
+    ).await?;
+    if progress["next"] != size {
+        return Ok(progress);
+    }
+    let name = body["name"].as_str().ok_or("Missing filename")?;
+    let digest = body["digest"].as_str().ok_or("Missing digest")?;
+    let bytes = super::routes_files::read_upload(&state.store, &sender, name, digest).await?;
+    publish_mobile(state, channel, &body, bytes, Uuid::now_v7())
+}
+
+pub(super) async fn attachment_channel(
+    state: &ApiState, user: &str, body: &Value,
+) -> Result<Option<Uuid>, String> {
     let channel = if let Some(id) = body.get("channel_id") {
         let id = serde_json::from_value(id.clone()).map_err(|_| "Invalid channel")?;
         human_channel_context(state, user, id).await.map_err(|e| e.message)?;
@@ -240,27 +257,51 @@ pub(super) async fn upload_mobile_attachment(
         }
         None
     };
-    let sender = format!("attachment:{device}");
-    let progress = super::routes_files::remote(
-        &state.store, &sender, "file_upload", &body.to_string(),
-    ).await?;
-    if progress["next"] != size {
-        return Ok(progress);
-    }
+    Ok(channel)
+}
+
+// Publish a fully written file. A retry after a crash can reuse the same
+// server-assigned path, but must never overwrite an edited file.
+fn publish_bytes(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let tmp = path.with_file_name(format!(".upload-{}", Uuid::new_v4()));
+    let mut file = std::fs::File::create_new(&tmp).map_err(|e| e.to_string())?;
+    let result = (|| -> std::io::Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        match std::fs::hard_link(&tmp, path) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists
+                && path.symlink_metadata()?.is_file() && std::fs::read(path)? == bytes => Ok(()),
+            other => other,
+        }
+    })();
+    let _ = std::fs::remove_file(tmp);
+    result.map_err(|e| e.to_string())
+}
+
+pub(super) fn publish_mobile(
+    state: &ApiState, channel: Option<Uuid>, body: &Value, bytes: Vec<u8>, upload_id: Uuid,
+) -> Result<Value, String> {
     let name = body["name"].as_str().ok_or("Missing filename")?;
-    let digest = body["digest"].as_str().ok_or("Missing digest")?;
-    let bytes = super::routes_files::read_upload(&state.store, &sender, name, digest).await?;
+    super::routes_files::decode_file(name, "").ok_or("Invalid filename")?;
+    let size = bytes.len();
     let attachment = if let Some(id) = channel {
         let metadata = json!({"filename": name, "mime_type": body["mime_type"]});
-        store_attachment(state, id, &metadata, bytes).map_err(|e| e.message)?.0
+        store_attachment(state, id, &metadata, bytes, upload_id).map_err(|e| e.message)?.0
     } else {
         let root = state.config_snapshot().workspace_root;
         std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
         let dir = root.canonicalize().map_err(|e| e.to_string())?
-            .join(format!("attachment-{}", Uuid::now_v7()));
-        std::fs::create_dir(&dir).map_err(|e| e.to_string())?;
+            .join(format!("attachment-{}", upload_id));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists
+                && dir.symlink_metadata().is_ok_and(|m| m.is_dir()) => {}
+            Err(e) => return Err(e.to_string()),
+        }
         let path = dir.join(name);
-        std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+        publish_bytes(&path, &bytes)?;
         json!({"path": path})
     };
     Ok(json!({"next": size, "attachment": attachment}))
@@ -271,6 +312,7 @@ fn store_attachment(
     channel_id: Uuid,
     body: &Value,
     bytes: Vec<u8>,
+    attachment_id: Uuid,
 ) -> PhoneResult<Json<Value>> {
     let filename = string_field(body, "filename")?.trim().to_string();
     if filename.is_empty() || filename.len() > 256 {
@@ -300,7 +342,6 @@ fn store_attachment(
             }
         }
     };
-    let attachment_id = Uuid::now_v7();
     let safe_name: String = filename
         .chars()
         .map(|c| {
@@ -319,7 +360,7 @@ fn store_attachment(
         .join(channel_id.to_string());
     std::fs::create_dir_all(&dir)
         .map_err(|error| PhoneApiError::internal(error.to_string()))?;
-    std::fs::write(dir.join(&storage_key), &bytes)
+    publish_bytes(&dir.join(&storage_key), &bytes)
         .map_err(|error| PhoneApiError::internal(error.to_string()))?;
     let attachment = ChannelAttachment {
         attachment_id,

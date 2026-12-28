@@ -409,6 +409,14 @@ pub(super) async fn read_upload(
     name: &str,
     digest: &str,
 ) -> Result<Vec<u8>, String> {
+    let (id, bytes) = staged_upload(store, sender, name, digest).await?;
+    store.delete_file(id).await.map_err(|e| e.to_string())?;
+    Ok(bytes)
+}
+
+pub(super) async fn staged_upload(
+    store: &StoreHandle, sender: &str, name: &str, digest: &str,
+) -> Result<(i64, Vec<u8>), String> {
     let file = store.files().await.map_err(|e| e.to_string())?
         .into_iter()
         .find(|f| f.sender == sender && f.name == name && f.digest == digest)
@@ -421,8 +429,7 @@ pub(super) async fn read_upload(
             .ok_or("Incomplete attachment")?;
         bytes.extend(chunk);
     }
-    store.delete_file(file.id).await.map_err(|e| e.to_string())?;
-    Ok(bytes)
+    Ok((file.id, bytes))
 }
 
 #[cfg(test)]

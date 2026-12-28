@@ -1,3 +1,4 @@
+pub(crate) mod uploads;
 pub(crate) mod ledger;
 mod fold;
 mod search;
