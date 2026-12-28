@@ -153,8 +153,8 @@ function Picker(props: Settings) {
       </label>
       <div className="grid grid-cols-2 gap-3">
         {(["max_steps","max_recent_experiences"] as const).map(k => <label key={k}>{k === "max_steps" ? t.maxStepsLabel : t.maxExpsLabel}
-          <input type="number" required min={1} className={input} value={options[k] || ""}
-            onChange={e => setOptions({ ...options, [k]: Number(e.target.value) })} /></label>)}
+          <input type="number" required min={k === "max_steps" ? 0 : 1} className={input} value={Number.isNaN(options[k]) ? "" : options[k]}
+            onChange={e => setOptions({ ...options, [k]: e.target.valueAsNumber })} /></label>)}
         {(conn?.backend === "agy" ? ["background"] as const : ["background","fallback"] as const).map(k => <label key={k}>{l[k]}
           <input className={input} value={options[k]} list="model-ids" onChange={e => setOptions({ ...options, [k]: e.target.value })} /></label>)}
         <datalist id="model-ids">{choices.map(m => <option key={m.id} value={m.id} />)}</datalist>

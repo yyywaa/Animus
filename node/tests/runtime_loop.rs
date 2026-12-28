@@ -205,30 +205,30 @@ async fn responses_client_sends_stateless_request_and_parses_reasoning_and_tool_
     ));
 }
 
-struct ScriptedTwoStepLlm {
+struct ScriptedLongTurnLlm {
     turn: AtomicUsize,
 }
 
-impl LlmProvider for ScriptedTwoStepLlm {
+impl LlmProvider for ScriptedLongTurnLlm {
     fn complete<'a>(
         &'a self,
         request: ModelRequest<'a>,
     ) -> BoxFuture<'a, Result<Vec<ModelOutputItem>, String>> {
         let step = self.turn.fetch_add(1, Ordering::SeqCst);
         let saw_tool_output = request.input.iter().any(|item| {
-            matches!(item, ContextItem::FunctionCallOutput { output, .. } if output.contains("42"))
+            matches!(item, ContextItem::FunctionCallOutput { call_id, output, .. } if call_id == "call_js_11" && output.contains("42"))
         });
 
         Box::pin(async move {
-            if step == 0 {
+            if step != 12 {
                 Ok(vec![
                     ModelOutputItem::Reasoning {
-                        item_id: Some("rs_step1".into()),
+                        item_id: Some(format!("rs_tool_{step}")),
                         summary: vec!["Use math.add inside QuickJS".into()],
                         encrypted_content: Some("enc_step1".into()),
                     },
                     ModelOutputItem::ToolCall {
-                        call_id: "call_js_1".into(),
+                        call_id: format!("call_js_{step}"),
                         tool_name: RUN_JS_TOOL_NAME.into(),
                         arguments_json: json!({
                             "code": r#"const r = await callTool("math.add", { a: 20, b: 22 }); return r.sum;"#
@@ -239,7 +239,7 @@ impl LlmProvider for ScriptedTwoStepLlm {
             } else {
                 assert!(
                     saw_tool_output,
-                    "second model turn must receive paired FunctionCallOutput with 42"
+                    "step 13 must receive the twelfth tool result"
                 );
                 Ok(vec![
                     ModelOutputItem::Reasoning {
@@ -285,7 +285,7 @@ async fn event_centric_runtime_loop_runs_js_tool_and_survives_restart() {
         .register_plugin("math", None, vec![Arc::new(MathAddCapability)])
         .unwrap();
 
-    let llm = Arc::new(ScriptedTwoStepLlm {
+    let llm = Arc::new(ScriptedLongTurnLlm {
         turn: AtomicUsize::new(0),
     });
     let sandbox = JsSandbox::new(SandboxConfig::default());
@@ -305,7 +305,7 @@ async fn event_centric_runtime_loop_runs_js_tool_and_survives_restart() {
         .handle_user_input("What is 20 + 22?")
         .await
         .expect("run user turn");
-    assert_eq!(outcome.steps_executed, 2);
+    assert_eq!(outcome.steps_executed, 13);
     assert_eq!(outcome.final_message.as_deref(), Some("The answer is 42."));
 
     // Hot-plug notice appends at the tail without mutating the existing prefix.
@@ -324,7 +324,9 @@ async fn event_centric_runtime_loop_runs_js_tool_and_survives_restart() {
     drop(runtime);
 
     // Reload from SQLite and verify exact state replay with zero side-effect replay.
-    let reloaded = CharacterRuntime::load(loaded_config, "mac", store, llm, plugins, sandbox)
+    let mut limited = loaded_config;
+    limited.max_steps = 1;
+    let mut reloaded = CharacterRuntime::load(limited, "mac", store, llm.clone(), plugins, sandbox)
         .await
         .expect("reload runtime from SQLite");
     assert_eq!(reloaded.state(), &state_before_restart);
@@ -333,6 +335,11 @@ async fn event_centric_runtime_loop_runs_js_tool_and_survives_restart() {
     let ctx_json = serde_json::to_string(reloaded.context().expect("active context").items()).unwrap();
     assert!(ctx_json.contains("The answer is 42."));
     assert!(ctx_json.contains("whiteboard.read"));
+
+    // An explicit cap must not report successful completion after a tool call.
+    let result = reloaded.handle_user_input("Run it again").await;
+    assert!(matches!(result, Err(e) if e.contains("max_steps")));
+    assert_eq!(llm.turn.load(Ordering::SeqCst), 14);
 }
 
 struct ImageInspectLlm {

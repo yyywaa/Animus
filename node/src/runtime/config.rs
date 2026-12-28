@@ -154,7 +154,7 @@ impl From<StoredModels> for LlmSettings {
             connection_id,
             policy: raw.policy,
             default_model: raw.default_model,
-            max_steps: raw.max_steps.unwrap_or(12),
+            max_steps: raw.max_steps.unwrap_or_default(),
             max_recent_experiences: raw.max_recent_experiences.unwrap_or(20),
             reasoning_effort: raw.reasoning_effort,
         }
@@ -168,7 +168,7 @@ impl Default for LlmSettings {
             connections: BTreeMap::new(),
             connection_id: String::new(),
             default_model: "gpt-5".into(),
-            max_steps: 12,
+            max_steps: 0,
             max_recent_experiences: 20,
             reasoning_effort: None,
         }
@@ -184,7 +184,7 @@ impl LlmSettings {
         // Old character files stored the model even when following node defaults.
         if ch.connection_id.is_none() {
             let follows = ch.model == self.default_model
-                && ch.max_steps == 12
+                && matches!(ch.max_steps, 0 | 12) // Current and legacy defaults.
                 && ch.max_recent_experiences == 20
                 && ch.reasoning_effort.is_none();
             if !follows && !ch.model.is_empty() && !self.connection_id.is_empty() {
@@ -303,7 +303,7 @@ impl LlmSettings {
             self.policy.fallback = v;
         }
         if let Some(v) = patch.max_steps {
-            self.max_steps = v.max(1);
+            self.max_steps = v;
         }
         if let Some(v) = patch.max_recent_experiences {
             self.max_recent_experiences = v.max(1);
