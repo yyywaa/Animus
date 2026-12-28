@@ -629,6 +629,14 @@ export class AnimusClient {
     );
   }
 
+  async peerGrants(id: string) {
+    return this.jsonRequest<{
+      owner: string | null;
+      inbound: PeerScope[] | null;
+      outbound: PeerScope[] | null;
+    }>("POST", `/api/v1/network/peers/${encodeURIComponent(id)}/grants`);
+  }
+
   async probePeer(id: string) {
     return this.jsonRequest<{
       status: "online" | "restricted" | "unreachable" | "timeout";

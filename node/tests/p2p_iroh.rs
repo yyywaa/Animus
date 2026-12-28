@@ -362,7 +362,7 @@ async fn verified_peer_completes_pq_ake_and_exchanges_encrypted_rpc_frames() {
         &paths_mac.device_key,
         id_mac,
         users_mac,
-        terr_mac,
+        terr_mac.clone(),
         None,
         None,
         plugins_mac,
@@ -401,6 +401,28 @@ async fn verified_peer_completes_pq_ake_and_exchanges_encrypted_rpc_frames() {
     );
 
     // 2. High-level verified RPC over animus/rpc/2 succeeds.
+    assert_eq!(
+        node_pc.call_peer(node_mac.endpoint_addr(), RpcRequest::GetMyGrants).await.unwrap(),
+        RpcResponse::MyGrants { scopes: [PeerScope::Capabilities, PeerScope::Notify].into() }
+    );
+    assert_eq!(
+        node_mac.call_peer(node_pc.endpoint_addr(), RpcRequest::GetMyGrants).await.unwrap(),
+        RpcResponse::MyGrants { scopes: Default::default() }
+    );
+    // Device-only changes must take effect live without copying account-wide grants.
+    for enabled in [true, false] {
+        terr_mac.set_inbound_rule(
+            bob_user.user_id(),
+            Some(node_pc.endpoint_id()),
+            CharacterTarget::AnyOfOwner,
+            enabled.then_some(PeerScope::FileReceive),
+        ).unwrap();
+        let RpcResponse::MyGrants { scopes } = node_pc
+            .call_peer(node_mac.endpoint_addr(), RpcRequest::GetMyGrants)
+            .await.unwrap() else { panic!("expected device grants") };
+        assert_eq!(scopes.contains(&PeerScope::FileReceive), enabled);
+        assert!(scopes.contains(&PeerScope::Notify));
+    }
     let caps = node_pc
         .call_peer(node_mac.endpoint_addr(), RpcRequest::GetCapabilities)
         .await

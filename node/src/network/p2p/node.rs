@@ -1120,6 +1120,10 @@ async fn dispatch_request(
             }
         }
 
+        // Only the authenticated caller's own grants, even without device discovery.
+        RpcRequest::GetMyGrants => RpcResponse::MyGrants {
+            scopes: ctx.territory.device_grants(&caller.user_id, &caller.device_id),
+        },
         RpcRequest::GetCapabilities => {
             if ctx.territory.check_user_device_scope(
                 &caller.user_id,

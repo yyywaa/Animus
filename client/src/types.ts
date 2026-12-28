@@ -293,10 +293,11 @@ export type CharacterTarget =
 export interface TerritoryInboundRule {
   rule_id: string;
   user_id: string;
-  device_id: string | null;
+  device_id?: string | null;
   target: CharacterTarget;
   scopes: PeerScope[];
-  updated_at: number;
+  enabled: boolean;
+  added_at: number;
 }
 
 export type GroupAccessRole = "chat" | "observe";
@@ -339,6 +340,7 @@ export type PeerScope =
   | "rpc_shell";
 
 export interface PeerRecord {
+  owner_user_id?: string | null;
   peer_id: string;
   label: string;
   scopes: PeerScope[];

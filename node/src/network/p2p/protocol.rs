@@ -151,6 +151,7 @@ pub enum PairResponse {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RpcRequest {
+    GetMyGrants,
     GetCapabilities,
     SendFile {
         name: String,
@@ -196,7 +197,7 @@ pub enum RpcRequest {
 impl RpcRequest {
     pub fn required_scope(&self) -> PeerScope {
         match self {
-            RpcRequest::GetCapabilities => PeerScope::Capabilities,
+            RpcRequest::GetMyGrants | RpcRequest::GetCapabilities => PeerScope::Capabilities,
             RpcRequest::ClientChatStream { .. } => PeerScope::ClientChat,
             RpcRequest::ClientCall { action, .. } => match action.as_str() {
                 "get_node_info" => PeerScope::Capabilities,
@@ -246,6 +247,9 @@ impl RpcRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RpcResponse {
+    MyGrants {
+        scopes: std::collections::BTreeSet<PeerScope>,
+    },
     Capabilities {
         device_id: String,
         endpoint_id: String,

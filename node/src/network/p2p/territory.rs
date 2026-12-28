@@ -413,7 +413,7 @@ impl TerritoryPolicyStore {
         let scopes: BTreeSet<PeerScope> = scopes.into_iter().collect();
         let now_ms = current_unix_ms();
 
-        let (rule, snapshot) = {
+        let rule = {
             let mut guard = self.state.write().unwrap();
             let existing_id = guard
                 .inbound_rules
@@ -430,14 +430,13 @@ impl TerritoryPolicyStore {
                 enabled: true,
                 added_at: now_ms,
             };
-            guard
-                .inbound_rules
-                .retain(|r| !(r.user_id == user_id && r.device_id == device_id && r.target == target));
-            guard.inbound_rules.push(rule.clone());
-            (rule, snapshot_from_state(&guard))
+            let mut snapshot = snapshot_from_state(&guard);
+            snapshot.inbound_rules.retain(|r| r.rule_id != rule_id);
+            snapshot.inbound_rules.push(rule.clone());
+            save_json_atomic(&self.path, &snapshot, "territory_policy.json")?;
+            guard.inbound_rules = snapshot.inbound_rules;
+            rule
         };
-
-        save_json_atomic(&self.path, &snapshot, "territory_policy.json")?;
         Ok(rule)
     }
 
@@ -461,6 +460,19 @@ impl TerritoryPolicyStore {
         self.state.read().unwrap().inbound_rules.clone()
     }
 
+    /// Enabled device grants across character targets. Character policies still apply.
+    pub fn device_grants(&self, user_id: &str, device_id: &str) -> BTreeSet<PeerScope> {
+        let guard = self.state.read().unwrap();
+        if is_device_expired(&guard, device_id) {
+            return BTreeSet::new();
+        }
+        guard.inbound_rules.iter()
+            .filter(|rule| rule.enabled && rule.user_id == user_id
+                && rule.device_id.as_deref().is_none_or(|id| id == device_id))
+            .flat_map(|rule| rule.scopes.iter().copied())
+            .collect()
+    }
+
     /// Checks whether a verified `(user_id, device_id)` is granted `required` scope
     /// for non-character-specific RPCs (`GetCapabilities`, `list_characters`, etc.).
     pub fn check_user_device_scope(
@@ -469,17 +481,7 @@ impl TerritoryPolicyStore {
         device_id: &str,
         required: PeerScope,
     ) -> AuthResult {
-        let guard = self.state.read().unwrap();
-        if is_device_expired(&guard, device_id) {
-            return AuthResult::ForbiddenScope;
-        }
-        let allowed = guard.inbound_rules.iter().any(|rule| {
-            rule.enabled
-                && rule.user_id == user_id
-                && rule.device_id.as_deref().is_none_or(|d| d == device_id)
-                && rule.scopes.contains(&required)
-        });
-        if allowed {
+        if self.device_grants(user_id, device_id).contains(&required) {
             AuthResult::Allowed
         } else {
             AuthResult::ForbiddenScope

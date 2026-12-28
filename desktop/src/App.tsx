@@ -1543,6 +1543,7 @@ export const App: React.FC = () => {
               refresh={refreshGlobal}
             />
           }
+          onGrantsChanged={refreshGlobal}
           onClose={() => setActivityModalOpen(false)}
           onAddPeer={async (
             peerId: string,

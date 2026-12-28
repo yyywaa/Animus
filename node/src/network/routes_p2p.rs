@@ -42,6 +42,7 @@ pub fn router() -> Router<ApiState> {
         .route("/api/v1/network/peers/{peer_id}", delete(remove_peer))
         .route("/api/v1/network/peers/{peer_id}/expiry", patch(set_peer_expiry))
         .route("/api/v1/network/peers/{peer_id}/probe", post(probe_peer))
+        .route("/api/v1/network/peers/{peer_id}/grants", post(peer_grants))
         .route("/api/v1/network/invite", post(create_invite))
         .route("/api/v1/network/candidate", post(invite_candidate))
         .route("/api/v1/network/confirm", post(confirm_invite))
@@ -578,14 +579,12 @@ async fn confirm_invite(
     Ok(Json(accepted))
 }
 
-async fn probe_peer(
-    State(state): State<ApiState>,
-    Path(id): Path<String>,
-) -> Result<Json<Value>, StatusCode> {
-    let node = state.p2p.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    let peer = state
-        .territory
-        .resolve_device(&id)
+fn peer_target(
+    territory: &super::p2p::TerritoryPolicyStore,
+    id: &str,
+) -> Result<EndpointAddr, StatusCode> {
+    let peer = territory
+        .resolve_device(id)
         .filter(|peer| peer.device_id == id)
         .ok_or(StatusCode::NOT_FOUND)?;
     let endpoint: iroh::EndpointId = id.parse().map_err(|_| StatusCode::BAD_REQUEST)?;
@@ -595,6 +594,37 @@ async fn probe_peer(
     if target.id != endpoint {
         return Err(StatusCode::BAD_REQUEST);
     }
+    Ok(target)
+}
+
+async fn peer_grants(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, StatusCode> {
+    let node = state.p2p.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let target = peer_target(&state.territory, &id)?;
+    let mut owner = None;
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        node.call_verified(target, |remote| {
+            owner = Some(remote.user_id.clone());
+            Ok(RpcRequest::GetMyGrants)
+        }),
+    ).await;
+    let outbound = match response {
+        Ok(Ok(super::p2p::RpcResponse::MyGrants { scopes })) => Some(scopes),
+        _ => None,
+    };
+    let inbound = owner.as_ref().map(|uid| state.territory.device_grants(uid, &id));
+    Ok(Json(json!({ "owner": owner, "inbound": inbound, "outbound": outbound })))
+}
+
+async fn probe_peer(
+    State(state): State<ApiState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, StatusCode> {
+    let node = state.p2p.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let target = peer_target(&state.territory, &id)?;
     let mut same_owner_territory = false;
     let start = std::time::Instant::now();
     let response = tokio::time::timeout(
