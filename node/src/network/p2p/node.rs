@@ -848,27 +848,43 @@ async fn handle_incoming_connection(ctx: ServerAcceptContext, incoming: iroh::en
         handle_pair_connection(&ctx, conn, &remote_endpoint_id).await;
         return;
     }
-    let Ok(Ok((mut send, mut recv))) = tokio::time::timeout(HANDSHAKE_TIMEOUT, conn.accept_bi()).await
-    else {
-        return;
-    };
+    // Keep the connection alive independently of any one stream. Bound the
+    // number of concurrent handshakes and requests admitted per connection.
+    let slots = Arc::new(tokio::sync::Semaphore::new(8));
+    loop {
+        let Ok(slot) = slots.clone().acquire_owned().await else { break };
+        let Ok((send, recv)) = conn.accept_bi().await else { break };
+        let ctx = ctx.clone();
+        let remote = remote_endpoint_id.clone();
+        tokio::spawn(async move {
+            let _slot = slot;
+            handle_rpc_stream(ctx, remote, send, recv).await;
+        });
+    }
+}
 
+async fn handle_rpc_stream(
+    ctx: ServerAcceptContext,
+    remote_endpoint_id: String,
+    mut send: SendStream,
+    mut recv: RecvStream,
+) {
     // 1. Read ClientHello and respond with ServerHello (or unauthenticated handshake error).
     let ch_bytes = match tokio::time::timeout(HANDSHAKE_TIMEOUT, read_frame(&mut recv, MAX_RPC_BYTES)).await {
         Ok(Ok(bytes)) => bytes,
         Ok(Err(e)) => {
-            send_handshake_error(&mut send, &conn, "bad_request", format!("read ClientHello failed: {e}")).await;
+            send_handshake_error(&mut send, "bad_request", format!("read ClientHello failed: {e}")).await;
             return;
         }
         Err(_) => {
-            send_handshake_error(&mut send, &conn, "timeout", "ClientHello timed out".into()).await;
+            send_handshake_error(&mut send, "timeout", "ClientHello timed out".into()).await;
             return;
         }
     };
     let client_hello: ClientHello = match serde_json::from_slice(&ch_bytes) {
         Ok(ch) => ch,
         Err(e) => {
-            send_handshake_error(&mut send, &conn, "bad_request", format!("invalid ClientHello: {e}")).await;
+            send_handshake_error(&mut send, "bad_request", format!("invalid ClientHello: {e}")).await;
             return;
         }
     };
@@ -885,7 +901,6 @@ async fn handle_incoming_connection(ctx: ServerAcceptContext, incoming: iroh::en
         Err(e) => {
             send_handshake_error(
                 &mut send,
-                &conn,
                 "unauthorized",
                 format!("unauthorized: PQ-AKE rejected peer `{remote_endpoint_id}`: {e}"),
             )
@@ -894,7 +909,13 @@ async fn handle_incoming_connection(ctx: ServerAcceptContext, incoming: iroh::en
         }
     };
 
-    let Ok(sh_bytes) = serde_json::to_vec(&ServerHandshakeMessage::ServerHello(server_hello)) else {
+    // Optional transport hint only. Older readers ignore this field. Each
+    // stream still needs its own verified delegation and fresh cipher pair.
+    let Ok(mut hello) = serde_json::to_value(ServerHandshakeMessage::ServerHello(server_hello)) else {
+        return;
+    };
+    hello["multiplex"] = serde_json::Value::Bool(true);
+    let Ok(sh_bytes) = serde_json::to_vec(&hello) else {
         return;
     };
     if write_frame(&mut send, &sh_bytes).await.is_err() {
@@ -908,11 +929,9 @@ async fn handle_incoming_connection(ctx: ServerAcceptContext, incoming: iroh::en
         return;
     };
     let Ok(client_finish) = serde_json::from_slice::<ClientFinish>(&cf_bytes) else {
-        conn.close(1u32.into(), b"invalid ClientFinish");
         return;
     };
     let Ok((server_cipher, verified_peer)) = ake_server.complete(&client_finish) else {
-        conn.close(1u32.into(), b"PQ-AKE ClientFinish verification failed");
         return;
     };
     let (mut send_cipher, mut recv_cipher) = server_cipher.split();
@@ -925,7 +944,6 @@ async fn handle_incoming_connection(ctx: ServerAcceptContext, incoming: iroh::en
         return;
     };
     let Ok(req_bytes) = recv_cipher.decrypt_frame(&enc_req) else {
-        conn.close(1u32.into(), b"invalid encrypted RPC frame");
         return;
     };
 
@@ -937,7 +955,7 @@ async fn handle_incoming_connection(ctx: ServerAcceptContext, incoming: iroh::en
     if let Ok(RpcRequest::FileUploadStream { metadata }) = parsed_req {
         upload::receive(&ctx, &caller, metadata, &mut recv, &mut send, recv_cipher, send_cipher).await;
         let _ = send.finish();
-        let _ = tokio::time::timeout(Duration::from_secs(30), conn.closed()).await;
+        let _ = tokio::time::timeout(Duration::from_secs(30), send.stopped()).await;
         return;
     }
 
@@ -957,7 +975,6 @@ async fn handle_incoming_connection(ctx: ServerAcceptContext, incoming: iroh::en
             request_id,
             &mut send,
             &mut send_cipher,
-            &conn,
         )
         .await;
         return;
@@ -977,12 +994,11 @@ async fn handle_incoming_connection(ctx: ServerAcceptContext, incoming: iroh::en
         let _ = write_frame(&mut send, &enc).await;
     }
     let _ = send.finish();
-    let _ = tokio::time::timeout(Duration::from_secs(30), conn.closed()).await;
+    let _ = tokio::time::timeout(Duration::from_secs(30), send.stopped()).await;
 }
 
 async fn send_handshake_error(
     send: &mut SendStream,
-    conn: &Connection,
     code: &str,
     message: String,
 ) {
@@ -993,7 +1009,7 @@ async fn send_handshake_error(
         let _ = write_frame(send, &bytes).await;
     }
     let _ = send.finish();
-    let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), send.stopped()).await;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1006,7 +1022,6 @@ async fn handle_chat_stream_request(
     request_id: Option<Uuid>,
     send: &mut SendStream,
     send_cipher: &mut SessionSendCipher,
-    conn: &Connection,
 ) {
     let owner_uid = resolve_character_owner(ctx.store.as_ref(), character_uuid).await;
     if ctx.territory.check_character_scope(
@@ -1027,7 +1042,7 @@ async fn handle_chat_stream_request(
         )
         .await;
         let _ = send.finish();
-        let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), send.stopped()).await;
         return;
     }
 
@@ -1040,7 +1055,7 @@ async fn handle_chat_stream_request(
         )
         .await;
         let _ = send.finish();
-        let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), send.stopped()).await;
         return;
     };
 
@@ -1078,7 +1093,7 @@ async fn handle_chat_stream_request(
     drop(ev_rx);
     let _ = run_task.await;
     let _ = send.finish();
-    let _ = tokio::time::timeout(Duration::from_secs(30), conn.closed()).await;
+    let _ = tokio::time::timeout(Duration::from_secs(30), send.stopped()).await;
 }
 
 async fn send_encrypted_stream_error(
