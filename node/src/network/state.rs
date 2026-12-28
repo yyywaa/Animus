@@ -2194,6 +2194,21 @@ fn require_owner_full_territory(
 }
 
 impl ClientRpcHandler for ApiState {
+    fn stream_attachment<'a>(
+        &'a self, caller: &'a CallerIdentity, metadata: &'a serde_json::Value,
+        staged: Option<(&'a str, Uuid)>,
+    ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
+        Box::pin(async move {
+            let channel = super::routes_phone::attachment_channel(self, &caller.user_id, metadata).await?;
+            let Some((sender, id)) = staged else { return Ok(serde_json::Value::Null) };
+            let (_, bytes) = super::routes_files::staged_upload(
+                &self.store, sender, metadata["name"].as_str().ok_or("Missing name")?,
+                metadata["digest"].as_str().ok_or("Missing digest")?,
+            ).await?;
+            super::routes_phone::publish_mobile(self, channel, metadata, bytes, id)
+        })
+    }
+
     fn resolve_character_uuid(&self, character_id: &str) -> Option<Uuid> {
         if let Ok(uuid) = Uuid::parse_str(character_id) {
             return Some(uuid);

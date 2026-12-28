@@ -182,6 +182,7 @@ pub enum RpcRequest {
         #[serde(default)]
         payload_json: String,
     },
+    FileUploadStream { metadata: serde_json::Value },
     /// Streaming chat turn over an encrypted `animus/rpc/2` QUIC stream.
     #[serde(alias = "client_chat_stream_v2")]
     ClientChatStream {
@@ -198,6 +199,7 @@ impl RpcRequest {
     pub fn required_scope(&self) -> PeerScope {
         match self {
             RpcRequest::GetMyGrants | RpcRequest::GetCapabilities => PeerScope::Capabilities,
+            RpcRequest::FileUploadStream { .. } => PeerScope::FileReceive,
             RpcRequest::ClientChatStream { .. } => PeerScope::ClientChat,
             RpcRequest::ClientCall { action, .. } => match action.as_str() {
                 "get_node_info" => PeerScope::Capabilities,

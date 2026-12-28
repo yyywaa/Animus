@@ -30,6 +30,8 @@ use super::protocol::{
 use super::territory::{AuthResult, TerritoryPolicyStore};
 use super::users::TrustedUserStore;
 
+mod upload;
+
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const CLAIM_RENEW_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
 
@@ -64,6 +66,13 @@ pub trait ClientRpcHandler: Send + Sync {
         action: &'a str,
         payload_json: &'a str,
     ) -> BoxFuture<'a, Result<String, String>>;
+
+    fn stream_attachment<'a>(
+        &'a self, _caller: &'a CallerIdentity, _metadata: &'a serde_json::Value,
+        _staged: Option<(&'a str, Uuid)>,
+    ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
+        Box::pin(async { Err("Attachment handler unavailable".into()) })
+    }
 
     fn handle_chat_stream<'a>(
         &'a self,
@@ -307,6 +316,7 @@ impl P2pNode {
             Arc::new(RwLock::new(None));
 
         let accept_ctx = ServerAcceptContext {
+            uploads: upload::Active::default(),
             endpoint: endpoint.clone(),
             device_id: device_id.clone(),
             local_endpoint_id: endpoint.id().to_string(),
@@ -758,6 +768,7 @@ impl P2pNode {
 
 #[derive(Clone)]
 struct ServerAcceptContext {
+    uploads: upload::Active,
     endpoint: Endpoint,
     device_id: String,
     local_endpoint_id: String,
@@ -922,6 +933,13 @@ async fn handle_incoming_connection(ctx: ServerAcceptContext, incoming: iroh::en
         code: "bad_request".to_string(),
         message: format!("invalid RPC JSON: {e}"),
     });
+
+    if let Ok(RpcRequest::FileUploadStream { metadata }) = parsed_req {
+        upload::receive(&ctx, &caller, metadata, &mut recv, &mut send, recv_cipher, send_cipher).await;
+        let _ = send.finish();
+        let _ = tokio::time::timeout(Duration::from_secs(30), conn.closed()).await;
+        return;
+    }
 
     if let Ok(RpcRequest::ClientChatStream {
         request_id,
@@ -1302,9 +1320,9 @@ async fn dispatch_request(
             payload_json,
         } => dispatch_client_call(ctx, caller, &action, &payload_json, client_handler).await,
 
-        RpcRequest::ClientChatStream { .. } => RpcResponse::Error {
+        RpcRequest::FileUploadStream { .. } | RpcRequest::ClientChatStream { .. } => RpcResponse::Error {
             code: "bad_request".to_string(),
-            message: "ClientChatStream must be handled on the streaming path".to_string(),
+            message: "Stream request must be handled on the streaming path".to_string(),
         },
     }
 }
