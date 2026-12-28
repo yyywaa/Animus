@@ -1,3 +1,4 @@
+pub mod upload;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::future::Future;

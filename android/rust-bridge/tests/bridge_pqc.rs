@@ -161,7 +161,8 @@ async fn bridge_connects_over_animus_rpc_2_with_3_msg_pq_ake_and_streams_chat() 
         .bind()
         .await
         .unwrap();
-    let host_addr = host_ep.addr();
+    let port = host_ep.bound_sockets().into_iter().find(|a| a.is_ipv4()).unwrap().port();
+    let host_addr = iroh::EndpointAddr::new(host_ep.id()).with_ip_addr(([127, 0, 0, 1], port).into());
     let char_uuid = Uuid::now_v7();
     let exp_id = Uuid::now_v7();
     let owner_pk_srv = owner_pk.clone();

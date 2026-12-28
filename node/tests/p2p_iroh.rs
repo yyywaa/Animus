@@ -3262,3 +3262,151 @@ fn phone_rpc_scope_checks() {
     ).unwrap();
     assert!(can_attach());
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn android_upload_stream_resumes_and_replays_receipt() {
+    use animus_iroh::{BridgeIdentityStore, upload::upload_file};
+    use animus_node::runtime::{P2pRelayMode, P2pSettings};
+    let dir = TempDir::new("upload-host");
+    let phone_dir = TempDir::new("upload-android");
+    let paths = DataPaths::from_root(&dir.path);
+    let (vault, store) = open_test_vault_and_store(&paths, 0x63);
+    let owner = vault.read().unwrap().user_signing_key().unwrap().clone();
+    let id = make_identity(&paths.device_key, &owner, DeviceTrustTier::FullTerritory);
+    let users = TrustedUserStore::load_or_empty(paths.root().join("users.json")).unwrap();
+    users
+        .upsert_verified("owner", owner.verify_key().clone(), now_ms())
+        .unwrap();
+    let territory =
+        TerritoryPolicyStore::load_or_empty(paths.root().join("territory.json")).unwrap();
+    territory
+        .set_inbound_rule(
+            owner.user_id(),
+            None,
+            CharacterTarget::AnyOfOwner,
+            [PeerScope::ClientChat],
+        )
+        .unwrap();
+    let port = std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let host = P2pNode::start_with_settings(
+        "host",
+        &paths.device_key,
+        id,
+        users,
+        territory.clone(),
+        Some(store.clone()),
+        Some(vault),
+        PluginRegistry::new(),
+        None,
+        &P2pSettings {
+            udp_port: Some(port),
+            relay_mode: P2pRelayMode::Disabled,
+            relay_url: None,
+        },
+    )
+    .await
+    .unwrap();
+    let _api = ApiState::new(
+        paths,
+        store.clone(),
+        PluginRegistry::new(),
+        NodeConfig::default_for_root(dir.path.clone()),
+    )
+    .with_p2p(host.clone());
+    let addr = iroh::EndpointAddr::new(host.endpoint_addr().id)
+        .with_ip_addr(([127, 0, 0, 1], port).into());
+    let mut phone = BridgeIdentityStore::load_or_create(&phone_dir.path).unwrap();
+    let device = phone.device_identity();
+    let delegation = DeviceDelegation::sign(
+        &owner,
+        device.device_id,
+        device.device_sig_pk,
+        device.device_kem_pk,
+        DeviceTrustTier::StandardDevice,
+        now_ms() - 1000,
+        Some(now_ms() + 86400000),
+    )
+    .unwrap();
+    phone
+        .upsert_trusted_user("owner", owner.verify_key().clone(), true, now_ms())
+        .unwrap();
+    phone
+        .import_device_delegation(delegation, now_ms())
+        .unwrap();
+    let ep = Endpoint::builder(presets::Minimal)
+        .secret_key(phone.iroh_secret_key().clone())
+        .relay_mode(RelayMode::Disabled)
+        .bind()
+        .await
+        .unwrap();
+    let file = phone_dir.path.join("photo");
+    let data = (0..8 * 1024 * 1024 + 7)
+        .map(|i| (i % 251) as u8)
+        .collect::<Vec<_>>();
+    fs::write(&file, &data).unwrap();
+    let open = || fs::File::open(&file).unwrap();
+    let meta = json!({"name":"photo.jpg","chat":true,"transfer_id":Uuid::new_v4(),"mime_type":"image/jpeg"});
+    let err = upload_file(&ep, &phone, addr.clone(), open(), meta.clone(), |_, _| true)
+        .await
+        .unwrap_err();
+    assert!(err.contains("file_receive"), "{err}");
+    territory
+        .set_inbound_rule(
+            owner.user_id(),
+            None,
+            CharacterTarget::AnyOfOwner,
+            [PeerScope::ClientChat, PeerScope::FileReceive],
+        )
+        .unwrap();
+    let err = upload_file(
+        &ep,
+        &phone,
+        addr.clone(),
+        open(),
+        meta.clone(),
+        |sent, _| sent == 0,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err, "Cancelled");
+    let mut offsets = vec![];
+    let result = upload_file(
+        &ep,
+        &phone,
+        addr.clone(),
+        open(),
+        meta.clone(),
+        |sent, _| {
+            offsets.push(sent);
+            true
+        },
+    )
+    .await
+    .unwrap();
+    assert!(offsets[0] >= 512 * 1024, "expected a durable resume cursor: {offsets:?}");
+    assert_eq!(
+        fs::read(result["attachment"]["path"].as_str().unwrap()).unwrap(),
+        data
+    );
+    let replay = upload_file(&ep, &phone, addr.clone(), open(), meta, |sent, total| {
+        assert!(sent == 0 || sent == total);
+        true
+    })
+    .await
+    .unwrap();
+    assert_eq!(replay, result);
+    assert!(store.files().await.unwrap().is_empty());
+    fs::write(&file, []).unwrap();
+    let empty = json!({"name":"empty.bin","chat":false,"transfer_id":Uuid::new_v4()});
+    upload_file(&ep, &phone, addr, open(), empty, |_, _| true)
+        .await
+        .unwrap();
+    assert_eq!(store.files().await.unwrap()[0].size, 0);
+    ep.close().await;
+    host.shutdown().await;
+}
