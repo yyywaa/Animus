@@ -198,7 +198,7 @@ pub async fn save_account(
     if plugin_id.trim().is_empty() || account.id.trim().is_empty() {
         return Err("Plugin and account ids are required".into());
     }
-    let (devices, denied) = list_devices_detail(state).await;
+    let (devices, _denied) = list_devices_detail(state).await;
     let local_key = local_key(state);
 
     // Any device still registered in this owner's territory is trusted enough
@@ -222,23 +222,6 @@ pub async fn save_account(
                 .map(|device| device.device_id),
         );
     }
-    // A same-owner device we cannot read or have never seen may still hold
-    // this account: never treat it as absent from the member set.
-    let mut unknown_devices: BTreeSet<String> = BTreeSet::new();
-    for device in &devices {
-        if !device.online && !device.last_known {
-            unknown_devices.insert(device.key.clone());
-        }
-    }
-    for key in &known {
-        if denied.contains(key) {
-            continue;
-        }
-        if !devices.iter().any(|device| &device.key == key) {
-            unknown_devices.insert(key.clone());
-        }
-    }
-
     let mut holders: Vec<OnlineHolder> = Vec::new();
     for device in devices.iter() {
         let Some(record) = device.plugins.iter().find(|p| p.id == plugin_id) else {
@@ -305,10 +288,7 @@ pub async fn save_account(
         .map(|holder| (holder.key.as_str(), holder))
         .collect();
     let mut statuses: BTreeMap<String, SaveStatus> = BTreeMap::new();
-    let mut blocked = !unknown_devices.is_empty();
-    for key in &unknown_devices {
-        statuses.insert(key.clone(), SaveStatus::Unknown);
-    }
+    let mut blocked = false;
     for member in &members {
         let Some(device) = devices.iter().find(|device| &device.key == member) else {
             statuses.insert(member.clone(), SaveStatus::Unknown);
