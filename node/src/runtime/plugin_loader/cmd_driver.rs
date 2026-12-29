@@ -67,6 +67,13 @@ impl CommandPluginCapability {
     }
 }
 
+fn redact_secret(text: &str, secret: Option<&str>) -> String {
+    match secret {
+        Some(secret) if !secret.is_empty() => text.replace(secret, "[redacted]"),
+        _ => text.to_string(),
+    }
+}
+
 fn shell_escape(arg: &str) -> String {
     if arg.is_empty() {
         return "''".to_string();
@@ -132,6 +139,7 @@ impl HostCapability for CommandPluginCapability {
             });
         }
         let payload = payload.to_string();
+        let runtime_token = self.runtime.as_ref().map(|runtime| runtime.token.clone());
         let guardrails = self.guardrails.clone();
         let timeout = self.timeout;
         let tool_name = self.spec.name.clone();
@@ -183,7 +191,10 @@ impl HostCapability for CommandPluginCapability {
             }).await.map_err(|_| format!("command plugin `{tool_name}` timed out after {timeout:?}. Verify delivery before retrying."))??;
 
             if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                let stderr = redact_secret(
+                    String::from_utf8_lossy(&output.stderr).trim(),
+                    runtime_token.as_deref(),
+                );
                 return Err(format!(
                     "command plugin `{tool_name}` exited with {}: {}",
                     output.status,
@@ -195,7 +206,10 @@ impl HostCapability for CommandPluginCapability {
                 ));
             }
 
-            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            let stdout = redact_secret(
+                String::from_utf8_lossy(&output.stdout).trim(),
+                runtime_token.as_deref(),
+            );
             if stdout.is_empty() {
                 return Ok(Value::Null);
             }

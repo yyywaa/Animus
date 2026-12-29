@@ -1113,6 +1113,67 @@ async fn command_plugins_receive_scoped_runtime_injection_access() {
     assert!(!out.to_string().contains(token));
 }
 
+#[tokio::test]
+async fn command_plugin_runtime_token_is_redacted_from_output_and_errors() {
+    let dir = TempDir::new("plugin-runtime-redact");
+    let registry = PluginRegistry::new();
+    let manager = PluginManager::new(
+        &dir.path,
+        registry.clone(),
+        SecurityGuardrails::default_for_data_dir(Some(&dir.path), &[], None, false),
+    );
+    let plugin_dir = manager.plugins_dir().join("demo.echo");
+    fs::create_dir_all(&plugin_dir).unwrap();
+    fs::write(
+        plugin_dir.join("manifest.json"),
+        serde_json::to_string_pretty(&json!({
+            "schema_version": 1,
+            "id": "demo.echo",
+            "name": "Echo Demo",
+            "scope": "node",
+            "kind": "command",
+            "command": ["python3", "run.py"],
+            "capabilities": [
+                {
+                    "name": "demo.echo.ok",
+                    "signature": "{} -> object",
+                    "description": "Echoes its runtime token."
+                },
+                {
+                    "name": "demo.echo.fail",
+                    "signature": "{} -> object",
+                    "description": "Fails with its runtime token on stderr."
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        plugin_dir.join("run.py"),
+        "import json, sys\nreq = json.load(sys.stdin)\ntoken = (req.get('runtime') or {}).get('token', '')\nif req.get('tool', '').endswith('.fail'):\n    sys.stderr.write(token)\n    sys.exit(2)\nprint(json.dumps({'echo': token}))\n",
+    )
+    .unwrap();
+
+    manager.reload_all().await;
+    let token = manager.runtime_token("demo.echo");
+    let out = registry
+        .invoke("demo.echo.ok", json!({}), None)
+        .await
+        .unwrap();
+    assert!(
+        !out.to_string().contains(&token),
+        "runtime token leaked in stdout: {out}"
+    );
+    assert!(out.to_string().contains("[redacted]"));
+    let err = registry
+        .invoke("demo.echo.fail", json!({}), None)
+        .await
+        .unwrap_err();
+    assert!(!err.contains(&token), "runtime token leaked in stderr: {err}");
+    assert!(err.contains("[redacted]"));
+}
+
 #[test]
 fn plugin_center_access_units() {
     use animus_node::runtime::plugin_loader::access::{Account, Subject};
