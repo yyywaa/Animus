@@ -12,6 +12,7 @@
     "typecheck": "tsc --noEmit && tsc -p tsconfig.electron.json --noEmit",
     "start": "pnpm build && electron .",
     "test:sharing": "pnpm build && node tests/sharing.e2e.cjs",
+    "test:qq": "pnpm build && node tests/qq-login.e2e.cjs",
     "test": "node --test tests/*.test.ts"
   },
   "dependencies": {

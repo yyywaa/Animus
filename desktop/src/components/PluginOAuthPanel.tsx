@@ -371,6 +371,7 @@ export const PluginOAuthPanel: React.FC<PluginOAuthPanelProps> = ({
                 autoComplete="off"
                 required={field.required}
                 placeholder={field.placeholder}
+                aria-label={field.label}
                 value={credentialValues[field.key] ?? ""}
                 disabled={busy}
                 onChange={(e) =>
@@ -409,6 +410,7 @@ export const PluginOAuthPanel: React.FC<PluginOAuthPanelProps> = ({
                 autoComplete="off"
                 required={field.required}
                 placeholder={field.placeholder}
+                aria-label={field.label}
                 value={credentialValues[field.key] ?? ""}
                 disabled={busy}
                 onChange={(e) =>
@@ -447,7 +449,7 @@ export const PluginOAuthPanel: React.FC<PluginOAuthPanelProps> = ({
           <div className="text-[10px] text-[var(--fg-muted)] text-center">{qrStageText}</div>
           {qr.qrUrl && (
             <>
-              <div className="flex justify-center bg-white p-2 rounded border border-[var(--border)]">
+              <div className="flex justify-center bg-white p-2 rounded border border-[var(--border)]" data-qr-url={qr.qrUrl}>
                 <QRCodeSVG value={qr.qrUrl} size={220} level="M" marginSize={4} />
               </div>
               <div className="text-[10px] text-[var(--fg-muted)] text-center">{labels.qrWaiting}</div>

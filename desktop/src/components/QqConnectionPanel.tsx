@@ -162,6 +162,7 @@ export const QqConnectionPanel: React.FC<QqConnectionPanelProps> = ({
           <span className="text-[10px] text-[var(--fg-muted)]">{labels.endpoint}</span>
           <input
             type="text"
+            aria-label={labels.endpoint}
             value={endpoint}
             disabled={busy}
             onChange={(event) => setEndpoint(event.target.value)}
@@ -173,6 +174,7 @@ export const QqConnectionPanel: React.FC<QqConnectionPanelProps> = ({
           <input
             type="password"
             autoComplete="off"
+            aria-label={labels.token}
             value={token}
             disabled={busy}
             placeholder={configuredToken ? labels.keepToken : ""}
@@ -209,6 +211,7 @@ export const QqConnectionPanel: React.FC<QqConnectionPanelProps> = ({
             <span className="text-[10px] text-[var(--fg-muted)]">{labels.signApiUrl}</span>
             <input
               type="text"
+              aria-label={labels.signApiUrl}
               value={signApiUrl}
               disabled={busy}
               onChange={(event) => setSignApiUrl(event.target.value)}
@@ -219,6 +222,7 @@ export const QqConnectionPanel: React.FC<QqConnectionPanelProps> = ({
             <span className="text-[10px] text-[var(--fg-muted)]">{labels.protocolVersion}</span>
             <input
               type="text"
+              aria-label={labels.protocolVersion}
               value={protocolVersion}
               disabled={busy}
               onChange={(event) => setProtocolVersion(event.target.value)}
