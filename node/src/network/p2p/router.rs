@@ -4,7 +4,7 @@ use iroh::{EndpointAddr, EndpointId};
 use serde_json::{Value, json};
 
 use crate::runtime::{
-    BoxFuture, CapabilitySpec, HostCapability, PluginRegistry, RemoteToolRouter,
+    BoxFuture, CapabilitySpec, HostCapability, PluginRegistry, QqStep, RemoteToolRouter,
 };
 use crate::runtime::plugin_loader::access::Candidate;
 use uuid::Uuid;
@@ -90,6 +90,49 @@ impl RemoteToolRouter for IrohRemoteRouter {
                 }
             }
             rows
+        })
+    }
+
+    fn invoke_qq_step<'a>(
+        &'a self,
+        device_ref: &'a str,
+        actor: Uuid,
+        step: QqStep,
+        tool_name: &'a str,
+        args: Value,
+    ) -> BoxFuture<'a, Result<Value, String>> {
+        let node = self.node.clone();
+        let device_ref = device_ref.to_string();
+        let tool_name = tool_name.to_string();
+        Box::pin(async move {
+            let target = resolve_target_addr(&node, &device_ref)?;
+            let response = tokio::time::timeout(
+                std::time::Duration::from_secs(60),
+                node.call_peer(
+                    target,
+                    RpcRequest::ClientCall {
+                        action: "plugin_qq_step".into(),
+                        payload_json: json!({
+                            "character_uuid": actor,
+                            "step": step,
+                            "tool_name": tool_name,
+                            "args": args,
+                        })
+                        .to_string(),
+                    },
+                ),
+            )
+            .await
+            .map_err(|_| "QQ step timed out; delivery may have happened, do not resend".to_string())?
+            .map_err(|e| format!("QQ step failed: {e}"))?;
+            match response {
+                RpcResponse::ClientJson { body_json } => serde_json::from_str(&body_json)
+                    .map_err(|e| format!("invalid QQ step response: {e}")),
+                RpcResponse::Error { code, message } => {
+                    Err(format!("remote `{device_ref}` QQ error ({code}): {message}"))
+                }
+                other => Err(format!("unexpected QQ step response: {other:?}")),
+            }
         })
     }
 

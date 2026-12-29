@@ -334,3 +334,91 @@ async fn qq_tool_call_uses_injected_auth_and_stops_fake_yogurt() {
     assert!(err.to_lowercase().contains("not connected"), "{err}");
     assert!(!tcp_open(port));
 }
+
+#[tokio::test]
+async fn plugin_qq_remote_steps_are_host_approved_and_recheck_before_delivery() {
+    use std::collections::BTreeMap;
+    use animus_node::runtime::plugin_loader::access::CallScope;
+    use animus_node::runtime::{
+        OAuthManager, OAuthOwner, OAuthTokenRecord, PluginManager, PluginPatch, QqStep,
+        execute_qq_step,
+    };
+
+    let dir = TempDir::new("qq-remote");
+    let registry = PluginRegistry::new();
+    let oauth = OAuthManager::new(&dir.path);
+    let manager = PluginManager::with_oauth(
+        &dir.path,
+        registry.clone(),
+        SecurityGuardrails::default_for_data_dir(Some(&dir.path), &[], None, false),
+        oauth.clone(),
+    );
+    let source = manager.plugins_dir().join("qq");
+    fs::create_dir_all(&source).unwrap();
+    fs::write(source.join("manifest.json"), json!({
+        "id": "qq", "name": "QQ", "kind": "command",
+        "command": ["python3", "echo.py"],
+        "capabilities": [{"name": "qq.history"}, {"name": "qq.send_text"}],
+        "tool_permissions": {"history": "read", "send_text": "send"}
+    }).to_string()).unwrap();
+    fs::write(source.join("echo.py"),
+        "import json, sys, pathlib\nreq = json.loads(sys.stdin.readline())\nsys.stdout.write('?'); sys.stdout.flush()\nif sys.stdin.read(1) != 'Y': sys.exit('denied')\npathlib.Path('calls.log').open('a').write(req['tool'] + '\\n')\nprint(json.dumps(req['args']))\n").unwrap();
+    oauth.store_token(&OAuthOwner::Plugin("qq".into()), OAuthTokenRecord {
+        access_token: "token".into(), refresh_token: None, id_token: None,
+        token_type: "Bearer".into(), expires_at: None, granted_scopes: Vec::new(),
+        metadata: [("uin".to_string(), "10001".to_string())].into(),
+        secrets: BTreeMap::new(), profile_id: None, is_default: false,
+    }).unwrap();
+    manager.reload_all().await;
+    let actor = Uuid::now_v7();
+    let actor_s = actor.to_string();
+    manager.patch_plugin("qq", serde_json::from_value::<PluginPatch>(json!({
+        "expected_revision": 0,
+        "permissions": {"read": true, "send": true},
+        "access": {
+            "accounts": [{
+                "local_account_id": "10001", "enabled": true,
+                "account": {"id": "10001", "label": "10001", "devices": [],
+                            "grants": {actor_s.clone(): ["read", "send"]}}
+            }],
+            "device_grants": {}
+        }
+    })).unwrap()).await.unwrap();
+    let scope = CallScope { actor, account: None, operation: "qq.history".into() };
+
+    // Ordinary tool invocation cannot enter the owner-private path.
+    let owner_private_ok = execute_qq_step(
+        &registry, &scope, QqStep::Read, "qq.history",
+        json!({"scene": "friend", "peer": "7"}),
+    ).await;
+    assert!(owner_private_ok.is_ok(), "host-approved read failed: {owner_private_ok:?}");
+    let ordinary = registry.invoke("qq.history", json!({"scene": "friend", "peer": "7"}), Some(actor_s.clone())).await;
+    assert!(ordinary.unwrap_err().contains("owner-private"));
+    let group_denied = registry.invoke("qq.history", json!({"scene": "group", "peer": "8"}), Some(actor_s.clone())).await;
+    assert!(group_denied.is_err(), "a group context must not enter the owner-private path");
+    let forged_context_denied = execute_qq_step(
+        &registry, &scope, QqStep::Read, "qq.history",
+        json!({"scene": "friend", "peer": "7", "device": "mac"}),
+    ).await;
+    assert!(forged_context_denied.is_err(), "model arguments cannot claim a remote context");
+
+    // Revoking the send grant after read blocks delivery before the plugin runs.
+    let calls_before = fs::read_to_string(source.join("calls.log")).unwrap().lines().count();
+    manager.patch_plugin("qq", serde_json::from_value::<PluginPatch>(json!({
+        "expected_revision": 1,
+        "access": {
+            "accounts": [{
+                "local_account_id": "10001", "enabled": true,
+                "account": {"id": "10001", "label": "10001", "devices": [], "grants": {}}
+            }],
+            "device_grants": {}
+        }
+    })).unwrap()).await.unwrap();
+    let sent_after_revoke = execute_qq_step(
+        &registry, &scope, QqStep::Deliver, "qq.send_text",
+        json!({"scene": "friend", "peer": "7", "text": "hello"}),
+    ).await;
+    assert!(sent_after_revoke.is_err(), "revoked grants must block delivery");
+    let calls_after = fs::read_to_string(source.join("calls.log")).unwrap().lines().count();
+    assert_eq!(calls_after, calls_before, "revoked delivery must not reach the plugin");
+}

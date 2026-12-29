@@ -114,6 +114,17 @@ pub trait RemoteToolRouter: Send + Sync {
     ) -> BoxFuture<'a, Vec<Candidate>> {
         Box::pin(async { Vec::new() })
     }
+    /// Deliver one owner-private QQ read or send step to the selected device.
+    fn invoke_qq_step<'a>(
+        &'a self,
+        _device: &'a str,
+        _actor: Uuid,
+        _step: super::qq::QqStep,
+        _tool_name: &'a str,
+        _args: Value,
+    ) -> BoxFuture<'a, Result<Value, String>> {
+        Box::pin(async { Err("QQ steps are not supported by this router".into()) })
+    }
 }
 
 /// Hot-pluggable capability registry.
@@ -123,6 +134,7 @@ pub trait RemoteToolRouter: Send + Sync {
 pub struct PluginRegistry {
     // Set only on the per-turn clone or after bilateral RPC authorization.
     pub(super) actor_uuid: Option<Uuid>,
+    pub(super) qq_remote_step: bool,
     pub(crate) webhook_delivery: bool,
     desktop_actor: Option<Uuid>,
     pub(super) qq_turn: Option<Arc<super::qq::QqTurn>>,
@@ -467,8 +479,16 @@ impl PluginRegistry {
                 continue;
             };
             let operation = entry.operation.clone();
+            // Representing a referenced message or post also requires read access.
+            let required: Vec<&str> = match name.as_str() {
+                "qq.reply" => vec![operation.as_str(), "read"],
+                "qq.comment" => vec![operation.as_str(), "space"],
+                _ => vec![operation.as_str()],
+            };
             if policy.accounts.is_empty() {
-                let allowed = policy.device_grants.allows(actor, &operation);
+                let allowed = required
+                    .iter()
+                    .all(|op| policy.device_grants.allows(actor, op));
                 rows.entry((entry.plugin_id.clone(), None, None))
                     .or_insert_with(|| Candidate {
                         device: device.to_string(),
@@ -479,12 +499,18 @@ impl PluginRegistry {
                         ready: true,
                         allowed,
                         capable: true,
-                        operations: allowed.then(|| operation.clone()).into_iter().collect(),
+                        operations: if allowed {
+                            required.iter().map(|op| op.to_string()).collect()
+                        } else {
+                            BTreeSet::new()
+                        },
                     });
             } else {
                 for binding in &policy.accounts {
-                    let allowed =
-                        binding.enabled && binding.account.grants.allows(actor, &operation);
+                    let allowed = binding.enabled
+                        && required
+                            .iter()
+                            .all(|op| binding.account.grants.allows(actor, op));
                     let key = (
                         entry.plugin_id.clone(),
                         Some(binding.account.id.clone()),
@@ -503,7 +529,8 @@ impl PluginRegistry {
                     });
                     if allowed {
                         row.allowed = true;
-                        row.operations.insert(operation.clone());
+                        row.operations
+                            .extend(required.iter().map(|op| op.to_string()));
                     }
                     row.ready &= binding.enabled;
                 }
@@ -535,7 +562,7 @@ impl PluginRegistry {
         } else {
             cid_from_runtime
         };
-        if tool_name.starts_with("qq.") && (self.qq_turn.is_none() || args.get("device").is_some()) {
+        if tool_name.starts_with("qq.") && !self.qq_remote_step && self.qq_turn.is_none() {
             return Err("QQ requires a local owner-private turn".into());
         }
         let target_device = args
@@ -574,7 +601,7 @@ impl PluginRegistry {
         let mut routed_locally = false;
         if let (Some(router), Some(actor)) = (router.as_ref(), actor)
             && local_managed != Some(false)
-            && !tool_name.starts_with("qq.")
+            && !self.qq_remote_step
             && !self.webhook_delivery
             && !super::tools::desktop::is_desktop_tool(tool_name)
         {
@@ -606,6 +633,15 @@ impl PluginRegistry {
                     object.insert("account".into(), Value::String(account));
                 }
                 if route.device != local_key {
+                    if tool_name.starts_with("qq.") {
+                        let turn = self
+                            .qq_turn
+                            .clone()
+                            .ok_or("QQ owner turn unavailable")?;
+                        return turn
+                            .invoke_remote(Arc::clone(router), &route.device, tool_name, args, || true)
+                            .await;
+                    }
                     return router
                         .invoke_remote(&route.device, tool_name, args, cid_from_runtime)
                         .await;
@@ -699,7 +735,7 @@ impl PluginRegistry {
                 }
             }
         }
-        if tool_name.starts_with("qq.") {
+        if tool_name.starts_with("qq.") && !self.qq_remote_step {
             return self.qq_turn.as_ref().ok_or("QQ owner turn unavailable")?
                 .invoke(&capability, tool_name, args, || {
                     lookup().is_ok_and(|(current, _, _)| Arc::ptr_eq(&current, &capability))

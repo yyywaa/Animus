@@ -1544,7 +1544,7 @@ async fn dispatch_client_call(
         };
     }
 
-    if matches!(action, "plugin_center" | "plugin_route")
+    if matches!(action, "plugin_center" | "plugin_route" | "plugin_qq_step")
         && (caller.user_id != ctx.identity.delegation.user_id
             || ctx.identity.delegation.tier != DeviceTrustTier::FullTerritory)
     {
@@ -1569,7 +1569,12 @@ async fn dispatch_client_call(
         }
     } else if matches!(
         action,
-        "get_node_info" | "list_characters" | "create_character" | "plugin_center" | "plugin_route"
+        "get_node_info"
+            | "list_characters"
+            | "create_character"
+            | "plugin_center"
+            | "plugin_route"
+            | "plugin_qq_step"
     ) {
         if ctx.territory.check_user_device_scope(&caller.user_id, &caller.device_id, required)
             != AuthResult::Allowed

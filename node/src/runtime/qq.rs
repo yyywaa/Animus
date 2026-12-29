@@ -1,5 +1,6 @@
-//! Only a local owner turn can operate the account. Literal sends use send
-//! permissions. The memory switch controls the isolated composer only.
+//! Only a verified owner-private turn can operate the account. Reads and
+//! deliveries may run on another same-owner device as host-approved steps;
+//! private memory and experience writes stay on the initiating node.
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -7,6 +8,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::Value;
 use uuid::Uuid;
 
+use serde::{Deserialize, Serialize};
+use super::plugin::{PluginRegistry, RemoteToolRouter};
+use super::plugin_loader::access::CallScope;
 use super::{HostCapability, LlmProvider, ModelRequest};
 use crate::core::{
     ContextItem, ContextRole, CoreState, EventEnvelope, EventPayload, ExperienceCategory,
@@ -22,18 +26,74 @@ pub(super) struct QqTurn {
     pub model: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QqStep {
+    Read,
+    Deliver,
+}
+
+fn first_step(name: &str) -> QqStep {
+    match name {
+        "qq.send_text" | "qq.react" | "qq.mark_read" | "qq.recall" => QqStep::Deliver,
+        _ => QqStep::Read,
+    }
+}
+
+enum QqTarget<'a> {
+    Local { cap: &'a Arc<dyn HostCapability> },
+    Remote { router: &'a Arc<dyn RemoteToolRouter>, device: &'a str },
+}
+
 impl QqTurn {
     pub async fn invoke(
         &self,
         cap: &Arc<dyn HostCapability>,
         name: &str,
-        mut args: Value,
+        args: Value,
         still_enabled: impl Fn() -> bool + Send + Sync,
     ) -> Result<Value, String> {
+        self.run(name, args, &still_enabled, QqTarget::Local { cap }).await
+    }
+
+    pub async fn invoke_remote(
+        &self,
+        router: Arc<dyn RemoteToolRouter>,
+        device: &str,
+        name: &str,
+        args: Value,
+        still_enabled: impl Fn() -> bool + Send + Sync,
+    ) -> Result<Value, String> {
+        self.run(
+            name,
+            args,
+            &still_enabled,
+            QqTarget::Remote { router: &router, device },
+        )
+        .await
+    }
+
+    async fn run<F>(
+        &self,
+        name: &str,
+        mut args: Value,
+        still_enabled: &F,
+        target: QqTarget<'_>,
+    ) -> Result<Value, String>
+    where
+        F: Fn() -> bool + Send + Sync,
+    {
         if !args.is_object() || args.get("_generated").is_some() {
             return Err("invalid QQ arguments".into());
         }
-        let result = cap.invoke_checked(args.clone(), &still_enabled).await?;
+        let result = match &target {
+            QqTarget::Local { cap } => cap.invoke_checked(args.clone(), still_enabled).await?,
+            QqTarget::Remote { router, device } => {
+                router
+                    .invoke_qq_step(device, self.character, first_step(name), name, args.clone())
+                    .await?
+            }
+        };
         let rows = match name {
             "qq.history" => result["messages"].as_array().map(Vec::as_slice),
             "qq.moods" | "qq.feed" => result.as_array().map(Vec::as_slice),
@@ -59,7 +119,7 @@ impl QqTurn {
         if !still_enabled() {
             return Err("QQ permissions changed while reading".into());
         }
-        let input = reply_input(&state, &result, cap.allows_owner_memory())?;
+        let input = reply_input(&state, &result, target.allows_owner_memory())?;
         drop(state);
         let output = self
             .llm
@@ -90,8 +150,66 @@ impl QqTurn {
             return Err("QQ permissions changed while composing. Nothing sent.".into());
         }
         args["_generated"] = Value::String(text);
-        cap.invoke_checked(args, &still_enabled).await
+        match &target {
+            QqTarget::Local { cap } => cap.invoke_checked(args, still_enabled).await,
+            QqTarget::Remote { router, device } => {
+                router
+                    .invoke_qq_step(device, self.character, QqStep::Deliver, name, args)
+                    .await
+            }
+        }
     }
+}
+
+impl QqTarget<'_> {
+    fn allows_owner_memory(&self) -> bool {
+        match self {
+            QqTarget::Local { cap } => cap.allows_owner_memory(),
+            // A remote target never receives private memory from the caller.
+            QqTarget::Remote { .. } => false,
+        }
+    }
+}
+
+/// Execute one host-approved QQ step on the device that owns the account.
+/// Only the dedicated same-owner RPC sets `qq_remote_step`; ordinary tool
+/// invocations remain gated by the local owner-private turn.
+pub async fn execute_qq_step(
+    registry: &PluginRegistry,
+    scope: &CallScope,
+    step: QqStep,
+    tool_name: &str,
+    args: Value,
+) -> Result<Value, String> {
+    if !tool_name.starts_with("qq.") {
+        return Err("invalid QQ step".into());
+    }
+    if args.get("device").is_some()
+        || args.get("owner_private").is_some()
+        || args.get("private").is_some()
+    {
+        return Err("QQ step arguments cannot choose a device or context".into());
+    }
+    match (step, tool_name) {
+        (QqStep::Read, "qq.reply" | "qq.comment") if args.get("_generated").is_some() => {
+            return Err("invalid QQ read step".into());
+        }
+        (QqStep::Deliver, "qq.reply" | "qq.comment")
+            if args
+                .get("_generated")
+                .and_then(Value::as_str)
+                .is_none_or(|text| text.trim().is_empty()) =>
+        {
+            return Err("invalid QQ deliver step".into());
+        }
+        _ => {}
+    }
+    let mut registry = registry.clone();
+    registry.actor_uuid = Some(scope.actor);
+    registry.qq_remote_step = true;
+    registry
+        .invoke_in_experience(tool_name, args, Some(scope.actor.to_string()), None)
+        .await
 }
 
 fn speaker(row: &Value) -> Option<String> {

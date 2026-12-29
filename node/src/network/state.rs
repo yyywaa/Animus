@@ -2310,6 +2310,33 @@ impl ClientRpcHandler for ApiState {
                     let rows = self.plugins.route_candidates(tool_name, actor, &key, &label, true);
                     serde_json::to_value(rows).map_err(|e| e.to_string())?
                 }
+                "plugin_qq_step" => {
+                    let actor = payload["character_uuid"]
+                        .as_str()
+                        .and_then(|raw| Uuid::parse_str(raw).ok())
+                        .ok_or_else(|| "invalid character_uuid".to_string())?;
+                    let step: crate::runtime::QqStep = serde_json::from_value(
+                        payload["step"].clone(),
+                    )
+                    .map_err(|_| "invalid QQ step".to_string())?;
+                    let tool_name = payload["tool_name"]
+                        .as_str()
+                        .filter(|name| name.starts_with("qq."))
+                        .ok_or_else(|| "invalid QQ tool".to_string())?;
+                    let scope = crate::runtime::plugin_loader::access::CallScope {
+                        actor,
+                        account: None,
+                        operation: tool_name.to_string(),
+                    };
+                    crate::runtime::execute_qq_step(
+                        &self.plugins,
+                        &scope,
+                        step,
+                        tool_name,
+                        payload["args"].clone(),
+                    )
+                    .await?
+                }
                 "get_node_info" => {
                     let cfg = self.config_snapshot();
                     let endpoint_id = self
