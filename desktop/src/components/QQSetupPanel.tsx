@@ -54,6 +54,7 @@ export const QQSetupPanel: React.FC<QQSetupPanelProps> = ({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [copied, setCopied] = useState(false);
+  const [reveal, setReveal] = useState(false);
   const external = record.settings?.managed === false;
   const previous = record.settings?.protocol === "onebot11" ? "onebot11" : "milky";
   const bound = String(record.settings?.bound_uin ?? expectedUin ?? "");
@@ -67,6 +68,7 @@ export const QQSetupPanel: React.FC<QQSetupPanelProps> = ({
     setToken("");
     setEndpoint("");
     setCopied(false);
+    setReveal(false);
   }, [record.id, record.revision]);
 
   function entry(kind: Screen, nextProtocol?: Protocol) {
@@ -130,6 +132,21 @@ export const QQSetupPanel: React.FC<QQSetupPanelProps> = ({
     setCopied(false);
   }
 
+  async function copyToken() {
+    if (!token) return;
+    try {
+      if (window.animusDesktop?.copyText) {
+        await window.animusDesktop.copyText(token);
+      } else {
+        await navigator.clipboard.writeText(token);
+      }
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1500);
+    } catch {
+      setError(t("复制失败", "Copy failed", "コピー失敗"));
+    }
+  }
+
   function form(nextProtocol: Protocol) {
     const onebot = nextProtocol === "onebot11";
     return (
@@ -182,33 +199,29 @@ export const QQSetupPanel: React.FC<QQSetupPanelProps> = ({
             "HTTP トークンを入力するか、生成してサーバーの Token 欄に貼り付けて起動します。管理パスワードは使用しないでください。",
           )}
         </p>
-        <input
-          className={input}
-          type="password"
-          aria-label="HTTP Token"
-          autoComplete="off"
-          value={token}
-          onChange={(e) => {
-            setToken(e.target.value);
-            setCopied(false);
-            setIdentity(null);
-          }}
-        />
+        <div className="flex gap-1.5">
+          <input
+            className={input}
+            type={reveal ? "text" : "password"}
+            aria-label="HTTP Token"
+            autoComplete="off"
+            value={token}
+            onChange={(e) => {
+              setToken(e.target.value);
+              setCopied(false);
+              setIdentity(null);
+            }}
+          />
+          <button type="button" className={button} disabled={!token} onClick={() => setReveal(v => !v)}>
+            {reveal ? t("隐藏", "Hide", "隠す") : t("显示", "Show", "表示")}
+          </button>
+          <button type="button" className={button} disabled={!token} onClick={() => void copyToken()}>
+            {copied ? t("已复制", "Copied", "コピー済み") : t("复制密钥", "Copy token", "トークンをコピー")}
+          </button>
+        </div>
         <div className="flex flex-wrap gap-2">
           <button type="button" className={button} onClick={generateToken}>
             {t("生成访问密钥", "Generate token", "トークンを生成")}
-          </button>
-          <button
-            type="button"
-            className={button}
-            disabled={!token}
-            onClick={() =>
-              void navigator.clipboard
-                .writeText(token)
-                .then(() => setCopied(true), () => setError(t("复制失败", "Copy failed", "コピー失敗")))
-            }
-          >
-            {copied ? "✓" : t("复制", "Copy", "コピー")}
           </button>
           <button
             type="button"

@@ -104,8 +104,11 @@ export const QqConnectionPanel: React.FC<QqConnectionPanelProps> = ({
         setToken(Array.from(crypto.getRandomValues(new Uint8Array(32)), b => b.toString(16).padStart(2, "0")).join(""));
         setIdentity(null); setCopied(false);
       }}>{t("生成访问密钥", "Generate token", "トークンを生成")}</button>
-      <button className={button} disabled={!token} onClick={() => void navigator.clipboard.writeText(token).then(() => setCopied(true), () => setError(t("复制失败", "Copy failed", "コピー失敗")))}>
-        {copied ? "✓" : t("复制", "Copy", "コピー")}
+      <button className={button} disabled={!token} onClick={() => void (window.animusDesktop?.copyText
+        ? window.animusDesktop.copyText(token)
+        : navigator.clipboard.writeText(token)
+      ).then(() => setCopied(true), () => setError(t("复制失败", "Copy failed", "コピー失敗")))}>
+        {copied ? "✓" : t("复制密钥", "Copy token", "トークンをコピー")}
       </button>
       <button className={button} disabled={!token.trim() || !endpoint.trim()} onClick={() => void check(false)}>{t("检查连接", "Check connection", "接続確認")}</button>
     </div>
