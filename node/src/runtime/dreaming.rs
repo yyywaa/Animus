@@ -982,6 +982,8 @@ impl DreamingEngine {
                                     output: "invalid tool arguments JSON".to_string(),
                                     is_error: true,
                                     attachments: Vec::new(),
+                                
+                                    receipts: Vec::new(),
                                 };
                                 if let Some(emit) = &config.emit_stream {
                                     emit(RuntimeStreamEvent::ToolFinished {
@@ -990,6 +992,7 @@ impl DreamingEngine {
                                         output: result.output.clone(),
                                         is_error: true,
                                         receipt: None,
+                                        receipts: Vec::new(),
                                     });
                                 }
                                 tool_results.push(result);
@@ -1009,6 +1012,8 @@ impl DreamingEngine {
                                     output,
                                     is_error: false,
                                     attachments: Vec::new(),
+                                
+                                    receipts: Vec::new(),
                                 }
                             }
                             Some(Err(err)) => ToolCallResult {
@@ -1016,6 +1021,8 @@ impl DreamingEngine {
                                 output: err,
                                 is_error: true,
                                 attachments: Vec::new(),
+                            
+                                receipts: Vec::new(),
                             },
                         };
                         if let Some((last_tool, last_args, last_output)) = &last_call
@@ -1037,6 +1044,7 @@ impl DreamingEngine {
                                 output: result.output.clone(),
                                 is_error: result.is_error,
                                 receipt: None,
+                                receipts: Vec::new(),
                             });
                         }
                         tool_results.push(result);

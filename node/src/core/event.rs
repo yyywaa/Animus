@@ -604,6 +604,9 @@ pub struct ToolCallResult {
     pub is_error: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<MediaAttachment>,
+    /// Every plugin execution receipt reported during this tool call.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub receipts: Vec<ExecutionReceipt>,
 }
 
 /// Where a plugin operation was attempted and, when confirmed, executed.

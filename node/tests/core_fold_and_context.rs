@@ -70,6 +70,8 @@ fn agent_step_pairing_invariant_blocks_invalid_steps() {
             output: "oops".into(),
             is_error: false,
             attachments: Vec::new(),
+        
+            receipts: Vec::new(),
         }],
     );
     assert_eq!(
@@ -97,6 +99,8 @@ fn agent_step_pairing_invariant_blocks_invalid_steps() {
             output: "ok".into(),
             is_error: false,
             attachments: Vec::new(),
+        
+            receipts: Vec::new(),
         }],
     );
     assert_eq!(
@@ -124,6 +128,8 @@ fn agent_step_pairing_invariant_blocks_invalid_steps() {
             output: "loaded".into(),
             is_error: false,
             attachments: Vec::new(),
+        
+            receipts: Vec::new(),
         }],
     );
     assert!(valid.is_ok());
@@ -429,6 +435,8 @@ fn fold_builds_valid_append_only_responses_context_with_compact_references() {
                 output: r#"["Core event fold"]"#.into(),
                 is_error: false,
                 attachments: Vec::new(),
+            
+                receipts: Vec::new(),
             }],
         )
         .expect("valid step"),
@@ -689,6 +697,8 @@ fn tool_call_result_attachments_roundtrip_and_skip_inline_data_url() {
             source_device_id: Some("mac-1".into()),
             inline_data_url: Some("data:image/png;base64,AAAA".into()),
         }],
+    
+        receipts: Vec::new(),
     };
 
     let json = serde_json::to_string(&result).unwrap();
@@ -749,6 +759,8 @@ fn function_call_output_renders_plain_string_without_attachments_and_parts_with_
                 output: "1".into(),
                 is_error: false,
                 attachments: Vec::new(),
+            
+                receipts: Vec::new(),
             }],
         )
         .unwrap(),
@@ -786,6 +798,8 @@ fn function_call_output_renders_plain_string_without_attachments_and_parts_with_
                         inline_data_url: None,
                     },
                 ],
+            
+                receipts: Vec::new(),
             }],
         )
         .unwrap(),
@@ -910,6 +924,8 @@ fn local_context_estimate_tokens_scales_with_text_and_caps_base64_images() {
                     source_device_id: Some("mac-1".into()),
                     inline_data_url: Some(huge_b64),
                 }],
+            
+                receipts: Vec::new(),
             }],
         )
         .unwrap(),

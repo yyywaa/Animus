@@ -713,6 +713,9 @@ async fn apply_default_account(
     account_id: &str,
     expected_revision: Option<u64>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let Some(expected_revision) = expected_revision else {
+        return Err(bad_request("expected_revision is required".into()));
+    };
     let pid = validate_plugin_id(plugin_id).map_err(bad_request)?;
     let aid = validate_account_id(account_id).map_err(bad_request)?;
     if !state
@@ -730,7 +733,7 @@ async fn apply_default_account(
         .patch_plugin(
             &pid,
             crate::runtime::PluginPatch {
-                expected_revision,
+                expected_revision: Some(expected_revision),
                 ..Default::default()
             },
         )

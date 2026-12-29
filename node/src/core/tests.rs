@@ -1217,12 +1217,16 @@ fn append_step_outputs_and_results_pairs_multiple_calls_and_multimodal_attachmen
                 source_device_id: Some("mac".into()),
                 inline_data_url: Some("data:image/png;base64,AA==".into()),
             }],
+        
+            receipts: Vec::new(),
         },
         ToolCallResult {
             call_id: "call_b".into(),
             output: "boom".into(),
             is_error: true,
             attachments: Vec::new(),
+        
+            receipts: Vec::new(),
         },
         // Stray result for an unrequested call must be ignored.
         ToolCallResult {
@@ -1230,6 +1234,8 @@ fn append_step_outputs_and_results_pairs_multiple_calls_and_multimodal_attachmen
             output: "ghost".into(),
             is_error: false,
             attachments: Vec::new(),
+        
+            receipts: Vec::new(),
         },
     ];
     let mut items = Vec::new();

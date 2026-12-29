@@ -674,9 +674,29 @@ impl PluginManager {
             }
         }
 
+        let expiries: BTreeMap<String, i64> = next_records
+            .iter()
+            .flat_map(|(plugin_id, record)| {
+                let mut entries = Vec::new();
+                if let Some(status) = &record.auth_status {
+                    for account in &status.accounts {
+                        if let Some(expires_at) = account.expires_at {
+                            entries.push((format!("{plugin_id}:{}", account.account_id), expires_at));
+                        }
+                    }
+                    if status.accounts.is_empty()
+                        && let Some(expires_at) = status.expires_at
+                    {
+                        entries.push((format!("{plugin_id}:*"), expires_at));
+                    }
+                }
+                entries
+            })
+            .collect();
         if let Ok(mut guard) = self.records.write() {
             *guard = next_records;
         }
+        self.registry.set_account_expiries(expiries);
         summary
     }
 

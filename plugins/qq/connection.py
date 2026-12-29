@@ -110,7 +110,7 @@ def probe(mode, endpoint, token):
         info = _optional(endpoint, "api/get_impl_info", token)
         implementation = str(info.get("impl_name") or info.get("name") or "")
         version = str(info.get("impl_version") or info.get("version") or "")
-        operations = list(MILKY_OPERATIONS)
+        operations = list(MILKY_OPERATIONS) if implementation and version else ["contacts", "members", "send_text"]
     else:
         raise ProbeError("请选择 OneBot 11 或 Milky")
     if mode == "onebot11":

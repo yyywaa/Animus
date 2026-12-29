@@ -75,6 +75,9 @@ pub enum RuntimeStreamEvent {
         /// Where the plugin operation was attempted and, when confirmed, executed.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         receipt: Option<ExecutionReceipt>,
+        /// All receipts reported by this tool call (a script may call multiple tools).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        receipts: Vec<ExecutionReceipt>,
     },
     StepCommitted {
         step: usize,
@@ -1248,6 +1251,8 @@ impl CharacterRuntime {
                             output: "Tools are disabled for this job step".to_string(),
                             is_error: true,
                             attachments: Vec::new(),
+                        
+                            receipts: Vec::new(),
                         });
                         continue;
                     }
@@ -1278,6 +1283,7 @@ impl CharacterRuntime {
                                 output: result.output.clone(),
                                 is_error: result.is_error,
                                 receipt,
+                                receipts: result.receipts.clone(),
                             })
                             .await;
                     }
@@ -1413,6 +1419,8 @@ impl CharacterRuntime {
                     ),
                     is_error: true,
                     attachments: Vec::new(),
+                
+                    receipts: Vec::new(),
                 },
                 None,
             );
@@ -1427,6 +1435,8 @@ impl CharacterRuntime {
                         output: format!("invalid `run_js` arguments JSON: {e}"),
                         is_error: true,
                         attachments: Vec::new(),
+                    
+                        receipts: Vec::new(),
                     },
                     None,
                 );
@@ -1492,6 +1502,8 @@ impl CharacterRuntime {
                         output: append_execution_receipts(text, &receipts),
                         is_error: false,
                         attachments: out.attachments,
+                    
+                        receipts: Vec::new(),
                     },
                     receipt,
                 )
@@ -1502,6 +1514,8 @@ impl CharacterRuntime {
                     output: append_execution_receipts(err, &receipts),
                     is_error: true,
                     attachments: Vec::new(),
+                
+                    receipts: Vec::new(),
                 },
                 receipt,
             ),

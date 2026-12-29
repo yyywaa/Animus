@@ -1535,6 +1535,8 @@ mod tests {
                     output: "webhook secret".into(),
                     is_error: false,
                     attachments: vec![],
+                
+                    receipts: Vec::new(),
                 }],
             },
         );

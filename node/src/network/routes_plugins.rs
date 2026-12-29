@@ -324,6 +324,11 @@ async fn probe_qq(Json(input): Json<Value>) -> Result<Json<Value>, (StatusCode, 
             .to_string();
         version = info["data"][version_key].as_str().unwrap_or("").to_string();
     }
+    let operations = if implementation.is_empty() || version.is_empty() {
+        vec!["contacts", "members", "send_text"]
+    } else {
+        operations
+    };
     Ok(Json(json!({
         "uin": uin,
         "nickname": data["nickname"].as_str().unwrap_or(""),
@@ -346,6 +351,9 @@ async fn patch_plugin(
     Path(plugin_id): Path<String>,
     Json(patch): Json<PluginPatch>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if patch.expected_revision.is_none() {
+        return Err(bad_request("expected_revision is required".into()));
+    }
     let prev_scope = state
         .plugin_manager
         .list_plugins()
@@ -408,9 +416,12 @@ async fn delete_or_unregister_plugin(
             )));
         }
         let is_global = rec.scope == PluginScope::Global;
+        let Some(expected_revision) = query.expected_revision else {
+            return Err(bad_request("expected_revision is required".into()));
+        };
         let removed = state
             .plugin_manager
-            .delete_at_revision(&plugin_id, query.expected_revision)
+            .delete_at_revision(&plugin_id, Some(expected_revision))
             .await
             .map_err(mutation_error)?;
         let notice = format!(

@@ -389,7 +389,7 @@ async fn plugins_http_api_lists_global_and_nodes_imports_patches_and_protects_bu
 
     // External plugin can be deleted cleanly.
     let del_ext = http
-        .delete(format!("{base}/api/v1/plugins/ext.greet"))
+        .delete(format!("{base}/api/v1/plugins/ext.greet?expected_revision=0"))
         .send()
         .await
         .unwrap();

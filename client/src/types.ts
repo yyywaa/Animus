@@ -428,6 +428,7 @@ export type RuntimeStreamEvent =
       output: string;
       is_error: boolean;
       receipt?: ExecutionReceipt;
+      receipts?: ExecutionReceipt[];
     }
   | {
       type: "step_committed";

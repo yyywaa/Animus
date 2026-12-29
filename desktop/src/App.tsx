@@ -75,6 +75,7 @@ interface LiveToolEntry {
   toolName: string;
   status: "running" | "done" | "error";
   receipt?: ExecutionReceipt;
+  receipts?: ExecutionReceipt[];
 }
 
 interface LiveStepDraft {
@@ -103,13 +104,16 @@ function formatLiveToolLine(tool: LiveToolEntry): string {
       : tool.status === "error"
         ? `failed ${tool.toolName}`
         : `done ${tool.toolName}`;
-  const receipt = tool.receipt;
-  if (!receipt) return base;
-  const account = receipt.account_label ? ` · ${receipt.account_label}` : "";
-  const device = receipt.executed_device
-    ? receipt.executed_device
-    : `attempted ${receipt.attempted_device} (unconfirmed)`;
-  return `${base}${account} · ${device}`;
+  const receipts = tool.receipts?.length ? tool.receipts : tool.receipt ? [tool.receipt] : [];
+  if (receipts.length === 0) return base;
+  const lines = receipts.map((receipt) => {
+    const account = receipt.account_label ? ` · ${receipt.account_label}` : "";
+    const device = receipt.executed_device
+      ? receipt.executed_device
+      : `attempted ${receipt.attempted_device} (unconfirmed)`;
+    return `${base}${account} · ${device}`;
+  });
+  return lines.join("\n");
 }
 
 function applyRuntimeEventToLiveTurn(
@@ -195,7 +199,12 @@ function applyRuntimeEventToLiveTurn(
         ...s,
         tools: s.tools.map((t) =>
           t.callId === ev.call_id
-            ? { ...t, status: ev.is_error ? ("error" as const) : ("done" as const), receipt: ev.receipt }
+            ? {
+                ...t,
+                status: ev.is_error ? ("error" as const) : ("done" as const),
+                receipt: ev.receipt,
+                receipts: ev.receipts,
+              }
             : t,
         ),
       };

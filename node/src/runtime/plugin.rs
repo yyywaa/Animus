@@ -143,6 +143,8 @@ pub struct PluginRegistry {
     skills: Arc<RwLock<BTreeMap<(String, String, Option<String>), PluginSkillEntry>>>,
     remote_router: Arc<RwLock<Option<Arc<dyn RemoteToolRouter>>>>,
     receipts: Arc<Mutex<Vec<ExecutionReceipt>>>,
+    /// Account credentials whose OAuth token expires at the given epoch ms.
+    account_expiries: Arc<RwLock<BTreeMap<String, i64>>>,
 }
 
 impl PluginRegistry {
@@ -160,6 +162,14 @@ impl PluginRegistry {
     fn record_receipt(&self, receipt: ExecutionReceipt) {
         if let Ok(mut guard) = self.receipts.lock() {
             guard.push(receipt);
+        }
+    }
+
+    /// Record OAuth token expiry per plugin/account so routing can avoid
+    /// selecting an expired login.
+    pub(crate) fn set_account_expiries(&self, expiries: BTreeMap<String, i64>) {
+        if let Ok(mut guard) = self.account_expiries.write() {
+            *guard = expiries;
         }
     }
 
@@ -527,6 +537,23 @@ impl PluginRegistry {
                     let allowed = required
                         .iter()
                         .all(|op| binding.account.grants.allows(actor, op));
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0);
+                    let expires = self
+                        .account_expiries
+                        .read()
+                        .ok()
+                        .and_then(|map| {
+                            map.get(&format!(
+                                "{}:{}",
+                                entry.plugin_id, binding.local_account_id
+                            ))
+                            .or_else(|| map.get(&format!("{}:*", entry.plugin_id)))
+                            .copied()
+                        });
+                    let expired = expires.is_some_and(|expiry| expiry <= now);
                     let key = (
                         entry.plugin_id.clone(),
                         Some(binding.account.id.clone()),
@@ -538,7 +565,7 @@ impl PluginRegistry {
                         account: Some(binding.account.id.clone()),
                         alias: Some(binding.local_account_id.clone()),
                         local,
-                        ready: binding.enabled,
+                        ready: binding.enabled && !expired,
                         allowed,
                         capable: true,
                         operations: BTreeSet::new(),
@@ -548,7 +575,7 @@ impl PluginRegistry {
                         row.operations
                             .extend(required.iter().map(|op| op.to_string()));
                     }
-                    row.ready &= binding.enabled;
+                    row.ready &= binding.enabled && !expired;
                 }
             }
         }
