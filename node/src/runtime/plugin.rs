@@ -504,6 +504,23 @@ impl PluginRegistry {
                 continue;
             };
             let operation = entry.operation.clone();
+            let now_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let expired_for = |alias: Option<&str>| -> bool {
+                self.account_expiries
+                    .read()
+                    .ok()
+                    .and_then(|map| {
+                        alias
+                            .and_then(|alias| {
+                                map.get(&format!("{}:{alias}", entry.plugin_id)).copied()
+                            })
+                            .or_else(|| map.get(&format!("{}:*", entry.plugin_id)).copied())
+                    })
+                    .is_some_and(|expires_at| expires_at <= now_secs)
+            };
             // Representing a referenced message or post also requires read access.
             let required: Vec<&str> = match name.as_str() {
                 "qq.reply" => vec![operation.as_str(), "read"],
@@ -521,7 +538,7 @@ impl PluginRegistry {
                         account: None,
                         alias: None,
                         local,
-                        ready: true,
+                        ready: !expired_for(None),
                         allowed,
                         capable: true,
                         operations: if allowed {
@@ -537,23 +554,7 @@ impl PluginRegistry {
                     let allowed = required
                         .iter()
                         .all(|op| binding.account.grants.allows(actor, op));
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_millis() as i64)
-                        .unwrap_or(0);
-                    let expires = self
-                        .account_expiries
-                        .read()
-                        .ok()
-                        .and_then(|map| {
-                            map.get(&format!(
-                                "{}:{}",
-                                entry.plugin_id, binding.local_account_id
-                            ))
-                            .or_else(|| map.get(&format!("{}:*", entry.plugin_id)))
-                            .copied()
-                        });
-                    let expired = expires.is_some_and(|expiry| expiry <= now);
+                    let expired = expired_for(Some(&binding.local_account_id));
                     let key = (
                         entry.plugin_id.clone(),
                         Some(binding.account.id.clone()),

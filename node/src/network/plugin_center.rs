@@ -71,6 +71,12 @@ fn cached_snapshot(state: &ApiState, owner: &str, device: &str) -> Option<Vec<Pl
 /// Only successful reads refresh the offline snapshot cache; failures never
 /// alter the cached view.
 pub async fn list_devices(state: &ApiState) -> Vec<DeviceNode> {
+    list_devices_detail(state).await.0
+}
+
+/// Devices plus peers the target explicitly refused to expose for management
+/// (for example a StandardDevice phone). Denied peers cannot hold plugin config.
+pub(super) async fn list_devices_detail(state: &ApiState) -> (Vec<DeviceNode>, BTreeSet<String>) {
     let local_device_id = state.config_snapshot().device_id;
     let local_plugins = state.plugin_manager.list_plugins();
     let local_key = local_key(state);
@@ -86,8 +92,9 @@ pub async fn list_devices(state: &ApiState) -> Vec<DeviceNode> {
         plugins: local_plugins,
     }];
     let Some(p2p) = &state.p2p else {
-        return devices;
+        return (devices, BTreeSet::new());
     };
+    let mut denied = BTreeSet::new();
     let owner = p2p.identity().delegation.user_id.clone();
     for peer in p2p.territory().list_devices() {
         if peer
@@ -105,27 +112,48 @@ pub async fn list_devices(state: &ApiState) -> Vec<DeviceNode> {
         )
         .await;
         match result {
-            Ok(Ok(view)) => {
-                let plugins: Vec<PluginRecord> =
-                    serde_json::from_value(view["plugins"].clone()).unwrap_or_default();
-                cache_snapshot(state, &owner, &peer.device_id, &plugins);
-                devices.push(DeviceNode {
-                    key: peer.device_id.clone(),
-                    device_id: view["device_id"]
-                        .as_str()
-                        .unwrap_or(&peer.device_id)
-                        .to_string(),
-                    label: peer.label.clone(),
-                    peer_id: Some(peer.device_id.clone()),
-                    management_id: Some(peer.device_id.clone()),
-                    is_self: false,
-                    online: true,
-                    last_known: false,
-                    plugins,
-                });
-            }
+            Ok(Ok(view)) => match serde_json::from_value::<Vec<PluginRecord>>(
+                view["plugins"].clone(),
+            ) {
+                Ok(plugins) => {
+                    cache_snapshot(state, &owner, &peer.device_id, &plugins);
+                    devices.push(DeviceNode {
+                        key: peer.device_id.clone(),
+                        device_id: view["device_id"]
+                            .as_str()
+                            .unwrap_or(&peer.device_id)
+                            .to_string(),
+                        label: peer.label.clone(),
+                        peer_id: Some(peer.device_id.clone()),
+                        management_id: Some(peer.device_id.clone()),
+                        is_self: false,
+                        online: true,
+                        last_known: false,
+                        plugins,
+                    });
+                }
+                Err(_) if same_owner => {
+                    let cached = cached_snapshot(state, &owner, &peer.device_id);
+                    let last_known = cached.is_some();
+                    devices.push(DeviceNode {
+                        key: peer.device_id.clone(),
+                        device_id: peer.device_id.clone(),
+                        label: peer.label.clone(),
+                        peer_id: Some(peer.device_id.clone()),
+                        management_id: Some(peer.device_id.clone()),
+                        is_self: false,
+                        online: false,
+                        last_known,
+                        plugins: cached.unwrap_or_default(),
+                    });
+                }
+                Err(_) => continue,
+            },
             // The peer cannot be managed by this owner; it must not appear.
-            Ok(Err((StatusCode::FORBIDDEN, _))) => continue,
+            Ok(Err((StatusCode::FORBIDDEN, _))) => {
+                denied.insert(peer.device_id.clone());
+                continue;
+            }
             _ if same_owner => {
                 let cached = cached_snapshot(state, &owner, &peer.device_id);
                 let last_known = cached.is_some();
@@ -144,7 +172,7 @@ pub async fn list_devices(state: &ApiState) -> Vec<DeviceNode> {
             _ => continue,
         }
     }
-    devices
+    (devices, denied)
 }
 
 struct OnlineHolder {
@@ -170,7 +198,7 @@ pub async fn save_account(
     if plugin_id.trim().is_empty() || account.id.trim().is_empty() {
         return Err("Plugin and account ids are required".into());
     }
-    let devices = list_devices(state).await;
+    let (devices, denied) = list_devices_detail(state).await;
     let local_key = local_key(state);
 
     // Any device still registered in this owner's territory is trusted enough
@@ -203,6 +231,9 @@ pub async fn save_account(
         }
     }
     for key in &known {
+        if denied.contains(key) {
+            continue;
+        }
         if !devices.iter().any(|device| &device.key == key) {
             unknown_devices.insert(key.clone());
         }

@@ -1419,7 +1419,6 @@ impl CharacterRuntime {
                     ),
                     is_error: true,
                     attachments: Vec::new(),
-                
                     receipts: Vec::new(),
                 },
                 None,
@@ -1502,8 +1501,7 @@ impl CharacterRuntime {
                         output: append_execution_receipts(text, &receipts),
                         is_error: false,
                         attachments: out.attachments,
-                    
-                        receipts: Vec::new(),
+                        receipts: receipts.clone(),
                     },
                     receipt,
                 )
@@ -1514,8 +1512,7 @@ impl CharacterRuntime {
                     output: append_execution_receipts(err, &receipts),
                     is_error: true,
                     attachments: Vec::new(),
-                
-                    receipts: Vec::new(),
+                    receipts: receipts.clone(),
                 },
                 receipt,
             ),

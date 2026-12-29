@@ -578,7 +578,7 @@ pub struct FlowBinding {
 /// independent account.
 pub(crate) fn verified_identity_for(plugin_id: &str, record: &OAuthTokenRecord) -> Option<String> {
     let key = match plugin_id {
-        "mail" => "email",
+        "mail" | "channels" => "email",
         "qq" => "uin",
         "xuexitong" => "uid",
         _ => return None,
@@ -984,12 +984,24 @@ impl OAuthManager {
         }))
     }
 
-    /// Revision stored by the plugin manager on disk, if the plugin exists.
+    /// Revision stored by the plugin manager on disk. A never-persisted plugin
+    /// starts at revision 0; a missing or corrupt file fails closed.
     fn current_plugin_revision(&self, plugin_id: &str) -> Option<u64> {
         let root = self.tokens_file.parent()?;
-        let raw = fs::read_to_string(root.join("plugins.json")).ok()?;
+        let raw = match fs::read_to_string(root.join("plugins.json")) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Some(0),
+            Err(_) => return None,
+        };
         let value: Value = serde_json::from_str(&raw).ok()?;
-        value.get("plugins")?.get(plugin_id)?.get("revision")?.as_u64()
+        let plugins = value.get("plugins")?;
+        Some(
+            plugins
+                .get(plugin_id)
+                .and_then(|plugin| plugin.get("revision"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        )
     }
 
     /// Identity a plugin reported as verified for this credential record.
@@ -2011,6 +2023,14 @@ impl OAuthManager {
 
         let val = self.request_token_raw(spec, &params).await?;
         let refreshed = parse_token_response(&val, Some(&latest))?;
+        // The account may have been disconnected or replaced while the
+        // refresh request was in flight; never resurrect a removed token.
+        let Some(still) = self.get_token(owner) else {
+            return Ok(None);
+        };
+        if still.access_token != latest.access_token || still.refresh_token != latest.refresh_token {
+            return Ok(Some(still));
+        }
         self.store_token(owner, refreshed.clone())?;
         Ok(Some(refreshed))
     }
