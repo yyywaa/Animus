@@ -3,22 +3,23 @@
   "id": "qq",
   "name": "QQ",
   "version": "0.1.0",
-  "description": "On-demand QQ conversations and Qzone via a Milky HTTP endpoint. Owner turns only.",
+  "description": "On-demand QQ conversations and Qzone via a Milky or OneBot 11 HTTP endpoint. Owner turns only.",
   "scope": "node",
   "kind": "command",
   "timeout_ms": 60000,
+  "webhook_auth_mode": "plugin",
   "config_schema": [
     {
       "key": "endpoint",
       "type": "string",
-      "label": "Milky HTTP 地址（不含 /api）",
+      "label": "QQ 协议端 HTTP 地址（Milky 或 OneBot 11，Milky 不含 /api）",
       "default": "http://127.0.0.1:3000"
     },
     {
       "key": "token",
       "type": "secret",
-      "label": "Milky Access Token（外部模式）",
-      "description": "关闭「使用内置 Yogurt」时填写外部 Milky 的访问令牌。"
+      "label": "HTTP 访问令牌（外部模式）",
+      "description": "关闭「使用内置 Yogurt」时填写外部 Milky 或 OneBot 11 的访问令牌。"
     },
     {
       "key": "sign_api_url",
@@ -39,7 +40,7 @@
       "type": "boolean",
       "default": true,
       "label": "使用内置 Yogurt（自动管理本机协议端）",
-      "description": "自动下载、扫码登录并按需启停 Yogurt；关闭后使用外部 Milky。"
+      "description": "自动下载、扫码登录并按需启停 Yogurt；关闭后使用外部 Milky 或 OneBot 11。"
     },
     {
       "key": "private_memory",
@@ -79,6 +80,12 @@
       "label": "已读与撤回",
       "description": "标记已读，撤回指定消息。",
       "default": false
+    },
+    {
+      "key": "webhook",
+      "label": "接收 QQ 事件",
+      "description": "启用 /api/v1/plugins/qq/webhook 接收 NapCat 的 OneBot 11 事件，用于 @ 提醒注入。",
+      "default": false
     }
   ],
   "tool_permissions": {
@@ -95,7 +102,8 @@
     "announcements": "read",
     "react": "send",
     "mark_read": "manage",
-    "recall": "manage"
+    "recall": "manage",
+    "handle_webhook": "webhook"
   },
   "command": [
     "python3",
@@ -171,6 +179,11 @@
       "name": "qq.recall",
       "signature": "{ scene: friend|group, peer: integer, seq: integer }",
       "description": "Recall a message by its exact conversation and sequence."
+    },
+    {
+      "name": "qq.handle_webhook",
+      "signature": "{ method, headers, raw_body_utf8?, raw_body_base64?, json_body?, is_test? } -> { accepted, events? }",
+      "description": "Internal webhook delivery entry. Verifies OneBot 11 signatures and normalizes group @, @all and private messages for runtime injection."
     }
   ],
   "auth": {
@@ -199,9 +212,12 @@
         "key": "sign_token",
         "label": "签名 Token",
         "type": "secret",
-        "required": true,
-        "description": "按 SignApiGuide 申请并绑定 QQ 号的 pcLagrangeSignToken"
-      }
+        "required": false,
+        "description": "从签名服务提供方取得，仅在需要令牌时填写。"
+      },
+      {"key": "sign_mode", "label": "签名方式", "type": "string", "required": false},
+      {"key": "sign_api_url", "label": "签名 API 地址", "type": "secret", "required": false},
+      {"key": "protocol_version", "label": "QQ 协议版本", "type": "string", "required": false}
     ]
   }
 }

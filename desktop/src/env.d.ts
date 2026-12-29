@@ -48,6 +48,7 @@ declare global {
       onSharingChanged: (handler: (value: SharingState) => void) => () => void;
       pickFolder?: () => Promise<string | null>;
       openExternal?: (url: string) => Promise<void>;
+      copyText?: (text: string) => Promise<boolean>;
       getPathForFile: (file: File) => string;
       apiRequest?: (req: {
         path: string;

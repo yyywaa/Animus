@@ -10,6 +10,7 @@ use uuid::Uuid;
 use crate::core::{
     CompactReference, CompactTrigger, CoreState, EventEnvelope, EventPayload, ExperienceKind,
     GroupAccessRole, InputOrigin, LocalContext, ModelOutputItem, ToolCallResult,
+    ExecutionReceipt,
 };
 use crate::storage::StoreHandle;
 
@@ -71,6 +72,12 @@ pub enum RuntimeStreamEvent {
         call_id: String,
         output: String,
         is_error: bool,
+        /// Where the plugin operation was attempted and, when confirmed, executed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        receipt: Option<ExecutionReceipt>,
+        /// All receipts reported by this tool call (a script may call multiple tools).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        receipts: Vec<ExecutionReceipt>,
     },
     StepCommitted {
         step: usize,
@@ -1244,6 +1251,8 @@ impl CharacterRuntime {
                             output: "Tools are disabled for this job step".to_string(),
                             is_error: true,
                             attachments: Vec::new(),
+                        
+                            receipts: Vec::new(),
                         });
                         continue;
                     }
@@ -1262,7 +1271,7 @@ impl CharacterRuntime {
                         _ = wait_cancelled(&mut cancel_rx) => None,
                         res = self.execute_tool_call(exp_id, call_id, tool_name, arguments_json) => Some(res),
                     };
-                    let Some(result) = result_opt else {
+                    let Some((result, receipt)) = result_opt else {
                         cancelled_in_tool = true;
                         break;
                     };
@@ -1273,6 +1282,8 @@ impl CharacterRuntime {
                                 call_id: result.call_id.clone(),
                                 output: result.output.clone(),
                                 is_error: result.is_error,
+                                receipt,
+                                receipts: result.receipts.clone(),
                             })
                             .await;
                     }
@@ -1398,32 +1409,43 @@ impl CharacterRuntime {
         call_id: &str,
         tool_name: &str,
         arguments_json: &str,
-    ) -> ToolCallResult {
+    ) -> (ToolCallResult, Option<ExecutionReceipt>) {
         if tool_name != RUN_JS_TOOL_NAME {
-            return ToolCallResult {
-                call_id: call_id.to_string(),
-                output: format!(
-                    "unsupported direct tool `{tool_name}`; invoke host tools inside `{RUN_JS_TOOL_NAME}` via `await callTool(name, args)`"
-                ),
-                is_error: true,
-                attachments: Vec::new(),
-            };
+            return (
+                ToolCallResult {
+                    call_id: call_id.to_string(),
+                    output: format!(
+                        "unsupported direct tool `{tool_name}`; invoke host tools inside `{RUN_JS_TOOL_NAME}` via `await callTool(name, args)`"
+                    ),
+                    is_error: true,
+                    attachments: Vec::new(),
+                    receipts: Vec::new(),
+                },
+                None,
+            );
         }
 
         let args: RunJsArgs = match serde_json::from_str(arguments_json) {
             Ok(a) => a,
             Err(e) => {
-                return ToolCallResult {
-                    call_id: call_id.to_string(),
-                    output: format!("invalid `run_js` arguments JSON: {e}"),
-                    is_error: true,
-                    attachments: Vec::new(),
-                };
+                return (
+                    ToolCallResult {
+                        call_id: call_id.to_string(),
+                        output: format!("invalid `run_js` arguments JSON: {e}"),
+                        is_error: true,
+                        attachments: Vec::new(),
+                    
+                        receipts: Vec::new(),
+                    },
+                    None,
+                );
             }
         };
 
         let timeout_override = args.timeout_ms.map(Duration::from_millis);
         let mut plugins = self.plugins.clone();
+        let receipt_log = plugins.start_receipts();
+        plugins.actor_uuid = Some(self.config.resolved_uuid());
         if self.state.experiences.get(&exp_id).is_some_and(|exp| {
             matches!(&exp.kind, ExperienceKind::Direct { peer_user_id }
                 if peer_user_id == &self.resolved_owner_user_id())
@@ -1437,7 +1459,7 @@ impl CharacterRuntime {
                 model: self.config.model.clone(),
             }));
         }
-        match self
+        let executed = self
             .sandbox
             .execute_in_experience(
                 &args.code,
@@ -1446,8 +1468,13 @@ impl CharacterRuntime {
                 Some(self.config.scope_key()),
                 Some(exp_id),
             )
-            .await
-        {
+            .await;
+        let receipts = receipt_log
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
+        let receipt = receipts.last().cloned();
+        match executed {
             Ok(mut out) => {
                 let text = if out.logs.is_empty() {
                     out.value_json
@@ -1468,19 +1495,27 @@ impl CharacterRuntime {
                         att.source_device_id = Some(self.device_id.clone());
                     }
                 }
+                (
+                    ToolCallResult {
+                        call_id: call_id.to_string(),
+                        output: append_execution_receipts(text, &receipts),
+                        is_error: false,
+                        attachments: out.attachments,
+                        receipts: receipts.clone(),
+                    },
+                    receipt,
+                )
+            }
+            Err(err) => (
                 ToolCallResult {
                     call_id: call_id.to_string(),
-                    output: text,
-                    is_error: false,
-                    attachments: out.attachments,
-                }
-            }
-            Err(err) => ToolCallResult {
-                call_id: call_id.to_string(),
-                output: err,
-                is_error: true,
-                attachments: Vec::new(),
-            },
+                    output: append_execution_receipts(err, &receipts),
+                    is_error: true,
+                    attachments: Vec::new(),
+                    receipts: receipts.clone(),
+                },
+                receipt,
+            ),
         }
     }
 
@@ -1711,4 +1746,18 @@ fn hydrate_local_attachments(
             }
         }
     }
+}
+
+
+fn append_execution_receipts(mut text: String, receipts: &[ExecutionReceipt]) -> String {
+    for receipt in receipts {
+        text.push_str(&format!(
+            "\n[execution] attempted={} executed={} account={} reason={}",
+            receipt.attempted_device,
+            receipt.executed_device.as_deref().unwrap_or("unknown"),
+            receipt.account_label.as_deref().unwrap_or("-"),
+            receipt.reason.as_deref().unwrap_or("-"),
+        ));
+    }
+    text
 }

@@ -7,6 +7,7 @@ import {
   type CharacterConfig,
   type CharacterMemorySnapshot,
   type CharacterPatch,
+  type ExecutionReceipt,
   type ExperienceSummary,
   type MeteredDecision,
   type NetworkIdentity,
@@ -73,6 +74,8 @@ interface LiveToolEntry {
   callId: string;
   toolName: string;
   status: "running" | "done" | "error";
+  receipt?: ExecutionReceipt;
+  receipts?: ExecutionReceipt[];
 }
 
 interface LiveStepDraft {
@@ -95,9 +98,22 @@ function emptyLiveTurn(): LiveTurnState {
 }
 
 function formatLiveToolLine(tool: LiveToolEntry): string {
-  if (tool.status === "running") return `running ${tool.toolName}…`;
-  if (tool.status === "error") return `failed ${tool.toolName}`;
-  return `done ${tool.toolName}`;
+  const base =
+    tool.status === "running"
+      ? `running ${tool.toolName}…`
+      : tool.status === "error"
+        ? `failed ${tool.toolName}`
+        : `done ${tool.toolName}`;
+  const receipts = tool.receipts?.length ? tool.receipts : tool.receipt ? [tool.receipt] : [];
+  if (receipts.length === 0) return base;
+  const lines = receipts.map((receipt) => {
+    const account = receipt.account_label ? ` · ${receipt.account_label}` : "";
+    const device = receipt.executed_device
+      ? receipt.executed_device
+      : `attempted ${receipt.attempted_device} (unconfirmed)`;
+    return `${base}${account} · ${device}`;
+  });
+  return lines.join("\n");
 }
 
 function applyRuntimeEventToLiveTurn(
@@ -182,7 +198,14 @@ function applyRuntimeEventToLiveTurn(
       return {
         ...s,
         tools: s.tools.map((t) =>
-          t.callId === ev.call_id ? { ...t, status: ev.is_error ? ("error" as const) : ("done" as const) } : t,
+          t.callId === ev.call_id
+            ? {
+                ...t,
+                status: ev.is_error ? ("error" as const) : ("done" as const),
+                receipt: ev.receipt,
+                receipts: ev.receipts,
+              }
+            : t,
         ),
       };
     });
@@ -1689,10 +1712,10 @@ export const App: React.FC = () => {
                   setPluginsError(err instanceof Error ? err.message : String(err));
                 }
               }}
-              onDeletePlugin={async (id: string) => {
+              onDeletePlugin={async (id: string, revision?: number) => {
                 setPluginsError(null);
                 try {
-                  await client.deletePlugin(id);
+                  await client.deletePlugin(id, revision);
                   await refreshPlugins();
                 } catch (err) {
                   setPluginsError(err instanceof Error ? err.message : String(err));

@@ -1,3 +1,4 @@
+pub mod access;
 mod catalog;
 pub mod cmd_driver;
 pub mod js_driver;
@@ -6,7 +7,7 @@ pub mod mcp_driver;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -23,7 +24,7 @@ use crate::runtime::plugin::{
 };
 use crate::runtime::tools::guardrails::SecurityGuardrails;
 
-use self::cmd_driver::build_command_capabilities;
+use self::cmd_driver::{PluginRuntimeAccess, build_command_capabilities};
 use self::js_driver::{build_js_capabilities, invoke_js_configure};
 use self::mcp_driver::{McpConfig, build_mcp_capabilities};
 
@@ -185,6 +186,11 @@ fn default_version() -> String {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersistedPluginConfig {
+    #[serde(default)]
+    pub revision: u64,
+    // Missing means legacy character_scope. An explicit empty policy denies all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<access::Access>,
     #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default)]
@@ -203,6 +209,8 @@ impl Default for PersistedPluginConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            access: None,
+            revision: 0,
             character_scope: None,
             settings: Value::Object(serde_json::Map::new()),
             permissions: BTreeMap::new(),
@@ -218,6 +226,10 @@ struct PluginsStateFile {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<access::Access>,
+    #[serde(default)]
+    pub revision: u64,
     pub id: String,
     pub name: String,
     pub version: String,
@@ -254,6 +266,8 @@ pub struct PluginRecord {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct PluginPatch {
+    pub access: Option<access::Access>,
+    pub expected_revision: Option<u64>,
     pub enabled: Option<bool>,
     pub character_scope: Option<Option<String>>,
     pub settings: Option<Value>,
@@ -265,6 +279,13 @@ pub struct PluginReloadSummary {
     pub loaded: Vec<String>,
     pub disabled: Vec<String>,
     pub errors: BTreeMap<String, String>,
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 pub fn validate_plugin_id(raw: &str) -> Result<String, String> {
@@ -341,7 +362,10 @@ pub struct PluginManager {
     guardrails: SecurityGuardrails,
     oauth: OAuthManager,
     records: Arc<RwLock<BTreeMap<String, PluginRecord>>>,
+    writes: Arc<tokio::sync::Mutex<()>>,
     persisted: Arc<RwLock<PluginsStateFile>>,
+    runtime_url: Arc<Mutex<Option<String>>>,
+    runtime_tokens: Arc<Mutex<BTreeMap<String, String>>>,
 }
 
 impl PluginManager {
@@ -373,8 +397,52 @@ impl PluginManager {
             guardrails,
             oauth,
             records: Arc::new(RwLock::new(BTreeMap::new())),
+            writes: Default::default(),
             persisted: Arc::new(RwLock::new(initial_state)),
+            runtime_url: Arc::new(Mutex::new(None)),
+            runtime_tokens: Arc::new(Mutex::new(BTreeMap::new())),
         }
+    }
+
+    pub fn set_runtime_url(&self, url: impl Into<String>) {
+        if let Ok(mut guard) = self.runtime_url.lock() {
+            *guard = Some(url.into().trim_end_matches('/').to_string());
+        }
+    }
+
+    pub fn runtime_url(&self) -> String {
+        self.runtime_url
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+            .unwrap_or_else(|| "http://127.0.0.1:8787".to_string())
+    }
+
+    pub fn runtime_token(&self, plugin_id: &str) -> String {
+        let mut guard = self
+            .runtime_tokens
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .entry(plugin_id.to_string())
+            .or_insert_with(|| {
+                format!(
+                    "{}{}",
+                    uuid::Uuid::new_v4().simple(),
+                    uuid::Uuid::new_v4().simple()
+                )
+            })
+            .clone()
+    }
+
+    pub fn verify_runtime_token(&self, plugin_id: &str, provided: &str) -> bool {
+        let Ok(guard) = self.runtime_tokens.lock() else {
+            return false;
+        };
+        let Some(expected) = guard.get(plugin_id) else {
+            return false;
+        };
+        constant_time_eq(expected.as_bytes(), provided.as_bytes())
     }
 
     pub fn plugins_dir(&self) -> &Path {
@@ -506,7 +574,7 @@ impl PluginManager {
                 }
             };
 
-            let cfg = self
+            let mut cfg = self
                 .persisted
                 .read()
                 .ok()
@@ -516,6 +584,7 @@ impl PluginManager {
                     ..Default::default()
                 });
 
+            cfg.access = access::connected_access(&id, &self.oauth, &cfg);
             // Always clean up prior registration before re-registering or disabling.
             let _ = self.registry.unregister_plugin_all_scopes(&id);
 
@@ -541,6 +610,8 @@ impl PluginManager {
                 next_records.insert(
                     id.clone(),
                     PluginRecord {
+                        access: cfg.access.clone(),
+                        revision: cfg.revision,
                         id,
                         name: manifest.name,
                         version: manifest.version,
@@ -588,6 +659,8 @@ impl PluginManager {
                     next_records.insert(
                         id.clone(),
                         PluginRecord {
+                            access: cfg.access.clone(),
+                            revision: cfg.revision,
                             id,
                             name: manifest.name,
                             version: manifest.version,
@@ -617,6 +690,8 @@ impl PluginManager {
                     next_records.insert(
                         id.clone(),
                         PluginRecord {
+                            access: cfg.access.clone(),
+                            revision: cfg.revision,
                             id,
                             name: manifest.name,
                             version: manifest.version,
@@ -651,9 +726,29 @@ impl PluginManager {
             }
         }
 
+        let expiries: BTreeMap<String, i64> = next_records
+            .iter()
+            .flat_map(|(plugin_id, record)| {
+                let mut entries = Vec::new();
+                if let Some(status) = &record.auth_status {
+                    for account in &status.accounts {
+                        if let Some(expires_at) = account.expires_at {
+                            entries.push((format!("{plugin_id}:{}", account.account_id), expires_at));
+                        }
+                    }
+                    if status.accounts.is_empty()
+                        && let Some(expires_at) = status.expires_at
+                    {
+                        entries.push((format!("{plugin_id}:*"), expires_at));
+                    }
+                }
+                entries
+            })
+            .collect();
         if let Ok(mut guard) = self.records.write() {
             *guard = next_records;
         }
+        self.registry.set_account_expiries(expiries);
         summary
     }
 
@@ -722,11 +817,13 @@ impl PluginManager {
 
         let specs: Vec<CapabilitySpec> = caps.iter().map(|c| c.spec()).collect();
         if !caps.is_empty() {
-            self.registry.register_plugin_with_visibility(
+            self.registry.register_managed(
                 &manifest.id,
                 cfg.character_scope.clone(),
                 manifest.scope.to_visibility(),
                 caps,
+                cfg.access.clone().map(Arc::new),
+                &manifest.tool_permissions,
             )?;
         }
         let skill_slugs = if !skills.is_empty() {
@@ -806,6 +903,14 @@ impl PluginManager {
             .auth
             .as_ref()
             .map(|_| (self.oauth.clone(), OAuthOwner::Plugin(manifest.id.clone())));
+        let runtime = PluginRuntimeAccess {
+            inject_url: format!(
+                "{}/api/v1/plugins/{}/inject",
+                self.runtime_url().trim_end_matches('/'),
+                manifest.id
+            ),
+            token: self.runtime_token(&manifest.id),
+        };
         build_command_capabilities(
             &dir.to_path_buf(),
             &data_dir,
@@ -813,6 +918,7 @@ impl PluginManager {
             &specs,
             &cfg.settings,
             auth,
+            Some(runtime),
             &self.guardrails,
             manifest.timeout_ms,
         )
@@ -921,6 +1027,8 @@ impl PluginManager {
             let (name, desc) = builtin_metadata(&reg.plugin_id);
             let skills = self.registry.skill_slugs(&reg.plugin_id, reg.character_scope.as_deref());
             out.push(PluginRecord {
+                access: None,
+                revision: 0,
                 id: reg.plugin_id,
                 name: name.to_string(),
                 version: env!("CARGO_PKG_VERSION").to_string(),
@@ -954,6 +1062,8 @@ impl PluginManager {
 
     pub async fn patch_plugin(&self, id: &str, patch: PluginPatch) -> Result<PluginRecord, String> {
         let id = validate_plugin_id(id)?;
+        let _write = self.writes.lock().await;
+        self.check_revision(&id, patch.expected_revision)?;
         let is_external = self
             .records
             .read()
@@ -1007,12 +1117,18 @@ impl PluginManager {
                 .persisted
                 .write()
                 .map_err(|_| "plugin state lock poisoned".to_string())?;
-            let entry = guard.plugins.entry(id.clone()).or_insert_with(|| PersistedPluginConfig {
+            let mut next = guard.clone();
+            let entry = next.plugins.entry(id.clone()).or_insert_with(|| PersistedPluginConfig {
                 enabled: dir.starts_with(&self.plugins_dir),
                 ..Default::default()
             });
             if let Some(enabled) = patch.enabled {
                 entry.enabled = enabled;
+            }
+            if let Some(access) = patch.access {
+                entry.access = Some(access);
+                // Keep the legacy scope until an explicit migration replaces
+                // it, so saving grants cannot widen skills or webhook fan-out.
             }
             if let Some(scope) = patch.character_scope {
                 entry.character_scope = scope;
@@ -1025,7 +1141,9 @@ impl PluginManager {
                     entry.permissions.insert(k, v);
                 }
             }
-            save_state_file(&self.state_file, &guard)?;
+            entry.revision += 1;
+            save_state_file(&self.state_file, &next)?;
+            *guard = next;
         }
 
         let _ = self.reload_all().await;
@@ -1037,6 +1155,7 @@ impl PluginManager {
     }
 
     pub async fn import_plugin_dir(&self, source_dir: &Path) -> Result<PluginRecord, String> {
+        let _write = self.writes.lock().await;
         if !source_dir.is_dir() {
             return Err(format!(
                 "plugin source `{}` is not a directory",
@@ -1071,7 +1190,22 @@ impl PluginManager {
             .ok_or_else(|| format!("imported plugin `{id}` did not load"))
     }
 
+    fn check_revision(&self, id: &str, expected: Option<u64>) -> Result<(), String> {
+        let state = self.persisted.read().map_err(|_| "plugin state lock poisoned")?;
+        let current = state.plugins.get(id).map_or(0, |p| p.revision);
+        if expected.is_some_and(|rev| rev != current) {
+            return Err("plugin revision conflict: refresh before saving".into());
+        }
+        Ok(())
+    }
+
     pub async fn delete_plugin(&self, id: &str) -> Result<Vec<String>, String> {
+        self.delete_at_revision(id, None).await
+    }
+
+    pub async fn delete_at_revision(&self, id: &str, expected: Option<u64>) -> Result<Vec<String>, String> {
+        let _write = self.writes.lock().await;
+        self.check_revision(id, expected)?;
         let id = validate_plugin_id(id)?;
         let is_external = self
             .records
@@ -1093,9 +1227,12 @@ impl PluginManager {
             fs::remove_dir_all(&dir)
                 .map_err(|e| format!("failed to remove plugin directory `{}`: {e}", dir.display()))?;
         }
-        if let Ok(mut guard) = self.persisted.write() {
-            guard.plugins.remove(&id);
-            let _ = save_state_file(&self.state_file, &guard);
+        {
+            let mut guard = self.persisted.write().map_err(|_| "plugin state lock poisoned")?;
+            let mut next = guard.clone();
+            next.plugins.remove(&id);
+            save_state_file(&self.state_file, &next)?;
+            *guard = next;
         }
         if let Ok(mut guard) = self.records.write() {
             guard.remove(&id);
@@ -1257,6 +1394,8 @@ fn builtin_metadata(plugin_id: &str) -> (&'static str, &'static str) {
 
 fn error_record(id: &str, err: String) -> PluginRecord {
     PluginRecord {
+        access: None,
+        revision: 0,
         id: id.to_string(),
         name: id.to_string(),
         version: "0.0.0".to_string(),
@@ -1483,13 +1622,26 @@ fn save_state_file(path: &Path, state: &PluginsStateFile) -> Result<(), String> 
     }
     let body = serde_json::to_string_pretty(state)
         .map_err(|e| format!("failed to serialize plugins.json: {e}"))?;
-    fs::write(path, body).map_err(|e| format!("failed to write plugins.json: {e}"))?;
+    use std::io::Write;
+    let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::now_v7()));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
-    Ok(())
+    let write = || -> std::io::Result<()> {
+        let mut file = options.open(&tmp)?;
+        file.write_all(body.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, path)
+    };
+    write().map_err(|err| {
+        let _ = fs::remove_file(&tmp);
+        format!("failed to write plugins.json: {err}")
+    })
 }
 
 pub const CORE_PLUGINS_PLUGIN_ID: &str = "core.plugins";

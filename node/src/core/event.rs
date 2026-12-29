@@ -604,6 +604,23 @@ pub struct ToolCallResult {
     pub is_error: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<MediaAttachment>,
+    /// Every plugin execution receipt reported during this tool call.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub receipts: Vec<ExecutionReceipt>,
+}
+
+/// Where a plugin operation was attempted and, when confirmed, executed.
+/// `executed_device` stays `None` when the outcome is unknown so a lost
+/// receipt never looks like a successful execution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionReceipt {
+    pub attempted_device: String,
+    #[serde(default)]
+    pub executed_device: Option<String>,
+    #[serde(default)]
+    pub account_label: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

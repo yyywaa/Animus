@@ -2,7 +2,7 @@
 set -eu
 
 REPO_ROOT="${0:A:h:h}"
-APP_DIR="${1:-$HOME/Applications/Animus.app}"
+APP_DIR="${1:-/Applications/Animus.app}"
 if [[ "$APP_DIR" != *.app || "$APP_DIR" == "/" || "$APP_DIR" == "$HOME" ]]; then
   print -u2 "Refusing unsafe APP_DIR: $APP_DIR (must end with .app)"
   exit 1

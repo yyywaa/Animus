@@ -16,6 +16,7 @@ contextBridge.exposeInMainWorld("animusDesktop", {
   },
   pickFolder: () => ipcRenderer.invoke("animus:pick-folder"),
   openExternal: (url: string) => ipcRenderer.invoke("animus:open-external", url),
+  copyText: (text: string) => ipcRenderer.invoke("animus:copy-text", text),
   getPathForFile: (file: File) => webUtils.getPathForFile(file),
   apiRequest: (req: {
     path: string;

@@ -12,6 +12,12 @@ use crate::runtime::tools::guardrails::{SecurityGuardrails, build_guarded_shell_
 
 const DEFAULT_CMD_TIMEOUT: Duration = Duration::from_secs(30);
 
+#[derive(Clone, Debug)]
+pub struct PluginRuntimeAccess {
+    pub inject_url: String,
+    pub token: String,
+}
+
 /// Local script/CLI plugin capability using JSON stdin/stdout protocol,
 /// wrapped in Animus's OS-level `SecurityGuardrails` and cleaned environment.
 pub struct CommandPluginCapability {
@@ -21,6 +27,7 @@ pub struct CommandPluginCapability {
     command: Vec<String>,
     settings: Value,
     auth: Option<(OAuthManager, OAuthOwner)>,
+    runtime: Option<PluginRuntimeAccess>,
     guardrails: SecurityGuardrails,
     timeout: Duration,
 }
@@ -46,11 +53,24 @@ impl CommandPluginCapability {
             command,
             settings,
             auth,
+            runtime: None,
             guardrails,
             timeout: timeout_ms
                 .map(Duration::from_millis)
                 .unwrap_or(DEFAULT_CMD_TIMEOUT),
         })
+    }
+
+    pub fn with_runtime(mut self, runtime: PluginRuntimeAccess) -> Self {
+        self.runtime = Some(runtime);
+        self
+    }
+}
+
+fn redact_secret(text: &str, secret: Option<&str>) -> String {
+    match secret {
+        Some(secret) if !secret.is_empty() => text.replace(secret, "[redacted]"),
+        _ => text.to_string(),
     }
 }
 
@@ -112,7 +132,14 @@ impl HostCapability for CommandPluginCapability {
         if let Some(auth) = auth {
             payload["auth"] = auth;
         }
+        if let Some(runtime) = &self.runtime {
+            payload["runtime"] = json!({
+                "inject_url": runtime.inject_url,
+                "token": runtime.token,
+            });
+        }
         let payload = payload.to_string();
+        let runtime_token = self.runtime.as_ref().map(|runtime| runtime.token.clone());
         let guardrails = self.guardrails.clone();
         let timeout = self.timeout;
         let tool_name = self.spec.name.clone();
@@ -121,7 +148,7 @@ impl HostCapability for CommandPluginCapability {
             // The dedicated systemd unit is shared across roles and reloads.
             // Fail fast before spawning, including for concurrent JS promises.
             static QQ_SLOT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-            let qq = tool_name.starts_with("qq.");
+            let qq = tool_name.starts_with("qq.") && !tool_name.ends_with(".handle_webhook");
             let _slot = if qq {
                 Some(
                     QQ_SLOT
@@ -164,7 +191,10 @@ impl HostCapability for CommandPluginCapability {
             }).await.map_err(|_| format!("command plugin `{tool_name}` timed out after {timeout:?}. Verify delivery before retrying."))??;
 
             if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                let stderr = redact_secret(
+                    String::from_utf8_lossy(&output.stderr).trim(),
+                    runtime_token.as_deref(),
+                );
                 return Err(format!(
                     "command plugin `{tool_name}` exited with {}: {}",
                     output.status,
@@ -176,7 +206,10 @@ impl HostCapability for CommandPluginCapability {
                 ));
             }
 
-            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            let stdout = redact_secret(
+                String::from_utf8_lossy(&output.stdout).trim(),
+                runtime_token.as_deref(),
+            );
             if stdout.is_empty() {
                 return Ok(Value::Null);
             }
@@ -192,12 +225,13 @@ pub fn build_command_capabilities(
     specs: &[CapabilitySpec],
     settings: &Value,
     auth: Option<(OAuthManager, OAuthOwner)>,
+    runtime: Option<PluginRuntimeAccess>,
     guardrails: &SecurityGuardrails,
     timeout_ms: Option<u64>,
 ) -> Result<Vec<Arc<dyn HostCapability>>, String> {
     let mut caps: Vec<Arc<dyn HostCapability>> = Vec::with_capacity(specs.len());
     for spec in specs {
-        caps.push(Arc::new(CommandPluginCapability::new(
+        let mut cap = CommandPluginCapability::new(
             spec.clone(),
             plugin_dir.clone(),
             data_dir.to_path_buf(),
@@ -206,7 +240,11 @@ pub fn build_command_capabilities(
             auth.clone(),
             guardrails.clone(),
             timeout_ms,
-        )?));
+        )?;
+        if let Some(runtime) = runtime.clone() {
+            cap = cap.with_runtime(runtime);
+        }
+        caps.push(Arc::new(cap));
     }
     Ok(caps)
 }

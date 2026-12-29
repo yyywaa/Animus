@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, nativeImage, shell } from "electron";
+import { app, BrowserWindow, clipboard, dialog, ipcMain, nativeImage, shell } from "electron";
 import { registerCapture } from "./capture";
 import { ChildProcess, spawn } from "node:child_process";
 import crypto from "node:crypto";
@@ -249,6 +249,13 @@ function buildProxyHeaders(extra?: Record<string, string>): Record<string, strin
   return headers;
 }
 
+function registerClipboardIpc(): void {
+  ipcMain.handle("animus:copy-text", (_evt, text: unknown) => {
+    clipboard.writeText(String(text ?? ""));
+    return true;
+  });
+}
+
 function registerApiProxyIpc(): void {
   ipcMain.handle(
     "animus:api-request",
@@ -471,6 +478,7 @@ app.whenReady().then(async () => {
     }
   }
   registerUiPluginIpc();
+  registerClipboardIpc();
   registerApiProxyIpc();
   ipcMain.handle("animus:startup-issue", () => startupIssue);
   await ensureLocalNode();

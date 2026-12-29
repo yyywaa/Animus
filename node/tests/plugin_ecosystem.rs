@@ -389,7 +389,7 @@ async fn plugins_http_api_lists_global_and_nodes_imports_patches_and_protects_bu
 
     // External plugin can be deleted cleanly.
     let del_ext = http
-        .delete(format!("{base}/api/v1/plugins/ext.greet"))
+        .delete(format!("{base}/api/v1/plugins/ext.greet?expected_revision=0"))
         .send()
         .await
         .unwrap();
@@ -840,6 +840,46 @@ async fn qq_send_permissions_are_independent_of_memory_and_require_owner_turn() 
 }
 
 #[tokio::test]
+async fn qq_onebot_exposes_all_tools() {
+    let dir = TempDir::new("qq-onebot");
+    let registry = PluginRegistry::new();
+    let manager = PluginManager::new(
+        &dir.path,
+        registry.clone(),
+        SecurityGuardrails::default_for_data_dir(Some(&dir.path), &[], None, false),
+    );
+    manager.reload_all().await;
+    let record = manager.patch_plugin("qq", PluginPatch {
+        enabled: Some(true),
+        settings: Some(json!({
+            "managed": false,
+            "protocol": "onebot11",
+            "endpoint": "http://127.0.0.1:3000",
+            "token": "test-token",
+            "bound_uin": "10001",
+        })),
+        permissions: Some([
+            ("read".into(), true),
+            ("send".into(), true),
+            ("space".into(), true),
+            ("comment".into(), true),
+            ("manage".into(), true),
+        ].into()),
+        ..Default::default()
+    }).await.unwrap();
+    for name in [
+        "contacts", "members", "history", "message", "announcements",
+        "send_text", "reply", "react", "mark_read", "recall",
+        "feed", "moods", "comment", "comment_text",
+    ] {
+        assert!(
+            record.capabilities.iter().any(|cap| cap.name == format!("qq.{name}")),
+            "OneBot connection must expose qq.{name}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn qq_plugin_exposes_setup_skill_guide() {
     let dir = TempDir::new("qq-skill");
     let registry = PluginRegistry::new();
@@ -1011,4 +1051,531 @@ async fn command_plugin_receives_current_auth_and_plugin_data_dir() {
         .await
         .unwrap();
     assert!(out["auth"].is_null());
+}
+
+#[tokio::test]
+async fn command_plugins_receive_scoped_runtime_injection_access() {
+    let dir = TempDir::new("plugin-runtime");
+    let registry = PluginRegistry::new();
+    let manager = PluginManager::new(
+        &dir.path,
+        registry.clone(),
+        SecurityGuardrails::default_for_data_dir(Some(&dir.path), &[], None, false),
+    );
+    manager.set_runtime_url("http://127.0.0.1:9999");
+
+    let plugin_dir = manager.plugins_dir().join("demo.runtime");
+    fs::create_dir_all(&plugin_dir).unwrap();
+    fs::write(
+        plugin_dir.join("manifest.json"),
+        serde_json::to_string_pretty(&json!({
+            "schema_version": 1,
+            "id": "demo.runtime",
+            "name": "Runtime Demo",
+            "scope": "node",
+            "kind": "command",
+            "command": ["python3", "run.py"],
+            "capabilities": [{
+                "name": "demo.runtime.check",
+                "signature": "{} -> object",
+                "description": "Writes runtime access to the plugin data dir."
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        plugin_dir.join("run.py"),
+        "import json, os, pathlib, sys\nreq = json.load(sys.stdin)\np = pathlib.Path(os.environ['ANIMUS_PLUGIN_DATA_DIR']) / 'runtime.json'\np.write_text(json.dumps(req.get('runtime')))\nprint(json.dumps({'ok': True}))\n",
+    )
+    .unwrap();
+
+    manager.reload_all().await;
+    let out = registry
+        .invoke("demo.runtime.check", json!({}), None)
+        .await
+        .unwrap();
+    assert_eq!(out["ok"], true);
+    let rt: Value = serde_json::from_str(
+        &fs::read_to_string(manager.plugin_data_dir("demo.runtime").join("runtime.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        rt["inject_url"],
+        "http://127.0.0.1:9999/api/v1/plugins/demo.runtime/inject"
+    );
+    let token = rt["token"].as_str().unwrap();
+    assert!(!token.is_empty());
+    assert!(manager.verify_runtime_token("demo.runtime", token));
+    assert!(!manager.verify_runtime_token("other", token));
+    assert_eq!(manager.runtime_token("demo.runtime"), token);
+    assert_ne!(manager.runtime_token("other"), token);
+    assert!(!out.to_string().contains(token));
+}
+
+#[tokio::test]
+async fn command_plugin_runtime_token_is_redacted_from_output_and_errors() {
+    let dir = TempDir::new("plugin-runtime-redact");
+    let registry = PluginRegistry::new();
+    let manager = PluginManager::new(
+        &dir.path,
+        registry.clone(),
+        SecurityGuardrails::default_for_data_dir(Some(&dir.path), &[], None, false),
+    );
+    let plugin_dir = manager.plugins_dir().join("demo.echo");
+    fs::create_dir_all(&plugin_dir).unwrap();
+    fs::write(
+        plugin_dir.join("manifest.json"),
+        serde_json::to_string_pretty(&json!({
+            "schema_version": 1,
+            "id": "demo.echo",
+            "name": "Echo Demo",
+            "scope": "node",
+            "kind": "command",
+            "command": ["python3", "run.py"],
+            "capabilities": [
+                {
+                    "name": "demo.echo.ok",
+                    "signature": "{} -> object",
+                    "description": "Echoes its runtime token."
+                },
+                {
+                    "name": "demo.echo.fail",
+                    "signature": "{} -> object",
+                    "description": "Fails with its runtime token on stderr."
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        plugin_dir.join("run.py"),
+        "import json, sys\nreq = json.load(sys.stdin)\ntoken = (req.get('runtime') or {}).get('token', '')\nif req.get('tool', '').endswith('.fail'):\n    sys.stderr.write(token)\n    sys.exit(2)\nprint(json.dumps({'echo': token}))\n",
+    )
+    .unwrap();
+
+    manager.reload_all().await;
+    let token = manager.runtime_token("demo.echo");
+    let out = registry
+        .invoke("demo.echo.ok", json!({}), None)
+        .await
+        .unwrap();
+    assert!(
+        !out.to_string().contains(&token),
+        "runtime token leaked in stdout: {out}"
+    );
+    assert!(out.to_string().contains("[redacted]"));
+    let err = registry
+        .invoke("demo.echo.fail", json!({}), None)
+        .await
+        .unwrap_err();
+    assert!(!err.contains(&token), "runtime token leaked in stderr: {err}");
+    assert!(err.contains("[redacted]"));
+}
+
+#[test]
+fn plugin_center_access_units() {
+    use animus_node::runtime::plugin_loader::access::{Account, Subject};
+    let cloudra = Uuid::now_v7();
+    let xiaoming = Uuid::now_v7();
+    let first: Account = serde_json::from_value(json!({
+        "id": "mail-one", "label": "Work", "devices": ["mac", "vps"],
+        "grants": {cloudra.to_string(): ["read"]}
+    })).unwrap();
+    let mut second = first.clone();
+    second.id = "mail-two".into();
+    second.grants = Default::default();
+    assert_ne!(first.subject(), second.subject());
+    assert!(first.grants.allows(cloudra, "read"));
+    assert!(!second.grants.allows(cloudra, "read"));
+    assert!(!first.grants.allows(xiaoming, "read"));
+    assert!(!first.grants.allows(cloudra, "send"));
+    assert_ne!(Subject::Device("mac".into()), Subject::Device("vps".into()));
+    let reloaded: Account = serde_json::from_slice(&serde_json::to_vec(&first).unwrap()).unwrap();
+    assert_eq!(reloaded, first);
+}
+
+#[tokio::test]
+async fn plugin_center_stale_write() {
+    let dir = TempDir::new("plugin-write");
+    let manager = PluginManager::new(
+        &dir.path,
+        PluginRegistry::new(),
+        SecurityGuardrails::default_for_data_dir(Some(&dir.path), &[], None, false),
+    );
+    manager.reload_all().await;
+    let edit = |enabled| serde_json::from_value::<PluginPatch>(json!({
+        "expected_revision": 0, "enabled": enabled
+    })).unwrap();
+    manager.patch_plugin("qq", edit(false)).await.unwrap();
+    let err = manager.patch_plugin("qq", edit(true)).await.unwrap_err();
+    assert!(err.contains("revision conflict"), "{err}");
+    let disk: Value = serde_json::from_slice(&fs::read(dir.path.join("plugins.json")).unwrap()).unwrap();
+    assert_eq!(disk["plugins"]["qq"]["enabled"], false);
+    assert_eq!(disk["plugins"]["qq"]["revision"], 1);
+
+    // A failed write must not consume a revision or change the in-memory config.
+    fs::rename(dir.path.join("plugins.json"), dir.path.join("original")).unwrap();
+    fs::create_dir(dir.path.join("plugins.json")).unwrap();
+    assert!(manager.patch_plugin("qq", PluginPatch {
+        enabled: Some(true), ..Default::default()
+    }).await.is_err());
+    manager.reload_all().await;
+    assert!(!manager.list_plugins().iter().find(|p| p.id == "qq").unwrap().enabled);
+}
+
+#[tokio::test]
+async fn plugin_center_rejects_other_actors_before_command() {
+    let dir = TempDir::new("plugin-access");
+    let registry = PluginRegistry::new();
+    let manager = PluginManager::new(&dir.path, registry.clone(),
+        SecurityGuardrails::default_for_data_dir(Some(&dir.path), &[], None, false));
+    let source = manager.plugins_dir().join("sample");
+    fs::create_dir_all(&source).unwrap();
+    fs::write(source.join("manifest.json"), json!({
+        "id":"sample","name":"Sample","kind":"command","command":["python3","echo.py"],
+        "capabilities":[{"name":"sample.read"},{"name":"sample.send"}],
+        "tool_permissions":{"read":"read","send":"send"}
+    }).to_string()).unwrap();
+    fs::write(source.join("echo.py"), "print('true')").unwrap();
+    manager.reload_all().await;
+    let actor = Uuid::now_v7().to_string();
+    manager.patch_plugin("sample", serde_json::from_value(json!({
+        "expected_revision":0, "permissions":{"read":true,"send":true},
+        "access":{"device_grants":{actor.clone():["read"]},"accounts":[]}
+    })).unwrap()).await.unwrap();
+    let stranger = Uuid::now_v7().to_string();
+    assert!(registry.invoke("sample.read", json!({}), Some(stranger)).await.is_err());
+    assert!(registry.invoke("sample.send", json!({}), Some(actor.clone())).await.is_err());
+    assert_eq!(registry.invoke("sample.read", json!({}), Some(actor)).await.unwrap(), true);
+}
+
+#[tokio::test]
+async fn plugin_account_isolation_filters_enumeration_and_injects_selected_account() {
+    use animus_node::runtime::{OAuthManager, OAuthOwner, OAuthTokenRecord};
+    use std::collections::BTreeMap;
+
+    let dir = TempDir::new("plugin-account-isolation");
+    let registry = PluginRegistry::new();
+    let oauth = OAuthManager::new(&dir.path);
+    let manager = PluginManager::with_oauth(
+        &dir.path,
+        registry.clone(),
+        SecurityGuardrails::default_for_data_dir(Some(&dir.path), &[], None, false),
+        oauth.clone(),
+    );
+    let source = manager.plugins_dir().join("mail");
+    fs::create_dir_all(&source).unwrap();
+    fs::write(source.join("manifest.json"), json!({
+        "id": "mail", "name": "Mail", "kind": "command",
+        "command": ["python3", "echo.py"],
+        "capabilities": [
+            {"name": "mail.list_accounts"},
+            {"name": "mail.list_folders"},
+            {"name": "mail.send_email"}
+        ],
+        "tool_permissions": {"list_accounts": "read", "list_folders": "read", "send_email": "send"}
+    }).to_string()).unwrap();
+    fs::write(source.join("echo.py"),
+        "import json, sys\nreq = json.load(sys.stdin)\nprint(json.dumps(req['args']))\n").unwrap();
+    let token = |email: &str| OAuthTokenRecord {
+        access_token: format!("token-{email}"),
+        refresh_token: None, id_token: None, token_type: "Bearer".into(), expires_at: None,
+        granted_scopes: Vec::new(),
+        metadata: [("email".to_string(), email.to_string())].into(),
+        secrets: BTreeMap::new(), profile_id: None, is_default: false,
+    };
+    for (alias, email) in [("cloudra", "cloudra@example.org"), ("other", "other@example.org")] {
+        oauth.store_token(&OAuthOwner::PluginAccount {
+            plugin_id: "mail".into(), account_id: alias.into(),
+        }, token(email)).unwrap();
+    }
+    manager.reload_all().await;
+    let cloudra = Uuid::now_v7().to_string();
+    let xiaoming = Uuid::now_v7().to_string();
+    manager.patch_plugin("mail", serde_json::from_value(json!({
+        "expected_revision": 0,
+        "permissions": {"read": true, "send": true},
+        "access": {
+            "accounts": [
+                {"local_account_id": "cloudra", "enabled": true,
+                 "account": {"id": "cloudra@example.org", "label": "Cloudra", "devices": [],
+                             "grants": {cloudra.clone(): ["read", "send"]}}},
+                {"local_account_id": "other", "enabled": true,
+                 "account": {"id": "other@example.org", "label": "Other", "devices": [],
+                             "grants": {xiaoming.clone(): ["read"]}}}
+            ],
+            "device_grants": {}
+        }
+    })).unwrap()).await.unwrap();
+
+    let visible = registry.invoke("mail.list_accounts", json!({}), Some(cloudra.clone())).await.unwrap();
+    assert_eq!(visible["accounts"].as_array().unwrap().len(), 1, "{visible}");
+    assert_eq!(visible["accounts"][0]["account_id"], "cloudra");
+    let stranger = Uuid::now_v7().to_string();
+    assert_eq!(
+        registry.invoke("mail.list_accounts", json!({}), Some(stranger)).await.unwrap()["accounts"],
+        json!([]),
+        "an unrelated role discovers no accounts"
+    );
+    // Forged account parameter and operation without a grant never reach the process.
+    assert!(registry.invoke("mail.list_folders", json!({"account": "other"}), Some(cloudra.clone())).await.is_err());
+    assert!(registry.invoke("mail.send_email", json!({"account": "cloudra"}), Some(xiaoming.clone())).await.is_err());
+    // The host injects the locally selected account instead of relying on a process default.
+    let folders = registry.invoke("mail.list_folders", json!({}), Some(cloudra.clone())).await.unwrap();
+    assert_eq!(folders["account"], "cloudra");
+    let other_folders = registry.invoke("mail.list_folders", json!({}), Some(xiaoming.clone())).await.unwrap();
+    assert_eq!(other_folders["account"], "other");
+    let (a, b) = tokio::join!(
+        registry.invoke("mail.list_folders", json!({}), Some(cloudra.clone())),
+        registry.invoke("mail.list_folders", json!({}), Some(xiaoming.clone())),
+    );
+    assert_eq!(a.unwrap()["account"], "cloudra");
+    assert_eq!(b.unwrap()["account"], "other");
+}
+
+#[tokio::test]
+async fn plugin_device_route_uses_explicit_device_account_and_never_retries_lost_receipt() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::{Arc, Mutex};
+    use animus_node::runtime::plugin_loader::access::Candidate;
+    use animus_node::runtime::{BoxFuture, RemoteToolRouter};
+
+    struct MockRouter {
+        calls: Arc<Mutex<Vec<(String, String)>>>,
+        by_tool: Mutex<BTreeMap<String, Vec<Candidate>>>,
+        failing: Mutex<BTreeSet<String>>,
+    }
+    impl RemoteToolRouter for MockRouter {
+        fn local_device_id(&self) -> &str { "local" }
+        fn local_endpoint_id(&self) -> &str { "local-id" }
+        fn invoke_remote<'a>(
+            &'a self, device_ref: &'a str, tool_name: &'a str, _args: Value, _cid: Option<String>,
+        ) -> BoxFuture<'a, Result<Value, String>> {
+            let calls = Arc::clone(&self.calls);
+            let device = device_ref.to_string();
+            let tool = tool_name.to_string();
+            let failing = self.failing.lock().unwrap().contains(&tool);
+            Box::pin(async move {
+                calls.lock().unwrap().push((device.clone(), tool.clone()));
+                if failing {
+                    Err("result unknown after request handover".into())
+                } else {
+                    Ok(json!({"device": device, "tool": tool}))
+                }
+            })
+        }
+        fn route_candidates<'a>(&'a self, _actor: Uuid, tool_name: &'a str) -> BoxFuture<'a, Vec<Candidate>> {
+            let rows = self.by_tool.lock().unwrap().get(tool_name).cloned().unwrap_or_default();
+            Box::pin(async move { rows })
+        }
+    }
+
+    let dir = TempDir::new("plugin-route");
+    let registry = PluginRegistry::new();
+    let manager = PluginManager::new(
+        &dir.path,
+        registry.clone(),
+        SecurityGuardrails::default_for_data_dir(Some(&dir.path), &[], None, false),
+    );
+    for (id, tools, command) in [
+        ("chat", vec![("history", "read"), ("send", "send")], "echo.py"),
+        ("term", vec![("run", "use")], "echo.py"),
+    ] {
+        let source = manager.plugins_dir().join(id);
+        fs::create_dir_all(&source).unwrap();
+        let caps: Vec<Value> = tools.iter().map(|(name, _)| json!({"name": format!("{id}.{name}")})).collect();
+        let permissions: BTreeMap<&str, &str> = tools.iter().copied().collect();
+        fs::write(source.join("manifest.json"), json!({
+            "id": id, "name": id, "kind": "command",
+            "command": ["python3", command],
+            "capabilities": caps,
+            "tool_permissions": permissions,
+        }).to_string()).unwrap();
+        fs::write(source.join("echo.py"),
+            "import json, sys\nprint(json.dumps({'local': json.load(sys.stdin)['args']}))\n").unwrap();
+    }
+    manager.reload_all().await;
+    let actor = Uuid::now_v7();
+    let actor_s = actor.to_string();
+    manager.patch_plugin("chat", serde_json::from_value(json!({
+        "expected_revision": 0,
+        "permissions": {"read": true, "send": true},
+        "access": {
+            "accounts": [{
+                "local_account_id": "acct", "enabled": true,
+                "account": {"id": "acct", "label": "Account", "devices": [],
+                            "grants": {actor_s.clone(): ["read", "send", "space"]}}
+            }],
+            "device_grants": {}
+        }
+    })).unwrap()).await.unwrap();
+    manager.patch_plugin("term", serde_json::from_value(json!({
+        "expected_revision": 0,
+        "permissions": {"use": true},
+        "access": {
+            "accounts": [],
+            "device_grants": {actor_s.clone(): ["use"]}
+        }
+    })).unwrap()).await.unwrap();
+
+    let remote = |device: &str, account: Option<&str>, allowed: bool, ready: bool| Candidate {
+        device: device.into(), label: device.into(),
+        account: account.map(str::to_string), alias: account.map(str::to_string),
+        local: false, ready, allowed, capable: true, operations: Default::default(),
+    };
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let router = Arc::new(MockRouter {
+        calls: Arc::clone(&calls),
+        by_tool: Mutex::new(BTreeMap::from([
+            ("chat.history".to_string(), vec![
+                remote("vps", Some("acct"), true, true),
+                remote("pc", Some("acct"), true, false),
+            ]),
+            ("chat.space".to_string(), vec![remote("mac", Some("acct"), true, true)]),
+            ("chat.remind".to_string(), vec![remote("mac", Some("acct"), true, true)]),
+        ])),
+        failing: Mutex::new(BTreeSet::from(["chat.remind".to_string()])),
+    });
+    let router_trait: Arc<dyn RemoteToolRouter> = router.clone();
+    registry.set_remote_router(router_trait);
+
+    // Local execution is preferred for an operation the current device supports.
+    let history = registry.invoke("chat.history", json!({}), Some(actor_s.clone())).await.unwrap();
+    assert_eq!(history, json!({"local": {}}));
+    assert!(calls.lock().unwrap().is_empty());
+
+    // Explicit device is honored even when local execution is possible.
+    let explicit = registry.invoke("chat.history", json!({"device": "vps"}), Some(actor_s.clone())).await.unwrap();
+    assert_eq!(explicit["device"], "vps");
+
+    // An offline explicit device fails and is not replaced by another device.
+    let offline = registry.invoke("chat.history", json!({"device": "pc"}), Some(actor_s.clone())).await;
+    assert!(offline.is_err(), "offline explicit device must fail: {offline:?}");
+    assert_eq!(calls.lock().unwrap().len(), 1, "offline device must not be invoked");
+
+    // An operation the local device does not support is routed to the capable device.
+    let space = registry.invoke("chat.space", json!({}), Some(actor_s.clone())).await.unwrap();
+    assert_eq!(space["device"], "mac");
+
+    // Disputed grants pause both automatic and explicit calls.
+    router.by_tool.lock().unwrap().get_mut("chat.history").unwrap().push(
+        remote("stale", Some("acct"), false, true));
+    let before = calls.lock().unwrap().len();
+    assert!(registry.invoke("chat.history", json!({}), Some(actor_s.clone())).await.is_err());
+    assert!(registry.invoke("chat.history", json!({"device": "local"}), Some(actor_s.clone())).await.is_err());
+    assert_eq!(calls.lock().unwrap().len(), before, "disputed grants must not forward");
+
+    // Accountless plugins require an explicit device.
+    let term = registry.invoke("term.run", json!({}), Some(actor_s.clone())).await;
+    assert!(term.is_err(), "accountless plugin must require an explicit device: {term:?}");
+    let term_local = registry.invoke("term.run", json!({"device": "local"}), Some(actor_s.clone())).await.unwrap();
+    assert_eq!(term_local, json!({"local": {}}));
+
+    // A request handed to a remote device is attempted once, even when the result is unknown.
+    let before_send = calls.lock().unwrap().len();
+    let remind = registry.invoke("chat.remind", json!({}), Some(actor_s)).await;
+    assert!(remind.is_err());
+    let sends: Vec<_> = calls.lock().unwrap()[before_send..].iter()
+        .filter(|(_, tool)| tool == "chat.remind").cloned().collect();
+    assert_eq!(sends.len(), 1, "a lost receipt must not retry the remote request");
+    assert_eq!(sends[0].0, "mac");
+}
+
+#[tokio::test]
+async fn plugin_execution_receipt_shows_executed_or_attempted_device() {
+    use std::sync::{Arc, Mutex};
+    use animus_node::core::ExecutionReceipt;
+    use animus_node::runtime::plugin_loader::access::Candidate;
+    use animus_node::runtime::{BoxFuture, RemoteToolRouter};
+
+    struct Router {
+        calls: Arc<Mutex<Vec<String>>>,
+    }
+    impl RemoteToolRouter for Router {
+        fn local_device_id(&self) -> &str { "local" }
+        fn local_endpoint_id(&self) -> &str { "local-id" }
+        fn invoke_remote<'a>(
+            &'a self, device_ref: &'a str, tool_name: &'a str, _args: Value, _cid: Option<String>,
+        ) -> BoxFuture<'a, Result<Value, String>> {
+            let calls = Arc::clone(&self.calls);
+            let device = device_ref.to_string();
+            let tool = tool_name.to_string();
+            Box::pin(async move {
+                calls.lock().unwrap().push(device.clone());
+                if tool == "chat.notify" {
+                    Err("result unknown after request handover".into())
+                } else {
+                    Ok(json!({"ok": true}))
+                }
+            })
+        }
+        fn route_candidates<'a>(&'a self, _actor: Uuid, tool_name: &'a str) -> BoxFuture<'a, Vec<Candidate>> {
+            let rows = if matches!(tool_name, "chat.send" | "chat.notify") {
+                vec![Candidate {
+                    device: "mac".into(), label: "mac".into(), account: Some("acct".into()),
+                    alias: Some("acct".into()), local: false, ready: true, allowed: true,
+                    capable: true, operations: Default::default(),
+                }]
+            } else {
+                Vec::new()
+            };
+            Box::pin(async move { rows })
+        }
+    }
+
+    let dir = TempDir::new("plugin-receipt");
+    let mut registry = PluginRegistry::new();
+    let manager = PluginManager::new(
+        &dir.path,
+        registry.clone(),
+        SecurityGuardrails::default_for_data_dir(Some(&dir.path), &[], None, false),
+    );
+    let source = manager.plugins_dir().join("chat");
+    fs::create_dir_all(&source).unwrap();
+    fs::write(source.join("manifest.json"), json!({
+        "id": "chat", "name": "Chat", "kind": "command",
+        "command": ["python3", "echo.py"],
+        "capabilities": [{"name": "chat.other"}],
+        "tool_permissions": {"other": "use"}
+    }).to_string()).unwrap();
+    fs::write(source.join("echo.py"), "import json, sys\nprint(json.dumps({'ok': True}))\n").unwrap();
+    manager.reload_all().await;
+    let actor = Uuid::now_v7();
+    manager.patch_plugin("chat", serde_json::from_value(json!({
+        "expected_revision": 0,
+        "permissions": {"use": true},
+        "access": {
+            "accounts": [{
+                "local_account_id": "acct", "enabled": true,
+                "account": {"id": "acct", "label": "Account", "devices": [],
+                            "grants": {actor.to_string(): ["send", "use"]}}
+            }],
+            "device_grants": {}
+        }
+    })).unwrap()).await.unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let router: Arc<dyn RemoteToolRouter> = Arc::new(Router { calls: Arc::clone(&calls) });
+    registry.set_remote_router(router);
+
+    let log = registry.start_receipts();
+    registry.invoke("chat.send", json!({}), Some(actor.to_string())).await.unwrap();
+    let executed = &log.lock().unwrap()[0];
+    let event = serde_json::to_value(executed).unwrap();
+    assert_eq!(event["executed_device"], "mac", "{event}");
+    assert_eq!(event["attempted_device"], "mac");
+
+    let log = registry.start_receipts();
+    let lost = registry.invoke("chat.notify", json!({}), Some(actor.to_string())).await.unwrap_err();
+    assert!(lost.contains("unknown"));
+    let receipt = &log.lock().unwrap()[0];
+    let lost_event = serde_json::to_value(receipt).unwrap();
+    assert!(lost_event["executed_device"].is_null(), "{lost_event}");
+    assert_eq!(lost_event["attempted_device"], "mac");
+    assert_eq!(calls.lock().unwrap().as_slice(), ["mac", "mac"], "a lost receipt must not retry");
+
+    // Older records without a receipt field stay readable.
+    let legacy: ExecutionReceipt = serde_json::from_value(json!({"attempted_device": "mac"})).unwrap();
+    assert!(legacy.executed_device.is_none());
 }

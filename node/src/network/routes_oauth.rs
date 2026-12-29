@@ -9,8 +9,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::runtime::oauth::{
-    OAuthFlowKind, OAuthOwner, OAuthResolvedCredentials, OAuthSpec, OAuthTokenRecord,
-    validate_account_id, verify_credentials_command,
+    FlowBinding, OAuthFlowKind, OAuthOwner, OAuthResolvedCredentials, OAuthSpec, OAuthTokenRecord,
+    validate_account_id, verified_identity_for, verify_credentials_command,
 };
 use crate::runtime::plugin_loader::validate_plugin_id;
 
@@ -37,6 +37,65 @@ pub fn router() -> Router<ApiState> {
             "/api/v1/oauth/accounts/{plugin_id}/{account_id}/default",
             patch(set_default_plugin_account),
         )
+}
+
+pub(super) async fn remote_plugin_auth(
+    state: &ApiState, device: &str, method: &str, path: &str, body: Value,
+) -> Result<Value, String> {
+    let (clean_path, expected_revision) = match path.split_once('?') {
+        Some((clean, query)) => (
+            clean,
+            query
+                .split('&')
+                .find_map(|pair| pair.strip_prefix("expected_revision=")?.parse().ok()),
+        ),
+        None => (path, None),
+    };
+    let parts = clean_path.split('/').collect::<Vec<_>>();
+    let invalid = "forbidden: invalid plugin login request";
+    let check_flow = |id: &str| state.oauth.plugin_flow_on_device(id, device)
+        .then_some(()).ok_or(invalid);
+    let target = State(state.clone());
+    let result = match (method, parts.as_slice()) {
+        ("POST", ["start" | "credentials" | "disconnect"]) => {
+            let owner: OAuthOwner = serde_json::from_value(body["owner"].clone()).map_err(|_| invalid)?;
+            validate_plugin_id(owner.plugin_id().ok_or(invalid)?)?;
+            if body.get("spec").is_some() {
+                return Err(invalid.into());
+            }
+            match clean_path {
+                "start" => {
+                    let mut req: StartOAuthRequest =
+                        serde_json::from_value(body).map_err(|_| invalid)?;
+                    req.initiating_device = Some(device.to_string());
+                    start_oauth(target, HeaderMap::new(), Json(req)).await
+                }
+                "credentials" => submit_credentials(target, Json(serde_json::from_value(body).map_err(|_| invalid)?)).await,
+                _ => disconnect_oauth(target, Json(DisconnectOAuthRequest { owner })).await,
+            }
+        }
+        ("GET", ["flows", id]) => {
+            check_flow(id)?;
+            get_oauth_flow_status(target, Path(id.to_string())).await
+        }
+        ("POST", ["flows", id, "cancel"]) => {
+            check_flow(id)?;
+            cancel_oauth_flow(target, Path(id.to_string())).await
+        }
+        ("POST", ["complete"]) => {
+            let req: ManualCompleteRequest = serde_json::from_value(body).map_err(|_| invalid)?;
+            check_flow(&req.flow_id)?;
+            complete_oauth_manual(target, Json(req)).await
+        }
+        ("GET", ["accounts", id]) => list_plugin_accounts(target, Path(id.to_string())).await,
+        ("PATCH", ["accounts", id, account, "default"]) => {
+            apply_default_account(state, id, account, expected_revision).await
+        }
+        _ => return Err(invalid.into()),
+    };
+    let Json(output) = result.map_err(|(_, error)| error.0["error"].as_str()
+        .unwrap_or("plugin login failed").to_owned())?;
+    Ok(output)
 }
 
 async fn chatgpt_status(State(state): State<ApiState>) -> Json<Value> {
@@ -74,6 +133,15 @@ struct StartOAuthRequest {
     client_secret: Option<String>,
     #[serde(default)]
     fields: BTreeMap<String, String>,
+    /// External identity the initiator expects this login to prove.
+    #[serde(default)]
+    expected_account: Option<String>,
+    /// Plugin revision the initiator read before starting.
+    #[serde(default)]
+    expected_revision: Option<u64>,
+    /// Set by the remote management handler; never accepted from a request body.
+    #[serde(skip)]
+    initiating_device: Option<String>,
 }
 
 async fn start_oauth(
@@ -81,6 +149,34 @@ async fn start_oauth(
     headers: HeaderMap,
     Json(req): Json<StartOAuthRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let current_revision = req.owner.plugin_id().and_then(|plugin_id| {
+        state
+            .plugin_manager
+            .list_plugins()
+            .into_iter()
+            .find(|plugin| plugin.id == plugin_id)
+            .map(|plugin| plugin.revision)
+    });
+    if let Some(expected) = req.expected_revision
+        && req.owner.plugin_id().is_some()
+        && current_revision != Some(expected)
+    {
+        return Err(bad_request(
+            "Plugin configuration changed; refresh and retry".into(),
+        ));
+    }
+    let binding = FlowBinding {
+        initiating_device: req.initiating_device.clone(),
+        expected_account: req
+            .expected_account
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string),
+        // Snapshot the revision even when an older client omits it, so a
+        // concurrent removal or edit always invalidates this flow.
+        expected_revision: req.expected_revision.or(current_revision),
+    };
     let (spec, creds, scopes) = match &req.owner {
         OAuthOwner::Plugin(plugin_id) | OAuthOwner::PluginAccount { plugin_id, .. } => {
             if let OAuthOwner::PluginAccount { account_id, .. } = &req.owner {
@@ -117,13 +213,14 @@ async fn start_oauth(
                     .unwrap_or_else(|| json!({}));
                 let started = state
                     .oauth
-                    .start_qr_flow(
+                    .start_qr_flow_with_binding(
                         req.owner.clone(),
                         spec,
                         req.fields,
                         plugin_dir,
                         data_dir,
                         settings,
+                        binding.clone(),
                     )
                     .await
                     .map_err(bad_request)?;
@@ -197,7 +294,7 @@ async fn start_oauth(
 
     let started = state
         .oauth
-        .start_flow(req.owner, spec, creds, scopes, default_redirect_uri)
+        .start_flow_with_binding(req.owner, spec, creds, scopes, default_redirect_uri, binding)
         .await
         .map_err(bad_request)?;
 
@@ -235,8 +332,15 @@ async fn oauth_callback(
 
     match state.oauth.complete_callback(st, code).await {
         Ok(owner) => {
-            if owner.plugin_id().is_some() {
-                let _ = state.plugin_manager.reload_all().await;
+            if let Some(plugin_id) = owner.plugin_id() {
+                if state
+                    .plugin_manager
+                    .patch_plugin(plugin_id, crate::runtime::PluginPatch::default())
+                    .await
+                    .is_err()
+                {
+                    let _ = state.plugin_manager.reload_all().await;
+                }
             }
             (
                 StatusCode::OK,
@@ -268,8 +372,15 @@ async fn complete_oauth_manual(
         .complete_manual(&req.flow_id, &req.callback_input)
         .await
         .map_err(bad_request)?;
-    if owner.plugin_id().is_some() {
-        let _ = state.plugin_manager.reload_all().await;
+    if let Some(plugin_id) = owner.plugin_id() {
+        if state
+            .plugin_manager
+            .patch_plugin(plugin_id, crate::runtime::PluginPatch::default())
+            .await
+            .is_err()
+        {
+            let _ = state.plugin_manager.reload_all().await;
+        }
     }
     Ok(Json(json!({ "ok": true, "owner": owner })))
 }
@@ -283,9 +394,33 @@ async fn get_oauth_flow_status(
         .flow_status(&flow_id)
         .ok_or_else(|| (StatusCode::NOT_FOUND, Json(json!({ "error": "OAuth flow not found" }))))?;
     if view.status == crate::runtime::oauth::OAuthFlowStatusKind::Completed
-        && view.owner.plugin_id().is_some()
+        && let Some(plugin_id) = view.owner.plugin_id()
     {
-        let _ = state.plugin_manager.reload_all().await;
+        let expected = state.oauth.flow_expected_revision(&flow_id);
+        let current = state
+            .plugin_manager
+            .list_plugins()
+            .into_iter()
+            .find(|plugin| plugin.id == plugin_id)
+            .map(|plugin| plugin.revision);
+        if expected.is_some() && current == expected {
+            if state
+                .plugin_manager
+                .patch_plugin(
+                    plugin_id,
+                    crate::runtime::PluginPatch {
+                        expected_revision: expected,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .is_err()
+            {
+                let _ = state.plugin_manager.reload_all().await;
+            }
+        } else {
+            let _ = state.plugin_manager.reload_all().await;
+        }
     }
     Ok(Json(serde_json::to_value(view).unwrap_or_else(|_| json!({}))))
 }
@@ -310,6 +445,10 @@ struct SubmitCredentialsRequest {
     profile_id: Option<String>,
     #[serde(default)]
     fields: BTreeMap<String, String>,
+    #[serde(default)]
+    expected_account: Option<String>,
+    #[serde(default)]
+    expected_revision: Option<u64>,
 }
 
 async fn submit_credentials(
@@ -332,6 +471,22 @@ async fn submit_credentials(
         }
     };
     let plugin_id = validate_plugin_id(plugin_id_raw).map_err(bad_request)?;
+    let current_revision = || {
+        state
+            .plugin_manager
+            .list_plugins()
+            .into_iter()
+            .find(|plugin| plugin.id == plugin_id)
+            .map(|plugin| plugin.revision)
+    };
+    let entry_revision = current_revision();
+    if let Some(expected) = req.expected_revision
+        && entry_revision != Some(expected)
+    {
+        return Err(bad_request(
+            "Plugin configuration changed; refresh and retry".into(),
+        ));
+    }
     let manifest = state
         .plugin_manager
         .read_manifest(&plugin_id)
@@ -405,8 +560,39 @@ async fn submit_credentials(
             .or_else(|| base_spec.profiles.first().map(|p| p.id.clone()));
     }
 
+    if let Some(expected) = req
+        .expected_account
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let Some(actual) = verified_identity_for(&plugin_id, &record) else {
+            return Err(bad_request(
+                "The plugin did not verify the account; nothing was changed".into(),
+            ));
+        };
+        if !actual.eq_ignore_ascii_case(expected) {
+            return Err(bad_request(format!(
+                "Signed in as {actual}, expected {expected}; nothing was changed"
+            )));
+        }
+    }
+    if current_revision() != entry_revision {
+        return Err(bad_request(
+            "Plugin configuration changed; refresh and retry".into(),
+        ));
+    }
     state.oauth.store_token(&req.owner, record).map_err(bad_request)?;
-    let _ = state.plugin_manager.reload_all().await;
+    // Adding or replacing a credential changes plugin access; bump the
+    // revision so a concurrent login flow cannot commit against stale state.
+    if state
+        .plugin_manager
+        .patch_plugin(&plugin_id, crate::runtime::PluginPatch::default())
+        .await
+        .is_err()
+    {
+        let _ = state.plugin_manager.reload_all().await;
+    }
     Ok(Json(json!({
         "ok": true,
         "status": state.oauth.status(&OAuthOwner::Plugin(plugin_id.clone()), &base_spec),
@@ -451,13 +637,31 @@ async fn disconnect_oauth(
             }
         }
     }
+    if let Some(plugin_id) = req.owner.plugin_id() {
+        let account_id = match &req.owner {
+            OAuthOwner::PluginAccount { account_id, .. } => Some(account_id.as_str()),
+            _ => None,
+        };
+        state
+            .oauth
+            .cancel_pending_plugin_flows(plugin_id, account_id);
+    }
     if req.owner == crate::runtime::oauth::chatgpt::owner() {
         state.oauth.disconnect_chatgpt().await.map_err(bad_request)?;
     } else {
         state.oauth.disconnect(&req.owner).map_err(bad_request)?;
     }
-    if req.owner.plugin_id().is_some() {
-        let _ = state.plugin_manager.reload_all().await;
+    if let Some(plugin_id) = req.owner.plugin_id() {
+        // Removing a credential changes access; bump the revision so pending
+        // flows started before the removal can no longer commit.
+        if state
+            .plugin_manager
+            .patch_plugin(plugin_id, crate::runtime::PluginPatch::default())
+            .await
+            .is_err()
+        {
+            let _ = state.plugin_manager.reload_all().await;
+        }
     }
     if let Some(err) = cleanup_error {
         return Err(bad_request(err));
@@ -490,12 +694,57 @@ async fn list_plugin_accounts(
     })))
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct DefaultAccountQuery {
+    expected_revision: Option<u64>,
+}
+
 async fn set_default_plugin_account(
     State(state): State<ApiState>,
     Path((plugin_id, account_id)): Path<(String, String)>,
+    Query(query): Query<DefaultAccountQuery>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let pid = validate_plugin_id(&plugin_id).map_err(bad_request)?;
-    let aid = validate_account_id(&account_id).map_err(bad_request)?;
+    apply_default_account(&state, &plugin_id, &account_id, query.expected_revision).await
+}
+
+async fn apply_default_account(
+    state: &ApiState,
+    plugin_id: &str,
+    account_id: &str,
+    expected_revision: Option<u64>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let Some(expected_revision) = expected_revision else {
+        return Err(bad_request("expected_revision is required".into()));
+    };
+    let pid = validate_plugin_id(plugin_id).map_err(bad_request)?;
+    let aid = validate_account_id(account_id).map_err(bad_request)?;
+    if !state
+        .oauth
+        .list_plugin_accounts(&pid)
+        .iter()
+        .any(|account| account.account_id == aid)
+    {
+        return Err(bad_request(format!("Unknown account `{aid}`")));
+    }
+    // Serialize the default change with plugin writes and bump the revision so
+    // stale pages cannot overwrite concurrent changes.
+    state
+        .plugin_manager
+        .patch_plugin(
+            &pid,
+            crate::runtime::PluginPatch {
+                expected_revision: Some(expected_revision),
+                ..Default::default()
+            },
+        )
+        .await
+        .map_err(|err| {
+            if err.contains("revision conflict") {
+                (StatusCode::CONFLICT, Json(json!({"error": err})))
+            } else {
+                bad_request(err)
+            }
+        })?;
     state
         .oauth
         .set_default_plugin_account(&pid, &aid)
@@ -691,6 +940,41 @@ for line in sys.stdin:
     }
 
     #[tokio::test]
+    async fn plugin_remote_login_uses_target_manifest_only() {
+        let root = temp_root("remote-mail");
+        let state = test_state(&root);
+        state.plugin_manager.reload_all().await;
+        let mut payload = json!({
+            "owner": {"kind":"plugin_account", "plugin_id":"mail", "account_id":"remote"},
+            "profile_id":"webhook_only",
+            "fields":{"email":"remote@example.org","signing_secret":"test-webhook-secret"}
+        });
+        let response = remote_plugin_auth(&state, "mac", "POST", "credentials", payload.clone()).await.unwrap();
+        assert!(!response.to_string().contains("test-webhook-secret"));
+        assert_eq!(state.oauth.list_plugin_accounts("mail").len(), 1);
+        let actor = uuid::Uuid::now_v7();
+        let mut access = state.plugin_manager.list_plugins().into_iter().find(|p| p.id == "mail")
+            .unwrap().access.expect("new email should have no grants");
+        assert_eq!(access.accounts[0].local_account_id, "remote");
+        assert!(access.accounts[0].account.grants.0.is_empty());
+        access.accounts[0].account.grants.0.insert(actor, ["read".to_string()].into());
+        state.plugin_manager.patch_plugin("mail", crate::runtime::PluginPatch {
+            access: Some(access), enabled: Some(true), ..Default::default()
+        }).await.unwrap();
+        let visible = state.plugins.invoke("mail.list_accounts", json!({}), Some(actor.to_string())).await.unwrap();
+        assert_eq!(visible["accounts"][0]["account_id"], "remote");
+        let other = state.plugins.invoke("mail.list_accounts", json!({}), Some(uuid::Uuid::now_v7().to_string())).await.unwrap();
+        assert_eq!(other["accounts"], json!([]));
+        assert!(state.plugins.invoke("mail.list_folders", json!({"account":"other"}), Some(actor.to_string())).await.is_err());
+        assert!(state.plugins.invoke("mail.send_email", json!({"account":"remote"}), Some(actor.to_string())).await.is_err());
+        payload["spec"] = json!({});
+        assert!(remote_plugin_auth(&state, "mac", "POST", "start", payload).await.is_err());
+        assert!(remote_plugin_auth(&state, "mac", "POST", "disconnect",
+            json!({"owner":{"kind":"provider","id":"chatgpt"}})).await.is_err());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
     async fn bundled_mail_can_connect_before_enabling_without_import() {
         let root = temp_root("bundled-mail");
         let state = test_state(&root);
@@ -813,4 +1097,206 @@ for line in sys.stdin:
 
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[tokio::test]
+    async fn plugin_remote_login_binds_identity_version_and_flow_device() {
+        let root = temp_root("remote-login-bind");
+        let state = test_state(&root);
+        state.plugin_manager.reload_all().await;
+        let revision = state
+            .plugin_manager
+            .list_plugins()
+            .into_iter()
+            .find(|p| p.id == "mail")
+            .unwrap()
+            .revision;
+        let mut payload = json!({
+            "owner": {"kind":"plugin_account", "plugin_id":"mail", "account_id":"remote"},
+            "profile_id":"webhook_only",
+            "fields":{"email":"remote@example.org","signing_secret":"webhook-secret"},
+            "expected_account":"other@example.org",
+            "expected_revision": revision,
+        });
+        // Wrong identity must fail and store nothing.
+        assert!(remote_plugin_auth(&state, "mac", "POST", "credentials", payload.clone())
+            .await
+            .is_err());
+        assert!(state.oauth.list_plugin_accounts("mail").is_empty());
+        // Stale plugin revision must fail and store nothing.
+        payload["expected_account"] = json!("remote@example.org");
+        payload["expected_revision"] = json!(revision + 1);
+        assert!(remote_plugin_auth(&state, "mac", "POST", "credentials", payload.clone())
+            .await
+            .is_err());
+        assert!(state.oauth.list_plugin_accounts("mail").is_empty());
+        // Matching identity and revision succeeds; a new account has no grants.
+        payload["expected_revision"] = json!(revision);
+        let response = remote_plugin_auth(&state, "mac", "POST", "credentials", payload)
+            .await
+            .unwrap();
+        let revision = state
+            .plugin_manager
+            .list_plugins()
+            .into_iter()
+            .find(|p| p.id == "mail")
+            .unwrap()
+            .revision;
+        assert!(!response.to_string().contains("webhook-secret"));
+        assert_eq!(state.oauth.list_plugin_accounts("mail").len(), 1);
+        let mail = state
+            .plugin_manager
+            .list_plugins()
+            .into_iter()
+            .find(|p| p.id == "mail")
+            .unwrap();
+        assert!(
+            mail.access.as_ref().unwrap().accounts[0]
+                .account
+                .grants
+                .0
+                .is_empty(),
+            "a new account must start without any grants"
+        );
+
+        // The flow is bound to the initiating device and plugin revision.
+        let start = remote_plugin_auth(
+            &state,
+            "mac",
+            "POST",
+            "start",
+            json!({
+                "owner": {"kind":"plugin_account", "plugin_id":"mail", "account_id":"second"},
+                "profile_id":"gmail_oauth",
+                "client_id":"test-client",
+                "expected_account":"someone@example.com",
+                "expected_revision": revision,
+            }),
+        )
+        .await
+        .unwrap();
+        let flow_id = start["flow_id"].as_str().unwrap();
+        assert!(state.oauth.plugin_flow_on_device(flow_id, "mac"));
+        assert!(!state.oauth.plugin_flow_on_device(flow_id, "pc"));
+        assert!(
+            remote_plugin_auth(&state, "pc", "GET", &format!("flows/{flow_id}"), json!({}))
+                .await
+                .is_err()
+        );
+        assert!(
+            remote_plugin_auth(
+                &state,
+                "pc",
+                "POST",
+                "complete",
+                json!({"flow_id": flow_id, "callback_input": "http://127.0.0.1/callback?code=x"}),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            remote_plugin_auth(
+                &state,
+                "mac",
+                "POST",
+                "start",
+                json!({
+                    "owner": {"kind":"plugin_account", "plugin_id":"mail", "account_id":"third"},
+                    "profile_id":"gmail_oauth",
+                    "client_id":"test-client",
+                    "expected_revision": revision + 7,
+                }),
+            )
+            .await
+            .is_err()
+        );
+        // Removing the account cancels the pending flow and blocks a late completion.
+        remote_plugin_auth(
+            &state,
+            "mac",
+            "POST",
+            "disconnect",
+            json!({"owner":{"kind":"plugin_account", "plugin_id":"mail", "account_id":"second"}}),
+        )
+        .await
+        .unwrap();
+        assert_ne!(
+            state.oauth.flow_status(flow_id).unwrap().status,
+            crate::runtime::oauth::OAuthFlowStatusKind::Pending
+        );
+        assert!(
+            remote_plugin_auth(
+                &state,
+                "mac",
+                "POST",
+                "complete",
+                json!({"flow_id": flow_id, "callback_input": "http://127.0.0.1/callback?code=x"}),
+            )
+            .await
+            .is_err()
+        );
+        remote_plugin_auth(
+            &state,
+            "mac",
+            "POST",
+            &format!("flows/{flow_id}/cancel"),
+            json!({}),
+        )
+        .await
+        .unwrap();
+        let _ = std::fs::remove_dir_all(root);
+    }
+    #[tokio::test]
+    async fn default_account_change_checks_plugin_revision() {
+        let root = temp_root("default-rev");
+        let state = test_state(&root);
+        state.plugin_manager.reload_all().await;
+        let owner = |alias: &str| OAuthOwner::PluginAccount {
+            plugin_id: "mail".into(),
+            account_id: alias.into(),
+        };
+        let record = |email: &str| OAuthTokenRecord {
+            access_token: "t".into(),
+            refresh_token: None,
+            id_token: None,
+            token_type: "Bearer".into(),
+            expires_at: None,
+            granted_scopes: Vec::new(),
+            metadata: [("email".to_string(), email.to_string())].into(),
+            secrets: BTreeMap::new(),
+            profile_id: None,
+            is_default: false,
+        };
+        state.oauth.store_token(&owner("work"), record("work@example.org")).unwrap();
+        state.oauth.store_token(&owner("home"), record("home@example.org")).unwrap();
+        state.plugin_manager.reload_all().await;
+        let revision = state
+            .plugin_manager
+            .list_plugins()
+            .into_iter()
+            .find(|p| p.id == "mail")
+            .unwrap()
+            .revision;
+        let stale = apply_default_account(&state, "mail", "home", Some(revision + 5))
+            .await
+            .unwrap_err();
+        assert_eq!(stale.0, StatusCode::CONFLICT);
+        let ok = apply_default_account(&state, "mail", "home", Some(revision))
+            .await
+            .unwrap();
+        assert_eq!(ok.0["ok"], true);
+        let next = state
+            .plugin_manager
+            .list_plugins()
+            .into_iter()
+            .find(|p| p.id == "mail")
+            .unwrap()
+            .revision;
+        assert_eq!(next, revision + 1);
+        let second_stale = apply_default_account(&state, "mail", "work", Some(revision))
+            .await
+            .unwrap_err();
+        assert_eq!(second_stale.0, StatusCode::CONFLICT);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
 }

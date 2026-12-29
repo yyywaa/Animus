@@ -4,6 +4,7 @@ import json
 import os
 import queue
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -17,13 +18,13 @@ def emit(event):
 
 
 def safe_error(exc, request):
-    text = str(exc or "QQ login failed")[:512]
+    text = str(exc or "QQ login failed")
     fields = request.get("fields") if isinstance(request, dict) else {}
     if isinstance(fields, dict):
         for value in fields.values():
             if isinstance(value, str) and value:
                 text = text.replace(value, "***")
-    return text
+    return text[:512]
 
 
 def logout():
@@ -47,9 +48,11 @@ def run_login(request):
     settings = request.get("settings") or {}
     data_dir = rt.runtime_dir()
     emit({"type": "stage", "stage": "preparing", "message": "准备协议端"})
-    with rt.runtime_lock(data_dir):
+    with rt.runtime_lock(data_dir), tempfile.TemporaryDirectory(dir=data_dir) as temp:
+        # A failed or cancelled scan must not replace the current account.
+        candidate = Path(temp)
+        config = rt.ensure_config(candidate, fields, settings)
         rt.ensure_yogurt(data_dir)
-        config = rt.ensure_config(data_dir, fields, settings)
         http = config["milky"]["http"]
         endpoint = f"http://127.0.0.1:{http['port']}"
         token = http["accessToken"]
@@ -63,7 +66,7 @@ def run_login(request):
             cancel.set()
 
         threading.Thread(target=watch_stdin, daemon=True).start()
-        proc = rt.launch_yogurt(data_dir)
+        proc = rt.launch_yogurt(data_dir, work_dir=candidate)
         lines = queue.Queue()
 
         def read_stdout():
@@ -86,6 +89,7 @@ def run_login(request):
         threading.Thread(target=drain_stderr, daemon=True).start()
         emit({"type": "stage", "stage": "waiting_scan"})
         deadline = time.monotonic() + 300
+        seen_qr = False
         try:
             while time.monotonic() < deadline:
                 if cancel.is_set():
@@ -100,6 +104,7 @@ def run_login(request):
                     line = raw.decode("utf-8", "replace")
                     url = rt.extract_qr_url(line)
                     if url:
+                        seen_qr = True
                         emit({"type": "qr", "url": url, "expires_in": 180})
                     stage = rt.qr_stage(line)
                     if stage:
@@ -109,7 +114,36 @@ def run_login(request):
                 except (RuntimeError, OSError):
                     info = None
                 if isinstance(info, dict) and info.get("uin"):
+                    if not seen_qr:
+                        # The protocol process may report login before the
+                        # stdout reader drains the pending QR line.
+                        grace = time.monotonic() + 0.3
+                        while time.monotonic() < grace:
+                            try:
+                                extra = lines.get(timeout=0.05)
+                            except queue.Empty:
+                                continue
+                            if extra is None:
+                                continue
+                            line = extra.decode("utf-8", "replace")
+                            url = rt.extract_qr_url(line)
+                            if url:
+                                seen_qr = True
+                                emit({"type": "qr", "url": url, "expires_in": 180})
+                                break
                     uin = str(info["uin"])
+                    if uin != str(config["protocol"]["uin"]):
+                        raise RuntimeError("扫码账号不匹配，请切换账号后重新扫码")
+                    rt.stop_process(proc)
+                    if cancel.is_set():
+                        return 0
+                    for name in ("session-store.json", "session-store-android.json"):
+                        session = candidate / name
+                        if session.exists():
+                            session.replace(data_dir / name)
+                        else:
+                            (data_dir / name).unlink(missing_ok=True)
+                    rt.write_config(data_dir / "config.json", config)
                     emit({
                         "type": "done",
                         "access_token": token,
@@ -119,7 +153,8 @@ def run_login(request):
                             "account_hint": uin,
                         },
                         "secrets": {
-                            "sign_token": str(fields.get("sign_token", "")),
+                            "sign_mode": fields.get("sign_mode", "legacy"),
+                            "sign_token": config["protocol"]["pcLagrangeSignToken"],
                             "sign_api_url": config["protocol"].get("signApiUrl", rt.DEFAULT_SIGN_API_URL),
                             "protocol_version": config["protocol"].get("version", rt.DEFAULT_PROTOCOL_VERSION),
                         },
@@ -133,23 +168,16 @@ def run_login(request):
             return 1
         finally:
             rt.stop_process(proc)
-            try:
-                (data_dir / "qrcode.png").unlink()
-            except FileNotFoundError:
-                pass
 
-
-def main(argv):
-    if "logout" in argv[1:]:
-        return logout()
-    request = json.loads(sys.stdin.readline())
-    return run_login(request)
 
 
 if __name__ == "__main__":
     request = None
     try:
-        sys.exit(main(sys.argv))
+        if "logout" in sys.argv[1:]:
+            sys.exit(logout())
+        request = json.loads(sys.stdin.readline())
+        sys.exit(run_login(request))
     except Exception as exc:
         emit({"type": "error", "error": safe_error(exc, request)})
         sys.exit(1)
