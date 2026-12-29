@@ -126,7 +126,6 @@ const server = http.createServer((req, res) => {
           device_id: "stub",
           workspace_root: root,
           llm: {
-            max_steps: 10,
             max_recent_experiences: 10,
             auto_compact_threshold_tokens: 100000,
             reasoning_effort: null,

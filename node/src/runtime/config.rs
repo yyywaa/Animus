@@ -44,7 +44,6 @@ pub struct LlmSettings {
     pub connections: BTreeMap<String, Connection>,
     pub connection_id: String,
     pub default_model: String,
-    pub max_steps: usize,
     pub max_recent_experiences: usize,
     pub auto_compact_threshold_tokens: u64,
     pub reasoning_effort: Option<String>,
@@ -57,7 +56,6 @@ struct StoredModels {
     default_model: String,
     #[serde(flatten)]
     source: StoredConnections,
-    max_steps: Option<usize>,
     max_recent_experiences: Option<usize>,
     auto_compact_threshold_tokens: Option<u64>,
     reasoning_effort: Option<String>,
@@ -157,7 +155,6 @@ impl From<StoredModels> for LlmSettings {
             connection_id,
             policy: raw.policy,
             default_model: raw.default_model,
-            max_steps: raw.max_steps.unwrap_or_default(),
             max_recent_experiences: raw.max_recent_experiences.unwrap_or(20),
             auto_compact_threshold_tokens: raw.auto_compact_threshold_tokens.unwrap_or(DEFAULT_AUTO_COMPACT_THRESHOLD_TOKENS),
             reasoning_effort: raw.reasoning_effort,
@@ -172,7 +169,6 @@ impl Default for LlmSettings {
             connections: BTreeMap::new(),
             connection_id: String::new(),
             default_model: "gpt-5".into(),
-            max_steps: 0,
             max_recent_experiences: 20,
             auto_compact_threshold_tokens: DEFAULT_AUTO_COMPACT_THRESHOLD_TOKENS,
             reasoning_effort: None,
@@ -189,7 +185,6 @@ impl LlmSettings {
         // Old character files stored the model even when following node defaults.
         if ch.connection_id.is_none() {
             let follows = ch.model == self.default_model
-                && matches!(ch.max_steps, 0 | 12) // Current and legacy defaults.
                 && ch.max_recent_experiences == 20
                 && ch.reasoning_effort.is_none();
             if !follows && !ch.model.is_empty() && !self.connection_id.is_empty() {
@@ -202,7 +197,6 @@ impl LlmSettings {
         }
         if ch.connection_id.as_deref() == Some("global") {
             ch.model = self.default_model.clone();
-            ch.max_steps = self.max_steps;
             ch.max_recent_experiences = self.max_recent_experiences;
             ch.auto_compact_threshold_tokens = self.auto_compact_threshold_tokens;
             ch.reasoning_effort = self.reasoning_effort.clone();
@@ -307,9 +301,6 @@ impl LlmSettings {
         }
         if let Some(v) = patch.fallback {
             self.policy.fallback = v;
-        }
-        if let Some(v) = patch.max_steps {
-            self.max_steps = v;
         }
         if let Some(v) = patch.auto_compact_threshold_tokens {
             self.auto_compact_threshold_tokens = v;
@@ -600,7 +591,6 @@ impl NodeConfig {
             llm: PublicLlmSettings {
                 policy: self.llm.policy.clone(),
                 connection_id: self.llm.connection_id.clone(),
-                max_steps: self.llm.max_steps,
                 max_recent_experiences: self.llm.max_recent_experiences,
                 auto_compact_threshold_tokens: self.llm.auto_compact_threshold_tokens,
                 reasoning_effort: self.llm.reasoning_effort.clone(),
@@ -664,7 +654,6 @@ pub struct PublicLlmSettings {
     pub connections: Vec<PublicConnection>,
     pub connection_id: String,
     pub default_model: String,
-    pub max_steps: usize,
     pub max_recent_experiences: usize,
     pub auto_compact_threshold_tokens: u64,
     pub reasoning_effort: Option<String>,
@@ -717,7 +706,6 @@ pub struct LlmSettingsPatch {
     pub default_model: Option<String>,
     pub background: Option<String>,
     pub fallback: Option<String>,
-    pub max_steps: Option<usize>,
     pub max_recent_experiences: Option<usize>,
     pub auto_compact_threshold_tokens: Option<u64>,
     pub reasoning_effort: Option<String>,

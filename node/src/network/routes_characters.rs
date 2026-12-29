@@ -250,7 +250,6 @@ struct CharacterPatch {
     connection_id: Option<String>,
     background: Option<String>,
     fallback: Option<String>,
-    max_steps: Option<usize>,
     max_recent_experiences: Option<usize>,
     auto_compact_threshold_tokens: Option<u64>,
     reasoning_effort: Option<String>,
@@ -282,7 +281,7 @@ async fn patch_character(
         }
         cfg.connection_id = Some(id);
     } else if cfg.connection_id.as_deref() == Some("global") && (patch.model.is_some() ||
-        patch.auto_compact_threshold_tokens.is_some() || patch.max_steps.is_some() || patch.max_recent_experiences.is_some() || patch.reasoning_effort.is_some() ||
+        patch.auto_compact_threshold_tokens.is_some() || patch.max_recent_experiences.is_some() || patch.reasoning_effort.is_some() ||
         patch.background.is_some() || patch.fallback.is_some()) {
         cfg.connection_id = node.llm.active_id();
     }
@@ -293,9 +292,6 @@ async fn patch_character(
     }
     if let Some(v) = patch.auto_compact_threshold_tokens {
         cfg.auto_compact_threshold_tokens = v;
-    }
-    if let Some(v) = patch.max_steps {
-        cfg.max_steps = v;
     }
     if let Some(v) = patch.max_recent_experiences {
         cfg.max_recent_experiences = v.max(1);

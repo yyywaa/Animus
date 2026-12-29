@@ -1112,7 +1112,6 @@ impl CharacterRuntime {
         let mut final_message = None;
         let mut final_event_id = None;
         let mut compacted_prev_step = false;
-        let mut steps_since_input = 0usize;
         let mut step_idx = 0usize;
 
         loop {
@@ -1127,13 +1126,6 @@ impl CharacterRuntime {
                 }
                 break;
             }
-            if self.config.max_steps != 0 && steps_since_input >= self.config.max_steps {
-                return Err(format!(
-                    "Turn stopped after {} steps (max_steps). Tool results saved. Send a message to continue.",
-                    self.config.max_steps
-                ));
-            }
-            steps_since_input += 1;
 
             self.ensure_context_for_experience(exp_id).await?;
             if !compacted_prev_step {
@@ -1366,12 +1358,9 @@ impl CharacterRuntime {
             if has_tool_calls {
                 let queued = control.drain_for_experience(exp_id);
                 if !queued.is_empty() {
-                    let injected = self
+                    self
                         .commit_pending_inputs(exp_id, queued, event_tx.as_ref())
                         .await?;
-                    if injected > 0 {
-                        steps_since_input = 0;
-                    }
                 }
             } else {
                 let queued = control.try_finish_turn(exp_id, &mut turn_guard);
@@ -1380,7 +1369,6 @@ impl CharacterRuntime {
                         .commit_pending_inputs(exp_id, queued, event_tx.as_ref())
                         .await?;
                     if injected > 0 {
-                        steps_since_input = 0;
                         continue;
                     }
                 }

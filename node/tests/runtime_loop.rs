@@ -220,7 +220,7 @@ impl LlmProvider for ScriptedLongTurnLlm {
         });
 
         Box::pin(async move {
-            if step != 12 {
+            if step < 12 {
                 Ok(vec![
                     ModelOutputItem::Reasoning {
                         item_id: Some(format!("rs_tool_{step}")),
@@ -269,6 +269,10 @@ async fn event_centric_runtime_loop_runs_js_tool_and_survives_restart() {
     );
     let cfg_path = CharacterConfig::default_config_path(paths.root(), "cloudra");
     config.save_to_file(&cfg_path).expect("save character config");
+    // A limit saved by an older node must no longer interrupt tool calls.
+    let mut legacy: serde_json::Value = serde_json::from_slice(&std::fs::read(&cfg_path).unwrap()).unwrap();
+    legacy["max_steps"] = json!(1);
+    std::fs::write(&cfg_path, legacy.to_string()).unwrap();
     let loaded_config = CharacterConfig::load_from_file(&cfg_path).expect("load character config");
     assert_eq!(loaded_config, config);
 
@@ -324,9 +328,7 @@ async fn event_centric_runtime_loop_runs_js_tool_and_survives_restart() {
     drop(runtime);
 
     // Reload from SQLite and verify exact state replay with zero side-effect replay.
-    let mut limited = loaded_config;
-    limited.max_steps = 1;
-    let mut reloaded = CharacterRuntime::load(limited, "mac", store, llm.clone(), plugins, sandbox)
+    let reloaded = CharacterRuntime::load(loaded_config, "mac", store, llm.clone(), plugins, sandbox)
         .await
         .expect("reload runtime from SQLite");
     assert_eq!(reloaded.state(), &state_before_restart);
@@ -336,10 +338,7 @@ async fn event_centric_runtime_loop_runs_js_tool_and_survives_restart() {
     assert!(ctx_json.contains("The answer is 42."));
     assert!(ctx_json.contains("whiteboard.read"));
 
-    // An explicit cap must not report successful completion after a tool call.
-    let result = reloaded.handle_user_input("Run it again").await;
-    assert!(matches!(result, Err(e) if e.contains("max_steps")));
-    assert_eq!(llm.turn.load(Ordering::SeqCst), 14);
+    assert_eq!(llm.turn.load(Ordering::SeqCst), 13);
 }
 
 struct ImageInspectLlm {

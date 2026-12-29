@@ -105,7 +105,7 @@ function Picker(props: Settings) {
   const [catalog, setCatalog] = useState<{ id: string; label: string | null }[]>([]);
   const [options, setOptions] = useState<Options>({
     auto_compact_threshold_tokens: ch?.auto_compact_threshold_tokens ?? llm.auto_compact_threshold_tokens,
-    max_steps: ch?.max_steps ?? llm.max_steps, max_recent_experiences: ch?.max_recent_experiences ?? llm.max_recent_experiences,
+    max_recent_experiences: ch?.max_recent_experiences ?? llm.max_recent_experiences,
     reasoning_effort: (ch ? ch.reasoning_effort : llm.reasoning_effort) ?? "",
     background: ch?.background ?? llm.policy.background, fallback: ch?.fallback ?? llm.policy.fallback,
   });
@@ -159,9 +159,11 @@ function Picker(props: Settings) {
         </select>
       </label>
       <div className="grid grid-cols-2 gap-3">
-        {(["max_steps","max_recent_experiences"] as const).map(k => <label key={k}>{k === "max_steps" ? t.maxStepsLabel : t.maxExpsLabel}
-          <input type="number" required min={k === "max_steps" ? 0 : 1} className={input} value={Number.isNaN(options[k]) ? "" : options[k]}
-            onChange={e => setOptions({ ...options, [k]: e.target.valueAsNumber })} /></label>)}
+        <label className="col-span-2">{t.maxExpsLabel}
+          <input type="number" required min={1} className={input}
+            value={Number.isNaN(options.max_recent_experiences) ? "" : options.max_recent_experiences}
+            onChange={e => setOptions({ ...options, max_recent_experiences: e.target.valueAsNumber })} />
+        </label>
         <label className="col-span-2">{l.threshold}
           {llm.auto_compact_threshold_tokens == null ? <p className="mt-1 text-[var(--fg-muted)]">{l.upgrade}</p> :
           <input type="number" required min={0} max={Number.MAX_SAFE_INTEGER} className={input}

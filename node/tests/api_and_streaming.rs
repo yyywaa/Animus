@@ -1592,13 +1592,12 @@ async fn model_connections_are_scoped_and_switch_on_the_next_cached_turn() {
         };
         patch(&app, "config", json!({"llm":{"connection":connection}}), 200).await;
     }
-    patch(&app, "config", json!({"llm":{"connection_id":"first","default_model":"main","max_steps":14,"auto_compact_threshold_tokens":96000}}), 200).await;
+    patch(&app, "config", json!({"llm":{"connection_id":"first","default_model":"main","auto_compact_threshold_tokens":96000}}), 200).await;
     let rt = state.get_or_load_runtime("endra").await.unwrap();
     rt.lock().await.handle_user_input("one").await.unwrap();
     let local = patch(&app, "characters/endra", json!({"connection_id":"second","model":"local","max_steps":7,"reasoning_effort":"high"}), 200).await;
-    assert_eq!(local["max_steps"], 7);
-    let unlimited = patch(&app, "characters/endra", json!({"max_steps":0,"auto_compact_threshold_tokens":0}), 200).await;
-    assert_eq!(unlimited["max_steps"], 0);
+    assert!(local.get("max_steps").is_none());
+    patch(&app, "characters/endra", json!({"auto_compact_threshold_tokens":0}), 200).await;
     assert_eq!(state.load_character("endra").unwrap().auto_compact_threshold_tokens, 0);
     assert_eq!(state.load_character("cloudra").unwrap().model, "main");
     patch(&app, "config", json!({"llm":{"delete_connection":"second"}}), 400).await;
@@ -1613,7 +1612,6 @@ async fn model_connections_are_scoped_and_switch_on_the_next_cached_turn() {
     assert_eq!(state.load_character("cloudra").unwrap().model, "auto");
     assert_eq!(state.load_character("endra").unwrap().connection_id.as_deref(), Some("second"));
     let inherited = patch(&app, "characters/endra", json!({"connection_id":"global"}), 200).await;
-    assert_eq!(inherited["max_steps"], 14);
     assert_eq!(inherited["auto_compact_threshold_tokens"], 96000);
     assert_eq!(inherited["model"], "auto");
     assert!(inherited["reasoning_effort"].is_null());

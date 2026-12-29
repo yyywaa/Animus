@@ -16,7 +16,7 @@
 ## 2. 模块拆分（`node/src/runtime/`）
 
 1. **`character.rs`（角色定义）**
-   - `CharacterConfig`：`character_id`、`display_name`、`base_instructions`、`model`、`max_steps`、`max_recent_experiences`。
+   - `CharacterConfig`：`character_id`、`display_name`、`base_instructions`、`model`、`max_recent_experiences`。
    - 支持从数据目录 `characters/<id>.json` 读取与保存，为多角色独立配置与热更新打底。
 2. **`plugin.rs`（热插拔插件与能力注册表）**
    - `HostCapability` 异步 Trait：单个宿主工具能力的执行接口（`name`、`description`、`signature`、`invoke(args: Value)`）。
@@ -34,7 +34,7 @@
    - 强制 `store: false`，携带 `include: ["reasoning.encrypted_content"]`、可选 `prompt_cache_key` 与唯一稳定的 `run_js` 工具 schema；解析返回 `output` 还原为有序 `Vec<ModelOutputItem>`。
 5. **`engine.rs`（事件中心单角色思考循环）**
    - `CharacterRuntime::load(...)`：从 `StoreHandle` 按 `character_id` 重放 `CoreState::fold` 并构建 `LocalContext`（注入初始可用能力清单）。
-   - `handle_user_input(text)`：若无活跃 Experience，则将 `ExperienceCreated` 与 `InputRecorded` 打包走 `append_local_batch` 单事务原子提交；随后进入 Step Loop（调模型 → 沙箱执行 `run_js` 并配对收集 `ToolCallResult` → 构造合法 `AgentStepCompleted` → 原子落盘并推进内存状态 → 直至产出最终文本或达 `max_steps`）。
+   - `handle_user_input(text)`：若无活跃 Experience，则将 `ExperienceCreated` 与 `InputRecorded` 打包走 `append_local_batch` 单事务原子提交；随后进入 Step Loop（调模型 → 沙箱执行 `run_js` 并配对收集 `ToolCallResult` → 构造合法 `AgentStepCompleted` → 原子落盘并推进内存状态 → 直至产出最终文本）。
    - `notify_plugin_change(summary)`：热插拔插件后以 `InputOrigin::RuntimeNotice` 落盘并追加到 `LocalContext` 末尾。
 
 ---
