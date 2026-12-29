@@ -1051,7 +1051,8 @@ impl PluginManager {
             }
             if let Some(access) = patch.access {
                 entry.access = Some(access);
-                entry.character_scope = None;
+                // Keep the legacy scope until an explicit migration replaces
+                // it, so saving grants cannot widen skills or webhook fan-out.
             }
             if let Some(scope) = patch.character_scope {
                 entry.character_scope = scope;

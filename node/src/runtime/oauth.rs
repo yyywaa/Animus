@@ -942,6 +942,42 @@ impl OAuthManager {
         Ok(target)
     }
 
+    /// Cancel pending login flows for an account that is being removed.
+    pub(crate) fn cancel_pending_plugin_flows(&self, plugin_id: &str, account_id: Option<&str>) {
+        let ids: Vec<String> = self
+            .flows
+            .read()
+            .ok()
+            .map(|flows| {
+                flows
+                    .values()
+                    .filter(|flow| {
+                        flow.status == OAuthFlowStatusKind::Pending
+                            && flow.owner.plugin_id() == Some(plugin_id)
+                            && account_id.is_none_or(|alias| {
+                                matches!(
+                                    &flow.owner,
+                                    OAuthOwner::PluginAccount { account_id, .. } if account_id == alias
+                                ) || matches!(&flow.owner, OAuthOwner::Plugin(_))
+                            })
+                    })
+                    .map(|flow| flow.flow_id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for id in ids {
+            self.cancel_flow_internal(&id, "Account removed".into());
+        }
+    }
+
+    pub(crate) fn flow_expected_revision(&self, flow_id: &str) -> Option<u64> {
+        self.flows
+            .read()
+            .ok()?
+            .get(flow_id)
+            .and_then(|flow| flow.expected_revision)
+    }
+
     pub(crate) fn plugin_flow_on_device(&self, flow_id: &str, device: &str) -> bool {
         self.flows.read().is_ok_and(|flows| flows.get(flow_id).is_some_and(|flow| {
             flow.owner.plugin_id().is_some() && flow.initiating_device.as_deref() == Some(device)

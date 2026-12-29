@@ -187,7 +187,11 @@ export const PluginAccountsPanel: React.FC<PluginAccountsPanelProps> = ({
     try {
       const owner = { kind: "plugin_account" as const, plugin_id: record.id, account_id: alias };
       if (selectedProfile.auth_kind === "oauth2") {
-        const started = await client.startOAuth(owner, { profile_id: selectedProfile.id });
+        const started = await client.startOAuth(owner, {
+          profile_id: selectedProfile.id,
+          ...(record.revision !== undefined ? { expected_revision: record.revision } : {}),
+          ...(alias.includes("@") ? { expected_account: alias.trim().toLowerCase() } : {}),
+        });
         const url = started.authorize_url || started.verification_uri_complete || started.verification_uri;
         if (!url) throw new Error(zh ? "节点没有返回授权地址。" : "Missing authorization URL.");
         await openBrowser(url);
@@ -195,7 +199,12 @@ export const PluginAccountsPanel: React.FC<PluginAccountsPanelProps> = ({
         setFeedback({ ok: true, msg: zh ? "请在浏览器完成授权，完成后自动连接。" : "Opened browser for OAuth authorization." });
       } else {
         const credentials = imap ? { ...fields, email: (fields.email ?? "").trim() } : fields;
-        await client.submitAuthCredentials(owner, credentials, selectedProfile.id);
+        await client.submitAuthCredentials(owner, credentials, selectedProfile.id, {
+          ...(record.revision !== undefined ? { expected_revision: record.revision } : {}),
+          ...(credentials.email
+            ? { expected_account: credentials.email.trim().toLowerCase() }
+            : {}),
+        });
         setAdding(false);
         setAccountId("");
         setFields({});

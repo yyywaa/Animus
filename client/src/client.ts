@@ -263,6 +263,8 @@ export class AnimusClient {
       client_secret?: string;
       spec?: Record<string, unknown>;
       fields?: Record<string, string>;
+      expected_account?: string;
+      expected_revision?: number;
     },
   ): Promise<OAuthStartResult> {
     return this.jsonRequest("POST", "/api/v1/oauth/start", { owner, ...(extra ?? {}) });
@@ -297,11 +299,13 @@ export class AnimusClient {
     owner: OAuthOwner,
     fields: Record<string, string>,
     profileId?: string,
+    expected?: { expected_account?: string; expected_revision?: number },
   ): Promise<{ ok: boolean; status: OAuthStatus; accounts?: PluginAccountSummary[] }> {
     return this.jsonRequest("POST", "/api/v1/oauth/credentials", {
       owner,
       fields,
       ...(profileId ? { profile_id: profileId } : {}),
+      ...(expected ?? {}),
     });
   }
 

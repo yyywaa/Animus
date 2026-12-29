@@ -149,6 +149,22 @@ async fn start_oauth(
     headers: HeaderMap,
     Json(req): Json<StartOAuthRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let current_revision = req.owner.plugin_id().and_then(|plugin_id| {
+        state
+            .plugin_manager
+            .list_plugins()
+            .into_iter()
+            .find(|plugin| plugin.id == plugin_id)
+            .map(|plugin| plugin.revision)
+    });
+    if let Some(expected) = req.expected_revision
+        && req.owner.plugin_id().is_some()
+        && current_revision != Some(expected)
+    {
+        return Err(bad_request(
+            "Plugin configuration changed; refresh and retry".into(),
+        ));
+    }
     let binding = FlowBinding {
         initiating_device: req.initiating_device.clone(),
         expected_account: req
@@ -157,21 +173,10 @@ async fn start_oauth(
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_string),
-        expected_revision: req.expected_revision,
+        // Snapshot the revision even when an older client omits it, so a
+        // concurrent removal or edit always invalidates this flow.
+        expected_revision: req.expected_revision.or(current_revision),
     };
-    if let (Some(plugin_id), Some(expected)) = (req.owner.plugin_id(), req.expected_revision) {
-        let current = state
-            .plugin_manager
-            .list_plugins()
-            .into_iter()
-            .find(|plugin| plugin.id == plugin_id)
-            .map(|plugin| plugin.revision);
-        if current != Some(expected) {
-            return Err(bad_request(
-                "Plugin configuration changed; refresh and retry".into(),
-            ));
-        }
-    }
     let (spec, creds, scopes) = match &req.owner {
         OAuthOwner::Plugin(plugin_id) | OAuthOwner::PluginAccount { plugin_id, .. } => {
             if let OAuthOwner::PluginAccount { account_id, .. } = &req.owner {
@@ -327,8 +332,15 @@ async fn oauth_callback(
 
     match state.oauth.complete_callback(st, code).await {
         Ok(owner) => {
-            if owner.plugin_id().is_some() {
-                let _ = state.plugin_manager.reload_all().await;
+            if let Some(plugin_id) = owner.plugin_id() {
+                if state
+                    .plugin_manager
+                    .patch_plugin(plugin_id, crate::runtime::PluginPatch::default())
+                    .await
+                    .is_err()
+                {
+                    let _ = state.plugin_manager.reload_all().await;
+                }
             }
             (
                 StatusCode::OK,
@@ -360,8 +372,15 @@ async fn complete_oauth_manual(
         .complete_manual(&req.flow_id, &req.callback_input)
         .await
         .map_err(bad_request)?;
-    if owner.plugin_id().is_some() {
-        let _ = state.plugin_manager.reload_all().await;
+    if let Some(plugin_id) = owner.plugin_id() {
+        if state
+            .plugin_manager
+            .patch_plugin(plugin_id, crate::runtime::PluginPatch::default())
+            .await
+            .is_err()
+        {
+            let _ = state.plugin_manager.reload_all().await;
+        }
     }
     Ok(Json(json!({ "ok": true, "owner": owner })))
 }
@@ -375,9 +394,33 @@ async fn get_oauth_flow_status(
         .flow_status(&flow_id)
         .ok_or_else(|| (StatusCode::NOT_FOUND, Json(json!({ "error": "OAuth flow not found" }))))?;
     if view.status == crate::runtime::oauth::OAuthFlowStatusKind::Completed
-        && view.owner.plugin_id().is_some()
+        && let Some(plugin_id) = view.owner.plugin_id()
     {
-        let _ = state.plugin_manager.reload_all().await;
+        let expected = state.oauth.flow_expected_revision(&flow_id);
+        let current = state
+            .plugin_manager
+            .list_plugins()
+            .into_iter()
+            .find(|plugin| plugin.id == plugin_id)
+            .map(|plugin| plugin.revision);
+        if expected.is_some() && current == expected {
+            if state
+                .plugin_manager
+                .patch_plugin(
+                    plugin_id,
+                    crate::runtime::PluginPatch {
+                        expected_revision: expected,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .is_err()
+            {
+                let _ = state.plugin_manager.reload_all().await;
+            }
+        } else {
+            let _ = state.plugin_manager.reload_all().await;
+        }
     }
     Ok(Json(serde_json::to_value(view).unwrap_or_else(|_| json!({}))))
 }
@@ -428,18 +471,21 @@ async fn submit_credentials(
         }
     };
     let plugin_id = validate_plugin_id(plugin_id_raw).map_err(bad_request)?;
-    if let Some(expected) = req.expected_revision {
-        let current = state
+    let current_revision = || {
+        state
             .plugin_manager
             .list_plugins()
             .into_iter()
             .find(|plugin| plugin.id == plugin_id)
-            .map(|plugin| plugin.revision);
-        if current != Some(expected) {
-            return Err(bad_request(
-                "Plugin configuration changed; refresh and retry".into(),
-            ));
-        }
+            .map(|plugin| plugin.revision)
+    };
+    let entry_revision = current_revision();
+    if let Some(expected) = req.expected_revision
+        && entry_revision != Some(expected)
+    {
+        return Err(bad_request(
+            "Plugin configuration changed; refresh and retry".into(),
+        ));
     }
     let manifest = state
         .plugin_manager
@@ -531,8 +577,22 @@ async fn submit_credentials(
             )));
         }
     }
+    if current_revision() != entry_revision {
+        return Err(bad_request(
+            "Plugin configuration changed; refresh and retry".into(),
+        ));
+    }
     state.oauth.store_token(&req.owner, record).map_err(bad_request)?;
-    let _ = state.plugin_manager.reload_all().await;
+    // Adding or replacing a credential changes plugin access; bump the
+    // revision so a concurrent login flow cannot commit against stale state.
+    if state
+        .plugin_manager
+        .patch_plugin(&plugin_id, crate::runtime::PluginPatch::default())
+        .await
+        .is_err()
+    {
+        let _ = state.plugin_manager.reload_all().await;
+    }
     Ok(Json(json!({
         "ok": true,
         "status": state.oauth.status(&OAuthOwner::Plugin(plugin_id.clone()), &base_spec),
@@ -577,13 +637,31 @@ async fn disconnect_oauth(
             }
         }
     }
+    if let Some(plugin_id) = req.owner.plugin_id() {
+        let account_id = match &req.owner {
+            OAuthOwner::PluginAccount { account_id, .. } => Some(account_id.as_str()),
+            _ => None,
+        };
+        state
+            .oauth
+            .cancel_pending_plugin_flows(plugin_id, account_id);
+    }
     if req.owner == crate::runtime::oauth::chatgpt::owner() {
         state.oauth.disconnect_chatgpt().await.map_err(bad_request)?;
     } else {
         state.oauth.disconnect(&req.owner).map_err(bad_request)?;
     }
-    if req.owner.plugin_id().is_some() {
-        let _ = state.plugin_manager.reload_all().await;
+    if let Some(plugin_id) = req.owner.plugin_id() {
+        // Removing a credential changes access; bump the revision so pending
+        // flows started before the removal can no longer commit.
+        if state
+            .plugin_manager
+            .patch_plugin(plugin_id, crate::runtime::PluginPatch::default())
+            .await
+            .is_err()
+        {
+            let _ = state.plugin_manager.reload_all().await;
+        }
     }
     if let Some(err) = cleanup_error {
         return Err(bad_request(err));
@@ -1053,6 +1131,13 @@ for line in sys.stdin:
         let response = remote_plugin_auth(&state, "mac", "POST", "credentials", payload)
             .await
             .unwrap();
+        let revision = state
+            .plugin_manager
+            .list_plugins()
+            .into_iter()
+            .find(|p| p.id == "mail")
+            .unwrap()
+            .revision;
         assert!(!response.to_string().contains("webhook-secret"));
         assert_eq!(state.oauth.list_plugin_accounts("mail").len(), 1);
         let mail = state
@@ -1117,6 +1202,31 @@ for line in sys.stdin:
                     "client_id":"test-client",
                     "expected_revision": revision + 7,
                 }),
+            )
+            .await
+            .is_err()
+        );
+        // Removing the account cancels the pending flow and blocks a late completion.
+        remote_plugin_auth(
+            &state,
+            "mac",
+            "POST",
+            "disconnect",
+            json!({"owner":{"kind":"plugin_account", "plugin_id":"mail", "account_id":"second"}}),
+        )
+        .await
+        .unwrap();
+        assert_ne!(
+            state.oauth.flow_status(flow_id).unwrap().status,
+            crate::runtime::oauth::OAuthFlowStatusKind::Pending
+        );
+        assert!(
+            remote_plugin_auth(
+                &state,
+                "mac",
+                "POST",
+                "complete",
+                json!({"flow_id": flow_id, "callback_input": "http://127.0.0.1/callback?code=x"}),
             )
             .await
             .is_err()

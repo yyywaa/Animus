@@ -149,6 +149,7 @@ pub async fn list_devices(state: &ApiState) -> Vec<DeviceNode> {
 
 struct OnlineHolder {
     key: String,
+    online: bool,
     revision: u64,
     access: Access,
     binding: Binding,
@@ -174,18 +175,41 @@ pub async fn save_account(
 
     // Any device still registered in this owner's territory is trusted enough
     // that dropping it requires an explicit trust revocation first.
+    let owner = state
+        .p2p
+        .as_ref()
+        .map(|p2p| p2p.identity().delegation.user_id.clone());
     let mut known: BTreeSet<String> = BTreeSet::from([local_key.clone()]);
     if let Some(p2p) = &state.p2p {
         known.extend(
             p2p.territory()
                 .list_devices()
                 .into_iter()
+                .filter(|device| {
+                    device
+                        .owner_user_id
+                        .as_deref()
+                        .is_none_or(|other| owner.as_deref() == Some(other))
+                })
                 .map(|device| device.device_id),
         );
     }
+    // A same-owner device we cannot read or have never seen may still hold
+    // this account: never treat it as absent from the member set.
+    let mut unknown_devices: BTreeSet<String> = BTreeSet::new();
+    for device in &devices {
+        if !device.online && !device.last_known {
+            unknown_devices.insert(device.key.clone());
+        }
+    }
+    for key in &known {
+        if !devices.iter().any(|device| &device.key == key) {
+            unknown_devices.insert(key.clone());
+        }
+    }
 
     let mut holders: Vec<OnlineHolder> = Vec::new();
-    for device in devices.iter().filter(|device| device.online) {
+    for device in devices.iter() {
         let Some(record) = device.plugins.iter().find(|p| p.id == plugin_id) else {
             continue;
         };
@@ -202,12 +226,13 @@ pub async fn save_account(
         };
         holders.push(OnlineHolder {
             key: device.key.clone(),
+            online: device.online,
             revision: record.revision,
             access,
             binding,
         });
     }
-    if holders.is_empty() {
+    if !holders.iter().any(|holder| holder.online) {
         return Err("No online device holds this account".into());
     }
 
@@ -215,7 +240,8 @@ pub async fn save_account(
     for holder in &holders {
         old_members.insert(holder.key.clone());
         old_members.extend(holder.binding.account.devices.iter().cloned());
-        // A disabled binding still counts as a member.
+        // A disabled binding still counts as a member, and so does a cached
+        // offline holder that still carries this account in its last view.
     }
 
     // Never add a device this owner does not trust; that is not a grant edit.
@@ -244,10 +270,14 @@ pub async fn save_account(
 
     let holder_by_key: BTreeMap<&str, &OnlineHolder> = holders
         .iter()
+        .filter(|holder| holder.online)
         .map(|holder| (holder.key.as_str(), holder))
         .collect();
     let mut statuses: BTreeMap<String, SaveStatus> = BTreeMap::new();
-    let mut blocked = false;
+    let mut blocked = !unknown_devices.is_empty();
+    for key in &unknown_devices {
+        statuses.insert(key.clone(), SaveStatus::Unknown);
+    }
     for member in &members {
         let Some(device) = devices.iter().find(|device| &device.key == member) else {
             statuses.insert(member.clone(), SaveStatus::Unknown);

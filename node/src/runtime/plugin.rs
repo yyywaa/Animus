@@ -632,6 +632,25 @@ impl PluginRegistry {
                 candidates.extend(router.route_candidates(actor, tool_name).await);
             }
             if !candidates.is_empty() {
+                if tool_name == "mail.list_accounts" {
+                    // Account discovery aggregates every granted account; it
+                    // must not be blocked by the multi-account choice rule or
+                    // expose a single device's partial view.
+                    let accounts: BTreeSet<String> = candidates
+                        .iter()
+                        .filter(|candidate| candidate.ready && candidate.allowed && candidate.capable)
+                        .filter_map(|candidate| candidate.account.clone())
+                        .collect();
+                    return Ok(serde_json::json!({
+                        "accounts": accounts
+                            .into_iter()
+                            .map(|account| serde_json::json!({
+                                "account_id": account,
+                                "account_hint": account,
+                            }))
+                            .collect::<Vec<_>>()
+                    }));
+                }
                 let scope = CallScope {
                     actor,
                     account: args

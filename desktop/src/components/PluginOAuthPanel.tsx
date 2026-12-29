@@ -199,7 +199,11 @@ export const PluginOAuthPanel: React.FC<PluginOAuthPanelProps> = ({
     try {
       const started = await client.startOAuth(
         { kind: "plugin", id: record.id },
-        fields ? { fields } : undefined,
+        {
+          ...(fields ? { fields } : {}),
+          ...(record.revision !== undefined ? { expected_revision: record.revision } : {}),
+          ...(status?.account_hint ? { expected_account: status.account_hint } : {}),
+        },
       );
       setActiveFlow(started);
       if (started.flow === "qr") {
@@ -282,7 +286,15 @@ export const PluginOAuthPanel: React.FC<PluginOAuthPanelProps> = ({
     setBusy(true);
     setFeedback(null);
     try {
-      await client.submitAuthCredentials({ kind: "plugin", id: record.id }, credentialValues);
+      await client.submitAuthCredentials(
+        { kind: "plugin", id: record.id },
+        credentialValues,
+        undefined,
+        {
+          ...(record.revision !== undefined ? { expected_revision: record.revision } : {}),
+          ...(status.account_hint ? { expected_account: status.account_hint } : {}),
+        },
+      );
       setCredentialValues({});
       setFeedback({ ok: true, msg: "Signed in and reloaded." });
       await onRefresh();
