@@ -1063,3 +1063,29 @@ async fn plugin_center_stale_write() {
     manager.reload_all().await;
     assert!(!manager.list_plugins().iter().find(|p| p.id == "qq").unwrap().enabled);
 }
+
+#[tokio::test]
+async fn plugin_center_rejects_other_actors_before_command() {
+    let dir = TempDir::new("plugin-access");
+    let registry = PluginRegistry::new();
+    let manager = PluginManager::new(&dir.path, registry.clone(),
+        SecurityGuardrails::default_for_data_dir(Some(&dir.path), &[], None, false));
+    let source = manager.plugins_dir().join("sample");
+    fs::create_dir_all(&source).unwrap();
+    fs::write(source.join("manifest.json"), json!({
+        "id":"sample","name":"Sample","kind":"command","command":["python3","echo.py"],
+        "capabilities":[{"name":"sample.read"},{"name":"sample.send"}],
+        "tool_permissions":{"read":"read","send":"send"}
+    }).to_string()).unwrap();
+    fs::write(source.join("echo.py"), "print('true')").unwrap();
+    manager.reload_all().await;
+    let actor = Uuid::now_v7().to_string();
+    manager.patch_plugin("sample", serde_json::from_value(json!({
+        "expected_revision":0, "permissions":{"read":true,"send":true},
+        "access":{"device_grants":{actor.clone():["read"]},"accounts":[]}
+    })).unwrap()).await.unwrap();
+    let stranger = Uuid::now_v7().to_string();
+    assert!(registry.invoke("sample.read", json!({}), Some(stranger)).await.is_err());
+    assert!(registry.invoke("sample.send", json!({}), Some(actor.clone())).await.is_err());
+    assert_eq!(registry.invoke("sample.read", json!({}), Some(actor)).await.unwrap(), true);
+}

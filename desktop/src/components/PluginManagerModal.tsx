@@ -3,6 +3,7 @@ import type {
   CharacterConfig,
   PluginConfigField,
   PluginPatch,
+  PluginGrants,
   PluginPermissionDecl,
   PluginRecord,
   PluginsOverviewResponse,
@@ -15,7 +16,7 @@ import { PluginOAuthPanel } from "./PluginOAuthPanel";
 import { PluginWebhookPanel } from "./PluginWebhookPanel";
 import { QqConnectionPanel } from "./QqConnectionPanel";
 
-import { groupPlugins } from "../pluginCenter";
+import { accountEdits, groupPlugins } from "../pluginCenter";
 
 const serviceDirectory = {
   zh: {
@@ -348,15 +349,55 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
     }
   }
 
-  async function handleCharacterScopeChange(rec: PluginRecord, nextScope: string) {
+  async function grant(rec: PluginRecord, grants: PluginGrants, account?: string) {
+    if (!card || !active) return;
     setBusyId(rec.id);
+    setRemoteError("");
+    const outcomes: string[] = [];
     try {
-      await onPatchPlugin(rec.id, { expected_revision: rec.revision,
-        character_scope: nextScope.trim() ? nextScope.trim() : null,
-      });
+      const edits = account ? accountEdits(card.devices, account, grants) : [{
+        node: active.node,
+        patch: {expected_revision: rec.revision, access: {accounts: [], device_grants: grants}},
+      }];
+      for (const {node, patch} of edits) {
+        const target = node.peer_id ? localClient.forPluginDevice(node.peer_id) : localClient;
+        try {
+          await target.patchPlugin(rec.id, patch);
+          outcomes.push(node.label + (locale === "zh" ? " · 已保存" : " · OK"));
+        } catch (err) {
+          outcomes.push(node.label + (locale === "zh" ? " · 待核实 " : " · Verify ") + String(err));
+          setRemoteError(outcomes.join(" / "));
+          break;
+        }
+      }
+      await onRefresh();
+    } catch (err) {
+      setRemoteError(String(err));
     } finally {
       setBusyId(null);
     }
+  }
+
+  function rolePermissions(rec: PluginRecord, grants: PluginGrants, id?: string) {
+    const operations = (rec.permission_schema ?? []).filter(p => p.key !== "webhook");
+    const options = operations.length ? operations : [{key:"use", label:directory.enable, default:true}];
+    return characters.map(ch => {
+      const actor = ch.character_uuid;
+      if (!actor) return null;
+      const selected = grants[actor] ?? [];
+      return <div key={actor} className="py-2 flex flex-wrap gap-2 items-center">
+        <span className="font-medium mr-1">{ch.display_name || ch.character_id}</span>
+        {options.map(op => <label key={op.key} className="flex gap-1 items-center">
+          <input type="checkbox" checked={selected.includes(op.key)}
+            disabled={busyId !== null || (!selected.includes(op.key) && !(rec.permissions?.[op.key] ?? op.default))}
+            onChange={e => {
+              const next = e.target.checked ? [...selected, op.key] : selected.filter(v => v !== op.key);
+              void grant(rec, {...grants, [actor]: next}, id);
+            }} />
+          {op.label}
+        </label>)}
+      </div>;
+    });
   }
 
   async function handleDelete(rec: PluginRecord) {
@@ -424,20 +465,6 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
 
           {allowMutate && !rec.builtin && (
             <div className="flex items-center gap-1.5 shrink-0">
-              <select
-                disabled={isBusy}
-                value={rec.character_scope ?? ""}
-                onChange={(e) => void handleCharacterScopeChange(rec, e.target.value)}
-                aria-label={labels.scope}
-                className="max-w-32 px-1.5 py-1 rounded text-[11px] border border-[var(--border)] bg-[var(--surface)] text-[var(--fg)] cursor-pointer"
-              >
-                <option value="">{labels.all}</option>
-                {characters.map((ch) => (
-                  <option key={ch.character_id} value={ch.character_id}>
-                    {ch.display_name} ({ch.character_id})
-                  </option>
-                ))}
-              </select>
               <button
                 type="button"
                 disabled={isBusy}
@@ -471,6 +498,18 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
                 <PluginOAuthPanel client={client} record={rec} locale={locale} onRefresh={onRefresh} />
               )
             ) : null)}
+            {!rec.builtin && (!rec.auth_status || !!rec.access?.accounts.length) && (
+              <section className="border-t border-[var(--border)] pt-2">
+                <strong>{locale === "zh" ? "角色权限" : locale === "ja" ? "キャラクター権限" : "Character access"}</strong>
+                {!rec.access && <p>{labels.scope} · {rec.character_scope || labels.all}</p>}
+                {rec.access?.accounts.length ? rec.access.accounts.map(binding => (
+                  <div key={binding.local_account_id} className="mt-2 rounded border border-[var(--border)] px-2 py-1">
+                    <div>{binding.account.label} · {binding.local_account_id}</div>
+                    {rolePermissions(rec, binding.account.grants, binding.account.id)}
+                  </div>
+                )) : rolePermissions(rec, rec.access?.device_grants ?? {})}
+              </section>
+            )}
             {allowMutate &&
               !peer && !rec.builtin &&
               rec.permission_schema?.some((p) => p.key === "webhook") && (

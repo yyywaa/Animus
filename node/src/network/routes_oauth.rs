@@ -750,6 +750,21 @@ for line in sys.stdin:
         let response = remote_plugin_auth(&state, "mac", "POST", "credentials", payload.clone()).await.unwrap();
         assert!(!response.to_string().contains("test-webhook-secret"));
         assert_eq!(state.oauth.list_plugin_accounts("mail").len(), 1);
+        let actor = uuid::Uuid::now_v7();
+        let mut access = state.plugin_manager.list_plugins().into_iter().find(|p| p.id == "mail")
+            .unwrap().access.expect("new email should have no grants");
+        assert_eq!(access.accounts[0].local_account_id, "remote");
+        assert!(access.accounts[0].account.grants.0.is_empty());
+        access.accounts[0].account.grants.0.insert(actor, ["read".to_string()].into());
+        state.plugin_manager.patch_plugin("mail", crate::runtime::PluginPatch {
+            access: Some(access), enabled: Some(true), ..Default::default()
+        }).await.unwrap();
+        let visible = state.plugins.invoke("mail.list_accounts", json!({}), Some(actor.to_string())).await.unwrap();
+        assert_eq!(visible["accounts"][0]["account_id"], "remote");
+        let other = state.plugins.invoke("mail.list_accounts", json!({}), Some(uuid::Uuid::now_v7().to_string())).await.unwrap();
+        assert_eq!(other["accounts"], json!([]));
+        assert!(state.plugins.invoke("mail.list_folders", json!({"account":"other"}), Some(actor.to_string())).await.is_err());
+        assert!(state.plugins.invoke("mail.send_email", json!({"account":"remote"}), Some(actor.to_string())).await.is_err());
         payload["spec"] = json!({});
         assert!(remote_plugin_auth(&state, "mac", "POST", "start", payload).await.is_err());
         assert!(remote_plugin_auth(&state, "mac", "POST", "disconnect",

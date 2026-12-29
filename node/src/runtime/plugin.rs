@@ -6,6 +6,7 @@ use std::sync::{Arc, RwLock};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
+use super::plugin_loader::access::Access;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -65,6 +66,8 @@ pub trait HostCapability: Send + Sync {
 }
 
 struct RegisteredCapability {
+    access: Option<Arc<Access>>,
+    operation: String,
     plugin_id: String,
     visibility: PluginVisibility,
     capability: Arc<dyn HostCapability>,
@@ -110,6 +113,8 @@ pub trait RemoteToolRouter: Send + Sync {
 #[derive(Clone, Default)]
 pub struct PluginRegistry {
     // Set only on the per-turn clone or after bilateral RPC authorization.
+    pub(super) actor_uuid: Option<Uuid>,
+    pub(crate) webhook_delivery: bool,
     desktop_actor: Option<Uuid>,
     pub(super) qq_turn: Option<Arc<super::qq::QqTurn>>,
     inner: Arc<RwLock<BTreeMap<(String, Option<String>), RegisteredCapability>>>,
@@ -169,6 +174,14 @@ impl PluginRegistry {
         visibility: PluginVisibility,
         capabilities: Vec<Arc<dyn HostCapability>>,
     ) -> Result<Vec<String>, String> {
+        self.register_managed(plugin_id, cid_from_runtime, visibility, capabilities, None, &BTreeMap::new())
+    }
+
+    pub(super) fn register_managed(
+        &self, plugin_id: impl Into<String>, cid_from_runtime: Option<String>,
+        visibility: PluginVisibility, capabilities: Vec<Arc<dyn HostCapability>>,
+        access: Option<Arc<Access>>, permissions: &BTreeMap<String, String>,
+    ) -> Result<Vec<String>, String> {
         let plugin_id = plugin_id.into();
         if plugin_id.trim().is_empty() {
             return Err("plugin_id must not be empty".to_string());
@@ -200,9 +213,14 @@ impl PluginRegistry {
         for cap in capabilities {
             let name = cap.spec().name;
             registered.push(name.clone());
+            let short = name.strip_prefix(&format!("{plugin_id}.")).unwrap_or(&name);
+            let operation = permissions.get(&name).or_else(|| permissions.get(short))
+                .cloned().unwrap_or_else(|| "use".into());
             guard.insert(
                 (name, cid_from_runtime.clone()),
                 RegisteredCapability {
+                    access: access.clone(),
+                    operation,
                     plugin_id: plugin_id.clone(),
                     visibility,
                     capability: cap,
@@ -501,14 +519,49 @@ impl PluginRegistry {
             guard
                 .get(&(tool_name.to_string(), cid_from_runtime.clone()))
                 .or_else(|| guard.get(&(tool_name.to_string(), None)))
-                .map(|entry| Arc::clone(&entry.capability))
+                .map(|entry| (Arc::clone(&entry.capability), entry.access.clone(), entry.operation.clone()))
                 .ok_or_else(|| format!("unknown or unloaded tool `{tool_name}`"))
         };
-        let capability = lookup()?;
+        let (capability, access, operation) = lookup()?;
+        if tool_name.ends_with(".handle_webhook") && self.webhook_delivery {
+            return capability.invoke_with_context(args, cid_from_runtime.as_deref(), experience_id).await;
+        }
+        if let Some(policy) = access {
+            if tool_name.ends_with(".handle_webhook") {
+                return Err("Webhook delivery requires a verified inbound request".into());
+            }
+            let actor = self.actor_uuid.or_else(|| cid_from_runtime.as_deref()?.parse().ok())
+                .ok_or("Plugin requires a character identity")?;
+            if policy.accounts.is_empty() {
+                if !policy.device_grants.allows(actor, &operation) {
+                    return Err("Plugin operation not granted to this character".into());
+                }
+            } else if tool_name == "mail.list_accounts" {
+                let accounts: Vec<_> = policy.accounts.iter().filter(|binding| {
+                    binding.enabled && binding.account.grants.allows(actor, &operation)
+                }).map(|binding| serde_json::json!({
+                    "account_id":binding.local_account_id, "account_hint":binding.account.label
+                })).collect();
+                return Ok(serde_json::json!({"accounts":accounts}));
+            } else {
+                let selected = policy.select(actor, &operation, args.get("account").and_then(Value::as_str))?;
+                if tool_name == "qq.reply" && !selected.account.grants.allows(actor, "read")
+                    || tool_name == "qq.comment" && !selected.account.grants.allows(actor, "space")
+                {
+                    return Err("Missing permission to read the referenced content".into());
+                }
+                if tool_name.starts_with("mail.") {
+                    args.as_object_mut().ok_or("Invalid mail arguments")?.insert(
+                        "account".into(), Value::String(selected.local_account_id.clone()));
+                } else if let Some(object) = args.as_object_mut() {
+                    object.remove("account");
+                }
+            }
+        }
         if tool_name.starts_with("qq.") {
             return self.qq_turn.as_ref().ok_or("QQ owner turn unavailable")?
                 .invoke(&capability, tool_name, args, || {
-                    lookup().is_ok_and(|current| Arc::ptr_eq(&current, &capability))
+                    lookup().is_ok_and(|(current, _, _)| Arc::ptr_eq(&current, &capability))
                 })
                 .await;
         }

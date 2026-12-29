@@ -226,6 +226,8 @@ struct PluginsStateFile {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<access::Access>,
     #[serde(default)]
     pub revision: u64,
     pub id: String,
@@ -264,6 +266,7 @@ pub struct PluginRecord {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct PluginPatch {
+    pub access: Option<access::Access>,
     pub expected_revision: Option<u64>,
     pub enabled: Option<bool>,
     pub character_scope: Option<Option<String>>,
@@ -519,7 +522,7 @@ impl PluginManager {
                 }
             };
 
-            let cfg = self
+            let mut cfg = self
                 .persisted
                 .read()
                 .ok()
@@ -529,6 +532,7 @@ impl PluginManager {
                     ..Default::default()
                 });
 
+            cfg.access = access::connected_access(&id, &self.oauth, &cfg);
             // Always clean up prior registration before re-registering or disabling.
             let _ = self.registry.unregister_plugin_all_scopes(&id);
 
@@ -554,6 +558,7 @@ impl PluginManager {
                 next_records.insert(
                     id.clone(),
                     PluginRecord {
+                        access: cfg.access.clone(),
                         revision: cfg.revision,
                         id,
                         name: manifest.name,
@@ -602,6 +607,7 @@ impl PluginManager {
                     next_records.insert(
                         id.clone(),
                         PluginRecord {
+                            access: cfg.access.clone(),
                             revision: cfg.revision,
                             id,
                             name: manifest.name,
@@ -632,6 +638,7 @@ impl PluginManager {
                     next_records.insert(
                         id.clone(),
                         PluginRecord {
+                            access: cfg.access.clone(),
                             revision: cfg.revision,
                             id,
                             name: manifest.name,
@@ -743,11 +750,13 @@ impl PluginManager {
 
         let specs: Vec<CapabilitySpec> = caps.iter().map(|c| c.spec()).collect();
         if !caps.is_empty() {
-            self.registry.register_plugin_with_visibility(
+            self.registry.register_managed(
                 &manifest.id,
                 cfg.character_scope.clone(),
                 manifest.scope.to_visibility(),
                 caps,
+                cfg.access.clone().map(Arc::new),
+                &manifest.tool_permissions,
             )?;
         }
         let skill_slugs = if !skills.is_empty() {
@@ -942,6 +951,7 @@ impl PluginManager {
             let (name, desc) = builtin_metadata(&reg.plugin_id);
             let skills = self.registry.skill_slugs(&reg.plugin_id, reg.character_scope.as_deref());
             out.push(PluginRecord {
+                access: None,
                 revision: 0,
                 id: reg.plugin_id,
                 name: name.to_string(),
@@ -1038,6 +1048,10 @@ impl PluginManager {
             });
             if let Some(enabled) = patch.enabled {
                 entry.enabled = enabled;
+            }
+            if let Some(access) = patch.access {
+                entry.access = Some(access);
+                entry.character_scope = None;
             }
             if let Some(scope) = patch.character_scope {
                 entry.character_scope = scope;
@@ -1303,6 +1317,7 @@ fn builtin_metadata(plugin_id: &str) -> (&'static str, &'static str) {
 
 fn error_record(id: &str, err: String) -> PluginRecord {
     PluginRecord {
+        access: None,
         revision: 0,
         id: id.to_string(),
         name: id.to_string(),

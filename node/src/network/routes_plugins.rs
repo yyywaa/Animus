@@ -40,6 +40,7 @@ async fn list_plugins(State(state): State<ApiState>) -> Json<Value> {
 
     let mut nodes: Vec<Value> = vec![json!({
         "device_id": local_device_id,
+        "management_id": state.p2p.as_ref().map(|p| p.endpoint_id()),
         "label": local_device_id,
         "is_self": true,
         "online": true,

@@ -1424,6 +1424,7 @@ impl CharacterRuntime {
 
         let timeout_override = args.timeout_ms.map(Duration::from_millis);
         let mut plugins = self.plugins.clone();
+        plugins.actor_uuid = Some(self.config.resolved_uuid());
         if self.state.experiences.get(&exp_id).is_some_and(|exp| {
             matches!(&exp.kind, ExperienceKind::Direct { peer_user_id }
                 if peer_user_id == &self.resolved_owner_user_id())

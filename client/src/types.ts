@@ -636,7 +636,19 @@ export interface PluginPermissionDecl {
   default: boolean;
 }
 
+export type PluginGrants = Record<string, string[]>;
+
+export interface PluginAccess {
+  accounts: {
+    local_account_id: string;
+    enabled: boolean;
+    account: { id: string; label: string; devices: string[]; grants: PluginGrants };
+  }[];
+  device_grants: PluginGrants;
+}
+
 export interface PluginRecord {
+  access?: PluginAccess;
   revision?: number;
   id: string;
   name: string;
@@ -696,6 +708,7 @@ export interface SkillAuditEntry {
 }
 
 export interface PluginNodeGroup {
+  management_id?: string;
   device_id: string;
   label: string;
   peer_id?: string;
@@ -712,6 +725,7 @@ export interface PluginsOverviewResponse {
 }
 
 export interface PluginPatch {
+  access?: PluginAccess;
   expected_revision?: number;
   enabled?: boolean;
   character_scope?: string | null;
