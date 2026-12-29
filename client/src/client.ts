@@ -68,6 +68,13 @@ export class AnimusClient {
   private readonly baseUrl: string;
   private readonly apiToken?: string;
   private readonly fetchImpl: typeof fetch;
+  private managementPeer?: string;
+
+  forPluginDevice(peerId: string): AnimusClient {
+    const remote = new AnimusClient({ baseUrl: this.baseUrl, apiToken: this.apiToken, fetchImpl: this.fetchImpl });
+    remote.managementPeer = peerId;
+    return remote;
+  }
 
   constructor(options: AnimusClientOptions = {}) {
     this.baseUrl = (options.baseUrl ?? "http://127.0.0.1:8787").replace(/\/+$/, "");
@@ -1413,6 +1420,11 @@ export class AnimusClient {
   }
 
   private async jsonRequest<T>(method: string, path: string, body?: unknown): Promise<T> {
+    if (this.managementPeer) {
+      body = { method, path, body };
+      path = `/api/v1/plugins/center/${encodeURIComponent(this.managementPeer)}`;
+      method = "POST";
+    }
     const resp = await this.fetchImpl(`${this.baseUrl}${path}`, {
       method,
       headers: this.buildHeaders(

@@ -148,7 +148,7 @@ export const PluginAccountsPanel: React.FC<PluginAccountsPanelProps> = ({
 
   async function saveClient(settings: Record<string, string>) {
     try {
-      await client.patchPlugin(record.id, { settings });
+      await client.patchPlugin(record.id, { settings, expected_revision: record.revision });
       setFields({});
       await onRefresh();
       setFeedback({ ok: true, msg: zh ? "客户端已保存。现在可以在浏览器中授权。" : "Client saved. Continue with browser authorization." });
