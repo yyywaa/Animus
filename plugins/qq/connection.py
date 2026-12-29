@@ -6,7 +6,7 @@ credentials. A token only goes to the endpoint the user selected.
 import json
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 MAX_RESPONSE = 65536
 TIMEOUT = 6
@@ -20,6 +20,14 @@ MILKY_OPERATIONS = [
 
 class ProbeError(Exception):
     pass
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_OPENER = build_opener(ProxyHandler({}), _NoRedirect())
 
 
 def _call(endpoint, path, token):
@@ -41,7 +49,7 @@ def _call(endpoint, path, token):
         method="POST",
     )
     try:
-        with urlopen(request, timeout=TIMEOUT) as response:
+        with _OPENER.open(request, timeout=TIMEOUT) as response:
             raw = response.read(MAX_RESPONSE + 1)
     except HTTPError as error:
         if error.code in (401, 403):
