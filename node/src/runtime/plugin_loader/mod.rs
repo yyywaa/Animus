@@ -336,6 +336,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
 pub struct PluginManager {
     plugins_dir: PathBuf,
     state_file: PathBuf,
+    data_root: PathBuf,
     registry: PluginRegistry,
     guardrails: SecurityGuardrails,
     oauth: OAuthManager,
@@ -359,6 +360,7 @@ impl PluginManager {
         guardrails: SecurityGuardrails,
         oauth: OAuthManager,
     ) -> Self {
+        let data_root = data_root.to_path_buf();
         let plugins_dir = data_root.join("plugins");
         let state_file = data_root.join("plugins.json");
         let _ = fs::create_dir_all(&plugins_dir);
@@ -366,6 +368,7 @@ impl PluginManager {
         Self {
             plugins_dir,
             state_file,
+            data_root,
             registry,
             guardrails,
             oauth,
@@ -384,6 +387,22 @@ impl PluginManager {
             return imported;
         }
         self.plugins_dir.with_file_name("bundled-plugins").join(id)
+    }
+
+    pub fn plugin_data_dir(&self, id: &str) -> PathBuf {
+        self.data_root.join("plugin-data").join(id)
+    }
+
+    pub fn ensure_plugin_data_dir(&self, id: &str) -> Result<PathBuf, String> {
+        let dir = self.plugin_data_dir(id);
+        fs::create_dir_all(&dir)
+            .map_err(|e| format!("failed to create plugin data directory: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+        }
+        Ok(dir)
     }
 
     pub fn catalog_ids(&self) -> Vec<&'static str> {
@@ -782,11 +801,18 @@ impl PluginManager {
                 description: c.description.clone(),
             })
             .collect();
+        let data_dir = self.ensure_plugin_data_dir(&manifest.id)?;
+        let auth = manifest
+            .auth
+            .as_ref()
+            .map(|_| (self.oauth.clone(), OAuthOwner::Plugin(manifest.id.clone())));
         build_command_capabilities(
             &dir.to_path_buf(),
+            &data_dir,
             &manifest.command,
             &specs,
             &cfg.settings,
+            auth,
             &self.guardrails,
             manifest.timeout_ms,
         )

@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -6,6 +6,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+use crate::runtime::oauth::{OAuthManager, OAuthOwner};
 use crate::runtime::plugin::{BoxFuture, CapabilitySpec, HostCapability};
 use crate::runtime::tools::guardrails::{SecurityGuardrails, build_guarded_shell_command};
 
@@ -16,8 +17,10 @@ const DEFAULT_CMD_TIMEOUT: Duration = Duration::from_secs(30);
 pub struct CommandPluginCapability {
     spec: CapabilitySpec,
     plugin_dir: PathBuf,
+    data_dir: PathBuf,
     command: Vec<String>,
     settings: Value,
+    auth: Option<(OAuthManager, OAuthOwner)>,
     guardrails: SecurityGuardrails,
     timeout: Duration,
 }
@@ -26,8 +29,10 @@ impl CommandPluginCapability {
     pub fn new(
         spec: CapabilitySpec,
         plugin_dir: PathBuf,
+        data_dir: PathBuf,
         command: Vec<String>,
         settings: Value,
+        auth: Option<(OAuthManager, OAuthOwner)>,
         guardrails: SecurityGuardrails,
         timeout_ms: Option<u64>,
     ) -> Result<Self, String> {
@@ -37,8 +42,10 @@ impl CommandPluginCapability {
         Ok(Self {
             spec,
             plugin_dir,
+            data_dir,
             command,
             settings,
+            auth,
             guardrails,
             timeout: timeout_ms
                 .map(Duration::from_millis)
@@ -79,18 +86,33 @@ impl HostCapability for CommandPluginCapability {
         current: &'a (dyn Fn() -> bool + Sync),
     ) -> BoxFuture<'a, Result<Value, String>> {
         let plugin_dir = self.plugin_dir.clone();
+        let data_dir = self.data_dir.clone();
         let command_line = self
             .command
             .iter()
             .map(|a| shell_escape(a))
             .collect::<Vec<_>>()
             .join(" ");
-        let payload = json!({
+        let auth = self
+            .auth
+            .as_ref()
+            .and_then(|(oauth, owner)| oauth.get_token(owner))
+            .map(|record| {
+                json!({
+                    "access_token": record.access_token,
+                    "token_type": record.token_type,
+                    "metadata": record.metadata,
+                })
+            });
+        let mut payload = json!({
             "tool": self.spec.name,
             "args": args,
             "settings": self.settings,
-        })
-        .to_string();
+        });
+        if let Some(auth) = auth {
+            payload["auth"] = auth;
+        }
+        let payload = payload.to_string();
         let guardrails = self.guardrails.clone();
         let timeout = self.timeout;
         let tool_name = self.spec.name.clone();
@@ -111,6 +133,7 @@ impl HostCapability for CommandPluginCapability {
             };
             let mut cmd = build_guarded_shell_command(&command_line, &guardrails);
             cmd.current_dir(&plugin_dir)
+                .env("ANIMUS_PLUGIN_DATA_DIR", &data_dir)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
@@ -164,9 +187,11 @@ impl HostCapability for CommandPluginCapability {
 
 pub fn build_command_capabilities(
     plugin_dir: &PathBuf,
+    data_dir: &Path,
     command: &[String],
     specs: &[CapabilitySpec],
     settings: &Value,
+    auth: Option<(OAuthManager, OAuthOwner)>,
     guardrails: &SecurityGuardrails,
     timeout_ms: Option<u64>,
 ) -> Result<Vec<Arc<dyn HostCapability>>, String> {
@@ -175,8 +200,10 @@ pub fn build_command_capabilities(
         caps.push(Arc::new(CommandPluginCapability::new(
             spec.clone(),
             plugin_dir.clone(),
+            data_dir.to_path_buf(),
             command.to_vec(),
             settings.clone(),
+            auth.clone(),
             guardrails.clone(),
             timeout_ms,
         )?));
