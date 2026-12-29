@@ -145,7 +145,7 @@ Content-Type: application/json
 - capability `qq.handle_webhook`，权限映射 `"handle_webhook": "webhook"`。
 - capability 描述说明它只用于接收 OneBot 11 事件。
 
-`handle_webhook` 是内部投递能力，不能由角色在普通工具调用中使用。host 的 webhook 投递分支继续使用 `webhook_delivery` 标志绕过普通权限/主人回合路径；QQ 的 owner-private 检查需要允许 `webhook_delivery && tool_name.ends_with(".handle_webhook")`，其他 QQ 工具仍要求 owner-private 回合。
+`handle_webhook` 是内部投递能力，不能由角色在普通工具调用中使用。host 的 webhook 投递分支继续使用 `webhook_delivery` 标志绕过普通权限/主人回合路径；QQ 的 owner-private 检查需要允许 `webhook_delivery && tool_name.ends_with(".handle_webhook")`，其他 QQ 工具仍要求 owner-private 回合。command driver 对 `qq.handle_webhook` 还要跳过 QQ 的 `?`/`Y` 就绪握手和全局 QQ 槽位，否则 webhook 处理器会等待授权，或与它触发的角色回合互相阻塞。
 
 ### 5.2 NapCat 验签
 
@@ -230,6 +230,7 @@ x-self-id: <bot qq>
   - 构建 command capability 时传入 `inject_url` 与 token。
 - `node/src/runtime/plugin_loader/cmd_driver.rs`：
   - `CommandPluginCapability` 持有 runtime 信息，并写入 stdin JSON 的 `runtime` 字段。
+  - `qq.handle_webhook` 跳过 QQ 就绪握手和 QQ 槽位；其他 QQ 工具保持原行为。
 - `node/src/main.rs`：
   - 绑定端口后、`reload_all` 前设置运行时地址。
 - `node/src/runtime/plugin.rs`：
