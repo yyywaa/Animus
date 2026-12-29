@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-pub const DEFAULT_AUTO_COMPACT_THRESHOLD_TOKENS: u64 = 100_000;
+pub const DEFAULT_AUTO_COMPACT_THRESHOLD_TOKENS: u64 = 256_000;
 
 /// Static/hot-reloadable definition of an independent Character.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
