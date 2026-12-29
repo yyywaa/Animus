@@ -1,8 +1,9 @@
 """Animus QQ. No event subscription, local message database or media prefetch."""
 import json
-import os
 import re
 import sys
+
+import milky_runtime
 from urllib.parse import urlsplit
 from urllib.request import Request, build_opener, HTTPRedirectHandler, ProxyHandler
 
@@ -172,6 +173,21 @@ async def space(name, a, text):
     raise Failure("Post no longer in author's recent posts")
 
 
+def configure(req):
+    global settings
+    settings = dict(req["settings"])
+    if settings.get("managed", True):
+        auth = req.get("auth")
+        metadata = auth.get("metadata") if isinstance(auth, dict) else None
+        endpoint = metadata.get("endpoint") if isinstance(metadata, dict) else None
+        token = auth.get("access_token") if isinstance(auth, dict) else None
+        if (not isinstance(endpoint, str) or not endpoint.strip()
+                or not isinstance(token, str) or not token.strip()):
+            raise Failure("QQ is not connected. Scan the QR code in QQ settings.")
+        settings["endpoint"] = endpoint.strip()
+        settings["token"] = token.strip()
+
+
 def invoke(name, args):
     # The host supplies _generated only after its separate tool-free model call.
     a = dict(args)
@@ -235,48 +251,40 @@ def dispatch(name, a, text):
 
 
 def managed_call(name, args, text):
-    import fcntl
     import subprocess
     import time
 
-    if urlsplit(settings["endpoint"]).hostname not in ("127.0.0.1", "::1", "localhost"):
+    if urlsplit(settings.get("endpoint", "")).hostname not in ("127.0.0.1", "::1", "localhost"):
         raise Failure("Managed Milky requires loopback")
-    runtime = "/run/user/" + str(os.getuid())
-    os.environ["XDG_RUNTIME_DIR"] = runtime
-
-    def unit(action):
-        subprocess.run(["systemctl", "--user", action, "animus-qq.service"],
-                       check=True, timeout=8, stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL)
-
-    # Only manage a dedicated unit. Parallel commands cannot stop each other's session.
-    with open(runtime + "/animus-qq.lock", "a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise Failure("QQ busy. Wait for the previous call to finish.")
-        result = None
-        try:
-            unit("start")
-            deadline = time.monotonic() + 12
-            while True:
-                try:
-                    milky("get_login_info")
-                    break
-                except (OSError, Failure):
-                    if time.monotonic() >= deadline:
-                        raise Failure("Milky login unavailable. Check animus-qq.service and token.")
-                    time.sleep(0.4)
-            result = dispatch(name, args, text)
-        finally:
+    data_dir = milky_runtime.runtime_dir()
+    result = None
+    try:
+        with milky_runtime.runtime_lock(data_dir):
+            proc = None
             try:
-                unit("stop")
-            except (OSError, subprocess.SubprocessError):
-                # Never mask a delivery receipt or the original operation error.
-                if isinstance(result, dict):
-                    result["warning"] = "QQ service stop failed. Check the unit. Do not resend."
-        return result
-
+                proc = milky_runtime.launch_yogurt(data_dir)
+                deadline = time.monotonic() + 20
+                while True:
+                    try:
+                        milky("get_login_info")
+                        break
+                    except (OSError, Failure):
+                        if time.monotonic() >= deadline:
+                            raise Failure(
+                                "Milky login unavailable. Scan the QR code in QQ settings or check the QQ service."
+                            )
+                        time.sleep(0.4)
+                result = dispatch(name, args, text)
+            finally:
+                try:
+                    milky_runtime.stop_process(proc)
+                except (OSError, subprocess.SubprocessError, RuntimeError):
+                    # Never mask a delivery receipt or the original operation error.
+                    if isinstance(result, dict):
+                        result["warning"] = "QQ service stop failed. Check the service. Do not resend."
+    except RuntimeError as error:
+        raise Failure(str(error)) from error
+    return result
 
 if __name__ == "__main__":
     if sys.platform == "linux":
@@ -286,7 +294,7 @@ if __name__ == "__main__":
         resource.setrlimit(resource.RLIMIT_AS, (min(cap, soft) if soft >= 0 else cap, hard))
     try:
         req = json.loads(sys.stdin.readline())
-        settings = req["settings"]
+        configure(req)
         print(json.dumps(invoke(req["tool"].removeprefix("qq."), req["args"]), ensure_ascii=False))
     except Failure as error:
         sys.exit(str(error))

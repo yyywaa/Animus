@@ -17,15 +17,29 @@
     {
       "key": "token",
       "type": "secret",
-      "label": "Milky Access Token",
-      "required": true
+      "label": "Milky Access Token（外部模式）",
+      "description": "关闭「使用内置 Yogurt」时填写外部 Milky 的访问令牌。"
+    },
+    {
+      "key": "sign_api_url",
+      "type": "string",
+      "label": "签名服务地址（高级）",
+      "default": "https://sign.lagrangecore.org/",
+      "description": "默认适用于内置 Yogurt；自定义签名服务时可能需要一并调整协议版本。"
+    },
+    {
+      "key": "protocol_version",
+      "type": "string",
+      "label": "QQ 协议版本（高级）",
+      "default": "46494",
+      "description": "需与签名服务匹配。"
     },
     {
       "key": "managed",
       "type": "boolean",
       "default": true,
-      "label": "按需启停本机协议端（Linux systemd 用户服务 animus-qq.service）",
-      "description": "使用其他设备的 HTTPS 协议端时关闭。"
+      "label": "使用内置 Yogurt（自动管理本机协议端）",
+      "description": "自动下载、扫码登录并按需启停 Yogurt；关闭后使用外部 Milky。"
     },
     {
       "key": "private_memory",
@@ -158,5 +172,36 @@
       "signature": "{ scene: friend|group, peer: integer, seq: integer }",
       "description": "Recall a message by its exact conversation and sequence."
     }
-  ]
+  ],
+  "auth": {
+    "kind": "qr",
+    "provider_label": "QQ",
+    "flow": "qr",
+    "login_command": [
+      "python3",
+      "login.py"
+    ],
+    "logout_command": [
+      "python3",
+      "login.py",
+      "logout"
+    ],
+    "help_url": "https://github.com/LagrangeDev/SignApiGuide",
+    "fields": [
+      {
+        "key": "uin",
+        "label": "QQ 号",
+        "type": "string",
+        "required": true,
+        "description": "用于绑定签名 Token 并校验扫码账号的 QQ 号"
+      },
+      {
+        "key": "sign_token",
+        "label": "签名 Token",
+        "type": "secret",
+        "required": true,
+        "description": "按 SignApiGuide 申请并绑定 QQ 号的 pcLagrangeSignToken"
+      }
+    ]
+  }
 }

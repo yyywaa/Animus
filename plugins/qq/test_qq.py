@@ -1,4 +1,5 @@
 import base64
+import contextlib
 import hashlib
 import importlib.util
 import io
@@ -15,6 +16,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from unittest.mock import patch
 
 ROOT = Path(__file__).parent
+sys.path.insert(0, str(ROOT))
 spec = importlib.util.spec_from_file_location("qq_plugin", ROOT / "server.py")
 qq = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(qq)
@@ -95,9 +97,11 @@ class TestQQ(unittest.TestCase):
         self.assertFalse(self.api.calls)
 
     def test_stop_failure_preserves_receipt(self):
-        with patch.dict(qq.settings, self.config), patch.dict(os.environ), \
-                patch("subprocess.run", side_effect=[None, subprocess.TimeoutExpired("stop", 8)]), \
-                patch("builtins.open", return_value=tempfile.TemporaryFile()), \
+        with tempfile.TemporaryDirectory() as temp, patch.dict(qq.settings, self.config), \
+                patch.dict(os.environ, {"ANIMUS_PLUGIN_DATA_DIR": temp}), \
+                patch.object(qq.milky_runtime, "runtime_lock", return_value=contextlib.nullcontext()), \
+                patch.object(qq.milky_runtime, "launch_yogurt", return_value=object()), \
+                patch.object(qq.milky_runtime, "stop_process", side_effect=subprocess.TimeoutExpired("stop", 4)), \
                 patch.object(qq, "milky", return_value={}), \
                 patch.object(qq, "dispatch", return_value={"sent": 13}) as send:
             result = qq.managed_call("reply", {}, "hello")
@@ -107,13 +111,58 @@ class TestQQ(unittest.TestCase):
 
     def test_managed_shutdown_on_failure(self):
         with tempfile.TemporaryDirectory() as temp, patch.dict(qq.settings, self.config), \
-                patch.dict(os.environ), patch("subprocess.run") as run, \
-                patch("builtins.open", return_value=tempfile.TemporaryFile(dir=temp)), \
+                patch.dict(os.environ, {"ANIMUS_PLUGIN_DATA_DIR": temp}), \
+                patch.object(qq.milky_runtime, "runtime_lock", return_value=contextlib.nullcontext()), \
+                patch.object(qq.milky_runtime, "launch_yogurt", return_value=object()), \
+                patch.object(qq.milky_runtime, "stop_process") as stop, \
                 patch.object(qq, "milky", return_value={}), \
                 patch.object(qq, "dispatch", side_effect=qq.Failure("delivery unknown")):
             with self.assertRaisesRegex(qq.Failure, "delivery unknown"):
                 qq.managed_call("reply", {}, "hello")
-            self.assertEqual([c.args[0][2] for c in run.call_args_list], ["start", "stop"])
+            stop.assert_called_once()
+
+    def test_builtin_mode_requires_auth(self):
+        req = {
+            "tool": "qq.contacts",
+            "args": {"scene": "friend"},
+            "settings": {"managed": True, "sign_api_url": "https://sign.lagrangecore.org/"},
+        }
+        p = subprocess.run(
+            [sys.executable, ROOT / "server.py"],
+            input=json.dumps(req),
+            text=True,
+            capture_output=True,
+            timeout=5,
+        )
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("not connected", p.stderr)
+        self.assertNotIn("test-token", p.stdout + p.stderr)
+
+    def test_builtin_mode_reads_auth_and_uses_runtime(self):
+        with tempfile.TemporaryDirectory() as temp, \
+                patch.dict(os.environ, {"ANIMUS_PLUGIN_DATA_DIR": temp}), \
+                patch.object(qq, "settings", {}), \
+                patch.object(qq.milky_runtime, "runtime_lock", return_value=contextlib.nullcontext()), \
+                patch.object(qq.milky_runtime, "launch_yogurt", return_value=object()) as launch, \
+                patch.object(qq.milky_runtime, "stop_process") as stop, \
+                patch.object(qq, "authorize"), \
+                patch.object(qq, "milky", side_effect=[{"uin": 7}, {"friends": [{"user_id": 7, "nickname": "Alice"}]}]) as milky:
+            qq.configure({
+                "tool": "qq.contacts",
+                "args": {"scene": "friend"},
+                "settings": {"managed": True, "sign_api_url": "https://sign.lagrangecore.org/"},
+                "auth": {
+                    "access_token": "milky-token",
+                    "metadata": {"endpoint": "http://127.0.0.1:3000"},
+                },
+            })
+            out = qq.invoke("contacts", {"scene": "friend"})
+            self.assertEqual(out["items"], [{"user_id": 7, "nickname": "Alice"}])
+            self.assertEqual(qq.settings["endpoint"], "http://127.0.0.1:3000")
+            self.assertEqual(qq.settings["token"], "milky-token")
+            self.assertEqual(milky.call_args_list[0].args[0], "get_login_info")
+            launch.assert_called_once()
+            stop.assert_called_once()
 
     @unittest.skipUnless(importlib.util.find_spec("qzone_sdk"), "optional Qzone SDK")
     def test_space_uses_only_selected_author(self):
