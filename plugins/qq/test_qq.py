@@ -408,3 +408,50 @@ while True:
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestConnection(unittest.TestCase):
+    def _serve(self, response):
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                if self.headers.get("Authorization") != "Bearer test-secret":
+                    self.send_error(401)
+                    return
+                body = json.dumps(response).encode()
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return f"http://127.0.0.1:{server.server_port}"
+
+    def test_probe_binding(self):
+        import connection
+        one = connection.probe(
+            "onebot11",
+            self._serve({"status": "ok", "retcode": 0, "data": {"user_id": 10001, "nickname": "Ada"}}),
+            "test-secret",
+        )
+        milky = connection.probe(
+            "milky",
+            self._serve({"status": "ok", "retcode": 0, "data": {"uin": 10001, "nickname": "Ada"}}),
+            "test-secret",
+        )
+        self.assertEqual(one["uin"], milky["uin"])
+        self.assertNotIn("test-secret", repr(one))
+        self.assertEqual(one["operations"], ["contacts", "members", "send_text"])
+        self.assertNotIn("feed", milky["operations"])
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            rt.ensure_config(root, {"uin": "10001", "sign_token": "sign"}, {})
+            previous = rt.read_config(root)
+            with self.assertRaises(RuntimeError):
+                rt.ensure_config(root, {"uin": "not-a-number", "sign_token": "sign"}, {})
+            self.assertEqual(rt.read_config(root), previous)

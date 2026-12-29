@@ -1399,7 +1399,13 @@ export class AnimusClient {
     return this.jsonRequest("POST", "/api/v1/plugins/reload");
   }
 
-  async probeQQ(input: { protocol: "onebot11" | "milky"; endpoint: string; token: string }): Promise<{ uin: string; nickname: string }> {
+  async probeQQ(input: { protocol: "onebot11" | "milky"; endpoint: string; token: string }): Promise<{
+    uin: string;
+    nickname: string;
+    implementation?: string;
+    version?: string;
+    operations?: string[];
+  }> {
     return this.jsonRequest("POST", "/api/v1/plugins/qq/probe", input);
   }
 

@@ -3,6 +3,7 @@ import json
 import re
 import sys
 
+import connection
 import milky_runtime
 from urllib.parse import urlsplit
 from urllib.request import Request, build_opener, HTTPRedirectHandler, ProxyHandler
@@ -238,7 +239,11 @@ def dispatch(name, a, text):
     if onebot and not expected:
         raise Failure("Verify the OneBot account before use")
     if expected:
-        actual = request("get_login_info")["user_id"] if onebot else milky("get_login_info")["uin"]
+        actual = connection.login_uin(
+            "onebot11" if onebot else "milky",
+            settings.get("endpoint", ""),
+            settings.get("token", ""),
+        )
         if str(actual) != str(expected):
             raise Failure("QQ account changed. Reconnect in QQ settings.")
     if onebot:

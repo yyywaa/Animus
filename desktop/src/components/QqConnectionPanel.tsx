@@ -12,7 +12,7 @@ interface QqConnectionPanelProps {
 }
 
 type Protocol = "onebot11" | "milky";
-type Identity = { uin: string; nickname: string };
+type Identity = { uin: string; nickname: string; implementation?: string; version?: string; operations?: string[] };
 
 const button = "px-2.5 py-1 rounded border border-[var(--border)] hover:bg-[var(--accent-soft)] cursor-pointer disabled:opacity-50";
 const input = "w-full px-2 py-1 rounded border border-[var(--border)] bg-[var(--surface)] text-[var(--fg)]";
@@ -111,7 +111,8 @@ export const QqConnectionPanel: React.FC<QqConnectionPanelProps> = ({
     </div>
     {identity && <>
       <p>{identity.nickname} · {identity.uin}</p>
-      {onebot && <p>{t("支持联系人、群成员和文本发送", "Contacts, members and sending text", "連絡先、メンバー、テキスト送信")}</p>}
+      {(identity.implementation || identity.version) && <p>{[identity.implementation, identity.version].filter(Boolean).join(" ")}</p>}
+      {identity.operations?.length ? <p>{identity.operations.join(", ")}</p> : null}
       <button className={button} onClick={() => void check(true)}>{t("连接此账号", "Connect account", "このアカウントを接続")}</button>
     </>}
     {error && <p role="alert" className="text-red-500">{error}</p>}

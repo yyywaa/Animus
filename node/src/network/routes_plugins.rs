@@ -204,26 +204,62 @@ async fn import_plugin(
 }
 
 async fn probe_qq(Json(input): Json<Value>) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let (path, key) = match input["protocol"].as_str() {
-        Some("onebot11") => ("get_login_info", "user_id"),
-        Some("milky") => ("api/get_login_info", "uin"),
-        _ => return Err(bad_request("请选择 OneBot 11 或 Milky".into())),
-    };
+    let (path, key, info_path, implementation_key, version_key, operations) =
+        match input["protocol"].as_str() {
+            Some("onebot11") => (
+                "get_login_info",
+                "user_id",
+                "get_version_info",
+                "app_name",
+                "app_version",
+                vec!["contacts", "members", "send_text"],
+            ),
+            Some("milky") => (
+                "api/get_login_info",
+                "uin",
+                "api/get_impl_info",
+                "impl_name",
+                "impl_version",
+                vec![
+                    "contacts",
+                    "members",
+                    "history",
+                    "message",
+                    "announcements",
+                    "send_text",
+                    "reply",
+                    "react",
+                    "mark_read",
+                    "recall",
+                ],
+            ),
+            _ => return Err(bad_request("请选择 OneBot 11 或 Milky".into())),
+        };
     let token = input["token"].as_str().unwrap_or("").trim();
     let base = input["endpoint"].as_str().unwrap_or("").trim_end_matches('/');
     let url = reqwest::Url::parse(base).map_err(|_| bad_request("请检查服务地址".into()))?;
     let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
-    if token.is_empty() || !url.username().is_empty() || url.password().is_some()
-        || url.query().is_some() || url.fragment().is_some()
+    if token.is_empty()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
         || !(url.scheme() == "https" || local && url.scheme() == "http")
     {
         return Err(bad_request("请填写访问密钥和 HTTPS 地址，本机可用回环 HTTP".into()));
     }
-    let client = reqwest::Client::builder().no_proxy()
-        .redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(6))
-        .build().map_err(|_| internal_err("无法初始化连接".into()))?;
-    let mut response = client.post(format!("{base}/{path}"))
-        .bearer_auth(token).json(&json!({})).send().await
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(6))
+        .build()
+        .map_err(|_| internal_err("无法初始化连接".into()))?;
+    let mut response = client
+        .post(format!("{base}/{path}"))
+        .bearer_auth(token)
+        .json(&json!({}))
+        .send()
+        .await
         .map_err(|_| bad_request("连接失败，请确认服务已启动并检查地址和端口".into()))?;
     if matches!(response.status().as_u16(), 401 | 403) {
         return Err(bad_request("鉴权失败，请重新复制 HTTP 服务访问密钥".into()));
@@ -238,13 +274,46 @@ async fn probe_qq(Json(input): Json<Value>) -> Result<Json<Value>, (StatusCode, 
         }
         body.extend_from_slice(&chunk);
     }
-    let result: Value = serde_json::from_slice(&body).map_err(|_| bad_request("请检查协议类型".into()))?;
+    let result: Value =
+        serde_json::from_slice(&body).map_err(|_| bad_request("请检查协议类型".into()))?;
     let data = &result["data"];
-    let uin = data[key].as_str().map(str::to_owned).unwrap_or_else(|| data[key].to_string());
+    let uin = data[key]
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| data[key].to_string());
     if result["status"] != "ok" || result["retcode"] != 0 || uin.parse::<u64>().unwrap_or(0) == 0 {
-        return Err(bad_request("未确认账号，请在协议端登录 QQ 并检查协议类型".into()));
+        return Err(bad_request(
+            "未确认账号，请在协议端登录 QQ 并检查协议类型".into(),
+        ));
     }
-    Ok(Json(json!({"uin":uin, "nickname":data["nickname"].as_str().unwrap_or("")})))
+    // Version/implementation details are optional: missing info leaves only
+    // the verified basic operations.
+    let mut implementation = String::new();
+    let mut version = String::new();
+    if let Ok(info_response) = client
+        .post(format!("{base}/{info_path}"))
+        .bearer_auth(token)
+        .json(&json!({}))
+        .send()
+        .await
+        && info_response.status().is_success()
+        && let Ok(info_body) = info_response.bytes().await
+        && info_body.len() <= 65536
+        && let Ok(info) = serde_json::from_slice::<Value>(&info_body)
+    {
+        implementation = info["data"][implementation_key]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        version = info["data"][version_key].as_str().unwrap_or("").to_string();
+    }
+    Ok(Json(json!({
+        "uin": uin,
+        "nickname": data["nickname"].as_str().unwrap_or(""),
+        "implementation": implementation,
+        "version": version,
+        "operations": operations,
+    })))
 }
 
 fn mutation_error(message: String) -> (StatusCode, Json<Value>) {
