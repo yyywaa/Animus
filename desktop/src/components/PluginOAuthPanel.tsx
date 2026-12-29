@@ -102,6 +102,8 @@ export const PluginOAuthPanel: React.FC<PluginOAuthPanelProps> = ({
   const isCredentials = status?.auth_kind === "credentials" || status?.flow === "credentials";
   const isQr = status?.flow === "qr" || status?.auth_kind === "qr";
   const labels = qrLabels[locale];
+  const signerChoice = record.id === "qq" && status?.fields?.some(f => f.key === "sign_mode");
+  const text = (zh: string, en: string, ja: string) => locale === "zh" ? zh : locale === "ja" ? ja : en;
   const [busy, setBusy] = useState(false);
   const [activeFlow, setActiveFlow] = useState<OAuthStartResult | null>(null);
   const [flowStatus, setFlowStatus] = useState<OAuthFlowStatusView | null>(null);
@@ -109,6 +111,15 @@ export const PluginOAuthPanel: React.FC<PluginOAuthPanelProps> = ({
   const [manualInput, setManualInput] = useState("");
   const [credentialValues, setCredentialValues] = useState<Record<string, string>>({});
   const [feedback, setFeedback] = useState<{ ok: boolean; msg: string } | null>(null);
+  const mode = credentialValues.sign_mode;
+  const custom = mode?.startsWith("custom_");
+  const address = credentialValues.sign_api_url ?? "";
+  const host = URL.canParse(address) ? new URL(address).hostname : "";
+  const selectMode = (sign_mode: string) => {
+    setCredentialValues(sign_mode ? { sign_mode } : {});
+    setFeedback(null);
+  };
+  const fieldStyle = "w-full px-2 py-1 rounded text-[11px] border border-[var(--border)] bg-[var(--surface)] text-[var(--fg)]";
   const pendingQrFlow = useRef<string | null>(null);
 
   useEffect(() => {
@@ -398,8 +409,48 @@ export const PluginOAuthPanel: React.FC<PluginOAuthPanelProps> = ({
 
       {isQr && !status.connected && !activeFlow && (
         <form onSubmit={(e) => void handleQrLogin(e)} className="space-y-2">
-          <p className="text-[10px] text-[var(--fg-muted)]">{labels.qrHint}</p>
-          {(status.fields ?? []).map((field) => (
+          {signerChoice && !mode ? (
+            <div className="space-y-2 text-[11px]">
+              <div>Yogurt · {text("高级接入", "Advanced", "詳細設定")}</div>
+              <button type="button" className={fieldStyle} onClick={() => selectMode("custom_no_token")}>
+                {text("自定义签名服务", "Custom signing service", "カスタム署名サービス")}
+              </button>
+              <button type="button" className={fieldStyle} onClick={() => selectMode("lagrange")}>
+                {text("Lagrange 白名单", "Lagrange allowlist", "Lagrange 許可リスト")}
+              </button>
+            </div>
+          ) : (
+            <>
+          {signerChoice && (
+            <button type="button" disabled={busy} onClick={() => selectMode("")} className="text-[11px] text-[var(--accent)]">
+              {text("换一种方式", "Change method", "接続方法を変更")}
+            </button>
+          )}
+          {custom ? (
+            <fieldset disabled={busy} className="space-y-2 text-[11px]">
+              <p>{text("从服务商的接入说明复制签名 API 地址，按说明填写 QQ 协议版本。", "Copy the signing URL and QQ version from your provider.", "提供元の案内から署名 URL と QQ バージョンを入力してください。")}</p>
+              <label className="block"> {text("签名 API 地址", "Signing API URL", "署名 API URL")}
+                <input className={fieldStyle} type="url" required autoComplete="off" placeholder="https://…" value={address}
+                  onChange={e => setCredentialValues({ ...credentialValues, sign_api_url: e.target.value, sign_token: "" })} />
+              </label>
+              <label className="block">{text("QQ 协议版本", "QQ protocol version", "QQ バージョン")}
+                <input className={fieldStyle} placeholder="46494" value={credentialValues.protocol_version ?? ""}
+                  onChange={e => setCredentialValues({ ...credentialValues, protocol_version: e.target.value })} />
+              </label>
+              <label className="flex gap-2">
+                <input type="checkbox" checked={mode === "custom_token"} onChange={e => setCredentialValues({
+                  ...credentialValues, sign_mode: e.target.checked ? "custom_token" : "custom_no_token", sign_token: "",
+                })} />
+                {text("使用签名令牌", "Use signing token", "署名トークンを使用")}
+              </label>
+              <p className="break-words text-amber-600">
+                {host && <strong>{host} · </strong>}
+                {text("签名请求会发给所选服务。对方可能记录账号数据，账号可能受限，建议使用临时账号。", "The signer may log account data. Account restrictions are possible. Use a temporary account.", "署名先にアカウント情報が記録される場合があります。制限に備えて一時アカウントを推奨します。")}
+              </p>
+            </fieldset>
+          ) : <p className="text-[10px] text-[var(--fg-muted)]">{labels.qrHint}</p>}
+          {(status.fields ?? []).filter(field => !signerChoice || field.key === "uin" ||
+            (field.key === "sign_token" && mode !== "custom_no_token")).map((field) => (
             <label key={field.key} className="block space-y-0.5">
               <span className="text-[10px] text-[var(--fg-muted)]">
                 {field.label}
@@ -408,13 +459,13 @@ export const PluginOAuthPanel: React.FC<PluginOAuthPanelProps> = ({
               <input
                 type={field.type === "secret" ? "password" : "text"}
                 autoComplete="off"
-                required={field.required}
+                required={signerChoice || field.required}
                 placeholder={field.placeholder}
                 aria-label={field.label}
                 value={credentialValues[field.key] ?? ""}
                 disabled={busy}
                 onChange={(e) =>
-                  setCredentialValues((prev) => ({ ...prev, [field.key]: e.target.value }))
+                  setCredentialValues((prev) => ({ ...prev, ...(field.key === "uin" ? { sign_token: "" } : {}), [field.key]: e.target.value }))
                 }
                 className="w-full px-2 py-1 rounded text-[11px] border border-[var(--border)] bg-[var(--surface)] text-[var(--fg)]"
               />
@@ -425,7 +476,7 @@ export const PluginOAuthPanel: React.FC<PluginOAuthPanelProps> = ({
               )}
             </label>
           ))}
-          {status.help_url && (
+          {!custom && status.help_url && (
             <button
               type="button"
               onClick={() => void openInBrowser(status.help_url!)}
@@ -439,8 +490,10 @@ export const PluginOAuthPanel: React.FC<PluginOAuthPanelProps> = ({
             disabled={busy}
             className="px-2.5 py-1 rounded text-[11px] border border-[var(--accent)] text-[var(--accent)] hover:bg-[var(--accent-soft)] cursor-pointer disabled:opacity-50"
           >
-            {labels.qrLogin}
+            {custom ? text("验证并扫码", "Verify and scan", "確認してスキャン") : labels.qrLogin}
           </button>
+            </>
+          )}
         </form>
       )}
 

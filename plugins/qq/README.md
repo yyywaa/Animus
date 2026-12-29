@@ -6,7 +6,11 @@
 
 ## 连接 QQ
 
-节点运行用户需要 Python 3.10+。在 QQ 服务设置中点击登录，只需要填写 QQ 号和签名 Token：
+节点运行用户需要 Python 3.10+。在 QQ 服务设置中选择已有的外部 Milky，或从 Yogurt 高级接入中选择签名来源。
+
+**自定义签名服务**。按提供方说明填写兼容 Yogurt 的 HTTPS 签名 API 地址和 QQ 协议版本。本机回环可使用 HTTP。仅在提供方要求时勾选「使用签名令牌」。签名请求将发送给所选服务，可能被记录，建议使用临时账号。核对域名，填写 QQ 号并点击「验证并扫码」。不要在聊天中发送密钥。
+
+**Lagrange 白名单**
 
 1. 签名 Token 通过 [SignApiGuide](https://github.com/LagrangeDev/SignApiGuide) 申请白名单并绑定 QQ 号；它对应 Yogurt 的 `pcLagrangeSignToken`，不是 Milky `accessToken`。签名服务默认使用 `https://sign.lagrangecore.org/`，高级设置可以覆盖；使用第三方协议端可能触发账号风控。
 2. 登录时插件会按当前平台下载并校验 [Yogurt](https://acidify.ntqqrev.org/docs/yogurt/configuration) 官方平台包，支持 Windows x64、macOS arm64、Linux x64、Linux arm64；随后自动生成 Milky `accessToken` 和本地端口，在节点的 `plugin-data/qq/` 中写入 `config.json`（目录 0700，配置和会话文件 0600），并在桌面端显示二维码。

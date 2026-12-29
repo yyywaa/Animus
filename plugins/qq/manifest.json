@@ -199,9 +199,12 @@
         "key": "sign_token",
         "label": "签名 Token",
         "type": "secret",
-        "required": true,
-        "description": "按 SignApiGuide 申请并绑定 QQ 号的 pcLagrangeSignToken"
-      }
+        "required": false,
+        "description": "从签名服务提供方取得，仅在需要令牌时填写。"
+      },
+      {"key": "sign_mode", "label": "签名方式", "type": "string", "required": false},
+      {"key": "sign_api_url", "label": "签名 API 地址", "type": "secret", "required": false},
+      {"key": "protocol_version", "label": "QQ 协议版本", "type": "string", "required": false}
     ]
   }
 }

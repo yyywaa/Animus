@@ -32,11 +32,11 @@ impl Drop for TempDir {
 }
 
 const FAKE_YOGURT_SCRIPT: &str = r#"#!/usr/bin/env python3
-import json, pathlib, threading, time
+import json, os, pathlib, threading, time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 config = json.loads(pathlib.Path("config.json").read_text())
-ready = pathlib.Path("login-ready")
+ready = pathlib.Path(os.environ["ANIMUS_PLUGIN_DATA_DIR"]) / "login-ready"
 port = config["milky"]["http"]["port"]
 token = config["milky"]["http"]["accessToken"]
 uin = config["protocol"]["uin"]

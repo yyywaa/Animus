@@ -20,6 +20,12 @@ description: Use when the owner asks to configure, connect, or fix the QQ servic
 
 ## 引导步骤
 
+先让主人选择已有外部 Milky、自定义签名服务或 Lagrange 白名单。不要要求所有人加群。若无法加入白名单群，返回选择页。
+
+**自定义签名服务**：引导主人在 QQ 面板查看目标域名，按服务商文档填写兼容 Yogurt 的签名 API 地址及协议版本。仅在服务商要求时勾选「使用签名令牌」。不需要令牌时留空即可。提醒主人第三方可能记录账号数据，建议临时账号。点击「验证并扫码」后由本人扫码，不向你提供任何密钥或含密钥的地址。
+
+以下申请步骤仅适用于 Lagrange 白名单。
+
 1. **申请签名 Token**
    - 主人需要一个 GitHub 账号，并添加一个支持加解密的 GPG 公钥（RSA 等；仅签名的 Ed25519 不够）。
    - 在包含 SignApiGuide Bot 的 QQ 群，由主人的主 QQ 号发送：

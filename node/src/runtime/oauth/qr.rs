@@ -107,6 +107,15 @@ pub(super) fn resolve_qr_fields(
     provided: &BTreeMap<String, String>,
     existing: Option<&OAuthTokenRecord>,
 ) -> Result<BTreeMap<String, String>, String> {
+    // A new destination or account must never inherit another signer's credentials.
+    let existing = existing.filter(|record| {
+        ["uin", "sign_api_url", "sign_mode"].iter().all(|key| {
+            provided.get(*key).is_none_or(|value| {
+                record.secrets.get(*key).or_else(|| record.metadata.get(*key))
+                    .is_some_and(|saved| saved == value.trim())
+            })
+        })
+    });
     let mut resolved = BTreeMap::new();
     for field in &spec.fields {
         let provided_value = provided
@@ -221,6 +230,11 @@ mod tests {
         let resolved = resolve_qr_fields(&spec, &BTreeMap::new(), Some(&existing)).unwrap();
         assert_eq!(resolved["uin"], "10001");
         assert_eq!(resolved["sign_token"], "old");
+        for key in ["uin", "sign_api_url", "sign_mode"] {
+            let changed = BTreeMap::from([(key.to_string(), "changed".to_string())]);
+            assert!(resolve_qr_fields(&spec, &changed, Some(&existing)).is_err(),
+                "must never reuse a saved token when {key} changes");
+        }
         let overridden = resolve_qr_fields(
             &spec,
             &BTreeMap::from([("sign_token".into(), "new".into())]),

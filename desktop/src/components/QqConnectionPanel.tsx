@@ -35,7 +35,7 @@ const qqLabels: Record<Locale, QqLabels> = {
     save: "保存",
     useExternal: "使用外部 Milky",
     externalTitle: "外部 Milky",
-    externalHint: "外部模式下不托管协议端；本机回环 HTTP 或远程 HTTPS。",
+    externalHint: "打开协议端的 Milky HTTP 配置，复制服务地址（不含 /api）和 accessToken。没有密钥时请先在协议端设置并重启。仅支持本机回环 HTTP 或远程 HTTPS。",
     endpoint: "Milky HTTP 地址",
     token: "Milky Access Token",
     keepToken: "留空保留现有令牌",
@@ -94,12 +94,6 @@ export const QqConnectionPanel: React.FC<QqConnectionPanelProps> = ({
   const labels = qqLabels[locale];
   const managed = record.settings?.managed !== false;
   const configuredToken = record.configured_secrets?.includes("token") ?? false;
-  const [signApiUrl, setSignApiUrl] = useState(() =>
-    defaultField(record, "sign_api_url", "https://sign.lagrangecore.org/"),
-  );
-  const [protocolVersion, setProtocolVersion] = useState(() =>
-    defaultField(record, "protocol_version", "46494"),
-  );
   const [endpoint, setEndpoint] = useState(() =>
     defaultField(record, "endpoint", "http://127.0.0.1:3000"),
   );
@@ -108,8 +102,6 @@ export const QqConnectionPanel: React.FC<QqConnectionPanelProps> = ({
   const [feedback, setFeedback] = useState<{ ok: boolean; msg: string } | null>(null);
 
   useEffect(() => {
-    setSignApiUrl(defaultField(record, "sign_api_url", "https://sign.lagrangecore.org/"));
-    setProtocolVersion(defaultField(record, "protocol_version", "46494"));
     setEndpoint(defaultField(record, "endpoint", "http://127.0.0.1:3000"));
     setToken("");
     setFeedback(null);
@@ -126,13 +118,6 @@ export const QqConnectionPanel: React.FC<QqConnectionPanelProps> = ({
     } finally {
       setBusy(false);
     }
-  }
-
-  async function saveAdvanced() {
-    await patch({
-      sign_api_url: signApiUrl.trim(),
-      protocol_version: protocolVersion.trim(),
-    });
   }
 
   async function saveExternal() {
@@ -202,48 +187,11 @@ export const QqConnectionPanel: React.FC<QqConnectionPanelProps> = ({
   return (
     <>
       <PluginOAuthPanel client={client} record={record} locale={locale} onRefresh={onRefresh} />
-      <details className="p-2.5 rounded border border-[var(--border)] bg-[var(--surface-muted)]">
-        <summary className="cursor-pointer text-[11px] font-medium text-[var(--fg)]">
-          {labels.advanced}
-        </summary>
-        <div className="space-y-2 pt-2">
-          <label className="block space-y-0.5">
-            <span className="text-[10px] text-[var(--fg-muted)]">{labels.signApiUrl}</span>
-            <input
-              type="text"
-              aria-label={labels.signApiUrl}
-              value={signApiUrl}
-              disabled={busy}
-              onChange={(event) => setSignApiUrl(event.target.value)}
-              className={input}
-            />
-          </label>
-          <label className="block space-y-0.5">
-            <span className="text-[10px] text-[var(--fg-muted)]">{labels.protocolVersion}</span>
-            <input
-              type="text"
-              aria-label={labels.protocolVersion}
-              value={protocolVersion}
-              disabled={busy}
-              onChange={(event) => setProtocolVersion(event.target.value)}
-              className={input}
-            />
-          </label>
-          <div className="flex items-center gap-1.5">
-            <button type="button" disabled={busy} onClick={() => void saveAdvanced()} className={button}>
-              {labels.save}
-            </button>
-            <button type="button" disabled={busy} onClick={() => void patch({ managed: false })} className={secondary}>
-              {labels.useExternal}
-            </button>
-          </div>
-          {feedback && (
-            <div className={`text-[10px] ${feedback.ok ? "text-emerald-500" : "text-red-500"}`}>
-              {feedback.msg}
-            </div>
-          )}
-        </div>
-      </details>
+      {!record.auth_status?.connected && (
+        <button type="button" disabled={busy} onClick={() => void patch({ managed: false })} className={secondary}>
+          {labels.useExternal}
+        </button>
+      )}
     </>
   );
 };

@@ -186,6 +186,26 @@ class TestRuntime(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             rt.detect_platform("Darwin", "x86_64")
 
+    def test_probe_binding_custom_signer(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            rt.ensure_config(root, {"uin": "10001", "sign_token": "old"}, {})
+            fields = {"uin": "10001", "sign_mode": "custom_no_token",
+                      "sign_api_url": "https://example.test/sign", "protocol_version": "54321"}
+            c = rt.ensure_config(root, fields, {})
+            self.assertEqual(c["protocol"]["pcLagrangeSignToken"], "")
+            self.assertEqual(c["protocol"]["signApiUrl"], fields["sign_api_url"])
+            self.assertEqual(c["protocol"]["version"], "54321")
+            self.assertTrue(c["milky"]["http"]["accessToken"])
+            fields["sign_mode"] = "custom_token"
+            with self.assertRaises(RuntimeError):
+                rt.ensure_config(root, fields, {})
+            fields["sign_token"] = "new"
+            self.assertEqual(rt.ensure_config(root, fields, {})["protocol"]["pcLagrangeSignToken"], "new")
+            fields["sign_api_url"] = "http://insecure.example/"
+            with self.assertRaises(RuntimeError):
+                rt.ensure_config(root, fields, {})
+
     def test_runtime_config_defaults_merge_and_mode(self):
         with tempfile.TemporaryDirectory() as d:
             conf = rt.ensure_config(Path(d), {"uin": "10001", "sign_token": "sign"}, {})

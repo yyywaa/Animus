@@ -65,6 +65,7 @@ function pluginRecord() {
       ...(state.accountHint ? { account_hint: state.accountHint } : {}),
       fields: [
         { key: "uin", label: "QQ 号", type: "string", required: true, description: "QQ 号" },
+        { key: "sign_mode", label: "签名方式", type: "string", required: false },
         { key: "sign_token", label: "签名 Token", type: "secret", required: true, description: "签名 Token" },
       ],
       help_url: "https://github.com/LagrangeDev/SignApiGuide",
@@ -293,6 +294,17 @@ function waitFor(fn, timeout = 10000) {
     const panel = page.getByRole("dialog", { name: "设置" });
     await panel.getByRole("button", { name: "插件中心", exact: true }).click();
     await panel.getByRole("button", { name: /QQ/ }).first().click();
+    assert.equal(await panel.getByLabel("签名 Token").count(), 0);
+    await panel.getByRole("button", { name: "自定义签名服务" }).click();
+    assert.equal(await panel.getByLabel("签名 Token").count(), 0);
+    await panel.getByLabel("签名 API 地址").fill("https://example.test/sign");
+    await panel.getByLabel("使用签名令牌").check();
+    await panel.getByLabel("签名 Token").fill("discard");
+    await panel.getByLabel("签名 API 地址").fill("https://other.test/sign");
+    assert.equal(await panel.getByLabel("签名 Token").inputValue(), "");
+    assert.equal(state.starts.length, 0);
+    await panel.getByRole("button", { name: "换一种方式" }).click();
+    await panel.getByRole("button", { name: "Lagrange 白名单" }).click();
     await panel.getByLabel("QQ 号").fill("10001");
     await panel.getByLabel("签名 Token").fill("sign-token");
     await panel.getByRole("button", { name: "登录 QQ", exact: true }).click();
@@ -301,7 +313,7 @@ function waitFor(fn, timeout = 10000) {
     await panel.getByText("已扫码，请在手机 QQ 确认", { exact: true }).waitFor();
     await panel.getByText("已连接 · 10001", { exact: true }).waitFor();
     assert.equal(state.starts.length, 1);
-    assert.deepEqual(state.starts[0].fields, { uin: "10001", sign_token: "sign-token" });
+    assert.deepEqual(state.starts[0].fields, { uin: "10001", sign_token: "sign-token", sign_mode: "lagrange" });
 
     await panel.getByRole("button", { name: "重新扫码", exact: true }).click();
     await waitFor(() => state.starts.length === 2);
@@ -312,9 +324,9 @@ function waitFor(fn, timeout = 10000) {
     await panel.getByRole("button", { name: "退出登录", exact: true }).waitFor();
     await panel.getByRole("button", { name: "退出登录", exact: true }).click();
     await waitFor(() => state.disconnects === 1);
-    await panel.getByLabel("QQ 号").waitFor();
+    await panel.getByRole("button", { name: "使用外部 Milky" }).waitFor();
 
-    await panel.getByText("高级设置", { exact: true }).click();
+
     await panel.getByRole("button", { name: "使用外部 Milky", exact: true }).click();
     await waitFor(() => state.patches.some((patch) => patch.settings?.managed === false));
     await panel.getByLabel("Milky HTTP 地址").waitFor();

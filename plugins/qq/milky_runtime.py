@@ -223,8 +223,24 @@ def ensure_config(data_dir, fields, settings):
     if uin <= 0:
         raise RuntimeError("QQ number must be a positive integer")
     sign_token = str(fields.get("sign_token", "")).strip()
-    if not sign_token:
-        raise RuntimeError("Configure a Milky sign token")
+    mode = fields.get("sign_mode", "legacy")
+    if mode == "custom_no_token":
+        sign_token = ""
+    elif mode not in ("custom_token", "lagrange", "legacy"):
+        raise RuntimeError("Unknown signing mode")
+    elif not sign_token:
+        raise RuntimeError("请填写签名服务提供的访问令牌")
+    settings = settings or {}
+    if mode.startswith("custom_"):
+        address = str(fields.get("sign_api_url") or "").strip()
+    elif mode == "lagrange":
+        address = DEFAULT_SIGN_API_URL
+    else:
+        address = fields.get("sign_api_url") or settings.get("sign_api_url") or DEFAULT_SIGN_API_URL
+    url = urlsplit(address)
+    local = url.scheme == "http" and url.hostname in ("127.0.0.1", "localhost", "::1")
+    if not url.hostname or url.username is not None or url.fragment or (url.scheme != "https" and not local):
+        raise RuntimeError("请填写 HTTPS 签名 API 地址，本机服务可用回环 HTTP")
     existing = read_config(data_dir)
     config = {
         "configVersion": 3,
@@ -257,15 +273,13 @@ def ensure_config(data_dir, fields, settings):
     }
     _merge_into(config, existing)
     protocol = config["protocol"]
-    settings = settings or {}
     protocol["uin"] = uin
     protocol["os"] = protocol.get("os") or "Linux"
-    protocol["version"] = str(
-        settings.get("protocol_version") or protocol.get("version") or DEFAULT_PROTOCOL_VERSION
-    ).strip()
-    protocol["signApiUrl"] = str(
-        settings.get("sign_api_url") or protocol.get("signApiUrl") or DEFAULT_SIGN_API_URL
-    ).strip()
+    version = fields.get("protocol_version")
+    if mode == "legacy":
+        version = version or settings.get("protocol_version") or protocol.get("version")
+    protocol["version"] = str(version or DEFAULT_PROTOCOL_VERSION).strip()
+    protocol["signApiUrl"] = address
     protocol["pcLagrangeSignToken"] = sign_token
     protocol["autoRenewSession"] = True
     milky = config["milky"]
@@ -331,7 +345,7 @@ def runtime_lock(data_dir):
         handle.close()
 
 
-def launch_yogurt(data_dir):
+def launch_yogurt(data_dir, *, work_dir=None):
     executable = binary_path(data_dir)
     if not executable.is_file():
         raise RuntimeError("Yogurt is not installed. Log in from QQ settings.")
@@ -342,7 +356,7 @@ def launch_yogurt(data_dir):
         kwargs["start_new_session"] = True
     return subprocess.Popen(
         [str(executable)],
-        cwd=str(data_dir),
+        cwd=str(work_dir or data_dir),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         **kwargs,
