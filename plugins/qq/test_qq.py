@@ -1,9 +1,13 @@
+import base64
+import hashlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import unittest
@@ -14,6 +18,9 @@ ROOT = Path(__file__).parent
 spec = importlib.util.spec_from_file_location("qq_plugin", ROOT / "server.py")
 qq = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(qq)
+rt_spec = importlib.util.spec_from_file_location("qq_runtime", ROOT / "milky_runtime.py")
+rt = importlib.util.module_from_spec(rt_spec)
+rt_spec.loader.exec_module(rt)
 
 
 class Gateway(BaseHTTPRequestHandler):
@@ -119,6 +126,100 @@ class TestQQ(unittest.TestCase):
             result = asyncio.run(qq.space("comment", {"author": 42, "tid": "abc"}, "hello"))
             self.assertEqual(result["commented"], "abc")
             comment.assert_awaited_once_with("42", "42_abc__1", "hello")
+
+
+class TestRuntime(unittest.TestCase):
+    def test_runtime_platform_mapping_and_unsupported(self):
+        self.assertEqual(rt.detect_platform("Linux", "x86_64"), "linux-x64")
+        self.assertEqual(rt.detect_platform("Linux", "aarch64"), "linux-arm64")
+        self.assertEqual(rt.detect_platform("Darwin", "arm64"), "darwin-arm64")
+        self.assertEqual(rt.detect_platform("Windows", "AMD64"), "win32-x64")
+        with self.assertRaises(RuntimeError):
+            rt.detect_platform("Darwin", "x86_64")
+
+    def test_runtime_config_defaults_merge_and_mode(self):
+        with tempfile.TemporaryDirectory() as d:
+            conf = rt.ensure_config(Path(d), {"uin": "10001", "sign_token": "sign"}, {})
+            self.assertEqual(conf["milky"]["http"]["host"], "127.0.0.1")
+            self.assertEqual(conf["protocol"]["os"], "Linux")
+            self.assertEqual(conf["protocol"]["version"], "46494")
+            self.assertEqual(conf["protocol"]["signApiUrl"], "https://sign.lagrangecore.org/")
+            self.assertEqual(conf["protocol"]["uin"], 10001)
+            self.assertEqual(conf["protocol"]["pcLagrangeSignToken"], "sign")
+            self.assertTrue(conf["protocol"]["autoRenewSession"])
+            self.assertTrue(conf["milky"]["http"]["accessToken"])
+            self.assertTrue(conf["milky"]["http"]["port"])
+            self.assertTrue((Path(d) / "config.json").exists())
+            self.assertEqual((Path(d) / "config.json").stat().st_mode & 0o777, 0o600)
+            with self.assertRaises(RuntimeError):
+                rt.ensure_config(Path(d), {"uin": "abc", "sign_token": "sign"}, {})
+
+    def test_runtime_downloads_and_verifies_package(self):
+        payload = b"#!/bin/sh\necho fake\n"
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as archive:
+            info = tarfile.TarInfo("package/yogurt.kexe")
+            info.size = len(payload)
+            info.mode = 0o755
+            archive.addfile(info, io.BytesIO(payload))
+        tarball = buf.getvalue()
+
+        class Registry(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                if self.path.endswith(".tgz"):
+                    body = self.server.tarball
+                    content_type = "application/gzip"
+                else:
+                    body = json.dumps({
+                        "dist": {
+                            "tarball": f"http://127.0.0.1:{self.server.server_port}/pkg.tgz",
+                            "integrity": self.server.integrity,
+                        }
+                    }).encode()
+                    content_type = "application/json"
+                self.send_response(200)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = HTTPServer(("127.0.0.1", 0), Registry)
+        server.tarball = tarball
+        server.integrity = "sha512-" + base64.b64encode(hashlib.sha512(tarball).digest()).decode()
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        base = f"http://127.0.0.1:{server.server_port}"
+        with tempfile.TemporaryDirectory() as d:
+            path = rt.ensure_yogurt(Path(d), registry=base)
+            self.assertEqual(path, rt.binary_path(Path(d)))
+            self.assertTrue(os.access(path, os.X_OK))
+            self.assertEqual(path.read_bytes(), payload)
+        server.integrity = "sha512-" + base64.b64encode(hashlib.sha512(b"bad").digest()).decode()
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaises(RuntimeError):
+                rt.ensure_yogurt(Path(d), registry=base)
+            self.assertFalse(rt.binary_path(Path(d)).exists())
+
+    def test_runtime_lock_rejects_second_holder(self):
+        with tempfile.TemporaryDirectory() as d:
+            result = []
+
+            def hold():
+                try:
+                    with rt.runtime_lock(Path(d)):
+                        result.append("acquired")
+                except RuntimeError:
+                    result.append("busy")
+
+            with rt.runtime_lock(Path(d)):
+                thread = threading.Thread(target=hold)
+                thread.start()
+                thread.join(2)
+            self.assertEqual(result, ["busy"])
 
 
 if __name__ == "__main__":
