@@ -3285,3 +3285,174 @@ async fn terr_other_owner_plugin_check(caller: &P2pNode, target: &P2pNode) {
     }).await.unwrap();
     assert!(matches!(response, RpcResponse::Error { ref code, .. } if code == "forbidden"), "{response:?}");
 }
+
+#[tokio::test]
+async fn plugin_account_reconcile_reports_unknown_and_partial_results() {
+    use animus_node::network::plugin_center::{SaveStatus, save_account};
+    use animus_node::runtime::PluginPatch;
+    use animus_node::runtime::plugin_loader::access::{
+        Access, Account, Binding, Candidate, Grants, choose_route,
+    };
+
+    let dir_mac = TempDir::new("acct-mac");
+    let dir_vps = TempDir::new("acct-vps");
+    let dir_pc = TempDir::new("acct-pc");
+    let paths_mac = DataPaths::from_root(&dir_mac.path);
+    let paths_vps = DataPaths::from_root(&dir_vps.path);
+    let paths_pc = DataPaths::from_root(&dir_pc.path);
+    let (vault_mac, store_mac) = open_test_vault_and_store(&paths_mac, 0x61);
+    let (_vault_vps, store_vps) = open_test_vault_and_store(&paths_vps, 0x62);
+    let (_vault_pc, store_pc) = open_test_vault_and_store(&paths_pc, 0x63);
+    let owner_user = vault_mac.read().unwrap().user_signing_key().unwrap().clone();
+
+    let id_mac = make_identity(&paths_mac.device_key, &owner_user, DeviceTrustTier::FullTerritory);
+    let id_vps = make_identity(&paths_vps.device_key, &owner_user, DeviceTrustTier::FullTerritory);
+    let id_pc = make_identity(&paths_pc.device_key, &owner_user, DeviceTrustTier::FullTerritory);
+    let ts = now_ms();
+    let users_mac = TrustedUserStore::load_or_empty(paths_mac.root().join("users.json")).unwrap();
+    users_mac.upsert_verified("owner", owner_user.verify_key().clone(), ts).unwrap();
+    let users_vps = TrustedUserStore::load_or_empty(paths_vps.root().join("users.json")).unwrap();
+    users_vps.upsert_verified("owner", owner_user.verify_key().clone(), ts).unwrap();
+    let users_pc = TrustedUserStore::load_or_empty(paths_pc.root().join("users.json")).unwrap();
+    users_pc.upsert_verified("owner", owner_user.verify_key().clone(), ts).unwrap();
+
+    let terr_mac = TerritoryPolicyStore::load_or_empty(paths_mac.root().join("territory_policy.json")).unwrap();
+    let terr_vps = TerritoryPolicyStore::load_or_empty(paths_vps.root().join("territory_policy.json")).unwrap();
+    let terr_pc = TerritoryPolicyStore::load_or_empty(paths_pc.root().join("territory_policy.json")).unwrap();
+    for territory in [&terr_mac, &terr_vps, &terr_pc] {
+        territory.set_inbound_rule(
+            owner_user.user_id(), None, CharacterTarget::AnyOfOwner,
+            [PeerScope::Capabilities, PeerScope::ClientChat, PeerScope::ClientAdmin],
+        ).unwrap();
+    }
+
+    let plugins_mac = PluginRegistry::new();
+    let plugins_vps = PluginRegistry::new();
+    let plugins_pc = PluginRegistry::new();
+    let node_mac = P2pNode::start("mac", &paths_mac.device_key, id_mac, users_mac,
+        terr_mac.clone(), None, None, plugins_mac.clone(), None, false).await.unwrap();
+    let node_vps = P2pNode::start("vps", &paths_vps.device_key, id_vps, users_vps,
+        terr_vps.clone(), None, None, plugins_vps.clone(), None, false).await.unwrap();
+    let node_pc = P2pNode::start("pc", &paths_pc.device_key, id_pc, users_pc,
+        terr_pc.clone(), None, None, plugins_pc.clone(), None, false).await.unwrap();
+
+    let keys = vec![
+        node_mac.endpoint_id().to_string(),
+        node_vps.endpoint_id().to_string(),
+        node_pc.endpoint_id().to_string(),
+    ];
+    for (territory, peer) in [
+        (&terr_mac, &node_vps), (&terr_mac, &node_pc),
+        (&terr_vps, &node_mac), (&terr_vps, &node_pc),
+        (&terr_pc, &node_mac), (&terr_pc, &node_vps),
+    ] {
+        territory.upsert_device(
+            peer.endpoint_id(),
+            peer.device_id(),
+            Some(owner_user.user_id()),
+            Some(peer.endpoint_addr()),
+        ).unwrap();
+    }
+
+    let api_mac = ApiState::new(paths_mac.clone(), store_mac, plugins_mac, NodeConfig::default_for_root(dir_mac.path.clone()))
+        .with_p2p(node_mac.clone());
+    let api_vps = ApiState::new(paths_vps.clone(), store_vps, plugins_vps, NodeConfig::default_for_root(dir_vps.path.clone()))
+        .with_p2p(node_vps.clone());
+    let api_pc = ApiState::new(paths_pc.clone(), store_pc, plugins_pc, NodeConfig::default_for_root(dir_pc.path.clone()))
+        .with_p2p(node_pc.clone());
+
+    for api in [&api_mac, &api_vps, &api_pc] {
+        let dir = api.plugin_manager.plugins_dir().join("sample");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("manifest.json"), json!({
+            "schema_version": 1, "id": "sample", "name": "Sample", "version": "0.1.0",
+            "description": "Sample", "scope": "node", "kind": "js", "entry": "index.js",
+            "capabilities": [{"name": "sample.send", "signature": "{} -> bool", "description": "send", "export": "send"}],
+            "tool_permissions": {"send": "send"}
+        }).to_string()).unwrap();
+        fs::write(dir.join("index.js"), "module.exports = { send: async () => true };").unwrap();
+        api.plugin_manager.reload_all().await;
+    }
+
+    let actor = Uuid::now_v7();
+    let grants = Grants(BTreeMap::from([(actor, BTreeSet::from(["send".to_string()]))]));
+    let account = Account {
+        id: "acct".into(), label: "Sample".into(),
+        devices: keys.iter().cloned().collect(), grants: grants.clone(),
+    };
+    let access = Access {
+        accounts: vec![Binding { account: account.clone(), local_account_id: "acct".into(), enabled: true }],
+        device_grants: Default::default(),
+    };
+    let mut expected = BTreeMap::new();
+    for (key, api) in [(&keys[0], &api_mac), (&keys[1], &api_vps), (&keys[2], &api_pc)] {
+        let record = api.plugin_manager.patch_plugin("sample", PluginPatch {
+            access: Some(access.clone()), ..Default::default()
+        }).await.unwrap();
+        expected.insert(key.clone(), record.revision);
+    }
+    let revision_of = |api: &ApiState| {
+        api.plugin_manager.list_plugins().into_iter().find(|p| p.id == "sample").unwrap().revision
+    };
+    let before = (revision_of(&api_mac), revision_of(&api_vps), revision_of(&api_pc));
+
+    // PC cannot be reached: its inbound management rule is temporarily removed.
+    terr_pc.set_inbound_rule(owner_user.user_id(), None, CharacterTarget::AnyOfOwner,
+        Vec::<PeerScope>::new()).unwrap();
+    let next = Account { grants: Grants::default(), ..account.clone() };
+    let statuses = save_account(&api_mac, "sample", next.clone(), &expected).await.unwrap();
+    let unknown: Vec<&String> = statuses.iter().filter(|(_, s)| **s == SaveStatus::Unknown).map(|(k, _)| k).collect();
+    assert_eq!(unknown, [&keys[2]], "{statuses:?}");
+    let writes_when_member_offline =
+        (revision_of(&api_mac) != before.0) as usize
+            + (revision_of(&api_vps) != before.1) as usize
+            + (revision_of(&api_pc) != before.2) as usize;
+    assert_eq!(writes_when_member_offline, 0);
+
+    // Reconnect only reads the real state: no queued write is applied.
+    terr_pc.set_inbound_rule(owner_user.user_id(), None, CharacterTarget::AnyOfOwner,
+        [PeerScope::Capabilities, PeerScope::ClientChat, PeerScope::ClientAdmin]).unwrap();
+    let _ = animus_node::network::plugin_center::list_devices(&api_mac).await;
+    let reconnect_writes =
+        (revision_of(&api_mac) != before.0) as usize
+            + (revision_of(&api_vps) != before.1) as usize
+            + (revision_of(&api_pc) != before.2) as usize;
+    assert_eq!(reconnect_writes, 0);
+
+    // All members online and at the expected revision: every device is saved.
+    let unified = Account {
+        grants: Grants(BTreeMap::from([(actor, BTreeSet::from(["read".to_string()]))])),
+        ..account.clone()
+    };
+    let statuses = save_account(&api_mac, "sample", unified, &expected).await.unwrap();
+    assert!(statuses.values().all(|s| *s == SaveStatus::Saved), "{statuses:?}");
+    for (key, api) in [(&keys[0], &api_mac), (&keys[1], &api_vps), (&keys[2], &api_pc)] {
+        let record = api.plugin_manager.list_plugins().into_iter().find(|p| p.id == "sample").unwrap();
+        let binding = record.access.as_ref().unwrap().accounts.first().unwrap();
+        assert!(binding.account.grants.allows(actor, "read"));
+        expected.insert(key.clone(), record.revision);
+    }
+
+    // The VPS write fails after the precondition check: Mac and PC save, VPS is rejected.
+    let vps_state = api_vps.paths.root().join("plugins.json");
+    fs::rename(&vps_state, vps_state.with_extension("bak")).unwrap();
+    fs::create_dir(&vps_state).unwrap();
+    let revoked = Account { grants: Grants::default(), ..account.clone() };
+    let statuses = save_account(&api_mac, "sample", revoked, &expected).await.unwrap();
+    assert_eq!(statuses[&keys[0]], SaveStatus::Saved, "{statuses:?}");
+    assert_eq!(statuses[&keys[2]], SaveStatus::Saved, "{statuses:?}");
+    assert_eq!(statuses[&keys[1]], SaveStatus::Rejected, "{statuses:?}");
+    let vps_record = api_vps.plugin_manager.list_plugins().into_iter().find(|p| p.id == "sample").unwrap();
+    assert!(vps_record.access.as_ref().unwrap().accounts[0].account.grants.allows(actor, "read"));
+    let mac_record = api_mac.plugin_manager.list_plugins().into_iter().find(|p| p.id == "sample").unwrap();
+    assert!(!mac_record.access.as_ref().unwrap().accounts[0].account.grants.allows(actor, "read"));
+    let rows = vec![
+        Candidate { device: keys[0].clone(), label: "mac".into(), account: "acct".into(), alias: "acct".into(),
+            allowed: false, capable: true, private_memory: false },
+        Candidate { device: keys[1].clone(), label: "vps".into(), account: "acct".into(), alias: "acct".into(),
+            allowed: true, capable: true, private_memory: false },
+    ];
+    let disputed_send_allowed = choose_route(&rows, &keys[0], None, Some("acct")).is_ok();
+    assert!(!disputed_send_allowed);
+    let _ = (node_mac, node_vps, node_pc);
+}

@@ -35,8 +35,10 @@ import type {
   PhoneChatSummary,
   PhoneUiEvent,
   PluginAccountSummary,
+  PluginAccess,
   PluginPatch,
   PluginReloadResponse,
+  PluginSaveStatus,
   PluginWebhookRuleItem,
   PluginsOverviewResponse,
   WebhookDeliveryRecord,
@@ -1403,6 +1405,22 @@ export class AnimusClient {
 
   async patchPlugin(pluginId: string, patch: PluginPatch): Promise<PluginMutationResponse> {
     return this.jsonRequest("PATCH", `/api/v1/plugins/${encodeURIComponent(pluginId)}`, patch);
+  }
+
+  /**
+   * Submit an account-level change to the local plugin center, which reads and
+   * writes every device that holds the account and returns one status per device.
+   */
+  async savePluginAccount(
+    pluginId: string,
+    account: PluginAccess["accounts"][number]["account"],
+    expected: Record<string, number>,
+  ): Promise<Record<string, PluginSaveStatus>> {
+    return this.jsonRequest("POST", "/api/v1/plugins/center/account/save", {
+      plugin_id: pluginId,
+      account,
+      expected,
+    });
   }
 
   async importPlugin(sourceDir: string): Promise<PluginMutationResponse> {

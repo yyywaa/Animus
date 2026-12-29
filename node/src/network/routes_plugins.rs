@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -19,6 +20,7 @@ pub fn router() -> Router<ApiState> {
     Router::new()
         .route("/api/v1/plugins", get(list_plugins))
         .route("/api/v1/plugins/qq/probe", post(probe_qq))
+        .route("/api/v1/plugins/center/account/save", post(save_account))
         .route("/api/v1/plugins/center/{device}", post(manage_peer))
         .route("/api/v1/plugins/reload", post(reload_plugins))
         .route("/api/v1/plugins/import", post(import_plugin))
@@ -30,46 +32,25 @@ pub fn router() -> Router<ApiState> {
 }
 
 async fn list_plugins(State(state): State<ApiState>) -> Json<Value> {
-    let local_device_id = state.config_snapshot().device_id;
     let local_plugins = state.plugin_manager.list_plugins();
-
     let global: Vec<&PluginRecord> = local_plugins
         .iter()
         .filter(|p| p.scope == PluginScope::Global)
         .collect();
-
-    let mut nodes: Vec<Value> = vec![json!({
-        "device_id": local_device_id,
-        "management_id": state.p2p.as_ref().map(|p| p.endpoint_id()),
-        "label": local_device_id,
-        "is_self": true,
-        "online": true,
-        "plugins": local_plugins,
-    })];
-
-    if let Some(p2p) = &state.p2p {
-        for peer in p2p.territory().list_devices() {
-            if peer.owner_user_id.as_deref().is_some_and(|owner| owner != p2p.identity().delegation.user_id) {
-                continue;
-            }
-            let read = json!({"method":"GET", "path":"/api/v1/plugins"});
-            let result = tokio::time::timeout(Duration::from_secs(3),
-                peer_request(&state, &peer.device_id, read)).await;
-            let confirmed = peer.owner_user_id.is_some();
-            match result {
-                Ok(Ok(view)) => nodes.push(json!({
-                    "device_id":view["device_id"], "label":peer.label, "peer_id":peer.device_id,
-                    "is_self":false, "online":true, "plugins":view["plugins"],
-                })),
-                Ok(Err((StatusCode::FORBIDDEN, _))) => continue,
-                _ if confirmed => nodes.push(json!({
-                    "device_id":peer.device_id, "label":peer.label, "peer_id":peer.device_id,
-                    "is_self":false, "online":false, "plugins":[],
-                })),
-                _ => continue,
-            }
-        }
-    }
+    let nodes: Vec<Value> = super::plugin_center::list_devices(&state)
+        .await
+        .into_iter()
+        .map(|node| json!({
+            "device_id": node.device_id,
+            "management_id": node.management_id,
+            "label": node.label,
+            "peer_id": node.peer_id,
+            "is_self": node.is_self,
+            "online": node.online,
+            "last_known": node.last_known,
+            "plugins": node.plugins,
+        }))
+        .collect();
 
     Json(json!({
         "plugins_dir": state.plugin_manager.plugins_dir().display().to_string(),
@@ -77,6 +58,31 @@ async fn list_plugins(State(state): State<ApiState>) -> Json<Value> {
         "global": global,
         "nodes": nodes,
     }))
+}
+
+#[derive(Debug, Deserialize)]
+struct SaveAccountBody {
+    plugin_id: String,
+    account: crate::runtime::plugin_loader::access::Account,
+    #[serde(default)]
+    expected: BTreeMap<String, u64>,
+}
+
+/// Fixed path wins over the `{device}` management route: account-level changes
+/// are reconciled across every device that holds the account.
+async fn save_account(
+    State(state): State<ApiState>,
+    Json(body): Json<SaveAccountBody>,
+) -> Result<Json<BTreeMap<String, super::plugin_center::SaveStatus>>, ManagementError> {
+    super::plugin_center::save_account(
+        &state,
+        &body.plugin_id,
+        body.account,
+        &body.expected,
+    )
+    .await
+    .map(Json)
+    .map_err(bad_request)
 }
 
 type ManagementError = (StatusCode, Json<Value>);
@@ -87,7 +93,7 @@ async fn manage_peer(
     peer_request(&state, &device, request).await.map(Json)
 }
 
-async fn peer_request(state: &ApiState, device: &str, request: Value) -> Result<Value, ManagementError> {
+pub(super) async fn peer_request(state: &ApiState, device: &str, request: Value) -> Result<Value, ManagementError> {
     let denied = || (StatusCode::FORBIDDEN, Json(json!({"error":"Device management denied"})));
     let p2p = state.p2p.as_ref().ok_or_else(denied)?;
     let peer = p2p.territory().resolve_device(device).filter(|p| p.device_id == device).ok_or_else(denied)?;

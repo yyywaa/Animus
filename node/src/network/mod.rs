@@ -3,6 +3,7 @@
 mod hosting;
 pub mod jobs;
 pub mod p2p;
+pub mod plugin_center;
 pub mod plugin_webhooks;
 
 pub mod routes_characters;

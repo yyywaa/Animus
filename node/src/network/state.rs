@@ -26,7 +26,7 @@ use crate::runtime::{
     DreamOutcome, DreamRunConfig, DreamStopReason, DreamingEngine, JsSandbox,
     LocalCharacterResolver, LlmProvider, NodeConfig, OAuthManager, PendingInput,
     PendingMeteredPrompt, PhoneEventCallback, PhoneRouter, PhoneRouterConfig, PhoneRuntimeNotice,
-    PhoneUiEvent, PhoneWakeDispatcher, PluginManager, PluginRegistry, ResponsesClient,
+    PhoneUiEvent, PhoneWakeDispatcher, PluginManager, PluginRecord, PluginRegistry, ResponsesClient,
     RuntimeStreamEvent, SecurityGuardrails, StreamUploadOutcome, TaskCompletionNotice, TurnControl,
     WakeLeaseAcquirer, execute_readonly_poll_command, register_memory_tools_for_uuid,
     register_phone_tools_for_uuid_with_display_names, register_plugin_reload_tool,
@@ -103,6 +103,9 @@ pub struct ApiState {
     pub store: StoreHandle,
     pub plugins: PluginRegistry,
     pub plugin_manager: PluginManager,
+    /// Last confirmed, sanitized plugin views keyed by owner and device. Used
+    /// only to show the last known state of an offline device.
+    pub(super) plugin_snapshots: Arc<Mutex<BTreeMap<String, Vec<PluginRecord>>>>,
     pub plugin_webhooks: Arc<super::plugin_webhooks::PluginWebhookStore>,
     pub oauth: OAuthManager,
     pub config: Arc<RwLock<NodeConfig>>,
@@ -353,6 +356,7 @@ impl ApiState {
             plugin_manager,
             plugin_webhooks,
             oauth,
+            plugin_snapshots: Arc::default(),
             budget_gate: Arc::default(),
             character_creation: Arc::default(),
             phone_approval_lock: Arc::default(),

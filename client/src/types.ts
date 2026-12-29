@@ -714,8 +714,13 @@ export interface PluginNodeGroup {
   peer_id?: string;
   is_self: boolean;
   online: boolean;
+  /** True when plugins are the last confirmed view of an offline device. */
+  last_known?: boolean;
   plugins: PluginRecord[];
 }
+
+/** Per-device result of an account-level save. */
+export type PluginSaveStatus = "saved" | "rejected" | "unknown";
 
 export interface PluginsOverviewResponse {
   catalog?: string[];

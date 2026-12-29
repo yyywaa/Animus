@@ -16,7 +16,7 @@ import { PluginOAuthPanel } from "./PluginOAuthPanel";
 import { PluginWebhookPanel } from "./PluginWebhookPanel";
 import { QqConnectionPanel } from "./QqConnectionPanel";
 
-import { accountEdits, groupPlugins } from "../pluginCenter";
+import { groupPlugins } from "../pluginCenter";
 
 const serviceDirectory = {
   zh: {
@@ -353,22 +353,41 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
     if (!card || !active) return;
     setBusyId(rec.id);
     setRemoteError("");
-    const outcomes: string[] = [];
     try {
-      const edits = account ? accountEdits(card.devices, account, grants) : [{
-        node: active.node,
-        patch: {expected_revision: rec.revision, access: {accounts: [], device_grants: grants}},
-      }];
-      for (const {node, patch} of edits) {
-        const target = node.peer_id ? localClient.forPluginDevice(node.peer_id) : localClient;
-        try {
-          await target.patchPlugin(rec.id, patch);
-          outcomes.push(node.label + (locale === "zh" ? " · 已保存" : " · OK"));
-        } catch (err) {
-          outcomes.push(node.label + (locale === "zh" ? " · 待核实 " : " · Verify ") + String(err));
-          setRemoteError(outcomes.join(" / "));
-          break;
+      if (account) {
+        // Account-level changes are reconciled by the local plugin center so
+        // every device holding the account is read before any write.
+        const holders = card.devices.filter(d =>
+          d.record.access?.accounts.some(b => b.account.id === account));
+        const binding = holders[0]?.record.access?.accounts.find(b => b.account.id === account);
+        if (!binding) throw new Error(locale === "zh" ? "账户暂不可用" : "Account unavailable");
+        const expected: Record<string, number> = {};
+        for (const { node, record } of holders) {
+          const key = node.management_id || node.peer_id || node.device_id;
+          expected[key] = record.revision ?? 0;
         }
+        const statuses = await localClient.savePluginAccount(
+          rec.id, { ...binding.account, grants }, expected);
+        const labelOf = (key: string) => card.devices.find(d =>
+          (d.node.management_id || d.node.peer_id || d.node.device_id) === key)?.node.label ?? key;
+        const text = locale === "zh"
+          ? { saved: "已保存", rejected: "失败", unknown: "待核实" }
+          : locale === "ja"
+            ? { saved: "保存済み", rejected: "失敗", unknown: "要確認" }
+            : { saved: "Saved", rejected: "Rejected", unknown: "Verify" };
+        const outcomes = Object.entries(statuses).map(([key, status]) =>
+          `${labelOf(key)} · ${text[status]}`);
+        if (Object.values(statuses).some(status => status !== "saved")) {
+          setRemoteError(outcomes.join(" / "));
+        }
+      } else {
+        const target = active.node.peer_id
+          ? localClient.forPluginDevice(active.node.peer_id)
+          : localClient;
+        await target.patchPlugin(rec.id, {
+          expected_revision: rec.revision,
+          access: { accounts: [], device_grants: grants },
+        });
       }
       await onRefresh();
     } catch (err) {
