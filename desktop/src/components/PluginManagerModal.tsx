@@ -659,16 +659,34 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
           <div className="flex-1 min-w-0 overflow-y-auto p-4 space-y-3">
             {!card && <p className="text-[var(--fg-muted)]">{cards.length ? labels.heading : labels.none}</p>}
             {card && <>
+              {card.accounts.length > 0 && <div className="space-y-1 rounded border border-[var(--border)] p-2">
+                {card.accounts.map(account => <div key={account.id}>
+                  <strong>{account.label}</strong>
+                  <span className="ml-2 text-[11px] text-[var(--fg-muted)]">{account.id}</span>
+                  <div className="flex flex-wrap gap-2 mt-1">
+                    {account.devices.map(device => <span key={device.node.peer_id || device.node.device_id}
+                      className="text-[11px] text-[var(--fg-muted)]">
+                      {device.node.label} · {device.node.online ? (device.record.enabled ? directory.on : directory.off)
+                        : device.lastKnown === "connected" ? (locale === "zh" ? "离线 · 上次已连接" : "Offline · last connected")
+                        : device.lastKnown === "disabled" ? (locale === "zh" ? "离线 · 上次未启用" : "Offline · last disabled")
+                        : (locale === "zh" ? "状态未知" : "Status unknown")}
+                    </span>)}
+                  </div>
+                </div>)}
+              </div>}
               <div className="flex flex-wrap gap-2">
-                {card.devices.map(({node, record}) => <button key={node.peer_id || "self"}
+                {card.devices.map(({node, record, lastKnown}) => <button key={node.peer_id || node.device_id || "self"}
                   onClick={() => {setPeer(node.peer_id ?? null); setRemoteError("");}}
                   aria-pressed={active?.node === node}
                   className={`px-2 py-1.5 rounded border cursor-pointer ${active?.node === node ? "text-[var(--accent)] border-[var(--accent)]" : "border-[var(--border)]"}`}>
-                  {node.label} · {node.online ? (record.enabled ? directory.on : directory.off) : labels.offline}
+                  {node.label} · {node.online ? (record.enabled ? directory.on : directory.off)
+                    : lastKnown === "connected" ? (locale === "zh" ? "离线 · 上次已连接" : "Offline · last connected")
+                    : lastKnown === "disabled" ? (locale === "zh" ? "离线 · 上次未启用" : "Offline · last disabled")
+                    : (locale === "zh" ? "状态未知" : "Status unknown")}
                 </button>)}
               </div>
               {active?.node.online ? renderPluginCard(active.record, true) :
-                <span className="text-[var(--fg-muted)]">{labels.offline}</span>}
+                <span className="text-[var(--fg-muted)]">{locale === "zh" ? "离线，无法修改；重新连接后会刷新状态" : "Offline: changes are disabled until reconnect"}</span>}
             </>}
           </div>
         </div>
