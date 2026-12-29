@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::runtime::plugin::{BoxFuture, CapabilitySpec, HostCapability};
 use crate::runtime::tools::guardrails::{SecurityGuardrails, build_guarded_shell_command};
@@ -70,6 +70,14 @@ impl HostCapability for CommandPluginCapability {
     }
 
     fn invoke(&self, args: Value) -> BoxFuture<'_, Result<Value, String>> {
+        self.invoke_checked(args, &|| true)
+    }
+
+    fn invoke_checked<'a>(
+        &'a self,
+        args: Value,
+        current: &'a (dyn Fn() -> bool + Sync),
+    ) -> BoxFuture<'a, Result<Value, String>> {
         let plugin_dir = self.plugin_dir.clone();
         let command_line = self
             .command
@@ -88,6 +96,19 @@ impl HostCapability for CommandPluginCapability {
         let tool_name = self.spec.name.clone();
 
         Box::pin(async move {
+            // The dedicated systemd unit is shared across roles and reloads.
+            // Fail fast before spawning, including for concurrent JS promises.
+            static QQ_SLOT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+            let qq = tool_name.starts_with("qq.");
+            let _slot = if qq {
+                Some(
+                    QQ_SLOT
+                        .try_lock()
+                        .map_err(|_| "QQ busy. Wait for the previous call to finish.")?,
+                )
+            } else {
+                None
+            };
             let mut cmd = build_guarded_shell_command(&command_line, &guardrails);
             cmd.current_dir(&plugin_dir)
                 .stdin(Stdio::piped())
@@ -98,18 +119,26 @@ impl HostCapability for CommandPluginCapability {
                 .spawn()
                 .map_err(|e| format!("failed to spawn command plugin `{tool_name}`: {e}"))?;
 
-            if let Some(mut stdin) = child.stdin.take() {
-                stdin
-                    .write_all(payload.as_bytes())
-                    .await
-                    .map_err(|e| format!("failed to write stdin for `{tool_name}`: {e}"))?;
-                let _ = stdin.shutdown().await;
-            }
-
-            let output = tokio::time::timeout(timeout, child.wait_with_output())
-                .await
-                .map_err(|_| format!("command plugin `{tool_name}` timed out after {timeout:?}"))?
-                .map_err(|e| format!("command plugin `{tool_name}` wait error: {e}"))?;
+            let output = tokio::time::timeout(timeout, async {
+                let mut stdin = child.stdin.take().ok_or("Missing command stdin")?;
+                stdin.write_all(payload.as_bytes()).await.map_err(|e| e.to_string())?;
+                if qq {
+                    // Leave stdin open while the service logs in. Cancellation drops
+                    // the pipe, so the worker sees EOF instead of permission to send.
+                    stdin.write_all(b"\n").await.map_err(|e| e.to_string())?;
+                    let stdout = child.stdout.as_mut().ok_or("Missing QQ stdout")?;
+                    match stdout.read_u8().await {
+                        Ok(b'?') if current() => {
+                            stdin.write_all(b"Y").await.map_err(|e| e.to_string())?;
+                        }
+                        Ok(b'?') => {} // Closing stdin denies the request.
+                        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {}
+                        _ => return Err("Invalid QQ readiness response".to_string()),
+                    }
+                }
+                drop(stdin);
+                child.wait_with_output().await.map_err(|e| format!("command plugin `{tool_name}` wait error: {e}"))
+            }).await.map_err(|_| format!("command plugin `{tool_name}` timed out after {timeout:?}. Verify delivery before retrying."))??;
 
             if !output.status.success() {
                 let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -128,8 +157,7 @@ impl HostCapability for CommandPluginCapability {
             if stdout.is_empty() {
                 return Ok(Value::Null);
             }
-            serde_json::from_str::<Value>(&stdout)
-                .or_else(|_| Ok(json!({ "output": stdout })))
+            serde_json::from_str::<Value>(&stdout).or_else(|_| Ok(json!({ "output": stdout })))
         })
     }
 }

@@ -32,7 +32,7 @@
       "type": "boolean",
       "label": "允许 QQ 回复使用主人隐私记忆",
       "default": false,
-      "description": "默认仅使用 Soul、对应联系人的 Relationship 和目标消息生成回复。开启后还可从主人私聊直接撰写外发文本，可能公开隐私。"
+      "description": "仅控制自动撰写回复时是否只读加载主人私密记忆。直接发送和评论由各自权限控制，原文可能包含私人信息。"
     }
   ],
   "permissions": [
@@ -46,7 +46,7 @@
       "key": "send",
       "label": "发送 QQ 消息",
       "default": false,
-      "description": "向指定好友或群发送回复。"
+      "description": "允许主动发送和回复。主人会话提供的文本会原样发送。"
     },
     {
       "key": "space",
@@ -131,12 +131,12 @@
     {
       "name": "qq.send_text",
       "signature": "{ scene: friend|group, peer: integer, text: string, seq?: integer, mention?: integer }",
-      "description": "Send text from the owner context. Requires QQ private memory."
+      "description": "Send text from the owner context. Literal text is sent as supplied. Never disclose private information."
     },
     {
       "name": "qq.comment_text",
       "signature": "{ author: integer, tid: string, text: string }",
-      "description": "Post text from the owner context. Requires QQ private memory."
+      "description": "Post text from the owner context. Literal text is sent as supplied. Never disclose private information."
     },
     {
       "name": "qq.announcements",

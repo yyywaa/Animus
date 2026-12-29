@@ -35,6 +35,18 @@ pub trait HostCapability: Send + Sync {
     }
     fn spec(&self) -> CapabilitySpec;
     fn invoke(&self, args: Value) -> BoxFuture<'_, Result<Value, String>>;
+    /// A command may need to recheck its registration after cold startup.
+    fn invoke_checked<'a>(
+        &'a self,
+        args: Value,
+        current: &'a (dyn Fn() -> bool + Sync),
+    ) -> BoxFuture<'a, Result<Value, String>> {
+        if current() {
+            self.invoke(args)
+        } else {
+            Box::pin(async { Err("Tool permissions changed".into()) })
+        }
+    }
     fn invoke_with_scope(
         &self,
         args: Value,

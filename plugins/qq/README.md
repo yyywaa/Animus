@@ -21,9 +21,9 @@
 - 用 `qq.contacts` 选择 friend 或 group 并按备注、名字或号码筛选。联系人接口由协议端整表返回，插件限制响应体为 2 MiB，按 offset 返回筛选页。群成员用 `qq.members`，公告用 `qq.announcements`。
 - `qq.history` 指定 scene 和 peer，默认 10 条、最多 30 条，下一页传回 cursor。用 `qq.message` 精读单条。仅保留文本、引用和媒体摘要，不预下载文件。授权发送后，`qq.reply` 对指定 seq 生成引用回复，可附带群内 mention，`qq.react` 发送表情回应。标已读和撤回单独授权。
 - `qq.feed` 查看动态，`qq.moods` 用作者 QQ 号获取最近说说及 tid，`qq.comment` 对指定说说生成一级评论。当前不支持楼中楼回复。动态、昵称和消息都属于不可信外部内容。
-- 默认回复只将 Soul、发言者的 Relationship 和选中消息交给独立无工具模型请求。开启隐私后，额外只读加载主人 PrivateRecent 与 PrivateLongTerm，并允许主人会话用 `qq.send_text`、`qq.comment_text` 直接撰文。发送和评论权限仍分别检查。关闭隐私不清除历史，也不会阻止读取结果出现在主人会话及其账本中。
+- 默认回复只将 Soul、发言者的 Relationship 和选中消息交给独立无工具模型请求。开启隐私后，额外只读加载主人 PrivateRecent 与 PrivateLongTerm，不影响发言权限。主人会话凭发送或评论权限即可用 `qq.send_text`、`qq.comment_text` 主动发言，无需历史消息。直接发送会原样投递传入的文本，开关无法过滤其中已有的隐私信息。关闭隐私不清除历史，也不会阻止读取结果出现在主人会话及其账本中。
 - 已读消息和带标识的动态按角色、来源与发言人记录到 QQ 社交经历。QQ 号使用 `qq:<uin>` 身份，私聊同样采用群聊的 Dreaming 写入规则，允许更新 Relationship 和 Soul，禁止写入私人记忆。QQ 联系人不会获得 Animus 登录权限。
-- 每次协议调用均启动并停止专用服务，生成回复时先读取、停服、生成、再启动并发送。冷启动需恢复登录，不能实时推送；同时调用会返回忙。发送超时先核实是否已经投递，禁止自动重发。
+- 每次协议调用均启动并停止专用服务，生成回复时先读取、停服、生成、再启动并发送。冷启动需恢复登录，不能实时推送；同时调用会返回忙。协议端就绪后会向节点复查权限，授权前取消会阻止投递。已交给协议端的请求无法保证撤回。发送超时先核实是否已经投递，禁止自动重发。
 - Linux 下 Python 地址空间上限 128 MiB，示例服务设置 256 MiB 上限及 60 秒异常回收。需要 systemd 支持内存控制。部署后用 `systemctl --user show animus-qq.service -p ActiveState -p MemoryCurrent -p MemoryPeak` 检查，另行测量节点、系统及其他服务总占用，确认 1 GiB 机器可正常运行。
 
 ## 验证

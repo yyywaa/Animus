@@ -68,8 +68,6 @@ SCHEMAS = {
 def validate(name, args):
     if name not in SCHEMAS or not isinstance(args, dict):
         raise Failure("Unknown QQ tool or invalid request")
-    if name.endswith("_text") and settings.get("private_memory") is not True:
-        raise Failure("Private context disabled")
     fields, required = SCHEMAS[name]
     if not args.keys() >= set(required):
         raise Failure("Missing arguments")
@@ -150,6 +148,7 @@ async def space(name, a, text):
     cookie = milky("get_cookies", domain="qzone.qq.com")["cookies"]
     client = QZoneClient(auth_provider=ManualCookieProvider(cookie, uin), timeout=8)
     client._http._opener = build_opener(ProxyHandler({}), NoRedirect())
+    authorize()
     if name == "feed":
         feeds = await client.get_feed_list(page=a.get("page", 1), count=a.get("limit", 10))
         return [{"key": row["key"], "author": row["uin"], "name": row["nickname"], "time": row["abstime"],
@@ -187,7 +186,19 @@ def invoke(name, args):
     return dispatch(name, a, text)
 
 
+def authorize():
+    """Ask the host after cold startup. A cancelled invocation closes stdin."""
+    sys.stdout.write("?")
+    sys.stdout.flush()
+    if sys.stdin.read(1) != "Y":
+        raise Failure("QQ invocation cancelled or permissions changed. Nothing sent.")
+
+
 def dispatch(name, a, text):
+    if name in ("feed", "moods", "comment", "comment_text"):
+        import asyncio
+        return asyncio.run(space(name, a, text))
+    authorize()
     if name == "announcements":
         rows = milky("get_group_announcements", group_id=a["group"])["announcements"]
         return [{"author": row["user_id"], "time": row["time"], "content": row["content"][:3000]}
@@ -207,9 +218,6 @@ def dispatch(name, a, text):
         return {"recalled": a["seq"]}
     if name in ("contacts", "members"):
         return directory(a)
-    if name in ("feed", "moods", "comment", "comment_text"):
-        import asyncio
-        return asyncio.run(space(name, a, text))
     if text is not None:
         return send(a, text)
     params = {"message_scene": a["scene"], "peer_id": a["peer"]}
@@ -247,6 +255,7 @@ def managed_call(name, args, text):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise Failure("QQ busy. Wait for the previous call to finish.")
+        result = None
         try:
             unit("start")
             deadline = time.monotonic() + 12
@@ -258,9 +267,15 @@ def managed_call(name, args, text):
                     if time.monotonic() >= deadline:
                         raise Failure("Milky login unavailable. Check animus-qq.service and token.")
                     time.sleep(0.4)
-            return dispatch(name, args, text)
+            result = dispatch(name, args, text)
         finally:
-            unit("stop")
+            try:
+                unit("stop")
+            except (OSError, subprocess.SubprocessError):
+                # Never mask a delivery receipt or the original operation error.
+                if isinstance(result, dict):
+                    result["warning"] = "QQ service stop failed. Check the unit. Do not resend."
+        return result
 
 
 if __name__ == "__main__":
@@ -270,7 +285,7 @@ if __name__ == "__main__":
         cap = 128 * 1024 * 1024
         resource.setrlimit(resource.RLIMIT_AS, (min(cap, soft) if soft >= 0 else cap, hard))
     try:
-        req = json.load(sys.stdin)
+        req = json.loads(sys.stdin.readline())
         settings = req["settings"]
         print(json.dumps(invoke(req["tool"].removeprefix("qq."), req["args"]), ensure_ascii=False))
     except Failure as error:

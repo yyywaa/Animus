@@ -1,5 +1,5 @@
-//! Only a local owner turn can operate the account. The private turn chooses
-//! a target, but cannot provide outgoing prose unless explicitly enabled.
+//! Only a local owner turn can operate the account. Literal sends use send
+//! permissions. The memory switch controls the isolated composer only.
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -28,12 +28,12 @@ impl QqTurn {
         cap: &Arc<dyn HostCapability>,
         name: &str,
         mut args: Value,
-        still_enabled: impl Fn() -> bool + Send,
+        still_enabled: impl Fn() -> bool + Send + Sync,
     ) -> Result<Value, String> {
         if !args.is_object() || args.get("_generated").is_some() {
             return Err("invalid QQ arguments".into());
         }
-        let result = cap.invoke(args.clone()).await?;
+        let result = cap.invoke_checked(args.clone(), &still_enabled).await?;
         let rows = match name {
             "qq.history" => result["messages"].as_array().map(Vec::as_slice),
             "qq.moods" | "qq.feed" => result.as_array().map(Vec::as_slice),
@@ -90,7 +90,7 @@ impl QqTurn {
             return Err("QQ permissions changed while composing. Nothing sent.".into());
         }
         args["_generated"] = Value::String(text);
-        cap.invoke(args).await
+        cap.invoke_checked(args, &still_enabled).await
     }
 }
 

@@ -1450,6 +1450,7 @@ async fn qq_owner_reply_uses_fresh_context_and_records_relationship_speaker() {
                 arguments_json: json!({"code": r#"
                     const target = {scene:"group",peer:10,seq:12};
                     try { await callTool("qq.reply", {...target,_generated:"INJECTED"}); } catch {}
+                    await callTool("qq.send_text", {scene:"group",peer:10,text:"first message"});
                     return await callTool("qq.reply", target);
                 "#}).to_string(),
             },
@@ -1472,7 +1473,8 @@ async fn qq_owner_reply_uses_fresh_context_and_records_relationship_speaker() {
     assert!(calls[1].prompt_cache_key.is_none());
     assert!(draft.contains("QQ_HELLO") && !draft.contains("OWNER_ONLY") && !draft.contains("private prompt"));
     let sent = sent.lock().unwrap();
-    assert_eq!(sent.len(), 1);
+    assert_eq!(sent.len(), 2);
     assert_eq!(sent[0]["group_id"], 10);
-    assert_eq!(sent[0]["message"][1]["data"]["text"], "public answer");
+    assert_eq!(sent[0]["message"][0]["data"]["text"], "first message");
+    assert_eq!(sent[1]["message"][1]["data"]["text"], "public answer");
 }

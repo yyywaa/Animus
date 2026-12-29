@@ -813,7 +813,7 @@ async fn bundled_services_wait_for_opt_in_and_keep_imported_copies() {
 }
 
 #[tokio::test]
-async fn qq_private_text_needs_both_enabled_settings_and_an_owner_turn() {
+async fn qq_send_permissions_are_independent_of_memory_and_require_owner_turn() {
     let dir = TempDir::new("qq");
     let registry = PluginRegistry::new();
     let manager = PluginManager::new(
@@ -826,14 +826,59 @@ async fn qq_private_text_needs_both_enabled_settings_and_an_owner_turn() {
         let record = manager.patch_plugin("qq", PluginPatch {
             enabled: Some(true),
             settings: Some(json!({"private_memory": private})),
-            permissions: Some([("read".into(), true), ("send".into(), send)].into()),
+            permissions: Some([("read".into(), true), ("send".into(), send), ("comment".into(), !send)].into()),
             ..Default::default()
         }).await.unwrap();
         let has = |name: &str| record.capabilities.iter().any(|cap| cap.name == name);
         assert!(has("qq.contacts"));
         assert_eq!(has("qq.reply"), send);
-        assert_eq!(has("qq.send_text"), private && send);
-        assert!(!has("qq.comment_text"));
+        assert_eq!(has("qq.send_text"), send);
+        assert_eq!(has("qq.comment_text"), !send);
+        assert!(!has("qq.comment"));
         assert!(registry.invoke("qq.history", json!({}), None).await.unwrap_err().contains("owner-private"));
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn qq_service_secrets_are_in_default_guardrails() {
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let guard = SecurityGuardrails::default();
+    for rel in [
+        ".local/share/animus-qq/config.json",
+        ".local/share/animus-qq/session",
+        ".config/systemd/user/animus-qq.service",
+        ".config/systemd/user/animus-qq.service.d/override.conf",
+    ] {
+        assert!(guard.is_denied(&home.join(rel)), "{rel}");
+    }
+}
+
+#[tokio::test]
+async fn qq_cold_start_rechecks_registration_before_dispatch() {
+    use animus_node::runtime::plugin_loader::cmd_driver::CommandPluginCapability;
+    use animus_node::runtime::{CapabilitySpec, HostCapability};
+
+    let dir = TempDir::new("qq-revoke");
+    let cap = CommandPluginCapability::new(
+        CapabilitySpec {
+            name: "qq.send_text".into(),
+            description: String::new(),
+            signature: String::new(),
+        },
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../plugins/qq"),
+        vec!["python3".into(), "server.py".into()],
+        json!({"endpoint":"http://127.0.0.1:1","managed":false,"token":"test"}),
+        SecurityGuardrails::default_for_data_dir(Some(&dir.path), &[], None, false),
+        Some(5000),
+    ).unwrap();
+    let args = json!({"scene":"friend","peer":7,"text":"cancelled"});
+    let (first, concurrent) = tokio::join!(
+        biased;
+        cap.invoke_checked(args.clone(), &|| false),
+        cap.invoke_checked(args, &|| false),
+    );
+    let err = first.unwrap_err();
+    assert!(err.contains("Nothing sent"), "{err}");
+    assert!(concurrent.unwrap_err().contains("QQ busy"));
 }

@@ -45,11 +45,11 @@ class TestQQ(unittest.TestCase):
 
     def run_tool(self, name, ok=True, **args):
         req = dict(tool="qq." + name, args=args, settings=self.config)
-        p = subprocess.run([sys.executable, ROOT / "server.py"], input=json.dumps(req),
+        p = subprocess.run([sys.executable, ROOT / "server.py"], input=json.dumps(req) + "\nY",
                            text=True, capture_output=True, timeout=5)
         self.assertNotIn("test-token", p.stdout + p.stderr)
         self.assertEqual(p.returncode == 0, ok, p.stderr)
-        return json.loads(p.stdout) if ok else p.stderr
+        return json.loads(p.stdout.removeprefix("?")) if ok else p.stderr
 
     def test_one_page_and_no_media_download(self):
         msg = dict(message_scene="group", peer_id=42, message_seq=8, sender_id=7,
@@ -67,17 +67,36 @@ class TestQQ(unittest.TestCase):
 
     def test_text_and_scene_gates(self):
         self.api.data = {"message_seq": 12}
-        self.run_tool("send_text", False, scene="friend", peer=7, text="no")
         self.run_tool("reply", False, scene="group", peer=7, seq=5, text="no")
         self.run_tool("reply", False, scene="friend", peer=7, seq=5, mention=8)
         self.assertFalse(self.api.calls)
-        self.config["private_memory"] = True
+        self.config["private_memory"] = False
         self.run_tool("send_text", scene="friend", peer=7, text="hello")
         self.run_tool("send_text", scene="group", peer=7, text="hi", seq=4, mention=8)
         (first, private), (second, group) = self.api.calls
         self.assertEqual((first, private["user_id"]), ("/api/send_private_message", 7))
         self.assertEqual((second, group["group_id"]), ("/api/send_group_message", 7))
         self.assertEqual([s["type"] for s in group["message"]], ["reply", "mention", "text"])
+
+    def test_host_disconnect_denies_send(self):
+        req = dict(tool="qq.send_text", settings=self.config,
+                   args=dict(scene="friend", peer=7, text="never delivered"))
+        p = subprocess.run([sys.executable, ROOT / "server.py"], input=json.dumps(req) + "\n",
+                           text=True, capture_output=True, timeout=5)
+        self.assertEqual(p.stdout, "?")
+        self.assertIn("Nothing sent", p.stderr)
+        self.assertFalse(self.api.calls)
+
+    def test_stop_failure_preserves_receipt(self):
+        with patch.dict(qq.settings, self.config), patch.dict(os.environ), \
+                patch("subprocess.run", side_effect=[None, subprocess.TimeoutExpired("stop", 8)]), \
+                patch("builtins.open", return_value=tempfile.TemporaryFile()), \
+                patch.object(qq, "milky", return_value={}), \
+                patch.object(qq, "dispatch", return_value={"sent": 13}) as send:
+            result = qq.managed_call("reply", {}, "hello")
+            send.assert_called_once()
+            self.assertEqual(result["sent"], 13)
+            self.assertIn("Do not resend", result["warning"])
 
     def test_managed_shutdown_on_failure(self):
         with tempfile.TemporaryDirectory() as temp, patch.dict(qq.settings, self.config), \
@@ -94,7 +113,7 @@ class TestQQ(unittest.TestCase):
         import asyncio
         from qzone_sdk import QZoneClient
         from unittest.mock import AsyncMock
-        with patch.object(qq, "milky", return_value={"uin": 7, "cookies": "p_skey=test"}), \
+        with patch.object(qq, "authorize"), patch.object(qq, "milky", return_value={"uin": 7, "cookies": "p_skey=test"}), \
                 patch.object(QZoneClient, "comment", new_callable=AsyncMock) as comment:
             comment.return_value = {"success": True}
             result = asyncio.run(qq.space("comment", {"author": 42, "tid": "abc"}, "hello"))
