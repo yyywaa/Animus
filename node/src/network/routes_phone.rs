@@ -140,16 +140,9 @@ struct RemoveQuery {
 async fn owner_user_id(state: &ApiState) -> PhoneResult<String> {
     if let Ok(vault) = state.store.vault().await
         && let Ok(guard) = vault.read()
-        && let Some(user_id) = guard.user_id()
+        && let Some(user_id) = guard.node_owner_id()
     {
         return Ok(user_id);
-    }
-    for config in state.list_characters().map_err(PhoneApiError::internal)? {
-        if let Ok(core) = state.store.load_core_state(config.resolved_uuid()).await
-            && !core.policy.owner_user_id.is_empty()
-        {
-            return Ok(core.policy.owner_user_id);
-        }
     }
     Err(PhoneApiError::internal("owner identity unavailable"))
 }
@@ -252,7 +245,7 @@ pub(super) async fn attachment_channel(
         Some(id)
     } else {
         let vault = state.store.vault().await.map_err(|e| e.to_string())?;
-        if vault.read().map_err(|_| "Vault unavailable")?.user_id().as_deref() != Some(user) {
+        if vault.read().map_err(|_| "Vault unavailable")?.node_owner_id().as_deref() != Some(user) {
             return Err("forbidden: only the node owner can mount workspace files".into());
         }
         None
@@ -2037,7 +2030,25 @@ async fn mobile_files_reach_the_workspace_or_channel() {
     let store = StoreHandle::spawn(SqliteStore::open_in_data_dir(&paths).unwrap());
     let cfg = NodeConfig::default_for_root(dir.join("workspace"));
     let state = ApiState::new(paths, store, PluginRegistry::new(), cfg);
-    let owner = state.store.vault().await.unwrap().read().unwrap().user_id().unwrap();
+    // A hosted node retains its device keys but has no copy of the owner's signing key.
+    let owner_key = animus_crypto::HybridSigningKey::generate().unwrap();
+    let owner = owner_key.user_id();
+    let vault = state.store.vault().await.unwrap();
+    {
+        let mut guard = vault.write().unwrap();
+        guard.clear_user_signing_key().unwrap();
+        let delegation = animus_crypto::DeviceDelegation::sign(
+            &owner_key, "vps", guard.device_sig_key().verify_key().clone(),
+            guard.device_kem_key().public_key(), animus_crypto::DeviceTrustTier::FullTerritory,
+            now_ms(), None,
+        ).unwrap();
+        let stranger = animus_crypto::HybridSigningKey::generate().unwrap();
+        assert!(guard.bind_delegated_owner(&delegation, stranger.verify_key().clone(), now_ms()).is_err());
+        assert!(guard.node_owner_id().is_none());
+        guard.bind_delegated_owner(&delegation, owner_key.verify_key().clone(), now_ms()).unwrap();
+        assert!(guard.user_signing_key().is_none());
+    }
+    assert_eq!(owner_user_id(&state).await.map_err(|e| e.message).unwrap(), owner);
     let mut body = json!({
         "name": "sample.png", "size": 3, "offset": 0, "mime_type": "image/png",
         "digest": Sha256::digest(b"abc").iter().map(|b| format!("{b:02x}")).collect::<String>(), "data": "YWJj"

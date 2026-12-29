@@ -139,7 +139,7 @@ async fn wake_webhooks(
             .vault()
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        let uid = vault.read().unwrap().user_id();
+        let uid = vault.read().unwrap().node_owner_id();
         if uid.as_deref() != Some(core.policy.owner_user_id.as_str()) {
             return Err(StatusCode::FORBIDDEN);
         }
@@ -179,7 +179,7 @@ async fn resolve_owner_user_id(state: &ApiState, core: &CoreState) -> String {
         return core.policy.owner_user_id.clone();
     }
     if let Ok(vault) = state.store.vault().await
-        && let Some(uid) = vault.read().unwrap().user_id()
+        && let Some(uid) = vault.read().unwrap().node_owner_id()
     {
         return uid;
     }
@@ -1669,7 +1669,7 @@ async fn send_message(
             .vault()
             .await
             .ok()
-            .and_then(|v| v.read().unwrap().user_id())
+            .and_then(|v| v.read().unwrap().node_owner_id())
             .unwrap_or_else(|| "owner".to_string());
         rt.handle_experience_input(exp_id, owner_uid, body.text)
             .await
@@ -1706,7 +1706,7 @@ async fn send_message_stream(
         .vault()
         .await
         .ok()
-        .and_then(|v| v.read().unwrap().user_id())
+        .and_then(|v| v.read().unwrap().node_owner_id())
         .unwrap_or_else(|| "owner".to_string());
 
     let (sse_tx, sse_rx) = mpsc::channel::<RuntimeStreamEvent>(64);

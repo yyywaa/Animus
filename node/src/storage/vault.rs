@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use animus_crypto::{
-    CryptoError, HybridSignature, HybridSigningKey, WrappedDek, XWingCiphertext, XWingPublicKey,
+    CryptoError, DeviceDelegation, DeviceTrustTier, HybridVerifyKey, HybridSignature, HybridSigningKey, WrappedDek, XWingCiphertext, XWingPublicKey,
     XWingSecretKey, derive_key_argon2id, unwrap_dek, wrap_dek,
 };
 use base64::Engine as _;
@@ -184,6 +184,8 @@ pub struct LocalVault {
     kdf_salt: Option<[u8; 16]>,
     db_key: Zeroizing<[u8; 32]>,
     user_signing_key: Option<HybridSigningKey>,
+    // In-memory only. Revalidated from the device delegation on every startup.
+    delegated_owner: Option<(HybridVerifyKey, Option<i64>)>,
     device_sig_key: HybridSigningKey,
     device_kem_key: XWingSecretKey,
     character_deks: BTreeMap<(Uuid, u32), Zeroizing<[u8; 32]>>,
@@ -276,6 +278,7 @@ impl LocalVault {
                 kdf_salt,
                 db_key,
                 user_signing_key,
+                delegated_owner: None,
                 device_sig_key,
                 device_kem_key,
                 character_deks,
@@ -298,6 +301,7 @@ impl LocalVault {
                 kdf_salt,
                 db_key,
                 user_signing_key,
+                delegated_owner: None,
                 device_sig_key,
                 device_kem_key,
                 character_deks: BTreeMap::new(),
@@ -320,6 +324,36 @@ impl LocalVault {
 
     pub fn user_id(&self) -> Option<String> {
         self.user_signing_key.as_ref().map(|k| k.user_id())
+    }
+
+    pub fn bind_delegated_owner(
+        &mut self,
+        delegation: &DeviceDelegation,
+        owner: HybridVerifyKey,
+        now_ms: i64,
+    ) -> Result<(), String> {
+        if &delegation.device_sig_pk != self.device_sig_key.verify_key()
+            || delegation.device_kem_pk != self.device_kem_key.public_key()
+        {
+            return Err("delegation does not match this device".into());
+        }
+        delegation.verify(&owner, now_ms).map_err(|e| e.to_string())?;
+        self.delegated_owner = (delegation.tier == DeviceTrustTier::FullTerritory)
+            .then_some((owner, delegation.expires_at));
+        Ok(())
+    }
+
+    pub fn node_owner_key(&self) -> Option<&HybridVerifyKey> {
+        if let Some(sk) = self.user_signing_key() {
+            return Some(sk.verify_key());
+        }
+        let (key, expiry) = self.delegated_owner.as_ref()?;
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?;
+        expiry.is_none_or(|end| (now.as_millis() as i64) < end).then_some(key)
+    }
+
+    pub fn node_owner_id(&self) -> Option<String> {
+        self.node_owner_key().map(animus_crypto::compute_user_id)
     }
 
     pub fn device_sig_key(&self) -> &HybridSigningKey {
