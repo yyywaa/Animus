@@ -1,0 +1,15 @@
+[Unit]
+Description=Dedicated on-demand Milky endpoint for Animus
+
+[Service]
+Type=simple
+WorkingDirectory=%h/.local/share/animus-qq
+ExecStart=%h/.local/share/animus-qq/yogurt.kexe
+UMask=0077
+NoNewPrivileges=yes
+KillMode=control-group
+Restart=no
+TimeoutStopSec=4s
+RuntimeMaxSec=60s
+MemoryAccounting=yes
+MemoryMax=256M

@@ -139,6 +139,9 @@ fn default_home_crown_jewels() -> &'static [&'static str] {
             ".config/google-chrome",
             ".config/chromium",
             ".mozilla/firefox",
+            ".local/share/animus-qq",
+            ".config/systemd/user/animus-qq.service",
+            ".config/systemd/user/animus-qq.service.d",
         ]
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]

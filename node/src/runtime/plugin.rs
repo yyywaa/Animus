@@ -29,8 +29,24 @@ pub struct CapabilitySpec {
 
 /// A single host capability exposed to the QuickJS sandbox via `callTool(name, args)`.
 pub trait HostCapability: Send + Sync {
+    /// Trusted, persisted configuration only. Tool arguments cannot opt in.
+    fn allows_owner_memory(&self) -> bool {
+        false
+    }
     fn spec(&self) -> CapabilitySpec;
     fn invoke(&self, args: Value) -> BoxFuture<'_, Result<Value, String>>;
+    /// A command may need to recheck its registration after cold startup.
+    fn invoke_checked<'a>(
+        &'a self,
+        args: Value,
+        current: &'a (dyn Fn() -> bool + Sync),
+    ) -> BoxFuture<'a, Result<Value, String>> {
+        if current() {
+            self.invoke(args)
+        } else {
+            Box::pin(async { Err("Tool permissions changed".into()) })
+        }
+    }
     fn invoke_with_scope(
         &self,
         args: Value,
@@ -95,6 +111,7 @@ pub trait RemoteToolRouter: Send + Sync {
 pub struct PluginRegistry {
     // Set only on the per-turn clone or after bilateral RPC authorization.
     desktop_actor: Option<Uuid>,
+    pub(super) qq_turn: Option<Arc<super::qq::QqTurn>>,
     inner: Arc<RwLock<BTreeMap<(String, Option<String>), RegisteredCapability>>>,
     skills: Arc<RwLock<BTreeMap<(String, String, Option<String>), PluginSkillEntry>>>,
     remote_router: Arc<RwLock<Option<Arc<dyn RemoteToolRouter>>>>,
@@ -423,6 +440,9 @@ impl PluginRegistry {
         } else {
             cid_from_runtime
         };
+        if tool_name.starts_with("qq.") && (self.qq_turn.is_none() || args.get("device").is_some()) {
+            return Err("QQ requires a local owner-private turn".into());
+        }
         let target_device = args
             .as_object_mut()
             .and_then(|obj| obj.remove("device"))
@@ -476,17 +496,22 @@ impl PluginRegistry {
             }
         }
 
-        let capability = {
-            let guard = self
-                .inner
-                .read()
-                .map_err(|_| "plugin registry lock poisoned".to_string())?;
+        let lookup = || {
+            let guard = self.inner.read().map_err(|_| "plugin registry lock poisoned".to_string())?;
             guard
                 .get(&(tool_name.to_string(), cid_from_runtime.clone()))
                 .or_else(|| guard.get(&(tool_name.to_string(), None)))
                 .map(|entry| Arc::clone(&entry.capability))
-                .ok_or_else(|| format!("unknown or unloaded tool `{tool_name}`"))?
+                .ok_or_else(|| format!("unknown or unloaded tool `{tool_name}`"))
         };
+        let capability = lookup()?;
+        if tool_name.starts_with("qq.") {
+            return self.qq_turn.as_ref().ok_or("QQ owner turn unavailable")?
+                .invoke(&capability, tool_name, args, || {
+                    lookup().is_ok_and(|current| Arc::ptr_eq(&current, &capability))
+                })
+                .await;
+        }
         capability
             .invoke_with_context(args, cid_from_runtime.as_deref(), experience_id)
             .await

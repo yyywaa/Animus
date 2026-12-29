@@ -14,6 +14,7 @@ pub mod oauth;
 pub mod phone_router;
 pub mod plugin;
 pub mod plugin_loader;
+mod qq;
 pub mod sandbox;
 pub mod scheduler;
 pub mod tools;

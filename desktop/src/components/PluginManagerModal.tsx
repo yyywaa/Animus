@@ -22,24 +22,25 @@ const serviceDirectory = {
   zh: {
     title: "内置服务", imported: "本机导入版", enable: "启用", disable: "停用", off: "未启用", on: "已启用",
     hint: "展开服务即可配置账号和权限。启用后，所选角色才能调用。",
-    names: { mail: "邮箱管理", search: "网络搜索", xuexitong: "学习通", channels: "消息渠道" },
+    names: { qq: "QQ", mail: "邮箱管理", search: "网络搜索", xuexitong: "学习通", channels: "消息渠道" },
     descriptions: {
       mail: "收取、搜索和整理多账号邮件，起草或发送回复",
       search: "使用 DeepSeek 搜索网页并提取正文，需要 API Key",
       xuexitong: "查看课程、作业、考试和通知，下载课程资料",
       channels: "连接消息、邮件和日历账号，设置自动触发",
+      qq: "按需查看群聊、私聊和 QQ 空间，通过 Milky 协议端收发消息",
     },
   },
   ja: {
     title: "標準サービス", imported: "インポート版", enable: "有効化", disable: "無効化", off: "無効", on: "有効",
     hint: "サービスを開いてアカウントと権限を設定し、有効にするとキャラクターが利用できます。",
-    names: { mail: "メール管理", search: "ウェブ検索", xuexitong: "学習通", channels: "メッセージ連携" },
+    names: { qq: "QQ", mail: "メール管理", search: "ウェブ検索", xuexitong: "学習通", channels: "メッセージ連携" },
     descriptions: {},
   },
   en: {
     title: "Included services", imported: "Imported copy", enable: "Enable", disable: "Disable", off: "Disabled", on: "Enabled",
     hint: "Expand a service to configure accounts and permissions. Enable it to grant access to the selected characters.",
-    names: { mail: "Mail", search: "Web search", xuexitong: "Xuexitong", channels: "Communication channels" },
+    names: { qq: "QQ", mail: "Mail", search: "Web search", xuexitong: "Xuexitong", channels: "Communication channels" },
     descriptions: {},
   },
 };
