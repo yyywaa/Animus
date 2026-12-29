@@ -19,29 +19,37 @@ NapCat 和 SnowLuma 都提供 **OneBot 11**（HTTP/WebSocket）。Animus 的连�
 
 它们不是可以直接互换的二进制或配置：WebUI 端口不同（NapCat 默认 `6099`，SnowLuma 默认 `5099`）、配置格式不同；NapCat 的扩展 API 和事件不保证在 SnowLuma 中完全一致。Animus 目前只使用基础动作，所以兼容范围足够。两者都需要本机运行 QQNT 客户端并由协议端接管。
 
-## Mac（Apple Silicon）
+## Mac（Apple Silicon，macOS 26）
 
-Mac 上只能原生使用 NapCat；SnowLuma 没有 macOS 产物。
+本机实际安装采用 **Docker 版 NapCat**，不修改 `/Applications/QQ.app`。原因是本机 QQ 已是 `7.0.1-52892`，而 4.18.4 跨平台包基于旧版 QQ 9.9.22；另外 macOS 26 arm64 的原生 hook 在部分版本会被代码签名校验杀掉（社区已有反馈）。Docker 里运行 Linux QQ + NapCat 4.18.42 arm64，对 Animus 仍然暴露同一个 OneBot 11 接口。
 
-1. 下载 [NapCat 4.18.4 Linux/macOS 包](https://github.com/vb2250158/NapCatQQ/releases/tag/4.18.4) 并解压。该包在 Windows 上构建，官方说明提到尚未在真实 Linux/macOS 上验证；本机也尚未实际替换 QQ.app。
-2. 完全退出 QQ，备份 `/Applications/QQ.app/Contents/Resources/app/package.json`。
-3. 把解压出的 `napcat/` 目录复制到 `/Applications/QQ.app/Contents/Resources/app/`。
-4. 将 `package.json` 的 `main` 改为 `./napcat/napcat.mjs`。
-5. 重新签名，否则 QQ 拒绝启动：
-   ```bash
-   sudo codesign --force --deep --sign - /Applications/QQ.app
-   ```
-6. 启动 QQ，在控制台查看 WebUI 地址（默认 `http://127.0.0.1:6099`）和初始 token，打开 WebUI 扫码登录。
-7. 在 NapCat 网络配置中添加 OneBot 11 **HTTP 服务端**，监听 `127.0.0.1:3000`，设置访问 token；保持 QQ 运行。
-8. 回到 Animus“用 NapCat 接入”：填写 `http://127.0.0.1:3000`，粘贴 token 或先在 Animus 生成 token 再填到 NapCat，检查连接并确认 QQ 号。
+已配置的 Docker 方案：
 
-注意：QQ 自动更新后需要重做替换和签名；NapCat 的 WebUI 终端面板在 macOS 不可用，但不影响消息收发。NapCat 数据目录是 `~/Library/Application Support/QQ`。
+```bash
+docker pull ghcr.io/xueyuanpang-google/napcat:v4.18.42
+docker run -d --name napcat --restart unless-stopped \
+  -p 127.0.0.1:3000:3000 -p 127.0.0.1:3001:3001 -p 127.0.0.1:6099:6099 \
+  -e NAPCAT_UID=$(id -u) -e NAPCAT_GID=$(id -g) -e TZ=Asia/Shanghai \
+  -e WEBUI_TOKEN=<WebUI登录token> -e WEBUI_PREFIX=/webui \
+  -v ~/.local/share/napcat-docker/config:/app/napcat/config \
+  -v ~/.local/share/napcat-docker/qq:/app/.config/QQ \
+  ghcr.io/xueyuanpang-google/napcat:v4.18.42
+```
+
+- 容器名 `napcat`，端口只绑定回环：OneBot 11 HTTP `127.0.0.1:3000`、WebSocket `127.0.0.1:3001`、WebUI `127.0.0.1:6099`
+- 数据持久化在 `~/.local/share/napcat-docker/`；`config/onebot11.json` 已预置 HTTP 服务端（3000），token 存在 `onebot-token.txt`，WebUI token 在 `webui-token.txt`
+- WebUI：`http://127.0.0.1:6099/webui?token=<webui-token>`。扫码二维码也会打印在 `docker logs napcat` 中
+- 登录后，在 WebUI 点击一次“保存/应用”网络配置即可让 HTTP 服务生效；Animus 里选择“用 NapCat 接入”，地址填 `http://127.0.0.1:3000`，粘贴 `onebot-token.txt` 的内容，检查连接并确认 QQ 号
+
+如果只想在旧版 QQ 9.x 上原生安装 NapCat 4.18.4，旧步骤仍可从 [vb2250158/NapCatQQ](https://github.com/vb2250158/NapCatQQ) 的 `INSTALL-Linux-macOS.md` 查看，但本机当前 QQ 版本不适合该方式。
 
 ## VPS（Debian x86_64，无桌面环境）
 
 NapCat 和 SnowLuma 都需要本机 QQNT 进程；无桌面环境通常要先准备 Xvfb/虚拟显示，**本机 VPS 尚未实际安装和验证 QQNT，以下为操作步骤，不要在生产环境中未经验证直接替换**。安装前备份 Animus 数据和现有 QQ 配置；QQ 和协议端以哪个系统用户运行，Animus 节点就要能通过 `127.0.0.1` 访问它。
 
 ### NapCat
+
+VPS 若已有 Docker，也可以直接用上面的 `ghcr.io/xueyuanpang-google/napcat:v4.18.42` arm64/amd64 镜像，步骤相同。下面是原生安装步骤。
 
 1. 安装官方 QQNT Linux 版本并先正常登录一次，确认 QQNT 能在当前显示环境启动。
 2. 退出 QQ，备份 `/opt/QQ/resources/app/package.json`（AppImage 则对应 `squashfs-root/resources/app/package.json`）。

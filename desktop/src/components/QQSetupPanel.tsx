@@ -170,18 +170,18 @@ export const QQSetupPanel: React.FC<QQSetupPanelProps> = ({
                 className="text-[var(--accent)] underline"
                 onClick={() =>
                   void window.animusDesktop?.openExternal?.(
-                    "https://github.com/vb2250158/NapCatQQ/releases/tag/4.18.4",
+                    "https://github.com/XueyuanPang-Google/NapCat-Docker",
                   )
                 }
               >
-                {t("Linux / macOS 4.18.4 包 ↗", "Linux / macOS 4.18.4 ↗", "Linux / macOS 4.18.4 ↗")}
+                {t("NapCat Docker 镜像 ↗", "NapCat Docker image ↗", "NapCat Docker イメージ ↗")}
               </button>
             </div>
             <p>
               {t(
-                "NapCat 上游仓库已停止维护并清空：Windows 可用社区分支，Linux/macOS 目前用 4.18.4 跨平台包。启动并扫码后，在网络配置中添加 OneBot 11 HTTP 服务（127.0.0.1，端口与下方一致）并保持运行。SnowLuma 也兼容 OneBot 11，请选择“连接已有服务”。第三方客户端存在账号受限风险。",
-                "The upstream NapCat repository is archived and empty: use the community branch on Windows and the 4.18.4 bundle on Linux/macOS. After login, add an OneBot 11 HTTP server on 127.0.0.1 using the port below and keep it running. SnowLuma also speaks OneBot 11; use “Connect existing service”. Third-party clients carry account-risk.",
-                "NapCat の上流リポジトリは停止・消去済みです。Windows はコミュニティ分岐、Linux/macOS は 4.18.4 パッケージを使ってください。ログイン後、127.0.0.1 に OneBot 11 HTTP サーバーを追加して常駐させます。SnowLuma も OneBot 11 対応のため「既存サービスに接続」を選んでください。サードパーティ由来のアカウント制限リスクがあります。",
+                "NapCat 上游仓库已停止维护并清空：Windows 可用社区分支，Linux 可用 4.18.4 跨平台包；macOS 26 / QQ 7.x 请使用 Docker 镜像。启动并扫码后，在网络配置中添加 OneBot 11 HTTP 服务（127.0.0.1，端口与下方一致）并保持运行。SnowLuma 也兼容 OneBot 11，请选择“连接已有服务”。第三方客户端存在账号受限风险。",
+                "The upstream NapCat repository is archived and empty: use the community branch on Windows, the 4.18.4 bundle on Linux, and the Docker image on macOS 26 / QQ 7.x. After login, add an OneBot 11 HTTP server on 127.0.0.1 using the port below and keep it running. SnowLuma also speaks OneBot 11; use “Connect existing service”. Third-party clients carry account-risk.",
+                "NapCat の上流リポジトリは停止・消去済みです。Windows はコミュニティ分岐、Linux は 4.18.4 パッケージ、macOS 26 / QQ 7.x は Docker イメージを使ってください。ログイン後、127.0.0.1 に OneBot 11 HTTP サーバーを追加して常駐させます。SnowLuma も OneBot 11 対応のため「既存サービスに接続」を選んでください。サードパーティ由来のアカウント制限リスクがあります。",
               )}
             </p>
           </>
