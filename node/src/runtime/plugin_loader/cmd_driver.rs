@@ -61,6 +61,10 @@ fn shell_escape(arg: &str) -> String {
 }
 
 impl HostCapability for CommandPluginCapability {
+    fn allows_owner_memory(&self) -> bool {
+        self.settings.get("private_memory").and_then(Value::as_bool) == Some(true)
+    }
+
     fn spec(&self) -> CapabilitySpec {
         self.spec.clone()
     }

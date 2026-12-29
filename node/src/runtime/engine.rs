@@ -1441,6 +1441,13 @@ impl CharacterRuntime {
                 if peer_user_id == &self.resolved_owner_user_id())
         }) {
             plugins = plugins.with_desktop_actor(self.config.resolved_uuid());
+            plugins.qq_turn = Some(Arc::new(super::qq::QqTurn {
+                character: self.config.resolved_uuid(),
+                device: self.device_id.clone(),
+                store: self.store.clone(),
+                llm: self.llm.clone(),
+                model: self.config.model.clone(),
+            }));
         }
         match self
             .sandbox

@@ -748,7 +748,7 @@ async fn bundled_services_wait_for_opt_in_and_keep_imported_copies() {
     let summary = manager.reload_all().await;
     assert_eq!(
         summary.disabled,
-        ["mail", "search", "xuexitong", "channels"]
+        ["mail", "search", "xuexitong", "channels", "qq"]
     );
     assert!(summary.errors.is_empty(), "{:?}", summary.errors);
     assert!(
@@ -810,4 +810,30 @@ async fn bundled_services_wait_for_opt_in_and_keep_imported_copies() {
         fs::read_to_string(local.join("manifest.json")).unwrap(),
         manifest
     );
+}
+
+#[tokio::test]
+async fn qq_private_text_needs_both_enabled_settings_and_an_owner_turn() {
+    let dir = TempDir::new("qq");
+    let registry = PluginRegistry::new();
+    let manager = PluginManager::new(
+        &dir.path,
+        registry.clone(),
+        SecurityGuardrails::default_for_data_dir(Some(&dir.path), &[], None, false),
+    );
+    manager.reload_all().await;
+    for (private, send) in [(false, true), (true, false), (true, true), (false, true)] {
+        let record = manager.patch_plugin("qq", PluginPatch {
+            enabled: Some(true),
+            settings: Some(json!({"private_memory": private})),
+            permissions: Some([("read".into(), true), ("send".into(), send)].into()),
+            ..Default::default()
+        }).await.unwrap();
+        let has = |name: &str| record.capabilities.iter().any(|cap| cap.name == name);
+        assert!(has("qq.contacts"));
+        assert_eq!(has("qq.reply"), send);
+        assert_eq!(has("qq.send_text"), private && send);
+        assert!(!has("qq.comment_text"));
+        assert!(registry.invoke("qq.history", json!({}), None).await.unwrap_err().contains("owner-private"));
+    }
 }
