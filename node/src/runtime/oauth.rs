@@ -23,9 +23,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::process::Stdio;
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::{
+    AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader,
+};
 use tokio::process::Command as TokioCommand;
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, oneshot};
 use uuid::Uuid;
 
 const DEFAULT_FLOW_TTL: Duration = Duration::from_secs(600);
@@ -33,6 +35,9 @@ const REFRESH_SKEW_SECS: i64 = 60;
 const VERIFY_COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_VERIFY_OUTPUT_BYTES: usize = 256 * 1024;
 const MAX_VERIFY_ERROR_CHARS: usize = 1024;
+const QR_FLOW_TTL: Duration = Duration::from_secs(300);
+const QR_EVENT_MAX_LINE_BYTES: usize = 64 * 1024;
+const QR_COMMAND_STOP_GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum OAuthOwner {
@@ -581,6 +586,13 @@ struct PendingFlow {
     message: Option<String>,
 }
 
+enum QrOutcome {
+    Done(OAuthTokenRecord),
+    Cancelled,
+    Expired,
+    Error(String),
+}
+
 #[derive(Clone)]
 pub struct OAuthManager {
     chatgpt_login: Arc<RwLock<Option<chatgpt::Login>>>,
@@ -589,6 +601,7 @@ pub struct OAuthManager {
     flows: Arc<RwLock<HashMap<String, PendingFlow>>>,
     state_to_flow: Arc<RwLock<HashMap<String, String>>>,
     refresh_locks: Arc<RwLock<HashMap<String, Arc<AsyncMutex<()>>>>>,
+    qr_cancels: Arc<RwLock<HashMap<String, oneshot::Sender<()>>>>,
     http: reqwest::Client,
 }
 
@@ -613,6 +626,7 @@ impl OAuthManager {
             flows: Arc::new(RwLock::new(HashMap::new())),
             state_to_flow: Arc::new(RwLock::new(HashMap::new())),
             refresh_locks: Arc::new(RwLock::new(HashMap::new())),
+            qr_cancels: Arc::new(RwLock::new(HashMap::new())),
             http,
         }
     }
@@ -1149,6 +1163,340 @@ impl OAuthManager {
             OAuthFlowKind::Qr => {
                 Err("QR auth uses start_qr_flow".to_string())
             }
+        }
+    }
+
+    pub async fn start_qr_flow(
+        &self,
+        owner: OAuthOwner,
+        spec: OAuthSpec,
+        fields: BTreeMap<String, String>,
+        plugin_dir: PathBuf,
+        data_dir: PathBuf,
+        settings: Value,
+    ) -> Result<OAuthStartResult, String> {
+        self.start_qr_flow_with_ttl(
+            owner,
+            spec,
+            fields,
+            plugin_dir,
+            data_dir,
+            settings,
+            QR_FLOW_TTL,
+        )
+        .await
+    }
+
+    async fn start_qr_flow_with_ttl(
+        &self,
+        owner: OAuthOwner,
+        spec: OAuthSpec,
+        provided_fields: BTreeMap<String, String>,
+        plugin_dir: PathBuf,
+        data_dir: PathBuf,
+        settings: Value,
+        ttl: Duration,
+    ) -> Result<OAuthStartResult, String> {
+        if spec.flow != OAuthFlowKind::Qr {
+            return Err("QR auth requires flow `qr`".to_string());
+        }
+        if spec.login_command.is_empty() || spec.login_command[0].trim().is_empty() {
+            return Err("QR auth spec missing `login_command`".to_string());
+        }
+        let existing = self.get_token(&owner);
+        let fields = qr::resolve_qr_fields(&spec, &provided_fields, existing.as_ref())?;
+        let settings = if settings.is_null() {
+            serde_json::json!({})
+        } else {
+            settings
+        };
+
+        let previous: Vec<String> = self
+            .flows
+            .read()
+            .ok()
+            .map(|flows| {
+                flows
+                    .values()
+                    .filter(|flow| {
+                        flow.owner == owner
+                            && flow.status == OAuthFlowStatusKind::Pending
+                            && flow.spec.flow == OAuthFlowKind::Qr
+                    })
+                    .map(|flow| flow.flow_id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for flow_id in &previous {
+            self.cancel_flow_internal(flow_id, "Superseded by a new login");
+        }
+        if !previous.is_empty() {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let still_stopping = self
+                    .qr_cancels
+                    .read()
+                    .ok()
+                    .map(|cancels| previous.iter().any(|id| cancels.contains_key(id)))
+                    .unwrap_or(false);
+                if !still_stopping {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    return Err("Previous QQ login is still stopping".to_string());
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+
+        let flow_id = Uuid::new_v4().to_string();
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        {
+            let mut flows = self
+                .flows
+                .write()
+                .map_err(|_| "oauth flows lock poisoned".to_string())?;
+            flows.insert(
+                flow_id.clone(),
+                PendingFlow {
+                    flow_id: flow_id.clone(),
+                    owner: owner.clone(),
+                    spec: spec.clone(),
+                    creds: OAuthResolvedCredentials::default(),
+                    state: None,
+                    code_verifier: None,
+                    redirect_uri: None,
+                    created_at: Instant::now(),
+                    ttl,
+                    status: OAuthFlowStatusKind::Pending,
+                    error: None,
+                    qr_url: None,
+                    stage: None,
+                    message: None,
+                },
+            );
+        }
+        if let Ok(mut cancels) = self.qr_cancels.write() {
+            cancels.insert(flow_id.clone(), cancel_tx);
+        }
+        let mgr = self.clone();
+        let fid = flow_id.clone();
+        tokio::spawn(async move {
+            mgr.run_qr_flow(
+                fid, owner, spec, fields, plugin_dir, data_dir, settings, cancel_rx, ttl,
+            )
+            .await;
+        });
+        Ok(OAuthStartResult {
+            flow_id,
+            flow: OAuthFlowKind::Qr,
+            authorize_url: None,
+            verification_uri: None,
+            verification_uri_complete: None,
+            user_code: None,
+            expires_in: ttl.as_secs(),
+            interval: None,
+        })
+    }
+
+    pub fn cancel_flow(&self, flow_id: &str) -> Result<(), String> {
+        let status = self
+            .flows
+            .read()
+            .ok()
+            .and_then(|flows| flows.get(flow_id).map(|flow| flow.status.clone()));
+        let Some(status) = status else {
+            return Err("OAuth flow not found".to_string());
+        };
+        if status != OAuthFlowStatusKind::Pending {
+            return Ok(());
+        }
+        self.cancel_flow_internal(flow_id, "Login cancelled");
+        Ok(())
+    }
+
+    fn cancel_flow_internal(&self, flow_id: &str, reason: &str) {
+        if let Ok(mut flows) = self.flows.write()
+            && let Some(flow) = flows.get_mut(flow_id)
+            && flow.status == OAuthFlowStatusKind::Pending
+        {
+            flow.status = OAuthFlowStatusKind::Failed;
+            flow.error = Some(reason.to_string());
+        }
+        if let Ok(mut cancels) = self.qr_cancels.write()
+            && let Some(tx) = cancels.remove(flow_id)
+        {
+            let _ = tx.send(());
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_qr_flow(
+        &self,
+        flow_id: String,
+        owner: OAuthOwner,
+        spec: OAuthSpec,
+        fields: BTreeMap<String, String>,
+        plugin_dir: PathBuf,
+        data_dir: PathBuf,
+        settings: Value,
+        cancel_rx: oneshot::Receiver<()>,
+        ttl: Duration,
+    ) {
+        let outcome = self
+            .drive_qr_command(
+                &flow_id,
+                &spec,
+                &fields,
+                &plugin_dir,
+                &data_dir,
+                &settings,
+                cancel_rx,
+                ttl,
+            )
+            .await;
+        match outcome {
+            QrOutcome::Done(record) => match self.store_token(&owner, record) {
+                Ok(()) => self.mark_flow_completed(&flow_id),
+                Err(err) => self.fail_flow_if_pending(&flow_id, err),
+            },
+            QrOutcome::Cancelled => {
+                self.fail_flow_if_pending(&flow_id, "Login cancelled".to_string())
+            }
+            QrOutcome::Expired => self.expire_flow_if_pending(&flow_id),
+            QrOutcome::Error(err) => self.fail_flow_if_pending(&flow_id, err),
+        }
+        if let Ok(mut cancels) = self.qr_cancels.write() {
+            cancels.remove(&flow_id);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn drive_qr_command(
+        &self,
+        flow_id: &str,
+        spec: &OAuthSpec,
+        fields: &BTreeMap<String, String>,
+        plugin_dir: &Path,
+        data_dir: &Path,
+        settings: &Value,
+        mut cancel_rx: oneshot::Receiver<()>,
+        ttl: Duration,
+    ) -> QrOutcome {
+        let mut cmd = TokioCommand::new(&spec.login_command[0]);
+        cmd.args(&spec.login_command[1..])
+            .current_dir(plugin_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        apply_plugin_command_env(&mut cmd, data_dir);
+        #[cfg(unix)]
+        cmd.process_group(0);
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(_) => return QrOutcome::Error("Failed to start QQ login command".to_string()),
+        };
+        let (Some(mut stdin), Some(stdout), Some(stderr)) =
+            (child.stdin.take(), child.stdout.take(), child.stderr.take())
+        else {
+            terminate_process_tree(&mut child).await;
+            return QrOutcome::Error("QQ login command missing pipes".to_string());
+        };
+        let payload = match serde_json::to_vec(
+            &serde_json::json!({ "fields": fields, "settings": settings }),
+        ) {
+            Ok(payload) => payload,
+            Err(_) => {
+                terminate_process_tree(&mut child).await;
+                return QrOutcome::Error("Failed to encode QQ login request".to_string());
+            }
+        };
+        if stdin.write_all(&payload).await.is_err() || stdin.write_all(b"\n").await.is_err() {
+            drop(stdin);
+            terminate_process_tree(&mut child).await;
+            return QrOutcome::Error("Failed to send QQ login request".to_string());
+        }
+        let stderr_task = tokio::spawn(async move {
+            let _ = drain_capped(stderr, 64 * 1024).await;
+        });
+        let mut stdout = BufReader::new(stdout);
+        let deadline = tokio::time::Instant::now() + ttl;
+        let outcome = loop {
+            tokio::select! {
+                _ = &mut cancel_rx => break QrOutcome::Cancelled,
+                _ = tokio::time::sleep_until(deadline) => break QrOutcome::Expired,
+                line = read_qr_line_limited(&mut stdout, QR_EVENT_MAX_LINE_BYTES) => {
+                    let event = match line {
+                        Ok(Some(line)) => qr::parse_qr_event(&line),
+                        Ok(None) => {
+                            break QrOutcome::Error(
+                                "QQ login command exited before login completed".to_string(),
+                            );
+                        }
+                        Err(_) => break QrOutcome::Error("Invalid QQ login output".to_string()),
+                    };
+                    match event {
+                        Ok(Some(qr::QrEvent::Stage { stage, message })) => {
+                            if let Ok(mut flows) = self.flows.write()
+                                && let Some(flow) = flows.get_mut(flow_id)
+                            {
+                                flow.stage = Some(stage);
+                                if message.is_some() {
+                                    flow.message = message;
+                                }
+                            }
+                        }
+                        Ok(Some(qr::QrEvent::Qr { url, .. })) => {
+                            if let Ok(mut flows) = self.flows.write()
+                                && let Some(flow) = flows.get_mut(flow_id)
+                            {
+                                flow.qr_url = Some(url);
+                            }
+                        }
+                        Ok(Some(qr::QrEvent::Error { error })) => {
+                            let safe = truncate_error(redact_credentials(&error, fields));
+                            break QrOutcome::Error(safe);
+                        }
+                        Ok(Some(event @ qr::QrEvent::Done { .. })) => {
+                            break match qr::token_record_from_done(spec, event) {
+                                Ok(record) => QrOutcome::Done(record),
+                                Err(err) => QrOutcome::Error(err),
+                            };
+                        }
+                        Ok(None) => continue,
+                        Err(_) => {
+                            break QrOutcome::Error("Invalid QQ login output".to_string());
+                        }
+                    }
+                }
+            }
+        };
+        drop(stdin);
+        match tokio::time::timeout(QR_COMMAND_STOP_GRACE, child.wait()).await {
+            Ok(_) => {}
+            Err(_) => terminate_process_tree(&mut child).await,
+        }
+        stderr_task.abort();
+        outcome
+    }
+
+    fn fail_flow_if_pending(&self, flow_id: &str, err: String) {
+        if let Ok(mut flows) = self.flows.write()
+            && let Some(flow) = flows.get_mut(flow_id)
+            && flow.status == OAuthFlowStatusKind::Pending
+        {
+            flow.status = OAuthFlowStatusKind::Failed;
+            flow.error = Some(truncate_error(err));
+        }
+    }
+
+    fn expire_flow_if_pending(&self, flow_id: &str) {
+        if let Ok(mut flows) = self.flows.write()
+            && let Some(flow) = flows.get_mut(flow_id)
+            && flow.status == OAuthFlowStatusKind::Pending
+        {
+            flow.status = OAuthFlowStatusKind::Expired;
         }
     }
 
@@ -1706,6 +2054,103 @@ async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
         buf.extend_from_slice(&chunk[..n]);
     }
     Ok(buf)
+}
+
+fn apply_plugin_command_env(cmd: &mut TokioCommand, data_dir: &Path) {
+    cmd.env_clear();
+    for key in [
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TERM",
+        "TMPDIR",
+        "TZ",
+        "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_DATA_HOME",
+        "SYSTEMROOT",
+        "WINDIR",
+        "COMSPEC",
+        "PATHEXT",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
+    cmd.env("ANIMUS_PLUGIN_DATA_DIR", data_dir);
+}
+
+async fn drain_capped<R: tokio::io::AsyncRead + Unpin>(mut reader: R, limit: usize) {
+    let mut total = 0usize;
+    let mut chunk = [0u8; 8192];
+    loop {
+        let Ok(n) = reader.read(&mut chunk).await else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        total += n;
+        if total > limit {
+            break;
+        }
+    }
+}
+
+async fn read_qr_line_limited<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    limit: usize,
+) -> Result<Option<String>, String> {
+    let mut out: Vec<u8> = Vec::new();
+    loop {
+        let buf = reader.fill_buf().await.map_err(|e| e.to_string())?;
+        if buf.is_empty() {
+            if out.is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some(
+                String::from_utf8_lossy(&out).trim_end_matches('\r').to_string(),
+            ));
+        }
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            if out.len() + pos > limit {
+                return Err("QQ login event too large".to_string());
+            }
+            out.extend_from_slice(&buf[..pos]);
+            reader.consume(pos + 1);
+            return Ok(Some(
+                String::from_utf8_lossy(&out).trim_end_matches('\r').to_string(),
+            ));
+        }
+        let len = buf.len();
+        if out.len() + len > limit {
+            return Err("QQ login event too large".to_string());
+        }
+        out.extend_from_slice(buf);
+        reader.consume(len);
+    }
+}
+
+async fn terminate_process_tree(child: &mut tokio::process::Child) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", &format!("-{pid}")])
+            .status();
+    }
+    #[cfg(windows)]
+    if let Some(pid) = child.id() {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .status();
+    }
+    let _ = child.kill().await;
+    let _ = child.wait().await;
 }
 
 fn redact_credentials(message: &str, fields: &BTreeMap<String, String>) -> String {
@@ -2682,5 +3127,288 @@ sys.exit(1)
             Some("https://github.com/LagrangeDev/SignApiGuide")
         );
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn qr_test_spec(command: Vec<String>) -> OAuthSpec {
+        serde_json::from_value(serde_json::json!({
+            "kind": "qr",
+            "provider_label": "QQ",
+            "flow": "qr",
+            "login_command": command,
+            "fields": [
+                {"key": "uin", "label": "QQ", "type": "string", "required": true},
+                {"key": "sign_token", "label": "Sign", "type": "secret", "required": true}
+            ]
+        }))
+        .unwrap()
+    }
+
+    fn write_qr_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let path = dir.join(name);
+        fs::write(&path, body).unwrap();
+        path
+    }
+
+    fn tcp_open(port: u16) -> bool {
+        let addr = format!("127.0.0.1:{port}").parse().unwrap();
+        std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(100)).is_ok()
+    }
+
+    async fn wait_qr_port(path: &Path) -> u16 {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(raw) = fs::read_to_string(path)
+                && let Ok(port) = raw.trim().parse()
+            {
+                return port;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for qr port file");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn wait_qr_status(
+        mgr: &OAuthManager,
+        flow_id: &str,
+        mut predicate: impl FnMut(&OAuthFlowStatusView) -> bool,
+    ) -> OAuthFlowStatusView {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(view) = mgr.flow_status(flow_id)
+                && predicate(&view)
+            {
+                return view;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for QR flow status");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    const QR_RELEASE_SCRIPT: &str = r#"import json, os, pathlib, sys, threading, time
+def watch():
+    try:
+        sys.stdin.read()
+    except Exception:
+        pass
+    os._exit(0)
+threading.Thread(target=watch, daemon=True).start()
+release = pathlib.Path(sys.argv[1])
+def emit(value):
+    print(json.dumps(value), flush=True)
+emit({"type":"stage","stage":"waiting_scan","message":"waiting"})
+emit({"type":"qr","url":"https://example.test/qr"})
+while not release.exists():
+    time.sleep(0.02)
+emit({"type":"done","access_token":"milky-token","metadata":{"endpoint":"http://127.0.0.1:3000","uin":"10001","account_hint":"10001"},"secrets":{"sign_token":"sign-token"}})
+time.sleep(60)
+"#;
+
+    const QR_HOLD_SCRIPT: &str = r#"import json, os, pathlib, socket, sys, threading, time
+def watch():
+    try:
+        sys.stdin.read()
+    except Exception:
+        pass
+    os._exit(0)
+threading.Thread(target=watch, daemon=True).start()
+port_file = pathlib.Path(sys.argv[1])
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+s.listen(1)
+port_file.write_text(str(s.getsockname()[1]))
+print(json.dumps({"type":"qr","url":"https://example.test/qr"}), flush=True)
+while True:
+    time.sleep(0.05)
+"#;
+
+    #[tokio::test]
+    async fn qr_flow_emits_qr_and_stores_token_after_done() {
+        let dir = test_root();
+        fs::create_dir_all(&dir).unwrap();
+        let release = dir.join("release");
+        write_qr_script(&dir, "fake_login.py", QR_RELEASE_SCRIPT);
+        let spec = qr_test_spec(vec![
+            "python3".into(),
+            "fake_login.py".into(),
+            release.to_string_lossy().into_owned(),
+        ]);
+        let mgr = test_manager(&dir.join("root"));
+        let owner = OAuthOwner::Plugin("qq".into());
+        let started = mgr
+            .start_qr_flow(
+                owner.clone(),
+                spec,
+                BTreeMap::from([
+                    ("uin".into(), "10001".into()),
+                    ("sign_token".into(), "sign".into()),
+                ]),
+                dir.clone(),
+                dir.join("plugin-data"),
+                serde_json::json!({}),
+            )
+            .await
+            .unwrap();
+        let view = wait_qr_status(&mgr, &started.flow_id, |v| {
+            v.qr_url.as_deref() == Some("https://example.test/qr")
+        })
+        .await;
+        assert_eq!(view.stage.as_deref(), Some("waiting_scan"));
+        fs::write(&release, "go").unwrap();
+        wait_qr_status(&mgr, &started.flow_id, |v| {
+            v.status == OAuthFlowStatusKind::Completed
+        })
+        .await;
+        let rec = mgr.get_token(&owner).unwrap();
+        assert_eq!(rec.access_token, "milky-token");
+        assert_eq!(rec.metadata["endpoint"], "http://127.0.0.1:3000");
+        assert_eq!(rec.secrets["sign_token"], "sign-token");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn qr_flow_cancel_stops_command() {
+        let dir = test_root();
+        fs::create_dir_all(&dir).unwrap();
+        let port_file = dir.join("port");
+        write_qr_script(&dir, "hold_login.py", QR_HOLD_SCRIPT);
+        let spec = qr_test_spec(vec![
+            "python3".into(),
+            "hold_login.py".into(),
+            port_file.to_string_lossy().into_owned(),
+        ]);
+        let mgr = test_manager(&dir.join("root"));
+        let started = mgr
+            .start_qr_flow(
+                OAuthOwner::Plugin("qq".into()),
+                spec,
+                BTreeMap::from([
+                    ("uin".into(), "10001".into()),
+                    ("sign_token".into(), "sign".into()),
+                ]),
+                dir.clone(),
+                dir.join("plugin-data"),
+                serde_json::json!({}),
+            )
+            .await
+            .unwrap();
+        wait_qr_status(&mgr, &started.flow_id, |v| v.qr_url.is_some()).await;
+        let port = wait_qr_port(&port_file).await;
+        assert!(tcp_open(port));
+        mgr.cancel_flow(&started.flow_id).unwrap();
+        let view = wait_qr_status(&mgr, &started.flow_id, |v| {
+            v.status == OAuthFlowStatusKind::Failed
+        })
+        .await;
+        assert!(view.error.as_deref().unwrap_or_default().contains("cancelled"));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while tcp_open(port) {
+            assert!(Instant::now() < deadline, "login command listener still open");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn qr_flow_ttl_expires_and_stops_command() {
+        let dir = test_root();
+        fs::create_dir_all(&dir).unwrap();
+        let port_file = dir.join("port");
+        write_qr_script(&dir, "hold_login.py", QR_HOLD_SCRIPT);
+        let spec = qr_test_spec(vec![
+            "python3".into(),
+            "hold_login.py".into(),
+            port_file.to_string_lossy().into_owned(),
+        ]);
+        let mgr = test_manager(&dir.join("root"));
+        let started = mgr
+            .start_qr_flow_with_ttl(
+                OAuthOwner::Plugin("qq".into()),
+                spec,
+                BTreeMap::from([
+                    ("uin".into(), "10001".into()),
+                    ("sign_token".into(), "sign".into()),
+                ]),
+                dir.clone(),
+                dir.join("plugin-data"),
+                serde_json::json!({}),
+                Duration::from_millis(250),
+            )
+            .await
+            .unwrap();
+        wait_qr_status(&mgr, &started.flow_id, |v| v.qr_url.is_some()).await;
+        let port = wait_qr_port(&port_file).await;
+        assert!(tcp_open(port));
+        wait_qr_status(&mgr, &started.flow_id, |v| {
+            v.status == OAuthFlowStatusKind::Expired
+        })
+        .await;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while tcp_open(port) {
+            assert!(Instant::now() < deadline, "expired login command listener still open");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn starting_second_qr_flow_supersedes_first() {
+        let dir = test_root();
+        fs::create_dir_all(&dir).unwrap();
+        let first_port_file = dir.join("first-port");
+        let release = dir.join("release");
+        write_qr_script(&dir, "first_login.py", QR_HOLD_SCRIPT);
+        write_qr_script(&dir, "second_login.py", QR_RELEASE_SCRIPT);
+        let mgr = test_manager(&dir.join("root"));
+        let owner = OAuthOwner::Plugin("qq".into());
+        let first = mgr
+            .start_qr_flow(
+                owner.clone(),
+                qr_test_spec(vec![
+                    "python3".into(),
+                    "first_login.py".into(),
+                    first_port_file.to_string_lossy().into_owned(),
+                ]),
+                BTreeMap::from([
+                    ("uin".into(), "10001".into()),
+                    ("sign_token".into(), "sign".into()),
+                ]),
+                dir.clone(),
+                dir.join("plugin-data"),
+                serde_json::json!({}),
+            )
+            .await
+            .unwrap();
+        wait_qr_status(&mgr, &first.flow_id, |v| v.qr_url.is_some()).await;
+        let port = wait_qr_port(&first_port_file).await;
+        let second = mgr
+            .start_qr_flow(
+                owner,
+                qr_test_spec(vec![
+                    "python3".into(),
+                    "second_login.py".into(),
+                    release.to_string_lossy().into_owned(),
+                ]),
+                BTreeMap::from([
+                    ("uin".into(), "10001".into()),
+                    ("sign_token".into(), "sign".into()),
+                ]),
+                dir.clone(),
+                dir.join("plugin-data"),
+                serde_json::json!({}),
+            )
+            .await
+            .unwrap();
+        let first_view = wait_qr_status(&mgr, &first.flow_id, |v| {
+            v.status == OAuthFlowStatusKind::Failed
+        })
+        .await;
+        assert!(first_view.error.as_deref().unwrap_or_default().contains("Superseded"));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while tcp_open(port) {
+            assert!(Instant::now() < deadline, "superseded login command listener still open");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        mgr.cancel_flow(&second.flow_id).unwrap();
+        let _ = fs::remove_dir_all(&dir);
     }
 }
