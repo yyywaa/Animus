@@ -522,10 +522,11 @@ impl PluginRegistry {
                     });
             } else {
                 for binding in &policy.accounts {
-                    let allowed = binding.enabled
-                        && required
-                            .iter()
-                            .all(|op| binding.account.grants.allows(actor, op));
+                    // Enabling/disabling an account on one device is an
+                    // independent state, not a grant disagreement.
+                    let allowed = required
+                        .iter()
+                        .all(|op| binding.account.grants.allows(actor, op));
                     let key = (
                         entry.plugin_id.clone(),
                         Some(binding.account.id.clone()),
