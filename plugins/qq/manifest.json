@@ -7,6 +7,7 @@
   "scope": "node",
   "kind": "command",
   "timeout_ms": 60000,
+  "webhook_auth_mode": "plugin",
   "config_schema": [
     {
       "key": "endpoint",
@@ -79,6 +80,12 @@
       "label": "已读与撤回",
       "description": "标记已读，撤回指定消息。",
       "default": false
+    },
+    {
+      "key": "webhook",
+      "label": "接收 QQ 事件",
+      "description": "启用 /api/v1/plugins/qq/webhook 接收 NapCat 的 OneBot 11 事件，用于 @ 提醒注入。",
+      "default": false
     }
   ],
   "tool_permissions": {
@@ -95,7 +102,8 @@
     "announcements": "read",
     "react": "send",
     "mark_read": "manage",
-    "recall": "manage"
+    "recall": "manage",
+    "handle_webhook": "webhook"
   },
   "command": [
     "python3",
@@ -171,6 +179,11 @@
       "name": "qq.recall",
       "signature": "{ scene: friend|group, peer: integer, seq: integer }",
       "description": "Recall a message by its exact conversation and sequence."
+    },
+    {
+      "name": "qq.handle_webhook",
+      "signature": "{ method, headers, raw_body_utf8?, raw_body_base64?, json_body?, is_test? } -> { accepted, events? }",
+      "description": "Internal webhook delivery entry. Verifies OneBot 11 signatures and normalizes group @, @all and private messages for runtime injection."
     }
   ],
   "auth": {

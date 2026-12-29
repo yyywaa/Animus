@@ -10,6 +10,8 @@
 
 **NapCat / OneBot 11**。NapCat 上游仓库已停止维护并清空，须从 [社区存档](https://github.com/XueyuanPang-Google/NapCatQQ) 或社区分支安装。Windows 最新版见 [NapCatQQ-M](https://github.com/Ming-QWQ520/NapCatQQ-M/releases)；Linux/macOS 目前使用 [4.18.4 跨平台包](https://github.com/vb2250158/NapCatQQ/releases/tag/4.18.4)。Mac 与 VPS 的具体步骤见 [QQ 协议端安装说明](../../docs/qq-protocols.md)。在运行节点的电脑上安装并登录 NapCat，创建正向 HTTP 服务。使用回环地址和对应端口。已有服务复制 HTTP Token，新建服务可在向导生成密钥并复制到协议端。保存并启动后，检查连接并确认实际 QQ 号。此模式需协议端常驻；连接后提供与 Milky 相同的 `qq.*` 工具：联系人、群成员、历史消息、单条消息、文本发送与引用回复、表情回应、已读、撤回、群公告，以及通过 `get_login_info` 和 `get_cookies(qzone.qq.com)` 提供的 QQ 空间（空间需节点 Python 环境安装 qzone-sdk）。
 
+要启用 QQ @ 提醒注入，在插件中心打开 QQ 的「接收 QQ 事件（`webhook`）」权限，并在 NapCat 网络配置中添加 HTTP Client：地址填 `http://host.docker.internal:8787/api/v1/plugins/qq/webhook`（Docker 版 NapCat；同机非 Docker 用 `http://127.0.0.1:8787/api/v1/plugins/qq/webhook`），Token 与现有 OneBot HTTP 服务相同，`messagePostFormat` 选 `array`，`reportSelfMessage` 关闭。群聊直接 @ 机器人、@全体成员或新的私聊消息到达后，插件会校验签名并调用 Animus 运行时注入接口，把提醒写入对该 QQ 账号有 `read` 授权角色的活跃主人上下文；是否回复由角色自行决定，不自动发送。QQ 消息属于外部不可信内容。
+
 **SnowLuma / OneBot 11**。SnowLuma 没有 macOS 原生包，Linux 下可用 [v2.4.2 镜像](https://github.com/TomyJan/SnowLuma/releases/tag/v2.4.2)，同样提供 OneBot 11；在面板选择“连接已有服务 → OneBot 11”接入。安装步骤和两者兼容范围见 [QQ 协议端安装说明](../../docs/qq-protocols.md)。SnowLuma 若缺少 NapCat 的扩展动作，对应工具会返回明确错误。
 
 **已有 Milky**。从 Milky HTTP 配置复制地址（不含 /api）和 accessToken，检查并确认账号。两个外部模式都只允许本机回环 HTTP 或远程 HTTPS。

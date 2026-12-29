@@ -140,7 +140,7 @@ impl HostCapability for CommandPluginCapability {
             // The dedicated systemd unit is shared across roles and reloads.
             // Fail fast before spawning, including for concurrent JS promises.
             static QQ_SLOT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-            let qq = tool_name.starts_with("qq.");
+            let qq = tool_name.starts_with("qq.") && !tool_name.ends_with(".handle_webhook");
             let _slot = if qq {
                 Some(
                     QQ_SLOT

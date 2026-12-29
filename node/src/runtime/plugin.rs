@@ -606,7 +606,11 @@ impl PluginRegistry {
         } else {
             cid_from_runtime
         };
-        if tool_name.starts_with("qq.") && !self.qq_remote_step && self.qq_turn.is_none() {
+        if tool_name.starts_with("qq.")
+            && !self.qq_remote_step
+            && self.qq_turn.is_none()
+            && !(self.webhook_delivery && tool_name.ends_with(".handle_webhook"))
+        {
             return Err("QQ requires a local owner-private turn".into());
         }
         let target_device = args

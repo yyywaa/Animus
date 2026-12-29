@@ -1,6 +1,7 @@
 import base64
 import contextlib
 import hashlib
+import hmac
 import importlib.util
 import io
 import json
@@ -53,13 +54,92 @@ class TestQQ(unittest.TestCase):
         self.config = dict(endpoint=f"http://127.0.0.1:{self.api.server_port}",
                            token="test-token", managed=False)
 
-    def run_tool(self, name, ok=True, **args):
+    def run_tool(self, name, ok=True, runtime=None, **args):
         req = dict(tool="qq." + name, args=args, settings=self.config)
+        if runtime is not None:
+            req["runtime"] = runtime
         p = subprocess.run([sys.executable, ROOT / "server.py"], input=json.dumps(req) + "\nY",
                            text=True, capture_output=True, timeout=5)
-        self.assertNotIn("test-token", p.stdout + p.stderr)
+        output = p.stdout + p.stderr
+        self.assertNotIn("test-token", output)
+        if runtime and isinstance(runtime.get("token"), str):
+            self.assertNotIn(runtime["token"], output)
         self.assertEqual(p.returncode == 0, ok, p.stderr)
         return json.loads(p.stdout.removeprefix("?")) if ok else p.stderr
+
+    def start_inject_server(self):
+        class InjectHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                raw = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                self.server.calls.append((
+                    self.path,
+                    self.headers.get("Authorization"),
+                    json.loads(raw),
+                ))
+                status = self.server.status
+                payload = json.dumps(
+                    {"accepted": status == 200, "injected": 1, "deduped": 0}
+                ).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        server = HTTPServer(("127.0.0.1", 0), InjectHandler)
+        server.calls = []
+        server.status = 200
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return f"http://127.0.0.1:{server.server_port}/api/v1/plugins/qq/inject", server
+
+    def webhook_args(self, event, mode="napcat", is_test=False):
+        raw = json.dumps(event, ensure_ascii=False, separators=(",", ":"))
+        headers = {"x-self-id": str(event.get("self_id", ""))}
+        if mode == "napcat":
+            headers["x-signature"] = "sha1=" + hashlib.sha1(
+                ("test-token" + raw).encode()
+            ).hexdigest()
+        elif mode == "hmac":
+            headers["x-signature"] = "sha1=" + hmac.new(
+                b"test-token", raw.encode(), hashlib.sha1
+            ).hexdigest()
+        elif mode == "bearer":
+            headers["authorization"] = "Bearer test-token"
+        elif mode == "bad":
+            headers["x-signature"] = "sha1=" + ("0" * 40)
+        return {
+            "method": "POST",
+            "headers": headers,
+            "raw_body_utf8": raw,
+            "raw_body_base64": base64.b64encode(raw.encode()).decode(),
+            "json_body": event,
+            "is_test": is_test,
+        }
+
+    def onebot_group_event(self, message_id=55, message=None, **extra):
+        event = {
+            "post_type": "message",
+            "message_type": "group",
+            "self_id": 10001,
+            "group_id": 42,
+            "group_name": "Test Group",
+            "user_id": 7,
+            "message_id": message_id,
+            "time": 100,
+            "sender": {"user_id": 7, "nickname": "Ada", "card": "Ada"},
+            "message": message if message is not None else [
+                {"type": "at", "data": {"qq": "10001"}},
+                {"type": "text", "data": {"text": " hello"}},
+                {"type": "image", "data": {"summary": "pic", "url": "sensitive"}},
+            ],
+        }
+        event.update(extra)
+        return event
 
     def test_onebot_actions(self):
         self.config.update(protocol="onebot11", bound_uin="10001")
@@ -277,6 +357,149 @@ class TestQQ(unittest.TestCase):
             out = qq.dispatch("feed", {"page": 1}, None)
         self.assertEqual(out, {"space": "feed"})
         authorize.assert_not_called()
+
+    def test_onebot_webhook_rejects_bad_signature(self):
+        self.config.update(protocol="onebot11", bound_uin="10001")
+        url, server = self.start_inject_server()
+        runtime = {"inject_url": url, "token": "runtime-token"}
+        result = self.run_tool(
+            "handle_webhook", runtime=runtime,
+            **self.webhook_args(self.onebot_group_event(), mode="bad"),
+        )
+        self.assertFalse(result["accepted"])
+        self.assertEqual(result.get("http_status"), 401)
+        self.assertEqual(server.calls, [])
+
+    def test_onebot_webhook_accepts_signature_and_bearer_variants(self):
+        self.config.update(protocol="onebot11", bound_uin="10001")
+        url, server = self.start_inject_server()
+        runtime = {"inject_url": url, "token": "runtime-token"}
+        for mode in ("napcat", "hmac", "bearer"):
+            before = len(server.calls)
+            result = self.run_tool(
+                "handle_webhook", runtime=runtime,
+                **self.webhook_args(self.onebot_group_event(), mode=mode),
+            )
+            self.assertTrue(result["accepted"])
+            self.assertEqual(len(server.calls), before + 1)
+
+    def test_onebot_webhook_injects_group_at_all_and_private(self):
+        self.config.update(protocol="onebot11", bound_uin="10001")
+        url, server = self.start_inject_server()
+        runtime = {"inject_url": url, "token": "runtime-token"}
+
+        result = self.run_tool(
+            "handle_webhook", runtime=runtime,
+            **self.webhook_args(self.onebot_group_event()),
+        )
+        self.assertEqual(result, {"accepted": True, "events": []})
+        _, auth, payload = server.calls[-1]
+        self.assertEqual(auth, "Bearer runtime-token")
+        self.assertEqual(payload["account"], "10001")
+        self.assertEqual(payload["event_type"], "qq.message.at")
+        self.assertEqual(payload["dedup_key"], "10001:55")
+        self.assertIn("[QQ消息提醒]", payload["text"])
+        self.assertIn("群聊「Test Group」", payload["text"])
+        self.assertIn("Ada", payload["text"])
+        self.assertIn("hello", payload["text"])
+        self.assertIn("qq.reply", payload["text"])
+        self.assertIn("[NO_REPLY]", payload["text"])
+        self.assertNotIn("sensitive", payload["text"])
+
+        result = self.run_tool(
+            "handle_webhook", runtime=runtime,
+            **self.webhook_args(self.onebot_group_event(
+                message_id=56,
+                message=[
+                    {"type": "at", "data": {"qq": "all"}},
+                    {"type": "text", "data": {"text": " everyone"}},
+                ],
+            )),
+        )
+        self.assertEqual(result, {"accepted": True, "events": []})
+        _, _, payload = server.calls[-1]
+        self.assertEqual(payload["event_type"], "qq.message.at_all")
+        self.assertEqual(payload["dedup_key"], "10001:56")
+        self.assertIn("@ 了全体成员", payload["text"])
+
+        private = {
+            "post_type": "message",
+            "message_type": "private",
+            "self_id": 10001,
+            "user_id": 7,
+            "message_id": 57,
+            "time": 100,
+            "sender": {"user_id": 7, "nickname": "Ada"},
+            "message": [{"type": "text", "data": {"text": "private hello"}}],
+        }
+        result = self.run_tool(
+            "handle_webhook", runtime=runtime,
+            **self.webhook_args(private),
+        )
+        self.assertEqual(result, {"accepted": True, "events": []})
+        _, _, payload = server.calls[-1]
+        self.assertEqual(payload["event_type"], "qq.message.private")
+        self.assertEqual(payload["dedup_key"], "10001:57")
+        self.assertIn("私聊", payload["text"])
+        self.assertIn("private hello", payload["text"])
+
+    def test_onebot_webhook_ignores_self_non_at_and_wrong_account(self):
+        self.config.update(protocol="onebot11", bound_uin="10001")
+        url, server = self.start_inject_server()
+        runtime = {"inject_url": url, "token": "runtime-token"}
+        events = [
+            self.onebot_group_event(
+                user_id=10001,
+                sender={"user_id": 10001, "nickname": "Bot"},
+            ),
+            self.onebot_group_event(message=[{"type": "text", "data": {"text": "no at"}}]),
+            self.onebot_group_event(self_id=99999),
+            {"post_type": "notice", "self_id": 10001},
+        ]
+        for event in events:
+            result = self.run_tool(
+                "handle_webhook", runtime=runtime,
+                **self.webhook_args(event),
+            )
+            self.assertTrue(result["accepted"])
+            self.assertEqual(result["events"], [])
+        self.assertEqual(server.calls, [])
+
+    def test_onebot_webhook_is_test_does_not_inject(self):
+        self.config.update(protocol="onebot11", bound_uin="10001")
+        url, server = self.start_inject_server()
+        runtime = {"inject_url": url, "token": "runtime-token"}
+        result = self.run_tool(
+            "handle_webhook", runtime=runtime,
+            **self.webhook_args(self.onebot_group_event(), is_test=True),
+        )
+        self.assertTrue(result["accepted"])
+        self.assertEqual(result["events"][0]["event_type"], "qq.message.at")
+        self.assertEqual(server.calls, [])
+
+    def test_onebot_webhook_injection_failure_is_reported(self):
+        self.config.update(protocol="onebot11", bound_uin="10001")
+        url, server = self.start_inject_server()
+        server.status = 500
+        runtime = {"inject_url": url, "token": "runtime-token"}
+        result = self.run_tool(
+            "handle_webhook", runtime=runtime,
+            **self.webhook_args(self.onebot_group_event()),
+        )
+        self.assertFalse(result["accepted"])
+        self.assertEqual(result.get("http_status"), 502)
+        self.assertEqual(len(server.calls), 1)
+
+    def test_onebot_webhook_does_not_echo_runtime_token(self):
+        self.config.update(protocol="onebot11", bound_uin="10001")
+        url, server = self.start_inject_server()
+        runtime = {"inject_url": url, "token": "runtime-token-secret"}
+        result = self.run_tool(
+            "handle_webhook", runtime=runtime,
+            **self.webhook_args(self.onebot_group_event()),
+        )
+        self.assertTrue(result["accepted"])
+        self.assertEqual(len(server.calls), 1)
 
     def test_one_page_and_no_media_download(self):
         msg = dict(message_scene="group", peer_id=42, message_seq=8, sender_id=7,

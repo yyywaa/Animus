@@ -24,6 +24,8 @@ description: Use when the owner asks to configure, connect, or fix the QQ servic
 
 **NapCat / OneBot 11**：在 NapCat 登录并启用 HTTP 服务，复制 HTTP 访问密钥或用向导生成并填到协议端。检查连接后由主人确认 QQ 号。连接后可使用联系人、群成员、历史消息、单条消息、发送与引用回复、表情回应、已读、撤回、群公告和 QQ 空间（空间需节点 Python 环境安装 qzone-sdk）。
 
+需要 QQ @ 提醒注入时，先让主人在插件中心打开 QQ 的「接收 QQ 事件（webhook）」权限，然后在 NapCat 网络配置里添加 HTTP Client：地址 `http://host.docker.internal:8787/api/v1/plugins/qq/webhook`（Docker；同机非 Docker 用 `http://127.0.0.1:8787/api/v1/plugins/qq/webhook`），Token 与现有 HTTP 服务 Token 相同，消息格式选 `array`，关闭上报自己消息。群聊直接 @ 机器人、@全体成员和私聊消息会作为外部提醒进入有权限角色的上下文；不要要求主人把 OneBot Token 发到聊天里。
+
 **自定义签名服务**：引导主人在 QQ 面板查看目标域名，按服务商文档填写兼容 Yogurt 的签名 API 地址及协议版本。仅在服务商要求时勾选「使用签名令牌」。不需要令牌时留空即可。提醒主人第三方可能记录账号数据，建议临时账号。点击「验证并扫码」后由本人扫码，不向你提供任何密钥或含密钥的地址。
 
 以下申请步骤仅适用于 Lagrange 白名单。

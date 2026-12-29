@@ -21,6 +21,16 @@ NapCat 和 SnowLuma 都提供 **OneBot 11**（HTTP/WebSocket）。Animus 的连�
 
 它们不是可以直接互换的二进制或配置：WebUI 端口不同（NapCat 默认 `6099`，SnowLuma 默认 `5099`）、配置格式不同；NapCat 的扩展 API 和事件不保证在 SnowLuma 中完全一致。NapCat 4.18.x 已按上述动作适配；其他 OneBot 11 实现若缺少某个动作，对应工具会返回明确错误。两者都需要本机运行 QQNT 客户端并由协议端接管。
 
+### OneBot 11 事件推送（QQ @ 提醒）
+
+如需角色被 @ 时自动收到上下文，先启用 QQ 插件的 `webhook` 权限，再在 NapCat 的 OneBot 11 网络配置添加 HTTP Client：
+
+- URL：Docker 版填 `http://host.docker.internal:8787/api/v1/plugins/qq/webhook`，同机非 Docker 填 `http://127.0.0.1:8787/api/v1/plugins/qq/webhook`
+- Token：与当前 OneBot HTTP 服务一致；插件会用 `x-signature`（兼容 `sha1(token + body)` 与 HMAC-SHA1）或 Bearer 校验
+- `messagePostFormat`: `array`；`reportSelfMessage`: `false`
+
+插件解析群聊直接 @ 机器人、群聊 @全体成员和新的私聊消息，调用 Animus 运行时注入接口；运行时会按该 QQ 账号的 `read` 授权找到角色，并写入其活跃主人上下文。回复仍由角色用 `qq.reply` / `qq.send_text` 显式发起，不会自动发送。消息属于外部不可信内容。
+
 ## Mac（Apple Silicon，macOS 26）
 
 本机实际安装采用 **Docker 版 NapCat**，不修改 `/Applications/QQ.app`。原因是本机 QQ 已是 `7.0.1-52892`，而 4.18.4 跨平台包基于旧版 QQ 9.9.22；另外 macOS 26 arm64 的原生 hook 在部分版本会被代码签名校验杀掉（社区已有反馈）。Docker 里运行 Linux QQ + NapCat 4.18.42 arm64，对 Animus 仍然暴露同一个 OneBot 11 接口。
@@ -42,6 +52,7 @@ docker run -d --name napcat --restart unless-stopped \
 - 数据持久化在 `~/.local/share/napcat-docker/`；`config/onebot11.json` 已预置 HTTP 服务端（3000），token 存在 `onebot-token.txt`，WebUI token 在 `webui-token.txt`
 - WebUI：`http://127.0.0.1:6099/webui?token=<webui-token>`。扫码二维码也会打印在 `docker logs napcat` 中
 - 登录后，在 WebUI 点击一次“保存/应用”网络配置即可让 HTTP 服务生效；Animus 里选择“用 NapCat 接入”，地址填 `http://127.0.0.1:3000`，粘贴 `onebot-token.txt` 的内容，检查连接并确认 QQ 号
+- 如需 @ 提醒注入，在 Animus 插件中心启用 QQ 的 `webhook` 权限，再在同一网络配置添加 HTTP Client，地址填 `http://host.docker.internal:8787/api/v1/plugins/qq/webhook`，Token 填 `onebot-token.txt` 的内容，消息格式选 `array`，关闭上报自己消息
 
 如果只想在旧版 QQ 9.x 上原生安装 NapCat 4.18.4，旧步骤仍可从 [vb2250158/NapCatQQ](https://github.com/vb2250158/NapCatQQ) 的 `INSTALL-Linux-macOS.md` 查看，但本机当前 QQ 版本不适合该方式。
 
