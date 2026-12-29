@@ -989,6 +989,7 @@ impl DreamingEngine {
                                         call_id: call_id.clone(),
                                         output: result.output.clone(),
                                         is_error: true,
+                                        receipt: None,
                                     });
                                 }
                                 tool_results.push(result);
@@ -1035,6 +1036,7 @@ impl DreamingEngine {
                                 call_id: result.call_id.clone(),
                                 output: result.output.clone(),
                                 is_error: result.is_error,
+                                receipt: None,
                             });
                         }
                         tool_results.push(result);

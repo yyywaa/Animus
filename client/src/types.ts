@@ -427,6 +427,7 @@ export type RuntimeStreamEvent =
       call_id: string;
       output: string;
       is_error: boolean;
+      receipt?: ExecutionReceipt;
     }
   | {
       type: "step_committed";
@@ -721,6 +722,26 @@ export interface PluginNodeGroup {
 
 /** Per-device result of an account-level save. */
 export type PluginSaveStatus = "saved" | "rejected" | "unknown";
+
+/** Where a plugin operation was attempted and, when confirmed, executed. */
+export interface ExecutionReceipt {
+  attempted_device: string;
+  executed_device?: string | null;
+  account_label?: string | null;
+  reason?: string | null;
+}
+
+/** One management request forwarded to a target device's plugin center. */
+export interface CenterRequest {
+  method: "GET" | "PATCH" | "POST" | "DELETE";
+  path: string;
+  body?: unknown;
+}
+
+export type CenterReply =
+  | PluginsOverviewResponse
+  | PluginMutationResponse
+  | Record<string, unknown>;
 
 export interface PluginsOverviewResponse {
   catalog?: string[];

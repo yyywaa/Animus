@@ -606,6 +606,20 @@ pub struct ToolCallResult {
     pub attachments: Vec<MediaAttachment>,
 }
 
+/// Where a plugin operation was attempted and, when confirmed, executed.
+/// `executed_device` stays `None` when the outcome is unknown so a lost
+/// receipt never looks like a successful execution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionReceipt {
+    pub attempted_device: String,
+    #[serde(default)]
+    pub executed_device: Option<String>,
+    #[serde(default)]
+    pub account_label: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CompactTrigger {

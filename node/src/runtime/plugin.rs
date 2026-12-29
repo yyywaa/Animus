@@ -1,12 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 use super::plugin_loader::access::{Access, CallScope, Candidate, choose_route};
+use crate::core::ExecutionReceipt;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -141,11 +142,25 @@ pub struct PluginRegistry {
     inner: Arc<RwLock<BTreeMap<(String, Option<String>), RegisteredCapability>>>,
     skills: Arc<RwLock<BTreeMap<(String, String, Option<String>), PluginSkillEntry>>>,
     remote_router: Arc<RwLock<Option<Arc<dyn RemoteToolRouter>>>>,
+    receipts: Arc<Mutex<Vec<ExecutionReceipt>>>,
 }
 
 impl PluginRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Start a fresh receipt log for one tool call and return its handle.
+    pub fn start_receipts(&mut self) -> Arc<Mutex<Vec<ExecutionReceipt>>> {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        self.receipts = Arc::clone(&log);
+        log
+    }
+
+    fn record_receipt(&self, receipt: ExecutionReceipt) {
+        if let Ok(mut guard) = self.receipts.lock() {
+            guard.push(receipt);
+        }
     }
 
     pub(crate) fn with_desktop_actor(mut self, actor: Uuid) -> Self {
@@ -627,25 +642,39 @@ impl PluginRegistry {
                         .unwrap_or_else(|| tool_name.to_string()),
                 };
                 let route = choose_route(&scope, target_device.as_deref(), &candidates)?;
-                if let Some(account) = route.alias.or(route.account)
+                let account_label = route.alias.clone().or(route.account.clone());
+                if let Some(account) = account_label.clone()
                     && let Some(object) = args.as_object_mut()
                 {
                     object.insert("account".into(), Value::String(account));
                 }
                 if route.device != local_key {
-                    if tool_name.starts_with("qq.") {
+                    let result = if tool_name.starts_with("qq.") {
                         let turn = self
                             .qq_turn
                             .clone()
                             .ok_or("QQ owner turn unavailable")?;
-                        return turn
-                            .invoke_remote(Arc::clone(router), &route.device, tool_name, args, || true)
-                            .await;
-                    }
-                    return router
-                        .invoke_remote(&route.device, tool_name, args, cid_from_runtime)
-                        .await;
+                        turn.invoke_remote(Arc::clone(router), &route.device, tool_name, args, || true)
+                            .await
+                    } else {
+                        router
+                            .invoke_remote(&route.device, tool_name, args, cid_from_runtime)
+                            .await
+                    };
+                    self.record_receipt(ExecutionReceipt {
+                        attempted_device: route.label.clone(),
+                        executed_device: result.as_ref().ok().map(|_| route.label.clone()),
+                        account_label,
+                        reason: route.reason.clone(),
+                    });
+                    return result;
                 }
+                self.record_receipt(ExecutionReceipt {
+                    attempted_device: route.label.clone(),
+                    executed_device: Some(route.label.clone()),
+                    account_label,
+                    reason: route.reason.clone(),
+                });
                 routed_locally = true;
             }
         }
@@ -661,9 +690,16 @@ impl PluginRegistry {
                     if !device_ref.eq_ignore_ascii_case(r.local_device_id())
                         && device_ref != r.local_endpoint_id() =>
                 {
-                    return r
+                    let result = r
                         .invoke_remote(&device_ref, tool_name, args, cid_from_runtime)
                         .await;
+                    self.record_receipt(ExecutionReceipt {
+                        attempted_device: device_ref.clone(),
+                        executed_device: result.as_ref().ok().map(|_| device_ref.clone()),
+                        account_label: None,
+                        reason: Some("explicitly selected device".into()),
+                    });
+                    return result;
                 }
                 Some(_) => {
                     // Explicitly addressed the current machine -> fall through to local execution.

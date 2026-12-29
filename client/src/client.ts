@@ -2,6 +2,8 @@ import type {
   ActiveStreamResponse,
   BackupSyncStatus,
   BilateralDeviceGrant,
+  CenterReply,
+  CenterRequest,
   CharacterConfig,
   CharacterMemorySnapshot,
   CharacterPatch,
@@ -1411,6 +1413,30 @@ export class AnimusClient {
 
   async patchPlugin(pluginId: string, patch: PluginPatch): Promise<PluginMutationResponse> {
     return this.jsonRequest("PATCH", `/api/v1/plugins/${encodeURIComponent(pluginId)}`, patch);
+  }
+
+  /** Aggregated, sanitized view of the owner's devices for the plugin center. */
+  async pluginCenter(): Promise<CenterReply> {
+    return this.listPlugins();
+  }
+
+  /** Send one management request directly to a target device. */
+  async managePlugin(device: string, request: CenterRequest): Promise<CenterReply> {
+    const resp = await this.fetchImpl(
+      `${this.baseUrl}/api/v1/plugins/center/${encodeURIComponent(device)}`,
+      {
+        method: "POST",
+        headers: this.buildHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify(request),
+      },
+    );
+    const text = await resp.text();
+    if (!resp.ok) {
+      throw new Error(
+        `Animus API POST /api/v1/plugins/center/${device} failed (${resp.status}): ${text}`,
+      );
+    }
+    return JSON.parse(text) as CenterReply;
   }
 
   /**

@@ -1321,3 +1321,100 @@ async fn plugin_device_route_uses_explicit_device_account_and_never_retries_lost
     assert_eq!(sends.len(), 1, "a lost receipt must not retry the remote request");
     assert_eq!(sends[0].0, "mac");
 }
+
+#[tokio::test]
+async fn plugin_execution_receipt_shows_executed_or_attempted_device() {
+    use std::sync::{Arc, Mutex};
+    use animus_node::core::ExecutionReceipt;
+    use animus_node::runtime::plugin_loader::access::Candidate;
+    use animus_node::runtime::{BoxFuture, RemoteToolRouter};
+
+    struct Router {
+        calls: Arc<Mutex<Vec<String>>>,
+    }
+    impl RemoteToolRouter for Router {
+        fn local_device_id(&self) -> &str { "local" }
+        fn local_endpoint_id(&self) -> &str { "local-id" }
+        fn invoke_remote<'a>(
+            &'a self, device_ref: &'a str, tool_name: &'a str, _args: Value, _cid: Option<String>,
+        ) -> BoxFuture<'a, Result<Value, String>> {
+            let calls = Arc::clone(&self.calls);
+            let device = device_ref.to_string();
+            let tool = tool_name.to_string();
+            Box::pin(async move {
+                calls.lock().unwrap().push(device.clone());
+                if tool == "chat.notify" {
+                    Err("result unknown after request handover".into())
+                } else {
+                    Ok(json!({"ok": true}))
+                }
+            })
+        }
+        fn route_candidates<'a>(&'a self, _actor: Uuid, tool_name: &'a str) -> BoxFuture<'a, Vec<Candidate>> {
+            let rows = if matches!(tool_name, "chat.send" | "chat.notify") {
+                vec![Candidate {
+                    device: "mac".into(), label: "mac".into(), account: Some("acct".into()),
+                    alias: Some("acct".into()), local: false, ready: true, allowed: true,
+                    capable: true, operations: Default::default(),
+                }]
+            } else {
+                Vec::new()
+            };
+            Box::pin(async move { rows })
+        }
+    }
+
+    let dir = TempDir::new("plugin-receipt");
+    let mut registry = PluginRegistry::new();
+    let manager = PluginManager::new(
+        &dir.path,
+        registry.clone(),
+        SecurityGuardrails::default_for_data_dir(Some(&dir.path), &[], None, false),
+    );
+    let source = manager.plugins_dir().join("chat");
+    fs::create_dir_all(&source).unwrap();
+    fs::write(source.join("manifest.json"), json!({
+        "id": "chat", "name": "Chat", "kind": "command",
+        "command": ["python3", "echo.py"],
+        "capabilities": [{"name": "chat.other"}],
+        "tool_permissions": {"other": "use"}
+    }).to_string()).unwrap();
+    fs::write(source.join("echo.py"), "import json, sys\nprint(json.dumps({'ok': True}))\n").unwrap();
+    manager.reload_all().await;
+    let actor = Uuid::now_v7();
+    manager.patch_plugin("chat", serde_json::from_value(json!({
+        "expected_revision": 0,
+        "permissions": {"use": true},
+        "access": {
+            "accounts": [{
+                "local_account_id": "acct", "enabled": true,
+                "account": {"id": "acct", "label": "Account", "devices": [],
+                            "grants": {actor.to_string(): ["send", "use"]}}
+            }],
+            "device_grants": {}
+        }
+    })).unwrap()).await.unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let router: Arc<dyn RemoteToolRouter> = Arc::new(Router { calls: Arc::clone(&calls) });
+    registry.set_remote_router(router);
+
+    let log = registry.start_receipts();
+    registry.invoke("chat.send", json!({}), Some(actor.to_string())).await.unwrap();
+    let executed = &log.lock().unwrap()[0];
+    let event = serde_json::to_value(executed).unwrap();
+    assert_eq!(event["executed_device"], "mac", "{event}");
+    assert_eq!(event["attempted_device"], "mac");
+
+    let log = registry.start_receipts();
+    let lost = registry.invoke("chat.notify", json!({}), Some(actor.to_string())).await.unwrap_err();
+    assert!(lost.contains("unknown"));
+    let receipt = &log.lock().unwrap()[0];
+    let lost_event = serde_json::to_value(receipt).unwrap();
+    assert!(lost_event["executed_device"].is_null(), "{lost_event}");
+    assert_eq!(lost_event["attempted_device"], "mac");
+    assert_eq!(calls.lock().unwrap().as_slice(), ["mac", "mac"], "a lost receipt must not retry");
+
+    // Older records without a receipt field stay readable.
+    let legacy: ExecutionReceipt = serde_json::from_value(json!({"attempted_device": "mac"})).unwrap();
+    assert!(legacy.executed_device.is_none());
+}
