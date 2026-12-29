@@ -159,6 +159,7 @@ pub enum OAuthFlowKind {
     AuthorizationCode,
     DeviceCode,
     Credentials,
+    Qr,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -236,6 +237,15 @@ pub struct OAuthSpec {
     /// Optional plugin-owned verification command for `kind: "credentials"`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub verify_command: Vec<String>,
+    /// Plugin-owned command used by an interactive QR login flow.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub login_command: Vec<String>,
+    /// Plugin-owned command run when the account is disconnected.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub logout_command: Vec<String>,
+    /// Optional documentation link shown next to the login form.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub help_url: Option<String>,
     /// When true, this plugin supports binding multiple independent accounts.
     #[serde(default)]
     pub multi_account: bool,
@@ -312,6 +322,9 @@ impl AuthProfileSpec {
             extra_headers: self.extra_headers.clone(),
             fields: self.fields.clone(),
             verify_command: self.verify_command.clone(),
+            login_command: Vec::new(),
+            logout_command: Vec::new(),
+            help_url: None,
             multi_account: false,
             profiles: Vec::new(),
         }
@@ -492,6 +505,8 @@ pub struct OAuthStatus {
     pub granted_scopes: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fields: Vec<AuthFieldDecl>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub help_url: Option<String>,
     #[serde(default)]
     pub multi_account: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -533,6 +548,12 @@ pub struct OAuthFlowStatusView {
     pub status: OAuthFlowStatusKind,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qr_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -554,6 +575,9 @@ struct PendingFlow {
     ttl: Duration,
     status: OAuthFlowStatusKind,
     error: Option<String>,
+    qr_url: Option<String>,
+    stage: Option<String>,
+    message: Option<String>,
 }
 
 #[derive(Clone)]
@@ -606,7 +630,7 @@ impl OAuthManager {
         } else {
             spec.flow
         };
-        let fields = if spec.is_credentials() {
+        let fields = if spec.is_credentials() || flow == OAuthFlowKind::Qr {
             spec.fields.clone()
         } else {
             Vec::new()
@@ -631,6 +655,7 @@ impl OAuthManager {
                 expires_at: None,
                 granted_scopes: Vec::new(),
                 fields,
+                help_url: spec.help_url.clone(),
                 multi_account: true,
                 profiles,
                 accounts,
@@ -646,6 +671,7 @@ impl OAuthManager {
                 expires_at: tok.expires_at,
                 granted_scopes: tok.granted_scopes,
                 fields,
+                help_url: spec.help_url.clone(),
                 multi_account: spec.multi_account,
                 profiles,
                 accounts: Vec::new(),
@@ -659,6 +685,7 @@ impl OAuthManager {
                 expires_at: None,
                 granted_scopes: Vec::new(),
                 fields,
+                help_url: spec.help_url.clone(),
                 multi_account: spec.multi_account,
                 profiles,
                 accounts: Vec::new(),
@@ -875,6 +902,9 @@ impl OAuthManager {
             owner: flow.owner.clone(),
             status: flow.status.clone(),
             error: flow.error.clone(),
+            qr_url: flow.qr_url.clone(),
+            stage: flow.stage.clone(),
+            message: flow.message.clone(),
         })
     }
 
@@ -985,6 +1015,9 @@ impl OAuthManager {
                     ttl: DEFAULT_FLOW_TTL,
                     status: OAuthFlowStatusKind::Pending,
                     error: None,
+                    qr_url: None,
+                    stage: None,
+                    message: None,
                 };
                 if let Ok(mut flows) = self.flows.write() {
                     flows.insert(flow_id.clone(), pending);
@@ -1082,6 +1115,9 @@ impl OAuthManager {
                     ttl: Duration::from_secs(expires_in),
                     status: OAuthFlowStatusKind::Pending,
                     error: None,
+                    qr_url: None,
+                    stage: None,
+                    message: None,
                 };
                 if let Ok(mut flows) = self.flows.write() {
                     flows.insert(flow_id.clone(), pending);
@@ -1108,6 +1144,9 @@ impl OAuthManager {
             }
             OAuthFlowKind::Credentials => {
                 Err("Credentials auth does not use OAuth flow start".to_string())
+            }
+            OAuthFlowKind::Qr => {
+                Err("QR auth uses start_qr_flow".to_string())
             }
         }
     }
@@ -2072,6 +2111,9 @@ mod tests {
             extra_headers: BTreeMap::new(),
             fields: Vec::new(),
             verify_command: Vec::new(),
+            login_command: Vec::new(),
+            logout_command: Vec::new(),
+            help_url: None,
             multi_account: false,
             profiles: Vec::new(),
         };
@@ -2152,6 +2194,9 @@ mod tests {
             extra_headers: BTreeMap::new(),
             fields: Vec::new(),
             verify_command: Vec::new(),
+            login_command: Vec::new(),
+            logout_command: Vec::new(),
+            help_url: None,
             multi_account: false,
             profiles: Vec::new(),
         };
@@ -2235,6 +2280,9 @@ mod tests {
             extra_headers: BTreeMap::new(),
             fields: Vec::new(),
             verify_command: Vec::new(),
+            login_command: Vec::new(),
+            logout_command: Vec::new(),
+            help_url: None,
             multi_account: false,
             profiles: Vec::new(),
         };
@@ -2608,5 +2656,30 @@ sys.exit(1)
             assert_eq!(mode, 0o600);
         }
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn qr_spec_deserializes_commands_and_status_exposes_fields_and_help_url() {
+        let spec: OAuthSpec = serde_json::from_value(serde_json::json!({
+            "kind": "qr",
+            "provider_label": "QQ",
+            "flow": "qr",
+            "login_command": ["python3", "login.py"],
+            "logout_command": ["python3", "login.py", "logout"],
+            "help_url": "https://github.com/LagrangeDev/SignApiGuide",
+            "fields": [{"key": "uin", "label": "QQ 号", "type": "string", "required": true}]
+        }))
+        .unwrap();
+        assert_eq!(spec.flow, OAuthFlowKind::Qr);
+        assert_eq!(spec.login_command, vec!["python3", "login.py"]);
+        let root = std::env::temp_dir().join(format!("animus-oauth-{}", Uuid::now_v7()));
+        let mgr = OAuthManager::new(&root);
+        let status = mgr.status(&OAuthOwner::Plugin("qq".into()), &spec);
+        assert_eq!(status.fields.len(), 1);
+        assert_eq!(
+            status.help_url.as_deref(),
+            Some("https://github.com/LagrangeDev/SignApiGuide")
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 }

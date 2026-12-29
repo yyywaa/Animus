@@ -521,7 +521,7 @@ export type OAuthOwner =
   | { kind: "plugin_account"; plugin_id: string; account_id: string }
   | { kind: "provider"; id: string };
 
-export type OAuthFlowKind = "authorization_code" | "device_code" | "credentials";
+export type OAuthFlowKind = "authorization_code" | "device_code" | "credentials" | "qr";
 
 export interface AuthFieldDecl {
   key: string;
@@ -553,12 +553,13 @@ export interface PluginAccountSummary {
 export interface OAuthStatus {
   provider_label: string;
   flow: OAuthFlowKind;
-  auth_kind?: "oauth2" | "credentials";
+  auth_kind?: "oauth2" | "credentials" | "qr";
   connected: boolean;
   account_hint?: string;
   expires_at?: number;
   granted_scopes?: string[];
   fields?: AuthFieldDecl[];
+  help_url?: string;
   multi_account?: boolean;
   profiles?: AuthProfileView[];
   accounts?: PluginAccountSummary[];
@@ -626,6 +627,9 @@ export interface OAuthFlowStatusView {
   owner: OAuthOwner;
   status: "pending" | "completed" | "failed" | "expired";
   error?: string;
+  qr_url?: string;
+  stage?: string;
+  message?: string;
 }
 
 export interface PluginPermissionDecl {
