@@ -839,6 +839,41 @@ async fn qq_send_permissions_are_independent_of_memory_and_require_owner_turn() 
     }
 }
 
+#[tokio::test]
+async fn qq_plugin_exposes_setup_skill_guide() {
+    let dir = TempDir::new("qq-skill");
+    let registry = PluginRegistry::new();
+    let manager = PluginManager::new(
+        &dir.path,
+        registry.clone(),
+        SecurityGuardrails::default_for_data_dir(Some(&dir.path), &[], None, false),
+    );
+    manager.reload_all().await;
+    let record = manager
+        .patch_plugin(
+            "qq",
+            PluginPatch {
+                enabled: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        record.skills.iter().any(|s| s == "qq-setup"),
+        "bundled QQ plugin should ship a qq-setup skill: {:?}",
+        record.skills
+    );
+    let skill = registry
+        .get_plugin_skill("qq-setup", None)
+        .expect("qq-setup skill should be registered for the node");
+    let body = skill.files.get("SKILL.md").expect("SKILL.md missing");
+    assert!(body.contains("签名 Token"), "guide must explain the signing token");
+    assert!(body.contains("插件中心"), "guide must point to the QQ settings UI");
+    assert!(body.contains("qq.contacts"), "guide must offer a read-only verification call");
+    assert!(body.contains("禁止"), "guide must forbid pasting secrets into chat");
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn qq_service_secrets_are_in_default_guardrails() {
