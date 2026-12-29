@@ -1012,3 +1012,25 @@ async fn command_plugin_receives_current_auth_and_plugin_data_dir() {
         .unwrap();
     assert!(out["auth"].is_null());
 }
+
+#[test]
+fn plugin_center_access_units() {
+    use animus_node::runtime::plugin_loader::access::{Account, Subject};
+    let cloudra = Uuid::now_v7();
+    let xiaoming = Uuid::now_v7();
+    let first: Account = serde_json::from_value(json!({
+        "id": "mail-one", "label": "Work", "devices": ["mac", "vps"],
+        "grants": {cloudra.to_string(): ["read"]}
+    })).unwrap();
+    let mut second = first.clone();
+    second.id = "mail-two".into();
+    second.grants = Default::default();
+    assert_ne!(first.subject(), second.subject());
+    assert!(first.grants.allows(cloudra, "read"));
+    assert!(!second.grants.allows(cloudra, "read"));
+    assert!(!first.grants.allows(xiaoming, "read"));
+    assert!(!first.grants.allows(cloudra, "send"));
+    assert_ne!(Subject::Device("mac".into()), Subject::Device("vps".into()));
+    let reloaded: Account = serde_json::from_slice(&serde_json::to_vec(&first).unwrap()).unwrap();
+    assert_eq!(reloaded, first);
+}

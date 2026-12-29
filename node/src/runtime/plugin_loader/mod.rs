@@ -1,3 +1,4 @@
+pub mod access;
 mod catalog;
 pub mod cmd_driver;
 pub mod js_driver;
@@ -185,6 +186,9 @@ fn default_version() -> String {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersistedPluginConfig {
+    // Missing means legacy character_scope. An explicit empty policy denies all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<access::Access>,
     #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default)]
@@ -203,6 +207,7 @@ impl Default for PersistedPluginConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            access: None,
             character_scope: None,
             settings: Value::Object(serde_json::Map::new()),
             permissions: BTreeMap::new(),
