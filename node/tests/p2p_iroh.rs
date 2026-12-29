@@ -3447,12 +3447,120 @@ async fn plugin_account_reconcile_reports_unknown_and_partial_results() {
     let mac_record = api_mac.plugin_manager.list_plugins().into_iter().find(|p| p.id == "sample").unwrap();
     assert!(!mac_record.access.as_ref().unwrap().accounts[0].account.grants.allows(actor, "read"));
     let rows = vec![
-        Candidate { device: keys[0].clone(), label: "mac".into(), account: "acct".into(), alias: "acct".into(),
-            allowed: false, capable: true, private_memory: false },
-        Candidate { device: keys[1].clone(), label: "vps".into(), account: "acct".into(), alias: "acct".into(),
-            allowed: true, capable: true, private_memory: false },
+        Candidate { device: keys[0].clone(), label: "mac".into(), account: Some("acct".into()),
+            alias: Some("acct".into()), local: true, ready: true, allowed: false, capable: true,
+            operations: Default::default() },
+        Candidate { device: keys[1].clone(), label: "vps".into(), account: Some("acct".into()),
+            alias: Some("acct".into()), local: false, ready: true, allowed: true, capable: true,
+            operations: Default::default() },
     ];
-    let disputed_send_allowed = choose_route(&rows, &keys[0], None, Some("acct")).is_ok();
+    let disputed_send_allowed = choose_route(
+        &animus_node::runtime::plugin_loader::access::CallScope {
+            actor, account: Some("acct".into()), operation: "read".into(),
+        },
+        Some(&keys[0]),
+        &rows,
+    ).is_ok();
     assert!(!disputed_send_allowed);
     let _ = (node_mac, node_vps, node_pc);
+}
+
+#[tokio::test]
+async fn plugin_route_summary_is_same_owner_only_and_filters_candidates() {
+    let dir_mac = TempDir::new("route-mac");
+    let dir_vps = TempDir::new("route-vps");
+    let dir_phone = TempDir::new("route-phone");
+    let dir_friend = TempDir::new("route-friend");
+    let paths_mac = DataPaths::from_root(&dir_mac.path);
+    let paths_vps = DataPaths::from_root(&dir_vps.path);
+    let paths_phone = DataPaths::from_root(&dir_phone.path);
+    let paths_friend = DataPaths::from_root(&dir_friend.path);
+    let (vault_mac, store_mac) = open_test_vault_and_store(&paths_mac, 0x71);
+    paths_vps.ensure_dirs().unwrap();
+    paths_phone.ensure_dirs().unwrap();
+    paths_friend.ensure_dirs().unwrap();
+    let owner_user = vault_mac.read().unwrap().user_signing_key().unwrap().clone();
+    let friend_user = HybridSigningKey::generate().unwrap();
+    let id_mac = make_identity(&paths_mac.device_key, &owner_user, DeviceTrustTier::FullTerritory);
+    let id_vps = make_identity(&paths_vps.device_key, &owner_user, DeviceTrustTier::FullTerritory);
+    let id_phone = make_identity(&paths_phone.device_key, &owner_user, DeviceTrustTier::StandardDevice);
+    let id_friend = make_identity(&paths_friend.device_key, &friend_user, DeviceTrustTier::FullTerritory);
+    let ts = now_ms();
+    let users_mac = TrustedUserStore::load_or_empty(paths_mac.root().join("users.json")).unwrap();
+    users_mac.upsert_verified("owner", owner_user.verify_key().clone(), ts).unwrap();
+    users_mac.upsert_verified("friend", friend_user.verify_key().clone(), ts).unwrap();
+    let users_vps = TrustedUserStore::load_or_empty(paths_vps.root().join("users.json")).unwrap();
+    users_vps.upsert_verified("owner", owner_user.verify_key().clone(), ts).unwrap();
+    let users_phone = TrustedUserStore::load_or_empty(paths_phone.root().join("users.json")).unwrap();
+    users_phone.upsert_verified("owner", owner_user.verify_key().clone(), ts).unwrap();
+    let users_friend = TrustedUserStore::load_or_empty(paths_friend.root().join("users.json")).unwrap();
+    users_friend.upsert_verified("owner", owner_user.verify_key().clone(), ts).unwrap();
+
+    let terr_mac = TerritoryPolicyStore::load_or_empty(paths_mac.root().join("territory_policy.json")).unwrap();
+    terr_mac.set_inbound_rule(
+        owner_user.user_id(), None, CharacterTarget::AnyOfOwner, [PeerScope::ClientAdmin],
+    ).unwrap();
+    terr_mac.set_inbound_rule(
+        friend_user.user_id(), None, CharacterTarget::AnyCharacter, [PeerScope::ClientAdmin],
+    ).unwrap();
+    let terr_vps = TerritoryPolicyStore::load_or_empty(paths_vps.root().join("territory_policy.json")).unwrap();
+    let terr_phone = TerritoryPolicyStore::load_or_empty(paths_phone.root().join("territory_policy.json")).unwrap();
+    let terr_friend = TerritoryPolicyStore::load_or_empty(paths_friend.root().join("territory_policy.json")).unwrap();
+
+    let plugins_mac = PluginRegistry::new();
+    let node_mac = P2pNode::start("mac", &paths_mac.device_key, id_mac, users_mac,
+        terr_mac.clone(), None, None, plugins_mac.clone(), None, false).await.unwrap();
+    let node_vps = P2pNode::start("vps", &paths_vps.device_key, id_vps, users_vps,
+        terr_vps, None, None, PluginRegistry::new(), None, false).await.unwrap();
+    let node_phone = P2pNode::start("phone", &paths_phone.device_key, id_phone, users_phone,
+        terr_phone, None, None, PluginRegistry::new(), None, false).await.unwrap();
+    let node_friend = P2pNode::start("friend", &paths_friend.device_key, id_friend, users_friend,
+        terr_friend, None, None, PluginRegistry::new(), None, false).await.unwrap();
+
+    let api_mac = ApiState::new(
+        paths_mac.clone(), store_mac, plugins_mac,
+        NodeConfig::default_for_root(dir_mac.path.clone()),
+    ).with_p2p(node_mac.clone());
+    let source = api_mac.plugin_manager.plugins_dir().join("sample");
+    fs::create_dir_all(&source).unwrap();
+    fs::write(source.join("manifest.json"), json!({
+        "id": "sample", "name": "Sample", "kind": "command",
+        "command": ["python3", "echo.py"],
+        "capabilities": [{"name": "sample.send"}],
+        "tool_permissions": {"send": "send"}
+    }).to_string()).unwrap();
+    fs::write(source.join("echo.py"), "import json, sys\nprint(json.dumps(json.load(sys.stdin)['args']))\n").unwrap();
+    api_mac.plugin_manager.reload_all().await;
+    let actor = Uuid::now_v7();
+    api_mac.plugin_manager.patch_plugin("sample", serde_json::from_value(json!({
+        "expected_revision": 0,
+        "permissions": {"send": true},
+        "access": {"accounts": [], "device_grants": {actor.to_string(): ["send"]}}
+    })).unwrap()).await.unwrap();
+
+    let route_request = |character: Uuid| RpcRequest::ClientCall {
+        action: "plugin_route".into(),
+        payload_json: json!({"character_uuid": character, "tool_name": "sample.send"}).to_string(),
+    };
+    let response = node_vps.call_peer(node_mac.endpoint_addr(), route_request(actor)).await.unwrap();
+    let RpcResponse::ClientJson { body_json } = response else { panic!("route denied: {response:?}") };
+    let rows: Vec<Value> = serde_json::from_str(&body_json).unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["device"], node_mac.endpoint_id());
+    assert_eq!(rows[0]["allowed"], true);
+    assert_eq!(rows[0]["capable"], true);
+
+    // An ungranted character learns no granted candidate.
+    let stranger = Uuid::now_v7();
+    let response = node_vps.call_peer(node_mac.endpoint_addr(), route_request(stranger)).await.unwrap();
+    let RpcResponse::ClientJson { body_json } = response else { panic!("summary should still answer") };
+    let rows: Vec<Value> = serde_json::from_str(&body_json).unwrap();
+    assert!(rows.iter().all(|row| row["allowed"] == false), "{rows:?}");
+
+    // Other owners and non-full-tier devices cannot query the summary.
+    let denied = node_friend.call_peer(node_mac.endpoint_addr(), route_request(actor)).await.unwrap();
+    assert!(matches!(denied, RpcResponse::Error { ref code, .. } if code == "forbidden"), "{denied:?}");
+    let denied = node_phone.call_peer(node_mac.endpoint_addr(), route_request(actor)).await.unwrap();
+    assert!(matches!(denied, RpcResponse::Error { ref code, .. } if code == "forbidden"), "{denied:?}");
+    let _ = (node_mac, node_vps, node_phone, node_friend);
 }

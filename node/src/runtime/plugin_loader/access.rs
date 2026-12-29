@@ -113,62 +113,268 @@ pub(super) fn connected_access(
     Some(Access { accounts, device_grants: Grants::default() })
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallScope {
+    pub actor: Uuid,
+    pub account: Option<String>,
+    pub operation: String,
+}
+
+/// One device/account pair as reported by an online device for one operation.
+/// `allowed` is the character grant, `capable` the device support, `ready` the
+/// device/account enablement and login state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Candidate {
     pub device: String,
     pub label: String,
-    pub account: String,
-    pub alias: String,
+    pub account: Option<String>,
+    pub alias: Option<String>,
+    pub local: bool,
+    pub ready: bool,
     pub allowed: bool,
     pub capable: bool,
-    pub private_memory: bool,
+    #[serde(default)]
+    pub operations: BTreeSet<String>,
 }
 
-pub fn choose_route(rows: &[Candidate], local: &str, requested: Option<&str>, account: Option<&str>)
-    -> Result<Candidate, String>
-{
-    // Resolve account *before* filtering for device capability. Never substitute an account.
-    let ids: BTreeSet<_> = rows.iter()
-        .filter(|r| r.allowed && account.is_none_or(|id| id == r.account || id == r.alias))
-        .map(|r| r.account.as_str()).collect();
-    if ids.len() > 1 {
-        return Err(format!("Choose an account explicitly: {}", ids.into_iter().collect::<Vec<_>>().join(", ")));
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Route {
+    pub device: String,
+    pub label: String,
+    pub account: Option<String>,
+    pub alias: Option<String>,
+    pub reason: Option<String>,
+}
+
+/// Choose the device that executes one plugin operation.
+///
+/// Accounts are resolved before devices; an explicit device is never replaced
+/// by another one. Disputed grants pause both automatic and explicit calls.
+pub fn choose_route(
+    scope: &CallScope,
+    requested: Option<&str>,
+    candidates: &[Candidate],
+) -> Result<Route, String> {
+    let accounts_managed = candidates.iter().any(|c| c.account.is_some());
+    let wanted_account = scope
+        .account
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let selected_account = if let Some(wanted) = wanted_account {
+        let mut ids = BTreeSet::new();
+        let mut any_allowed = false;
+        for candidate in candidates {
+            if candidate.account.as_deref() == Some(wanted)
+                || candidate.alias.as_deref() == Some(wanted)
+            {
+                if let Some(id) = candidate.account.as_deref() {
+                    ids.insert(id.to_string());
+                }
+                any_allowed |= candidate.allowed;
+            }
+        }
+        // An account the actor is not granted anywhere must look unavailable,
+        // never reveal that it exists on some other device.
+        if ids.is_empty() || !any_allowed {
+            return Err(format!("No authorized account `{wanted}` is available"));
+        }
+        if ids.len() > 1 {
+            return Err(format!(
+                "Choose an account explicitly: {}",
+                ids.into_iter().collect::<Vec<_>>().join(", ")
+            ));
+        }
+        ids.into_iter()
+            .next()
+            .ok_or_else(|| format!("No authorized account `{wanted}` is available"))?
+            .into()
+    } else if accounts_managed {
+        let usable: BTreeSet<String> = candidates
+            .iter()
+            .filter(|c| c.account.is_some() && c.ready && c.allowed && c.capable)
+            .filter_map(|c| c.account.clone())
+            .collect();
+        if usable.len() > 1 {
+            return Err(format!(
+                "Choose an account explicitly: {}",
+                usable.into_iter().collect::<Vec<_>>().join(", ")
+            ));
+        }
+        match usable.into_iter().next() {
+            Some(id) => Some(id),
+            None => return Err("No authorized, ready device supports this operation".into()),
+        }
+    } else {
+        None
+    };
+
+    let scoped: Vec<&Candidate> = match &selected_account {
+        Some(id) => candidates
+            .iter()
+            .filter(|c| c.account.as_deref() == Some(id.as_str()))
+            .collect(),
+        None => candidates.iter().filter(|c| c.account.is_none()).collect(),
+    };
+    if selected_account.is_some() && scoped.iter().filter(|c| c.capable).any(|c| !c.allowed) {
+        return Err(
+            "Permissions for this account disagree across devices. Reconcile them in Plugin Center."
+                .into(),
+        );
     }
-    let id = ids.first().ok_or("No authorized account online")?;
-    let matching = rows.iter().filter(|r| r.account == *id);
-    if matching.clone().any(|r| !r.allowed) {
-        return Err("Account grants disagree. Reconcile them in Plugin Center.".into());
+
+    if let Some(wanted) = requested.map(str::trim).filter(|s| !s.is_empty()) {
+        let Some(chosen) = scoped
+            .iter()
+            .copied()
+            .find(|c| c.device == wanted || c.label.eq_ignore_ascii_case(wanted))
+        else {
+            return Err(format!(
+                "Device `{wanted}` is unavailable or does not support this operation"
+            ));
+        };
+        if !chosen.ready {
+            return Err(format!(
+                "Device `{}` is offline, disabled, or not signed in",
+                chosen.label
+            ));
+        }
+        if !chosen.capable {
+            return Err(format!(
+                "Device `{}` does not support `{}`",
+                chosen.label, scope.operation
+            ));
+        }
+        if !chosen.allowed {
+            return Err(format!(
+                "This character is not authorized on `{}`",
+                chosen.label
+            ));
+        }
+        return Ok(route_for(chosen, Some("explicitly selected device".into())));
     }
-    matching.filter(|r| r.capable && requested.is_none_or(|d| d == r.device || d.eq_ignore_ascii_case(&r.label)))
-        .min_by_key(|r| (r.device != local, &r.device)).cloned()
-        .ok_or_else(|| "No eligible device for this account and operation".into())
+
+    if selected_account.is_none() {
+        return Err("Choose a device explicitly for this operation".into());
+    }
+
+    let mut eligible: Vec<&Candidate> = scoped
+        .iter()
+        .copied()
+        .filter(|c| c.ready && c.allowed && c.capable)
+        .collect();
+    eligible.sort_by(|a, b| b.local.cmp(&a.local).then_with(|| a.device.cmp(&b.device)));
+    let Some(chosen) = eligible.first().copied() else {
+        let reason = scoped
+            .iter()
+            .find(|c| !c.ready)
+            .map(|c| format!("`{}` is offline, disabled, or not signed in", c.label))
+            .or_else(|| {
+                scoped
+                    .iter()
+                    .find(|c| !c.capable)
+                    .map(|c| format!("`{}` does not support `{}`", c.label, scope.operation))
+            })
+            .or_else(|| {
+                scoped
+                    .iter()
+                    .find(|c| !c.allowed)
+                    .map(|c| format!("This character is not authorized on `{}`", c.label))
+            })
+            .unwrap_or_else(|| "No eligible device for this operation".into());
+        return Err(reason);
+    };
+    let reason = if chosen.local {
+        None
+    } else {
+        Some(
+            scoped
+                .iter()
+                .find(|c| c.local)
+                .map(|c| {
+                    if !c.ready {
+                        "current device is offline, disabled, or not signed in".to_string()
+                    } else if !c.capable {
+                        format!("current device does not support `{}`", scope.operation)
+                    } else {
+                        "current device is not authorized for this account".to_string()
+                    }
+                })
+                .unwrap_or_else(|| "account is not enabled on the current device".into()),
+        )
+    };
+    Ok(route_for(chosen, reason))
+}
+
+fn route_for(candidate: &Candidate, reason: Option<String>) -> Route {
+    Route {
+        device: candidate.device.clone(),
+        label: candidate.label.clone(),
+        account: candidate.account.clone(),
+        alias: candidate.alias.clone(),
+        reason,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn candidate(device: &str, account: Option<&str>, local: bool) -> Candidate {
+        Candidate {
+            device: device.into(),
+            label: device.into(),
+            account: account.map(str::to_string),
+            alias: account.map(str::to_string),
+            local,
+            ready: true,
+            allowed: true,
+            capable: true,
+            operations: BTreeSet::new(),
+        }
+    }
+
+    fn scope(account: Option<&str>) -> CallScope {
+        CallScope {
+            actor: Uuid::now_v7(),
+            account: account.map(str::to_string),
+            operation: "read".into(),
+        }
+    }
+
     #[test]
-    fn account_route_preserves_identity_and_detects_partial_revocation() {
-        let mut mac = Candidate {
-            device: "mac".into(), label:"Mac".into(), account: "42".into(), alias: "home".into(),
-            allowed: true, capable: true, private_memory: false,
-        };
-        let mut vps = mac.clone();
-        vps.device = "vps".into();
-        let pick = |v: &Candidate, m: &Candidate| choose_route(&[v.clone(),m.clone()], "vps", None, None);
-        assert_eq!(pick(&vps,&mac).unwrap().device, "vps");
+    fn account_route_prefers_local_then_device_order_and_detects_dispute() {
+        let mut mac = candidate("mac", Some("42"), false);
+        let mut vps = candidate("vps", Some("42"), true);
+        assert_eq!(choose_route(&scope(None), None, &[mac.clone(), vps.clone()]).unwrap().device, "vps");
         vps.capable = false;
-        assert_eq!(pick(&vps,&mac).unwrap().device, "mac");
-        assert!(choose_route(&[mac.clone()], "vps", Some("pc"), None).is_err());
+        assert_eq!(choose_route(&scope(None), None, &[mac.clone(), vps.clone()]).unwrap().device, "mac");
+        assert!(choose_route(&scope(Some("42")), Some("pc"), &[mac.clone(), vps.clone()]).is_err());
+        // Same account, one device revoked: pause automatic and explicit calls.
         mac.allowed = false;
-        assert!(pick(&vps,&mac).is_err());
+        assert!(choose_route(&scope(None), None, &[mac.clone(), vps.clone()]).is_err());
+        assert!(choose_route(&scope(Some("42")), Some("mac"), &[mac.clone(), vps.clone()]).is_err());
         mac.allowed = true;
         vps.allowed = false;
-        assert!(pick(&vps,&mac).is_err());
-        vps.account = "43".into();
-        vps.allowed = true;
-        assert!(pick(&vps,&mac).is_err());
-        assert!(choose_route(&[vps,mac], "vps", None, Some("43")).is_err());
+        assert!(choose_route(&scope(Some("42")), Some("vps"), &[mac.clone(), vps.clone()]).is_err());
+        // Offline explicit device is not replaced.
+        mac.ready = false;
+        assert!(choose_route(&scope(Some("42")), Some("mac"), &[mac.clone()]).is_err());
+        let mut offline = candidate("pc", Some("42"), false);
+        offline.ready = false;
+        assert!(choose_route(&scope(Some("42")), Some("pc"), &[offline]).is_err());
+    }
+
+    #[test]
+    fn multiple_accounts_require_selection_and_accountless_requires_device() {
+        let a = candidate("mac", Some("41"), true);
+        let b = candidate("vps", Some("42"), false);
+        let err = choose_route(&scope(None), None, &[a.clone(), b.clone()]).unwrap_err();
+        assert!(err.contains("Choose an account"), "{err}");
+        assert_eq!(choose_route(&scope(Some("42")), None, &[a.clone(), b.clone()]).unwrap().device, "vps");
+        let no_account = candidate("mac", None, true);
+        let err = choose_route(&scope(None), None, &[no_account.clone()]).unwrap_err();
+        assert!(err.contains("device explicitly"), "{err}");
+        assert_eq!(choose_route(&scope(None), Some("mac"), &[no_account]).unwrap().device, "mac");
     }
 }

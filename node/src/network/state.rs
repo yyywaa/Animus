@@ -2297,6 +2297,19 @@ impl ClientRpcHandler for ApiState {
                     }
                 }
                 "plugin_center" => super::routes_plugins::manage_local(self, &caller.device_id, payload).await?,
+                "plugin_route" => {
+                    let actor = payload["character_uuid"]
+                        .as_str()
+                        .and_then(|raw| Uuid::parse_str(raw).ok())
+                        .ok_or_else(|| "invalid character_uuid".to_string())?;
+                    let tool_name = payload["tool_name"]
+                        .as_str()
+                        .ok_or_else(|| "missing tool_name".to_string())?;
+                    let key = super::plugin_center::local_key(self);
+                    let label = self.config_snapshot().device_id;
+                    let rows = self.plugins.route_candidates(tool_name, actor, &key, &label, true);
+                    serde_json::to_value(rows).map_err(|e| e.to_string())?
+                }
                 "get_node_info" => {
                     let cfg = self.config_snapshot();
                     let endpoint_id = self

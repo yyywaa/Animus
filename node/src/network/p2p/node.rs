@@ -1544,8 +1544,9 @@ async fn dispatch_client_call(
         };
     }
 
-    if action == "plugin_center" && (caller.user_id != ctx.identity.delegation.user_id
-        || ctx.identity.delegation.tier != DeviceTrustTier::FullTerritory)
+    if matches!(action, "plugin_center" | "plugin_route")
+        && (caller.user_id != ctx.identity.delegation.user_id
+            || ctx.identity.delegation.tier != DeviceTrustTier::FullTerritory)
     {
         return forbidden_scope_resp(caller, required);
     }
@@ -1568,7 +1569,7 @@ async fn dispatch_client_call(
         }
     } else if matches!(
         action,
-        "get_node_info" | "list_characters" | "create_character" | "plugin_center"
+        "get_node_info" | "list_characters" | "create_character" | "plugin_center" | "plugin_route"
     ) {
         if ctx.territory.check_user_device_scope(&caller.user_id, &caller.device_id, required)
             != AuthResult::Allowed

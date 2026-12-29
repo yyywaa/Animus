@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
@@ -6,7 +6,7 @@ use std::sync::{Arc, RwLock};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
-use super::plugin_loader::access::Access;
+use super::plugin_loader::access::{Access, CallScope, Candidate, choose_route};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -105,6 +105,15 @@ pub trait RemoteToolRouter: Send + Sync {
         args: Value,
         cid_from_runtime: Option<String>,
     ) -> BoxFuture<'a, Result<Value, String>>;
+    /// Authorized candidate accounts on other same-owner devices for one tool.
+    /// Never exposes accounts or operations the character is not granted.
+    fn route_candidates<'a>(
+        &'a self,
+        _actor: Uuid,
+        _tool_name: &'a str,
+    ) -> BoxFuture<'a, Vec<Candidate>> {
+        Box::pin(async { Vec::new() })
+    }
 }
 
 /// Hot-pluggable capability registry.
@@ -435,6 +444,74 @@ impl PluginRegistry {
         Ok(())
     }
 
+    /// Summarize the accounts and grants this actor may use for one tool on
+    /// this device. Only accounts granted to the actor are described.
+    pub fn route_candidates(
+        &self,
+        tool_name: &str,
+        actor: Uuid,
+        device: &str,
+        label: &str,
+        local: bool,
+    ) -> Vec<Candidate> {
+        let Ok(guard) = self.inner.read() else {
+            return Vec::new();
+        };
+        let mut rows: BTreeMap<(String, Option<String>, Option<String>), Candidate> =
+            BTreeMap::new();
+        for ((name, _), entry) in guard.iter() {
+            if name != tool_name {
+                continue;
+            }
+            let Some(policy) = entry.access.as_ref() else {
+                continue;
+            };
+            let operation = entry.operation.clone();
+            if policy.accounts.is_empty() {
+                let allowed = policy.device_grants.allows(actor, &operation);
+                rows.entry((entry.plugin_id.clone(), None, None))
+                    .or_insert_with(|| Candidate {
+                        device: device.to_string(),
+                        label: label.to_string(),
+                        account: None,
+                        alias: None,
+                        local,
+                        ready: true,
+                        allowed,
+                        capable: true,
+                        operations: allowed.then(|| operation.clone()).into_iter().collect(),
+                    });
+            } else {
+                for binding in &policy.accounts {
+                    let allowed =
+                        binding.enabled && binding.account.grants.allows(actor, &operation);
+                    let key = (
+                        entry.plugin_id.clone(),
+                        Some(binding.account.id.clone()),
+                        Some(binding.local_account_id.clone()),
+                    );
+                    let row = rows.entry(key).or_insert_with(|| Candidate {
+                        device: device.to_string(),
+                        label: label.to_string(),
+                        account: Some(binding.account.id.clone()),
+                        alias: Some(binding.local_account_id.clone()),
+                        local,
+                        ready: binding.enabled,
+                        allowed,
+                        capable: true,
+                        operations: BTreeSet::new(),
+                    });
+                    if allowed {
+                        row.allowed = true;
+                        row.operations.insert(operation.clone());
+                    }
+                    row.ready &= binding.enabled;
+                }
+            }
+        }
+        rows.into_values().collect()
+    }
+
     pub async fn invoke(
         &self,
         tool_name: &str,
@@ -466,18 +543,82 @@ impl PluginRegistry {
             .and_then(|obj| obj.remove("device"))
             .and_then(|v| v.as_str().map(str::trim).map(str::to_string))
             .filter(|s| !s.is_empty());
+        let router = self
+            .remote_router
+            .read()
+            .ok()
+            .and_then(|g| g.clone());
+        let actor = self
+            .actor_uuid
+            .or_else(|| cid_from_runtime.as_deref().and_then(|cid| cid.parse().ok()));
 
-        if let Some(device_ref) = target_device {
+        let (local_managed, operation_hint) = {
+            let guard = self
+                .inner
+                .read()
+                .map_err(|_| "plugin registry lock poisoned".to_string())?;
+            match guard
+                .get(&(tool_name.to_string(), cid_from_runtime.clone()))
+                .or_else(|| guard.get(&(tool_name.to_string(), None)))
+            {
+                Some(entry) => (Some(entry.access.is_some()), Some(entry.operation.clone())),
+                None => (
+                    guard
+                        .iter()
+                        .any(|((name, _), _)| name == tool_name)
+                        .then_some(false),
+                    None,
+                ),
+            }
+        };
+        let mut routed_locally = false;
+        if let (Some(router), Some(actor)) = (router.as_ref(), actor)
+            && local_managed != Some(false)
+            && !tool_name.starts_with("qq.")
+            && !self.webhook_delivery
+            && !super::tools::desktop::is_desktop_tool(tool_name)
+        {
+            let local_key = router.local_endpoint_id().to_string();
+            let local_label = router.local_device_id().to_string();
+            let mut candidates = if local_managed == Some(true) {
+                self.route_candidates(tool_name, actor, &local_key, &local_label, true)
+            } else {
+                Vec::new()
+            };
+            if !candidates.is_empty() || local_managed.is_none() {
+                candidates.extend(router.route_candidates(actor, tool_name).await);
+            }
+            if !candidates.is_empty() {
+                let scope = CallScope {
+                    actor,
+                    account: args
+                        .get("account")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    operation: operation_hint
+                        .clone()
+                        .unwrap_or_else(|| tool_name.to_string()),
+                };
+                let route = choose_route(&scope, target_device.as_deref(), &candidates)?;
+                if let Some(account) = route.alias.or(route.account)
+                    && let Some(object) = args.as_object_mut()
+                {
+                    object.insert("account".into(), Value::String(account));
+                }
+                if route.device != local_key {
+                    return router
+                        .invoke_remote(&route.device, tool_name, args, cid_from_runtime)
+                        .await;
+                }
+                routed_locally = true;
+            }
+        }
+        if !routed_locally && let Some(device_ref) = target_device {
             if tool_name.starts_with("memory.") || tool_name.starts_with("experience.") {
                 return Err(format!(
                     "forbidden: character-local tool `{tool_name}` cannot be forwarded to remote device `{device_ref}`"
                 ));
             }
-            let router = self
-                .remote_router
-                .read()
-                .ok()
-                .and_then(|g| g.clone());
 
             match router {
                 Some(r)

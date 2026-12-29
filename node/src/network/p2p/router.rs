@@ -6,6 +6,8 @@ use serde_json::{Value, json};
 use crate::runtime::{
     BoxFuture, CapabilitySpec, HostCapability, PluginRegistry, RemoteToolRouter,
 };
+use crate::runtime::plugin_loader::access::Candidate;
+use uuid::Uuid;
 
 use super::node::P2pNode;
 use super::protocol::{RpcRequest, RpcResponse};
@@ -39,6 +41,56 @@ impl RemoteToolRouter for IrohRemoteRouter {
 
     fn local_endpoint_id(&self) -> &str {
         &self.local_endpoint_id
+    }
+
+    fn route_candidates<'a>(
+        &'a self,
+        actor: Uuid,
+        tool_name: &'a str,
+    ) -> BoxFuture<'a, Vec<Candidate>> {
+        let node = self.node.clone();
+        let tool_name = tool_name.to_string();
+        Box::pin(async move {
+            let owner = node.identity().delegation.user_id.clone();
+            let mut rows = Vec::new();
+            for device in node.territory().list_devices() {
+                if device
+                    .owner_user_id
+                    .as_deref()
+                    .is_some_and(|other| other != owner)
+                {
+                    continue;
+                }
+                let Ok(target) = resolve_target_addr(&node, &device.device_id) else {
+                    continue;
+                };
+                let response = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    node.call_peer(
+                        target,
+                        RpcRequest::ClientCall {
+                            action: "plugin_route".into(),
+                            payload_json: json!({
+                                "character_uuid": actor,
+                                "tool_name": tool_name,
+                            })
+                            .to_string(),
+                        },
+                    ),
+                )
+                .await;
+                if let Ok(Ok(RpcResponse::ClientJson { body_json })) = response
+                    && let Ok(mut reported) = serde_json::from_str::<Vec<Candidate>>(&body_json)
+                {
+                    for row in &mut reported {
+                        row.label = device.label.clone();
+                        row.local = false;
+                    }
+                    rows.extend(reported);
+                }
+            }
+            rows
+        })
     }
 
     fn invoke_remote<'a>(

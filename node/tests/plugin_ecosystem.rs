@@ -1173,3 +1173,151 @@ async fn plugin_account_isolation_filters_enumeration_and_injects_selected_accou
     assert_eq!(a.unwrap()["account"], "cloudra");
     assert_eq!(b.unwrap()["account"], "other");
 }
+
+#[tokio::test]
+async fn plugin_device_route_uses_explicit_device_account_and_never_retries_lost_receipt() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::{Arc, Mutex};
+    use animus_node::runtime::plugin_loader::access::Candidate;
+    use animus_node::runtime::{BoxFuture, RemoteToolRouter};
+
+    struct MockRouter {
+        calls: Arc<Mutex<Vec<(String, String)>>>,
+        by_tool: Mutex<BTreeMap<String, Vec<Candidate>>>,
+        failing: Mutex<BTreeSet<String>>,
+    }
+    impl RemoteToolRouter for MockRouter {
+        fn local_device_id(&self) -> &str { "local" }
+        fn local_endpoint_id(&self) -> &str { "local-id" }
+        fn invoke_remote<'a>(
+            &'a self, device_ref: &'a str, tool_name: &'a str, _args: Value, _cid: Option<String>,
+        ) -> BoxFuture<'a, Result<Value, String>> {
+            let calls = Arc::clone(&self.calls);
+            let device = device_ref.to_string();
+            let tool = tool_name.to_string();
+            let failing = self.failing.lock().unwrap().contains(&tool);
+            Box::pin(async move {
+                calls.lock().unwrap().push((device.clone(), tool.clone()));
+                if failing {
+                    Err("result unknown after request handover".into())
+                } else {
+                    Ok(json!({"device": device, "tool": tool}))
+                }
+            })
+        }
+        fn route_candidates<'a>(&'a self, _actor: Uuid, tool_name: &'a str) -> BoxFuture<'a, Vec<Candidate>> {
+            let rows = self.by_tool.lock().unwrap().get(tool_name).cloned().unwrap_or_default();
+            Box::pin(async move { rows })
+        }
+    }
+
+    let dir = TempDir::new("plugin-route");
+    let registry = PluginRegistry::new();
+    let manager = PluginManager::new(
+        &dir.path,
+        registry.clone(),
+        SecurityGuardrails::default_for_data_dir(Some(&dir.path), &[], None, false),
+    );
+    for (id, tools, command) in [
+        ("chat", vec![("history", "read"), ("send", "send")], "echo.py"),
+        ("term", vec![("run", "use")], "echo.py"),
+    ] {
+        let source = manager.plugins_dir().join(id);
+        fs::create_dir_all(&source).unwrap();
+        let caps: Vec<Value> = tools.iter().map(|(name, _)| json!({"name": format!("{id}.{name}")})).collect();
+        let permissions: BTreeMap<&str, &str> = tools.iter().copied().collect();
+        fs::write(source.join("manifest.json"), json!({
+            "id": id, "name": id, "kind": "command",
+            "command": ["python3", command],
+            "capabilities": caps,
+            "tool_permissions": permissions,
+        }).to_string()).unwrap();
+        fs::write(source.join("echo.py"),
+            "import json, sys\nprint(json.dumps({'local': json.load(sys.stdin)['args']}))\n").unwrap();
+    }
+    manager.reload_all().await;
+    let actor = Uuid::now_v7();
+    let actor_s = actor.to_string();
+    manager.patch_plugin("chat", serde_json::from_value(json!({
+        "expected_revision": 0,
+        "permissions": {"read": true, "send": true},
+        "access": {
+            "accounts": [{
+                "local_account_id": "acct", "enabled": true,
+                "account": {"id": "acct", "label": "Account", "devices": [],
+                            "grants": {actor_s.clone(): ["read", "send", "space"]}}
+            }],
+            "device_grants": {}
+        }
+    })).unwrap()).await.unwrap();
+    manager.patch_plugin("term", serde_json::from_value(json!({
+        "expected_revision": 0,
+        "permissions": {"use": true},
+        "access": {
+            "accounts": [],
+            "device_grants": {actor_s.clone(): ["use"]}
+        }
+    })).unwrap()).await.unwrap();
+
+    let remote = |device: &str, account: Option<&str>, allowed: bool, ready: bool| Candidate {
+        device: device.into(), label: device.into(),
+        account: account.map(str::to_string), alias: account.map(str::to_string),
+        local: false, ready, allowed, capable: true, operations: Default::default(),
+    };
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let router = Arc::new(MockRouter {
+        calls: Arc::clone(&calls),
+        by_tool: Mutex::new(BTreeMap::from([
+            ("chat.history".to_string(), vec![
+                remote("vps", Some("acct"), true, true),
+                remote("pc", Some("acct"), true, false),
+            ]),
+            ("chat.space".to_string(), vec![remote("mac", Some("acct"), true, true)]),
+            ("chat.remind".to_string(), vec![remote("mac", Some("acct"), true, true)]),
+        ])),
+        failing: Mutex::new(BTreeSet::from(["chat.remind".to_string()])),
+    });
+    let router_trait: Arc<dyn RemoteToolRouter> = router.clone();
+    registry.set_remote_router(router_trait);
+
+    // Local execution is preferred for an operation the current device supports.
+    let history = registry.invoke("chat.history", json!({}), Some(actor_s.clone())).await.unwrap();
+    assert_eq!(history, json!({"local": {}}));
+    assert!(calls.lock().unwrap().is_empty());
+
+    // Explicit device is honored even when local execution is possible.
+    let explicit = registry.invoke("chat.history", json!({"device": "vps"}), Some(actor_s.clone())).await.unwrap();
+    assert_eq!(explicit["device"], "vps");
+
+    // An offline explicit device fails and is not replaced by another device.
+    let offline = registry.invoke("chat.history", json!({"device": "pc"}), Some(actor_s.clone())).await;
+    assert!(offline.is_err(), "offline explicit device must fail: {offline:?}");
+    assert_eq!(calls.lock().unwrap().len(), 1, "offline device must not be invoked");
+
+    // An operation the local device does not support is routed to the capable device.
+    let space = registry.invoke("chat.space", json!({}), Some(actor_s.clone())).await.unwrap();
+    assert_eq!(space["device"], "mac");
+
+    // Disputed grants pause both automatic and explicit calls.
+    router.by_tool.lock().unwrap().get_mut("chat.history").unwrap().push(
+        remote("stale", Some("acct"), false, true));
+    let before = calls.lock().unwrap().len();
+    assert!(registry.invoke("chat.history", json!({}), Some(actor_s.clone())).await.is_err());
+    assert!(registry.invoke("chat.history", json!({"device": "local"}), Some(actor_s.clone())).await.is_err());
+    assert_eq!(calls.lock().unwrap().len(), before, "disputed grants must not forward");
+
+    // Accountless plugins require an explicit device.
+    let term = registry.invoke("term.run", json!({}), Some(actor_s.clone())).await;
+    assert!(term.is_err(), "accountless plugin must require an explicit device: {term:?}");
+    let term_local = registry.invoke("term.run", json!({"device": "local"}), Some(actor_s.clone())).await.unwrap();
+    assert_eq!(term_local, json!({"local": {}}));
+
+    // A request handed to a remote device is attempted once, even when the result is unknown.
+    let before_send = calls.lock().unwrap().len();
+    let remind = registry.invoke("chat.remind", json!({}), Some(actor_s)).await;
+    assert!(remind.is_err());
+    let sends: Vec<_> = calls.lock().unwrap()[before_send..].iter()
+        .filter(|(_, tool)| tool == "chat.remind").cloned().collect();
+    assert_eq!(sends.len(), 1, "a lost receipt must not retry the remote request");
+    assert_eq!(sends[0].0, "mac");
+}
