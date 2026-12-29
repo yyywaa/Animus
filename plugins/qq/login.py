@@ -89,6 +89,7 @@ def run_login(request):
         threading.Thread(target=drain_stderr, daemon=True).start()
         emit({"type": "stage", "stage": "waiting_scan"})
         deadline = time.monotonic() + 300
+        seen_qr = False
         try:
             while time.monotonic() < deadline:
                 if cancel.is_set():
@@ -103,6 +104,7 @@ def run_login(request):
                     line = raw.decode("utf-8", "replace")
                     url = rt.extract_qr_url(line)
                     if url:
+                        seen_qr = True
                         emit({"type": "qr", "url": url, "expires_in": 180})
                     stage = rt.qr_stage(line)
                     if stage:
@@ -112,6 +114,23 @@ def run_login(request):
                 except (RuntimeError, OSError):
                     info = None
                 if isinstance(info, dict) and info.get("uin"):
+                    if not seen_qr:
+                        # The protocol process may report login before the
+                        # stdout reader drains the pending QR line.
+                        grace = time.monotonic() + 0.3
+                        while time.monotonic() < grace:
+                            try:
+                                extra = lines.get(timeout=0.05)
+                            except queue.Empty:
+                                continue
+                            if extra is None:
+                                continue
+                            line = extra.decode("utf-8", "replace")
+                            url = rt.extract_qr_url(line)
+                            if url:
+                                seen_qr = True
+                                emit({"type": "qr", "url": url, "expires_in": 180})
+                                break
                     uin = str(info["uin"])
                     if uin != str(config["protocol"]["uin"]):
                         raise RuntimeError("扫码账号不匹配，请切换账号后重新扫码")
