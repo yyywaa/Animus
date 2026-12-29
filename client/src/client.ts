@@ -317,10 +317,12 @@ export class AnimusClient {
   async setDefaultPluginAccount(
     pluginId: string,
     accountId: string,
+    expectedRevision?: number,
   ): Promise<{ ok: boolean; accounts: PluginAccountSummary[] }> {
+    const query = expectedRevision === undefined ? "" : `?expected_revision=${expectedRevision}`;
     return this.jsonRequest(
       "PATCH",
-      `/api/v1/oauth/accounts/${encodeURIComponent(pluginId)}/${encodeURIComponent(accountId)}/default`,
+      `/api/v1/oauth/accounts/${encodeURIComponent(pluginId)}/${encodeURIComponent(accountId)}/default${query}`,
     );
   }
 

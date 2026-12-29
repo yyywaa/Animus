@@ -239,7 +239,7 @@ export const PluginAccountsPanel: React.FC<PluginAccountsPanelProps> = ({
     setBusy(true);
     setFeedback(null);
     try {
-      await client.setDefaultPluginAccount(record.id, aid);
+      await client.setDefaultPluginAccount(record.id, aid, record.revision);
       await onRefresh();
     } catch (err) {
       setFeedback({ ok: false, msg: err instanceof Error ? err.message : String(err) });

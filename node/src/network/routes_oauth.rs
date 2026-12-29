@@ -42,7 +42,16 @@ pub fn router() -> Router<ApiState> {
 pub(super) async fn remote_plugin_auth(
     state: &ApiState, device: &str, method: &str, path: &str, body: Value,
 ) -> Result<Value, String> {
-    let parts = path.split('/').collect::<Vec<_>>();
+    let (clean_path, expected_revision) = match path.split_once('?') {
+        Some((clean, query)) => (
+            clean,
+            query
+                .split('&')
+                .find_map(|pair| pair.strip_prefix("expected_revision=")?.parse().ok()),
+        ),
+        None => (path, None),
+    };
+    let parts = clean_path.split('/').collect::<Vec<_>>();
     let invalid = "forbidden: invalid plugin login request";
     let check_flow = |id: &str| state.oauth.plugin_flow_on_device(id, device)
         .then_some(()).ok_or(invalid);
@@ -54,7 +63,7 @@ pub(super) async fn remote_plugin_auth(
             if body.get("spec").is_some() {
                 return Err(invalid.into());
             }
-            match path {
+            match clean_path {
                 "start" => {
                     let mut req: StartOAuthRequest =
                         serde_json::from_value(body).map_err(|_| invalid)?;
@@ -79,8 +88,9 @@ pub(super) async fn remote_plugin_auth(
             complete_oauth_manual(target, Json(req)).await
         }
         ("GET", ["accounts", id]) => list_plugin_accounts(target, Path(id.to_string())).await,
-        ("PATCH", ["accounts", id, account, "default"]) =>
-            set_default_plugin_account(target, Path((id.to_string(), account.to_string()))).await,
+        ("PATCH", ["accounts", id, account, "default"]) => {
+            apply_default_account(state, id, account, expected_revision).await
+        }
         _ => return Err(invalid.into()),
     };
     let Json(output) = result.map_err(|(_, error)| error.0["error"].as_str()
@@ -606,12 +616,54 @@ async fn list_plugin_accounts(
     })))
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct DefaultAccountQuery {
+    expected_revision: Option<u64>,
+}
+
 async fn set_default_plugin_account(
     State(state): State<ApiState>,
     Path((plugin_id, account_id)): Path<(String, String)>,
+    Query(query): Query<DefaultAccountQuery>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let pid = validate_plugin_id(&plugin_id).map_err(bad_request)?;
-    let aid = validate_account_id(&account_id).map_err(bad_request)?;
+    apply_default_account(&state, &plugin_id, &account_id, query.expected_revision).await
+}
+
+async fn apply_default_account(
+    state: &ApiState,
+    plugin_id: &str,
+    account_id: &str,
+    expected_revision: Option<u64>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let pid = validate_plugin_id(plugin_id).map_err(bad_request)?;
+    let aid = validate_account_id(account_id).map_err(bad_request)?;
+    if !state
+        .oauth
+        .list_plugin_accounts(&pid)
+        .iter()
+        .any(|account| account.account_id == aid)
+    {
+        return Err(bad_request(format!("Unknown account `{aid}`")));
+    }
+    // Serialize the default change with plugin writes and bump the revision so
+    // stale pages cannot overwrite concurrent changes.
+    state
+        .plugin_manager
+        .patch_plugin(
+            &pid,
+            crate::runtime::PluginPatch {
+                expected_revision,
+                ..Default::default()
+            },
+        )
+        .await
+        .map_err(|err| {
+            if err.contains("revision conflict") {
+                (StatusCode::CONFLICT, Json(json!({"error": err})))
+            } else {
+                bad_request(err)
+            }
+        })?;
     state
         .oauth
         .set_default_plugin_account(&pid, &aid)
@@ -1080,4 +1132,58 @@ for line in sys.stdin:
         .unwrap();
         let _ = std::fs::remove_dir_all(root);
     }
+    #[tokio::test]
+    async fn default_account_change_checks_plugin_revision() {
+        let root = temp_root("default-rev");
+        let state = test_state(&root);
+        state.plugin_manager.reload_all().await;
+        let owner = |alias: &str| OAuthOwner::PluginAccount {
+            plugin_id: "mail".into(),
+            account_id: alias.into(),
+        };
+        let record = |email: &str| OAuthTokenRecord {
+            access_token: "t".into(),
+            refresh_token: None,
+            id_token: None,
+            token_type: "Bearer".into(),
+            expires_at: None,
+            granted_scopes: Vec::new(),
+            metadata: [("email".to_string(), email.to_string())].into(),
+            secrets: BTreeMap::new(),
+            profile_id: None,
+            is_default: false,
+        };
+        state.oauth.store_token(&owner("work"), record("work@example.org")).unwrap();
+        state.oauth.store_token(&owner("home"), record("home@example.org")).unwrap();
+        state.plugin_manager.reload_all().await;
+        let revision = state
+            .plugin_manager
+            .list_plugins()
+            .into_iter()
+            .find(|p| p.id == "mail")
+            .unwrap()
+            .revision;
+        let stale = apply_default_account(&state, "mail", "home", Some(revision + 5))
+            .await
+            .unwrap_err();
+        assert_eq!(stale.0, StatusCode::CONFLICT);
+        let ok = apply_default_account(&state, "mail", "home", Some(revision))
+            .await
+            .unwrap();
+        assert_eq!(ok.0["ok"], true);
+        let next = state
+            .plugin_manager
+            .list_plugins()
+            .into_iter()
+            .find(|p| p.id == "mail")
+            .unwrap()
+            .revision;
+        assert_eq!(next, revision + 1);
+        let second_stale = apply_default_account(&state, "mail", "work", Some(revision))
+            .await
+            .unwrap_err();
+        assert_eq!(second_stale.0, StatusCode::CONFLICT);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
 }
