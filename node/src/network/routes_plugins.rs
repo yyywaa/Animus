@@ -126,7 +126,12 @@ pub(super) async fn manage_local(state: &ApiState, device: &str, request: Value)
     if let Some(operation) = path.strip_prefix("/api/v1/oauth/") {
         return super::routes_oauth::remote_plugin_auth(state, device, method, operation, body.clone()).await;
     }
-    let plugin_id = path.strip_prefix("/api/v1/plugins/").unwrap_or("");
+    let plugin_id = path
+        .strip_prefix("/api/v1/plugins/")
+        .unwrap_or("")
+        .split('?')
+        .next()
+        .unwrap_or("");
     let result = match (method, path) {
         ("GET", "/api/v1/plugins") => return Ok(json!({
             "device_id":state.config_snapshot().device_id, "plugins":state.plugin_manager.list_plugins()
@@ -134,6 +139,18 @@ pub(super) async fn manage_local(state: &ApiState, device: &str, request: Value)
         ("PATCH", _) if !plugin_id.is_empty() && body["expected_revision"].is_u64() => {
             let patch = serde_json::from_value(body.clone()).map_err(|_| "invalid plugin edit")?;
             patch_plugin(State(state.clone()), Path(plugin_id.to_owned()), Json(patch)).await
+        }
+        ("DELETE", _) if !plugin_id.is_empty() => {
+            let query = DeleteScopeQuery {
+                expected_revision: body["expected_revision"].as_u64(),
+                character_id: body["character_id"].as_str().map(str::to_string),
+            };
+            delete_or_unregister_plugin(State(state.clone()), Path(plugin_id.to_owned()), Query(query)).await
+        }
+        ("POST", "/api/v1/plugins/import") => {
+            let import: ImportPluginBody = serde_json::from_value(body.clone())
+                .map_err(|_| "invalid plugin import")?;
+            import_plugin(State(state.clone()), Json(import)).await
         }
         ("POST", "/api/v1/plugins/qq/probe") => probe_qq(Json(body.clone())).await,
         ("POST", "/api/v1/plugins/reload") => Ok(reload_plugins(State(state.clone())).await),

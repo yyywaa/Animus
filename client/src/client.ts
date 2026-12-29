@@ -1465,6 +1465,13 @@ export class AnimusClient {
     pluginId: string,
     revision?: number,
   ): Promise<{ plugin_id: string; removed_tools: string[]; cloud_sync_triggered: boolean }> {
+    if (this.managementPeer) {
+      return this.managePlugin(this.managementPeer, {
+        method: "DELETE",
+        path: `/api/v1/plugins/${encodeURIComponent(pluginId)}`,
+        body: { expected_revision: revision },
+      }) as Promise<{ plugin_id: string; removed_tools: string[]; cloud_sync_triggered: boolean }>;
+    }
     const query = revision === undefined ? "" : `?expected_revision=${revision}`;
     return this.jsonRequest("DELETE", `/api/v1/plugins/${encodeURIComponent(pluginId)}${query}`);
   }

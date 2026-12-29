@@ -322,6 +322,11 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
   const [busyId, setBusyId] = useState<string | null>(null);
   const [remoteError, setRemoteError] = useState("");
   const [search, setSearch] = useState("");
+  const [actionDevice, setActionDevice] = useState("");
+  const actionNodes = overview?.nodes ?? [];
+  const actionNode =
+    actionNodes.find((node) => (node.management_id || node.peer_id || node.device_id) === actionDevice) ??
+    actionNodes.find((node) => node.is_self);
   const cards = groupPlugins(overview?.nodes ?? []);
   const card = cards.find(c => c.id === selected);
   const active = card?.devices.find(d => (d.node.peer_id ?? null) === peer);
@@ -338,6 +343,40 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
     } catch (err) {
       setRemoteError(err instanceof Error ? err.message : String(err));
     }
+  }
+
+  async function handleImport() {
+    const key = actionNode?.peer_id ?? actionNode?.management_id;
+    if (actionNode && !actionNode.is_self && key) {
+      const path = window.prompt(
+        locale === "zh" ? "目标设备上的插件目录路径" : "Plugin folder path on the target device",
+      );
+      if (!path?.trim()) return;
+      setRemoteError("");
+      try {
+        await localClient.forPluginDevice(key).importPlugin(path.trim());
+        await onRefresh();
+      } catch (err) {
+        setRemoteError(err instanceof Error ? err.message : String(err));
+      }
+      return;
+    }
+    await onImportCapabilityPlugin();
+  }
+
+  async function handleReload() {
+    const key = actionNode?.peer_id ?? actionNode?.management_id;
+    if (actionNode && !actionNode.is_self && key) {
+      setRemoteError("");
+      try {
+        await localClient.forPluginDevice(key).reloadPlugins();
+        await onRefresh();
+      } catch (err) {
+        setRemoteError(err instanceof Error ? err.message : String(err));
+      }
+      return;
+    }
+    await onReload();
   }
 
   async function handleToggle(rec: PluginRecord) {
@@ -421,8 +460,13 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
 
   async function handleDelete(rec: PluginRecord) {
     setBusyId(rec.id);
+    setRemoteError("");
     try {
-      await onDeletePlugin(rec.id, rec.revision);
+      const target = peer ? localClient.forPluginDevice(peer) : localClient;
+      await target.deletePlugin(rec.id, rec.revision);
+      await onRefresh();
+    } catch (err) {
+      setRemoteError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusyId(null);
     }
@@ -577,7 +621,7 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
                   ))}
                 </div>
               )}
-              {!peer && allowMutate && !rec.builtin && !rec.bundled && (
+              {allowMutate && !rec.builtin && !rec.bundled && (
               <button
                 type="button"
                 disabled={isBusy}
@@ -602,10 +646,21 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
               {labels.heading}
             </div>
             <div className="flex items-center gap-1.5 shrink-0">
+              <select
+                aria-label={locale === "zh" ? "目标设备" : "Target device"}
+                value={actionNode ? (actionNode.management_id || actionNode.peer_id || actionNode.device_id) : ""}
+                onChange={(event) => setActionDevice(event.target.value)}
+                className="px-1.5 py-1 rounded text-[11px] border border-[var(--border)] bg-[var(--surface)] text-[var(--fg)]"
+              >
+                {actionNodes.map((node) => {
+                  const key = node.management_id || node.peer_id || node.device_id;
+                  return <option key={key} value={key}>{node.is_self ? labels.local : node.label}</option>;
+                })}
+              </select>
               <button
                 type="button"
                 disabled={loading}
-                onClick={() => void onImportCapabilityPlugin()}
+                onClick={() => void handleImport()}
                 className="px-2.5 py-1 rounded border border-[var(--border)] bg-[var(--surface)] text-[var(--fg)] hover:border-[var(--accent)] cursor-pointer"
               >
                 {labels.add}
@@ -613,7 +668,7 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
               <button
                 type="button"
                 disabled={loading}
-                onClick={() => void onReload()}
+                onClick={() => void handleReload()}
                 className="px-2.5 py-1 rounded border border-[var(--border)] bg-[var(--surface)] text-[var(--fg)] hover:border-[var(--accent)] cursor-pointer"
               >
                 {labels.reload}
