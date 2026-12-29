@@ -20,24 +20,28 @@ class NoRedirect(HTTPRedirectHandler):
         raise Failure("Unexpected redirect")
 
 
-def milky(action, **args):
+def request(action, **args):
     base = settings.get("endpoint", "").rstrip("/")
     token = settings.get("token", "")
     url = urlsplit(base)
     local = url.scheme == "http" and url.hostname in ("127.0.0.1", "::1", "localhost")
     if (not token or not url.hostname or url.username is not None or url.query
             or url.fragment or (not local and url.scheme != "https")):
-        raise Failure("Configure a Milky token and HTTPS or loopback HTTP endpoint")
-    req = Request(base + "/api/" + action, json.dumps(args).encode(), {
+        raise Failure("Configure a QQ service token and HTTPS or loopback HTTP endpoint")
+    req = Request(base + "/" + action, json.dumps(args).encode(), {
         "Content-Type": "application/json", "Authorization": "Bearer " + token})
     with build_opener(ProxyHandler({}), NoRedirect()).open(req, timeout=6) as resp:
         raw = resp.read(MAX_RESPONSE + 1)
     if len(raw) > MAX_RESPONSE:
-        raise Failure("Milky response exceeds 2 MiB")
+        raise Failure("QQ response exceeds 2 MiB")
     result = json.loads(raw)
     if result.get("status") != "ok" or result.get("retcode") != 0:
-        raise Failure("Milky rejected " + action)
-    return result.get("data") or {}
+        raise Failure("QQ service rejected " + action)
+    return result.get("data")
+
+
+def milky(action, **args):
+    return request("api/" + action, **args) or {}
 
 
 ID = {"type": "integer", "minimum": 1, "maximum": 9007199254740991}
@@ -87,13 +91,14 @@ def validate(name, args):
         raise Failure("Mentions require a group")
 
 
-def directory(a):
+def directory(a, onebot=False):
     if "group" in a:
-        rows = milky("get_group_member_list", group_id=a["group"])["members"]
+        action, key, params = "get_group_member_list", "members", {"group_id": a["group"]}
     elif a["scene"] == "group":
-        rows = milky("get_group_list")["groups"]
+        action, key, params = "get_group_list", "groups", {}
     else:
-        rows = milky("get_friend_list")["friends"]
+        action, key, params = "get_friend_list", "friends", {}
+    rows = request(action, **params) if onebot else milky(action, **params)[key]
     query = a.get("query", "").casefold()
     start, size = a.get("offset", 0), a.get("limit", 20)
     found = []
@@ -186,6 +191,8 @@ def configure(req):
             raise Failure("QQ is not connected. Scan the QR code in QQ settings.")
         settings["endpoint"] = endpoint.strip()
         settings["token"] = token.strip()
+        settings["bound_uin"] = metadata.get("uin")
+        settings["protocol"] = "milky"
 
 
 def invoke(name, args):
@@ -210,7 +217,33 @@ def authorize():
         raise Failure("QQ invocation cancelled or permissions changed. Nothing sent.")
 
 
+def onebot_dispatch(name, a, text):
+    if name in ("contacts", "members"):
+        return directory(a, onebot=True)
+    if name != "send_text" or "seq" in a:
+        raise Failure("This OneBot connection supports directories and plain messages only")
+    group = a["scene"] == "group"
+    segments = []
+    if "mention" in a:
+        segments.append({"type": "at", "data": {"qq": str(a["mention"])}})
+    segments.append({"type": "text", "data": {"text": text}})
+    target = {"group_id" if group else "user_id": a["peer"]}
+    result = request("send_group_msg" if group else "send_private_msg", message=segments, **target)
+    return {"sent": result["message_id"], "text": text}
+
+
 def dispatch(name, a, text):
+    onebot = settings.get("protocol") == "onebot11"
+    expected = settings.get("bound_uin")
+    if onebot and not expected:
+        raise Failure("Verify the OneBot account before use")
+    if expected:
+        actual = request("get_login_info")["user_id"] if onebot else milky("get_login_info")["uin"]
+        if str(actual) != str(expected):
+            raise Failure("QQ account changed. Reconnect in QQ settings.")
+    if onebot:
+        authorize()
+        return onebot_dispatch(name, a, text)
     if name in ("feed", "moods", "comment", "comment_text"):
         import asyncio
         return asyncio.run(space(name, a, text))

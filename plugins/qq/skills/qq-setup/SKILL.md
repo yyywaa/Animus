@@ -20,7 +20,9 @@ description: Use when the owner asks to configure, connect, or fix the QQ servic
 
 ## 引导步骤
 
-先让主人选择已有外部 Milky、自定义签名服务或 Lagrange 白名单。不要要求所有人加群。若无法加入白名单群，返回选择页。
+先让主人选择 NapCat / OneBot 11、已有外部 Milky、自定义签名服务或 Lagrange 白名单。不要要求所有人加群。若无法加入白名单群，返回选择页。
+
+**NapCat / OneBot 11**：在 NapCat 登录并启用 HTTP 服务，复制 HTTP 访问密钥或用向导生成并填到协议端。检查连接后由主人确认 QQ 号。仅支持联系人、群成员、文本发送。
 
 **自定义签名服务**：引导主人在 QQ 面板查看目标域名，按服务商文档填写兼容 Yogurt 的签名 API 地址及协议版本。仅在服务商要求时勾选「使用签名令牌」。不需要令牌时留空即可。提醒主人第三方可能记录账号数据，建议临时账号。点击「验证并扫码」后由本人扫码，不向你提供任何密钥或含密钥的地址。
 
@@ -53,7 +55,7 @@ description: Use when the owner asks to configure, connect, or fix the QQ servic
 
 - 提示签名服务或 Token 被拒：检查 Token 是否解错、QQ 号是否已 `#signer bind`、GPG Key 是否支持加解密。
 - 二维码一直不出现或过期：让主人在面板里点「重新扫码」，或确认网络能访问签名服务。
-- 外部 Milky：仅当主人要使用自建的 Milky 端点时，才在「高级设置」里切换到外部模式并填端点与 Token。
+- 外部 Milky：仅当主人要使用自建的 Milky 端点时，选择「使用外部 Milky」，按向导检查连接并确认账号。
 
 ## 边界
 

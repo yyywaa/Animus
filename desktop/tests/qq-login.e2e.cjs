@@ -238,6 +238,9 @@ const server = http.createServer((req, res) => {
       state.accountHint = null;
       return send(res, 200, { ok: true });
     }
+    if (req.method === "POST" && pathname === "/api/v1/plugins/qq/probe") {
+      return send(res, 200, { uin: "10001", nickname: "Alice" });
+    }
     if (req.method === "PATCH" && pathname === "/api/v1/plugins/qq") {
       state.patches.push(body);
       if (body.settings) Object.assign(state.settings, body.settings);
@@ -328,9 +331,16 @@ function waitFor(fn, timeout = 10000) {
 
 
     await panel.getByRole("button", { name: "使用外部 Milky", exact: true }).click();
-    await waitFor(() => state.patches.some((patch) => patch.settings?.managed === false));
     await panel.getByLabel("Milky HTTP 地址").waitFor();
-    assert.equal(await panel.getByLabel("QQ 号").count(), 0);
+    assert.equal(state.patches.length, 0);
+    await panel.getByRole("button", { name: "返回", exact: true }).last().click();
+    await panel.getByRole("button", { name: "NapCat · OneBot 11" }).click();
+    await panel.getByRole("button", { name: "生成访问密钥" }).click();
+    await panel.getByRole("button", { name: "检查连接" }).click();
+    await panel.getByText(/Alice.*10001/).waitFor();
+    assert.equal(state.patches.length, 0);
+    await panel.getByRole("button", { name: "连接此账号" }).click();
+    await waitFor(() => state.patches.some(p => p.settings?.protocol === "onebot11" && p.settings?.bound_uin === "10001"));
     console.log("PASS QQ QR login, rescan, cancel, logout and external mode");
   } catch (error) {
     console.error(error);

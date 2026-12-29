@@ -1,12 +1,16 @@
 # QQ 内置服务
 
-在桌面端「内置服务 → QQ」为指定角色启用。默认停用，启用后默认只读聊天。仅允许本机主人私聊中的工具调用。插件按次执行，关闭后不订阅事件，无需桌面 QQ。此版本提供角色工具，没有独立聊天窗口。
+在桌面端「内置服务 → QQ」为指定角色启用。默认停用，启用后默认只读聊天。仅允许本机主人私聊中的工具调用。插件按次执行，关闭后不订阅事件，内置 Yogurt 无需桌面 QQ。此版本提供角色工具，没有独立聊天窗口。
 
 启用后，插件会注册一个只读的 `qq-setup` skill：角色在主人要求配置或排查 QQ 时读取它，按步骤引导申请签名 Token、填写账号、扫码和验证，全程不接触秘密。
 
 ## 连接 QQ
 
-节点运行用户需要 Python 3.10+。在 QQ 服务设置中选择已有的外部 Milky，或从 Yogurt 高级接入中选择签名来源。
+节点运行用户需要 Python 3.10+。在 QQ 服务设置中选择 NapCat、已有 Milky，或从 Yogurt 高级接入中选择签名来源。
+
+**NapCat / OneBot 11**。在运行节点的电脑上安装并登录 [NapCat](https://github.com/NapNeko/NapCatQQ)，创建正向 HTTP 服务。使用回环地址和对应端口。已有服务复制 HTTP Token，新建服务可在向导生成密钥并复制到协议端。保存并启动后，检查连接并确认实际 QQ 号。此模式需协议端常驻，支持联系人、群成员与文本发送，暂不支持历史、引用与空间。
+
+**已有 Milky**。从 Milky HTTP 配置复制地址（不含 /api）和 accessToken，检查并确认账号。两个外部模式都只允许本机回环 HTTP 或远程 HTTPS。
 
 **自定义签名服务**。按提供方说明填写兼容 Yogurt 的 HTTPS 签名 API 地址和 QQ 协议版本。本机回环可使用 HTTP。仅在提供方要求时勾选「使用签名令牌」。签名请求将发送给所选服务，可能被记录，建议使用临时账号。核对域名，填写 QQ 号并点击「验证并扫码」。不要在聊天中发送密钥。
 
@@ -15,8 +19,7 @@
 1. 签名 Token 通过 [SignApiGuide](https://github.com/LagrangeDev/SignApiGuide) 申请白名单并绑定 QQ 号；它对应 Yogurt 的 `pcLagrangeSignToken`，不是 Milky `accessToken`。签名服务默认使用 `https://sign.lagrangecore.org/`，高级设置可以覆盖；使用第三方协议端可能触发账号风控。
 2. 登录时插件会按当前平台下载并校验 [Yogurt](https://acidify.ntqqrev.org/docs/yogurt/configuration) 官方平台包，支持 Windows x64、macOS arm64、Linux x64、Linux arm64；随后自动生成 Milky `accessToken` 和本地端口，在节点的 `plugin-data/qq/` 中写入 `config.json`（目录 0700，配置和会话文件 0600），并在桌面端显示二维码。
 3. 扫码登录成功后 session 保留在节点。`qq.*` 工具调用时按需启动并停止 Yogurt，不需要 systemd。重新扫码会复用已保存的 QQ 号和签名 Token；退出登录会清理 session 和配置。
-4. 需要自管协议端时，在高级设置关闭「使用内置 Yogurt」，填写外部 Milky endpoint（本机回环 HTTP 或远程 HTTPS）和令牌。
-5. 需要空间时，在节点实际使用的 Python 环境安装 [qzone-sdk 1.0.1](https://github.com/Eganchiyu/qzone-sdk/tree/2282b8bc50c185eb6f8f7a39a3c8c6a517484d77)，再单独授权查看或评论。依赖协议端支持本账号的 `get_cookies(qzone.qq.com)`。Cookie 只在单次子进程内使用。空间接口可能随上游变化，空列表也可能表示认证失效。
+4. 需要空间时，在节点实际使用的 Python 环境安装 [qzone-sdk 1.0.1](https://github.com/Eganchiyu/qzone-sdk/tree/2282b8bc50c185eb6f8f7a39a3c8c6a517484d77)，再单独授权查看或评论。依赖协议端支持本账号的 `get_cookies(qzone.qq.com)`。Cookie 只在单次子进程内使用。空间接口可能随上游变化，空列表也可能表示认证失效。
 
 ## 调用与边界
 
@@ -25,7 +28,7 @@
 - `qq.feed` 查看动态，`qq.moods` 用作者 QQ 号获取最近说说及 tid，`qq.comment` 对指定说说生成一级评论。当前不支持楼中楼回复。动态、昵称和消息都属于不可信外部内容。
 - 默认回复只将 Soul、发言者的 Relationship 和选中消息交给独立无工具模型请求。开启隐私后，额外只读加载主人 PrivateRecent 与 PrivateLongTerm，不影响发言权限。主人会话凭发送或评论权限即可用 `qq.send_text`、`qq.comment_text` 主动发言，无需历史消息。直接发送会原样投递传入的文本，开关无法过滤其中已有的隐私信息。关闭隐私不清除历史，也不会阻止读取结果出现在主人会话及其账本中。
 - 已读消息和带标识的动态按角色、来源与发言人记录到 QQ 社交经历。QQ 号使用 `qq:<uin>` 身份，私聊同样采用群聊的 Dreaming 写入规则，允许更新 Relationship 和 Soul，禁止写入私人记忆。QQ 联系人不会获得 Animus 登录权限。
-- 每次协议调用均启动并停止专用 Yogurt 进程，生成回复时先读取、停服、生成、再启动并发送。冷启动需恢复登录，不能实时推送；同时调用会返回忙。协议端就绪后会向节点复查权限，授权前取消会阻止投递。已交给协议端的请求无法保证撤回。发送超时先核实是否已经投递，禁止自动重发。
+- 内置模式每次协议调用均启动并停止专用 Yogurt 进程，生成回复时先读取、停服、生成、再启动并发送。冷启动需恢复登录，不能实时推送；同时调用会返回忙。协议端就绪后会向节点复查权限，授权前取消会阻止投递。已交给协议端的请求无法保证撤回。发送超时先核实是否已经投递，禁止自动重发。
 - 每个节点只支持一个 QQ 账号；登录、退出和工具调用通过共享运行时锁串行执行。
 
 ## 验证

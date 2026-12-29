@@ -17,6 +17,7 @@ use super::state::ApiState;
 pub fn router() -> Router<ApiState> {
     Router::new()
         .route("/api/v1/plugins", get(list_plugins))
+        .route("/api/v1/plugins/qq/probe", post(probe_qq))
         .route("/api/v1/plugins/reload", post(reload_plugins))
         .route("/api/v1/plugins/import", post(import_plugin))
         .route(
@@ -188,6 +189,50 @@ async fn import_plugin(
     })))
 }
 
+async fn probe_qq(Json(input): Json<Value>) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let (path, key) = match input["protocol"].as_str() {
+        Some("onebot11") => ("get_login_info", "user_id"),
+        Some("milky") => ("api/get_login_info", "uin"),
+        _ => return Err(bad_request("请选择 OneBot 11 或 Milky".into())),
+    };
+    let token = input["token"].as_str().unwrap_or("").trim();
+    let base = input["endpoint"].as_str().unwrap_or("").trim_end_matches('/');
+    let url = reqwest::Url::parse(base).map_err(|_| bad_request("请检查服务地址".into()))?;
+    let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    if token.is_empty() || !url.username().is_empty() || url.password().is_some()
+        || url.query().is_some() || url.fragment().is_some()
+        || !(url.scheme() == "https" || local && url.scheme() == "http")
+    {
+        return Err(bad_request("请填写访问密钥和 HTTPS 地址，本机可用回环 HTTP".into()));
+    }
+    let client = reqwest::Client::builder().no_proxy()
+        .redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(6))
+        .build().map_err(|_| internal_err("无法初始化连接".into()))?;
+    let mut response = client.post(format!("{base}/{path}"))
+        .bearer_auth(token).json(&json!({})).send().await
+        .map_err(|_| bad_request("连接失败，请确认服务已启动并检查地址和端口".into()))?;
+    if matches!(response.status().as_u16(), 401 | 403) {
+        return Err(bad_request("鉴权失败，请重新复制 HTTP 服务访问密钥".into()));
+    }
+    if !response.status().is_success() {
+        return Err(bad_request("请检查接口类型及 HTTP 地址".into()));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| bad_request("连接中断".into()))? {
+        if body.len() + chunk.len() > 65536 {
+            return Err(bad_request("登录信息响应过大".into()));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let result: Value = serde_json::from_slice(&body).map_err(|_| bad_request("请检查协议类型".into()))?;
+    let data = &result["data"];
+    let uin = data[key].as_str().map(str::to_owned).unwrap_or_else(|| data[key].to_string());
+    if result["status"] != "ok" || result["retcode"] != 0 || uin.parse::<u64>().unwrap_or(0) == 0 {
+        return Err(bad_request("未确认账号，请在协议端登录 QQ 并检查协议类型".into()));
+    }
+    Ok(Json(json!({"uin":uin, "nickname":data["nickname"].as_str().unwrap_or("")})))
+}
+
 fn mutation_error(message: String) -> (StatusCode, Json<Value>) {
     if message.starts_with("plugin revision conflict") {
         (StatusCode::CONFLICT, Json(json!({"error": message})))
@@ -326,4 +371,29 @@ fn internal_err(msg: String) -> (StatusCode, Json<Value>) {
         StatusCode::INTERNAL_SERVER_ERROR,
         Json(json!({ "error": msg })),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn qq_probe_checks_protocol_and_hides_token() {
+        let app = Router::new()
+            .route("/get_login_info", post(|| async {
+                Json(json!({"status":"ok","retcode":0,"data":{"user_id":71,"nickname":"Alice","secret":"test-secret"}}))
+            }))
+            .route("/api/get_login_info", post(|| async {
+                Json(json!({"status":"ok","retcode":0,"data":{"uin":72}}))
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        for (protocol, uin) in [("onebot11", "71"), ("milky", "72")] {
+            let result = probe_qq(Json(json!({"protocol":protocol, "endpoint":endpoint, "token":"test-secret"}))).await.unwrap();
+            assert_eq!(result.0["uin"], uin);
+            assert!(!result.0.to_string().contains("test-secret"));
+        }
+        server.abort();
+    }
 }

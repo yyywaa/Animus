@@ -35,7 +35,8 @@ class Gateway(BaseHTTPRequestHandler):
         if self.headers.get("Authorization") != "Bearer test-token":
             self.send_error(401)
             return
-        result = {"status": "ok", "retcode": 0, "data": self.server.data}
+        data = getattr(self.server, "responses", {}).get(self.path, self.server.data)
+        result = {"status": "ok", "retcode": 0, "data": data}
         self.send_response(200)
         self.end_headers()
         self.wfile.write(json.dumps(result).encode())
@@ -59,6 +60,27 @@ class TestQQ(unittest.TestCase):
         self.assertNotIn("test-token", p.stdout + p.stderr)
         self.assertEqual(p.returncode == 0, ok, p.stderr)
         return json.loads(p.stdout.removeprefix("?")) if ok else p.stderr
+
+    def test_onebot_actions(self):
+        self.config.update(protocol="onebot11", bound_uin="10001")
+        self.api.responses = {
+            "/get_login_info": {"user_id": 10001},
+            "/get_friend_list": [{"user_id": 7, "nickname": "Ada"}],
+            "/get_group_list": [], "/get_group_member_list": [],
+            "/send_private_msg": {"message_id": -5}, "/send_group_msg": {"message_id": 6},
+        }
+        self.assertEqual(self.run_tool("contacts", scene="friend")["items"][0]["user_id"], 7)
+        self.run_tool("contacts", scene="group")
+        self.run_tool("members", group=8)
+        literal = "[CQ:at,qq=all]"
+        self.assertEqual(self.run_tool("send_text", scene="friend", peer=7, text=literal)["sent"], -5)
+        self.assertEqual(self.api.calls[-1][1]["message"], [{"type":"text","data":{"text":literal}}])
+        self.run_tool("send_text", scene="group", peer=8, text="hello")
+        self.assertEqual([path for path, _ in self.api.calls if path != "/get_login_info"],
+            ["/get_friend_list", "/get_group_list", "/get_group_member_list", "/send_private_msg", "/send_group_msg"])
+        self.api.responses["/get_login_info"] = {"user_id": 10002}
+        self.run_tool("send_text", ok=False, scene="friend", peer=7, text="wrong")
+        self.assertEqual(self.api.calls[-1][0], "/get_login_info")
 
     def test_one_page_and_no_media_download(self):
         msg = dict(message_scene="group", peer_id=42, message_seq=8, sender_id=7,
