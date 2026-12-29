@@ -222,5 +222,98 @@ class TestRuntime(unittest.TestCase):
             self.assertEqual(result, ["busy"])
 
 
+    def test_login_command_emits_qr_and_done_and_logout_cleans(self):
+        fake = f"""#!{sys.executable}
+import json, pathlib, threading, time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+config = json.loads(pathlib.Path("config.json").read_text())
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        if self.path != "/api/get_login_info" or self.headers.get("Authorization") != "Bearer " + config["milky"]["http"]["accessToken"]:
+            self.send_error(401)
+            return
+        body = json.dumps({{"status": "ok", "retcode": 0, "data": {{"uin": config["protocol"]["uin"]}}}}).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+server = HTTPServer(("127.0.0.1", config["milky"]["http"]["port"]), Handler)
+threading.Thread(target=server.serve_forever, daemon=True).start()
+print("https://example.test/qr", flush=True)
+pathlib.Path("session-store.json").write_text("{{}}")
+while True:
+    time.sleep(0.1)
+"""
+        with tempfile.TemporaryDirectory() as d:
+            data_dir = Path(d)
+            exe = rt.binary_path(data_dir)
+            exe.parent.mkdir(parents=True, exist_ok=True)
+            exe.write_text(fake)
+            exe.chmod(0o755)
+            env = dict(os.environ, ANIMUS_PLUGIN_DATA_DIR=str(data_dir))
+            proc = subprocess.Popen(
+                [sys.executable, str(ROOT / "login.py")],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env,
+            )
+            events = []
+            errors = []
+
+            def read_events():
+                try:
+                    for line in proc.stdout:
+                        if line.strip():
+                            events.append(json.loads(line))
+                except Exception as exc:
+                    errors.append(str(exc))
+
+            reader = threading.Thread(target=read_events)
+            reader.start()
+            proc.stdin.write(json.dumps({
+                "fields": {"uin": "10001", "sign_token": "sign"},
+                "settings": {},
+            }) + "\n")
+            proc.stdin.flush()
+            reader.join(15)
+            if reader.is_alive():
+                proc.kill()
+                proc.wait(timeout=5)
+                self.fail(f"login command timed out; events={events} stderr={proc.stderr.read()}")
+            proc.stdin.close()
+            proc.wait(timeout=5)
+            stderr = proc.stderr.read()
+            proc.stdout.close()
+            proc.stderr.close()
+            self.assertEqual(errors, [])
+            self.assertEqual(proc.returncode, 0, stderr)
+            self.assertIn("qr", [event.get("type") for event in events])
+            done = next(event for event in events if event.get("type") == "done")
+            self.assertEqual(done["metadata"]["account_hint"], "10001")
+            self.assertEqual(done["metadata"]["endpoint"], done["metadata"]["endpoint"])
+            self.assertTrue(done["access_token"])
+            self.assertTrue((data_dir / "config.json").exists())
+            self.assertTrue((data_dir / "session-store.json").exists())
+            (data_dir / "qrcode.png").write_bytes(b"png")
+            logout = subprocess.run(
+                [sys.executable, str(ROOT / "login.py"), "logout"],
+                input="",
+                text=True,
+                capture_output=True,
+                env=env,
+                timeout=10,
+            )
+            self.assertEqual(logout.returncode, 0, logout.stderr)
+            self.assertFalse((data_dir / "config.json").exists())
+            self.assertFalse((data_dir / "session-store.json").exists())
+            self.assertFalse((data_dir / "qrcode.png").exists())
+            self.assertTrue(exe.exists())
+
+
 if __name__ == "__main__":
     unittest.main()
