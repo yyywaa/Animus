@@ -1689,10 +1689,10 @@ export const App: React.FC = () => {
                   setPluginsError(err instanceof Error ? err.message : String(err));
                 }
               }}
-              onDeletePlugin={async (id: string) => {
+              onDeletePlugin={async (id: string, revision?: number) => {
                 setPluginsError(null);
                 try {
-                  await client.deletePlugin(id);
+                  await client.deletePlugin(id, revision);
                   await refreshPlugins();
                 } catch (err) {
                   setPluginsError(err instanceof Error ? err.message : String(err));

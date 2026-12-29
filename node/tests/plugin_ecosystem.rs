@@ -1034,3 +1034,32 @@ fn plugin_center_access_units() {
     let reloaded: Account = serde_json::from_slice(&serde_json::to_vec(&first).unwrap()).unwrap();
     assert_eq!(reloaded, first);
 }
+
+#[tokio::test]
+async fn plugin_center_stale_write() {
+    let dir = TempDir::new("plugin-write");
+    let manager = PluginManager::new(
+        &dir.path,
+        PluginRegistry::new(),
+        SecurityGuardrails::default_for_data_dir(Some(&dir.path), &[], None, false),
+    );
+    manager.reload_all().await;
+    let edit = |enabled| serde_json::from_value::<PluginPatch>(json!({
+        "expected_revision": 0, "enabled": enabled
+    })).unwrap();
+    manager.patch_plugin("qq", edit(false)).await.unwrap();
+    let err = manager.patch_plugin("qq", edit(true)).await.unwrap_err();
+    assert!(err.contains("revision conflict"), "{err}");
+    let disk: Value = serde_json::from_slice(&fs::read(dir.path.join("plugins.json")).unwrap()).unwrap();
+    assert_eq!(disk["plugins"]["qq"]["enabled"], false);
+    assert_eq!(disk["plugins"]["qq"]["revision"], 1);
+
+    // A failed write must not consume a revision or change the in-memory config.
+    fs::rename(dir.path.join("plugins.json"), dir.path.join("original")).unwrap();
+    fs::create_dir(dir.path.join("plugins.json")).unwrap();
+    assert!(manager.patch_plugin("qq", PluginPatch {
+        enabled: Some(true), ..Default::default()
+    }).await.is_err());
+    manager.reload_all().await;
+    assert!(!manager.list_plugins().iter().find(|p| p.id == "qq").unwrap().enabled);
+}

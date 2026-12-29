@@ -241,7 +241,7 @@ export class AnimusClient {
   }
 
   async unregisterPlugin(pluginId: string): Promise<{ plugin_id: string; removed_tools: string[] }> {
-    return this.jsonRequest("DELETE", `/api/v1/plugins/${encodeURIComponent(pluginId)}`);
+    return this.deletePlugin(pluginId);
   }
 
   async startOAuth(
@@ -1402,8 +1402,10 @@ export class AnimusClient {
 
   async deletePlugin(
     pluginId: string,
+    revision?: number,
   ): Promise<{ plugin_id: string; removed_tools: string[]; cloud_sync_triggered: boolean }> {
-    return this.jsonRequest("DELETE", `/api/v1/plugins/${encodeURIComponent(pluginId)}`);
+    const query = revision === undefined ? "" : `?expected_revision=${revision}`;
+    return this.jsonRequest("DELETE", `/api/v1/plugins/${encodeURIComponent(pluginId)}${query}`);
   }
 
   private async jsonRequest<T>(method: string, path: string, body?: unknown): Promise<T> {

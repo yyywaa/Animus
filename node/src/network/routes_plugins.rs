@@ -188,6 +188,14 @@ async fn import_plugin(
     })))
 }
 
+fn mutation_error(message: String) -> (StatusCode, Json<Value>) {
+    if message.starts_with("plugin revision conflict") {
+        (StatusCode::CONFLICT, Json(json!({"error": message})))
+    } else {
+        bad_request(message)
+    }
+}
+
 async fn patch_plugin(
     State(state): State<ApiState>,
     Path(plugin_id): Path<String>,
@@ -203,7 +211,7 @@ async fn patch_plugin(
         .plugin_manager
         .patch_plugin(&plugin_id, patch)
         .await
-        .map_err(bad_request)?;
+        .map_err(mutation_error)?;
     let tool_names: Vec<&str> = record.capabilities.iter().map(|t| t.name.as_str()).collect();
     let notice = format!(
         "Plugin `{}` updated (enabled={}, tools=[{}]).",
@@ -232,6 +240,7 @@ async fn patch_plugin(
 
 #[derive(Debug, Default, Deserialize)]
 struct DeleteScopeQuery {
+    expected_revision: Option<u64>,
     character_id: Option<String>,
 }
 
@@ -256,9 +265,9 @@ async fn delete_or_unregister_plugin(
         let is_global = rec.scope == PluginScope::Global;
         let removed = state
             .plugin_manager
-            .delete_plugin(&plugin_id)
+            .delete_at_revision(&plugin_id, query.expected_revision)
             .await
-            .map_err(bad_request)?;
+            .map_err(mutation_error)?;
         let notice = format!(
             "Plugin `{plugin_id}` removed (removed tools: [{}]).",
             removed.join(", ")

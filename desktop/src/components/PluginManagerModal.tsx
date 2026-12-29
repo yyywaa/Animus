@@ -56,7 +56,7 @@ interface PluginManagerModalProps {
   onReload: () => Promise<void>;
   onImportCapabilityPlugin: () => Promise<void>;
   onPatchPlugin: (id: string, patch: PluginPatch) => Promise<void>;
-  onDeletePlugin: (id: string) => Promise<void>;
+  onDeletePlugin: (id: string, revision?: number) => Promise<void>;
 }
 
 
@@ -356,7 +356,7 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
   async function handleToggle(rec: PluginRecord) {
     setBusyId(rec.id);
     try {
-      await onPatchPlugin(rec.id, { enabled: !rec.enabled });
+      await onPatchPlugin(rec.id, { expected_revision: rec.revision, enabled: !rec.enabled });
     } finally {
       setBusyId(null);
     }
@@ -365,7 +365,7 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
   async function handleCharacterScopeChange(rec: PluginRecord, nextScope: string) {
     setBusyId(rec.id);
     try {
-      await onPatchPlugin(rec.id, {
+      await onPatchPlugin(rec.id, { expected_revision: rec.revision,
         character_scope: nextScope.trim() ? nextScope.trim() : null,
       });
     } finally {
@@ -376,7 +376,7 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
   async function handleDelete(rec: PluginRecord) {
     setBusyId(rec.id);
     try {
-      await onDeletePlugin(rec.id);
+      await onDeletePlugin(rec.id, rec.revision);
     } finally {
       setBusyId(null);
     }
@@ -489,7 +489,7 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
                 record={rec}
                 locale={locale}
                 onRefresh={onRefresh}
-                onPatchPlugin={onPatchPlugin}
+                onPatchPlugin={(id, patch) => onPatchPlugin(id, { ...patch, expected_revision: rec.revision })}
               />
             ) : rec.auth_status ? (
               rec.auth_status.multi_account ? (
@@ -511,11 +511,11 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
                 <summary className="cursor-pointer py-1">{labels.permissions}</summary>
                 {!!rec.permission_schema?.length && <PluginPermissionsPanel
                   record={rec} schema={rec.permission_schema}
-                  onSave={(permissions) => onPatchPlugin(rec.id, { permissions })}
+                  onSave={(permissions) => onPatchPlugin(rec.id, { expected_revision: rec.revision, permissions })}
                 />}
                 {!!configSchema.length && <PluginSettingsForm
                   record={rec} schema={configSchema}
-                  onSave={(settings) => onPatchPlugin(rec.id, { settings })}
+                  onSave={(settings) => onPatchPlugin(rec.id, { expected_revision: rec.revision, settings })}
                 />}
               </details>
             ) : null}

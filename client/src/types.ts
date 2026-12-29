@@ -637,6 +637,7 @@ export interface PluginPermissionDecl {
 }
 
 export interface PluginRecord {
+  revision?: number;
   id: string;
   name: string;
   version: string;
@@ -711,6 +712,7 @@ export interface PluginsOverviewResponse {
 }
 
 export interface PluginPatch {
+  expected_revision?: number;
   enabled?: boolean;
   character_scope?: string | null;
   settings?: Record<string, unknown>;
