@@ -386,6 +386,8 @@ async fn verified_peer_completes_pq_ake_and_exchanges_encrypted_rpc_frames() {
     .await
     .unwrap();
 
+    terr_other_owner_plugin_check(&node_pc, &node_mac).await;
+
     // 1. Legacy ALPN animus/rpc/1 must be rejected (hard cutover).
     let raw_ep = Endpoint::builder(presets::Minimal)
         .relay_mode(RelayMode::Disabled)
@@ -1059,6 +1061,20 @@ async fn standard_device_of_owner_can_chat_but_rejected_on_admin_and_policy_muta
     let api_host = ApiState::new(paths_host, store_host.clone(), plugins_host, cfg_host)
         .with_llm_override(Arc::new(EchoLlm))
         .with_p2p(node_host.clone());
+
+    api_host.plugin_manager.reload_all().await;
+    let edit = RpcRequest::ClientCall {
+        action: "plugin_center".into(),
+        payload_json: json!({"method":"PATCH", "path":"/api/v1/plugins/qq",
+            "body":{"expected_revision":0, "enabled":false}}).to_string(),
+    };
+    let denied = node_phone.call_peer(node_host.endpoint_addr(), edit.clone()).await.unwrap();
+    assert!(matches!(denied, RpcResponse::Error {ref code, ..} if code == "forbidden"));
+    let edited = node_pc.call_peer(node_host.endpoint_addr(), edit.clone()).await.unwrap();
+    let RpcResponse::ClientJson {body_json} = edited else { panic!("owner edit failed: {edited:?}") };
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&body_json).unwrap()["plugin"]["revision"], 1);
+    let stale = node_pc.call_peer(node_host.endpoint_addr(), edit).await.unwrap();
+    assert!(matches!(stale, RpcResponse::Error {ref message, ..} if message.contains("revision conflict")));
 
     let char_uuid = Uuid::now_v7();
     vault_host.write().unwrap().put_dek(char_uuid, 1, [0x44; 32]).unwrap();
@@ -3261,4 +3277,11 @@ fn phone_rpc_scope_checks() {
         [PeerScope::ClientChat, PeerScope::FileReceive],
     ).unwrap();
     assert!(can_attach());
+}
+
+async fn terr_other_owner_plugin_check(caller: &P2pNode, target: &P2pNode) {
+    let response = caller.call_peer(target.endpoint_addr(), RpcRequest::ClientCall {
+        action: "plugin_center".into(), payload_json: "{}".into(),
+    }).await.unwrap();
+    assert!(matches!(response, RpcResponse::Error { ref code, .. } if code == "forbidden"), "{response:?}");
 }

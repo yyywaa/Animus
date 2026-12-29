@@ -39,6 +39,53 @@ pub fn router() -> Router<ApiState> {
         )
 }
 
+pub(super) async fn remote_plugin_auth(
+    state: &ApiState, device: &str, method: &str, path: &str, body: Value,
+) -> Result<Value, String> {
+    let parts = path.split('/').collect::<Vec<_>>();
+    let invalid = "forbidden: invalid plugin login request";
+    let check_flow = |id: &str| state.oauth.plugin_flow_on_device(id, device)
+        .then_some(()).ok_or(invalid);
+    let target = State(state.clone());
+    let result = match (method, parts.as_slice()) {
+        ("POST", ["start" | "credentials" | "disconnect"]) => {
+            let owner: OAuthOwner = serde_json::from_value(body["owner"].clone()).map_err(|_| invalid)?;
+            validate_plugin_id(owner.plugin_id().ok_or(invalid)?)?;
+            if body.get("spec").is_some() {
+                return Err(invalid.into());
+            }
+            match path {
+                "start" => start_oauth(target, HeaderMap::new(), Json(serde_json::from_value(body).map_err(|_| invalid)?)).await,
+                "credentials" => submit_credentials(target, Json(serde_json::from_value(body).map_err(|_| invalid)?)).await,
+                _ => disconnect_oauth(target, Json(DisconnectOAuthRequest { owner })).await,
+            }
+        }
+        ("GET", ["flows", id]) => {
+            check_flow(id)?;
+            get_oauth_flow_status(target, Path(id.to_string())).await
+        }
+        ("POST", ["flows", id, "cancel"]) => {
+            check_flow(id)?;
+            cancel_oauth_flow(target, Path(id.to_string())).await
+        }
+        ("POST", ["complete"]) => {
+            let req: ManualCompleteRequest = serde_json::from_value(body).map_err(|_| invalid)?;
+            check_flow(&req.flow_id)?;
+            complete_oauth_manual(target, Json(req)).await
+        }
+        ("GET", ["accounts", id]) => list_plugin_accounts(target, Path(id.to_string())).await,
+        ("PATCH", ["accounts", id, account, "default"]) =>
+            set_default_plugin_account(target, Path((id.to_string(), account.to_string()))).await,
+        _ => return Err(invalid.into()),
+    };
+    let Json(output) = result.map_err(|(_, error)| error.0["error"].as_str()
+        .unwrap_or("plugin login failed").to_owned())?;
+    if path == "start" {
+        state.oauth.bind_plugin_flow(output["flow_id"].as_str().ok_or(invalid)?, device)?;
+    }
+    Ok(output)
+}
+
 async fn chatgpt_status(State(state): State<ApiState>) -> Json<Value> {
     Json(state.oauth.chatgpt_status())
 }
@@ -687,6 +734,26 @@ for line in sys.stdin:
             assert_eq!(json!(result)["status"], "failed");
         }
         assert!(state.oauth.list_plugin_accounts("mail").is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn plugin_remote_login_uses_target_manifest_only() {
+        let root = temp_root("remote-mail");
+        let state = test_state(&root);
+        state.plugin_manager.reload_all().await;
+        let mut payload = json!({
+            "owner": {"kind":"plugin_account", "plugin_id":"mail", "account_id":"remote"},
+            "profile_id":"webhook_only",
+            "fields":{"email":"remote@example.org","signing_secret":"test-webhook-secret"}
+        });
+        let response = remote_plugin_auth(&state, "mac", "POST", "credentials", payload.clone()).await.unwrap();
+        assert!(!response.to_string().contains("test-webhook-secret"));
+        assert_eq!(state.oauth.list_plugin_accounts("mail").len(), 1);
+        payload["spec"] = json!({});
+        assert!(remote_plugin_auth(&state, "mac", "POST", "start", payload).await.is_err());
+        assert!(remote_plugin_auth(&state, "mac", "POST", "disconnect",
+            json!({"owner":{"kind":"provider","id":"chatgpt"}})).await.is_err());
         let _ = std::fs::remove_dir_all(root);
     }
 

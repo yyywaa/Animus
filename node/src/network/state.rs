@@ -2292,6 +2292,7 @@ impl ClientRpcHandler for ApiState {
                         _ => return Err("host did not acknowledge this input".into()),
                     }
                 }
+                "plugin_center" => super::routes_plugins::manage_local(self, &caller.device_id, payload).await?,
                 "get_node_info" => {
                     let cfg = self.config_snapshot();
                     let endpoint_id = self

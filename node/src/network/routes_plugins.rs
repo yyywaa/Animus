@@ -9,7 +9,8 @@ use iroh::{EndpointAddr, EndpointId};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::runtime::{PluginPatch, PluginRecord, PluginScope, PluginVisibility};
+use crate::runtime::{PluginPatch, PluginRecord, PluginScope};
+use animus_crypto::DeviceTrustTier;
 
 use super::p2p::{RpcRequest, RpcResponse};
 use super::state::ApiState;
@@ -18,6 +19,7 @@ pub fn router() -> Router<ApiState> {
     Router::new()
         .route("/api/v1/plugins", get(list_plugins))
         .route("/api/v1/plugins/qq/probe", post(probe_qq))
+        .route("/api/v1/plugins/center/{device}", post(manage_peer))
         .route("/api/v1/plugins/reload", post(reload_plugins))
         .route("/api/v1/plugins/import", post(import_plugin))
         .route(
@@ -46,77 +48,24 @@ async fn list_plugins(State(state): State<ApiState>) -> Json<Value> {
 
     if let Some(p2p) = &state.p2p {
         for peer in p2p.territory().list_devices() {
-            let target = peer.endpoint_addr.clone().or_else(|| {
-                peer.device_id
-                    .parse::<EndpointId>()
-                    .ok()
-                    .map(EndpointAddr::from)
-            });
-            let Some(addr) = target else {
-                nodes.push(json!({
-                    "device_id": peer.label,
-                    "label": peer.label,
-                    "peer_id": peer.device_id,
-                    "is_self": false,
-                    "online": false,
-                    "plugins": [],
-                }));
+            if peer.owner_user_id.as_deref().is_some_and(|owner| owner != p2p.identity().delegation.user_id) {
                 continue;
-            };
-
-            let resp = tokio::time::timeout(
-                Duration::from_secs(3),
-                p2p.call_peer(addr, RpcRequest::GetCapabilities),
-            )
-            .await;
-
-            match resp {
-                Ok(Ok(RpcResponse::Capabilities {
-                    device_id,
-                    plugins,
-                    ..
-                })) => {
-                    let mapped: Vec<Value> = plugins
-                        .into_iter()
-                        .map(|p| {
-                            let scope = match p.visibility {
-                                PluginVisibility::Global => "global",
-                                PluginVisibility::Node => "node",
-                            };
-                            json!({
-                                "id": p.plugin_id,
-                                "name": p.plugin_id,
-                                "version": "",
-                                "description": "",
-                                "scope": scope,
-                                "kind": if p.plugin_id.starts_with("core.") { "builtin" } else { "js" },
-                                "builtin": p.plugin_id.starts_with("core."),
-                                "enabled": true,
-                                "status": "loaded",
-                                "character_scope": p.character_scope,
-                                "capabilities": p.capabilities,
-                            })
-                        })
-                        .collect();
-                    nodes.push(json!({
-                        "device_id": device_id,
-                        "label": peer.label,
-                        "peer_id": peer.device_id,
-                        "is_self": false,
-                        "online": true,
-                        "plugins": mapped,
-                    }));
-                }
-                _ => {
-                    nodes.push(json!({
-                        "device_id": peer.label,
-                        "label": peer.label,
-                        "peer_id": peer.device_id,
-                        "is_self": false,
-                        "online": false,
-                        "plugins": [],
-                    }));
-                }
+            }
+            let read = json!({"method":"GET", "path":"/api/v1/plugins"});
+            let result = tokio::time::timeout(Duration::from_secs(3),
+                peer_request(&state, &peer.device_id, read)).await;
+            let confirmed = peer.owner_user_id.is_some();
+            match result {
+                Ok(Ok(view)) => nodes.push(json!({
+                    "device_id":view["device_id"], "label":peer.label, "peer_id":peer.device_id,
+                    "is_self":false, "online":true, "plugins":view["plugins"],
+                })),
+                Ok(Err((StatusCode::FORBIDDEN, _))) => continue,
+                _ if confirmed => nodes.push(json!({
+                    "device_id":peer.device_id, "label":peer.label, "peer_id":peer.device_id,
+                    "is_self":false, "online":false, "plugins":[],
+                })),
+                _ => continue,
             }
         }
     }
@@ -127,6 +76,64 @@ async fn list_plugins(State(state): State<ApiState>) -> Json<Value> {
         "global": global,
         "nodes": nodes,
     }))
+}
+
+type ManagementError = (StatusCode, Json<Value>);
+
+async fn manage_peer(
+    State(state): State<ApiState>, Path(device): Path<String>, Json(request): Json<Value>,
+) -> Result<Json<Value>, ManagementError> {
+    peer_request(&state, &device, request).await.map(Json)
+}
+
+async fn peer_request(state: &ApiState, device: &str, request: Value) -> Result<Value, ManagementError> {
+    let denied = || (StatusCode::FORBIDDEN, Json(json!({"error":"Device management denied"})));
+    let p2p = state.p2p.as_ref().ok_or_else(denied)?;
+    let peer = p2p.territory().resolve_device(device).filter(|p| p.device_id == device).ok_or_else(denied)?;
+    let target = peer.endpoint_addr.or_else(|| device.parse::<EndpointId>().ok().map(EndpointAddr::from))
+        .filter(|addr| addr.id.to_string() == device).ok_or_else(denied)?;
+    let local = &p2p.identity().delegation;
+    let response = p2p.call_verified(target, |remote| {
+        if local.user_id != remote.user_id || remote.tier != DeviceTrustTier::FullTerritory
+            || local.tier != DeviceTrustTier::FullTerritory
+        {
+            return Err("forbidden".into());
+        }
+        Ok(RpcRequest::ClientCall { action: "plugin_center".into(), payload_json: request.to_string() })
+    }).await;
+    match response {
+        Ok(RpcResponse::ClientJson {body_json}) => serde_json::from_str(&body_json)
+            .map_err(|_| internal_err("Invalid plugin response".into())),
+        Ok(RpcResponse::Error {code, ..}) if code == "forbidden" => Err(denied()),
+        Ok(RpcResponse::Error {message, ..}) => Err(mutation_error(message)),
+        Err(message) if message == "forbidden" => Err(denied()),
+        _ => Err((StatusCode::BAD_GATEWAY, Json(json!({"error":"Device unavailable. Refresh to verify changes."})))),
+    }
+}
+
+// The peer can only address these plugin operations. Never dispatch through the full API router.
+pub(super) async fn manage_local(state: &ApiState, device: &str, request: Value) -> Result<Value, String> {
+    let method = request["method"].as_str().unwrap_or("");
+    let path = request["path"].as_str().unwrap_or("");
+    let body = &request["body"];
+    if let Some(operation) = path.strip_prefix("/api/v1/oauth/") {
+        return super::routes_oauth::remote_plugin_auth(state, device, method, operation, body.clone()).await;
+    }
+    let plugin_id = path.strip_prefix("/api/v1/plugins/").unwrap_or("");
+    let result = match (method, path) {
+        ("GET", "/api/v1/plugins") => return Ok(json!({
+            "device_id":state.config_snapshot().device_id, "plugins":state.plugin_manager.list_plugins()
+        })),
+        ("PATCH", _) if !plugin_id.is_empty() && body["expected_revision"].is_u64() => {
+            let patch = serde_json::from_value(body.clone()).map_err(|_| "invalid plugin edit")?;
+            patch_plugin(State(state.clone()), Path(plugin_id.to_owned()), Json(patch)).await
+        }
+        ("POST", "/api/v1/plugins/qq/probe") => probe_qq(Json(body.clone())).await,
+        ("POST", "/api/v1/plugins/reload") => Ok(reload_plugins(State(state.clone())).await),
+        _ => return Err("forbidden: unsupported plugin operation".into()),
+    };
+    result.map(|value| value.0)
+        .map_err(|(_, error)| error.0["error"].as_str().unwrap_or("plugin error").to_owned())
 }
 
 async fn reload_plugins(State(state): State<ApiState>) -> Json<Value> {

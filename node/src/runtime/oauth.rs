@@ -570,6 +570,7 @@ struct OAuthTokensFile {
 
 #[derive(Debug, Clone)]
 struct PendingFlow {
+    initiating_device: Option<String>,
     flow_id: String,
     owner: OAuthOwner,
     spec: OAuthSpec,
@@ -906,6 +907,19 @@ impl OAuthManager {
         Ok(target)
     }
 
+    pub(crate) fn bind_plugin_flow(&self, flow_id: &str, device: &str) -> Result<(), String> {
+        let mut guard = self.flows.write().map_err(|_| "OAuth flow lock unavailable")?;
+        let flow = guard.get_mut(flow_id).ok_or("Unknown login flow")?;
+        flow.initiating_device = Some(device.into());
+        Ok(())
+    }
+
+    pub(crate) fn plugin_flow_on_device(&self, flow_id: &str, device: &str) -> bool {
+        self.flows.read().is_ok_and(|flows| flows.get(flow_id).is_some_and(|flow| {
+            flow.owner.plugin_id().is_some() && flow.initiating_device.as_deref() == Some(device)
+        }))
+    }
+
     pub fn flow_status(&self, flow_id: &str) -> Option<OAuthFlowStatusView> {
         let mut guard = self.flows.write().ok()?;
         let flow = guard.get_mut(flow_id)?;
@@ -1019,6 +1033,7 @@ impl OAuthManager {
                 let flow_id = Uuid::new_v4().to_string();
 
                 let pending = PendingFlow {
+                    initiating_device: None,
                     flow_id: flow_id.clone(),
                     owner,
                     spec,
@@ -1119,6 +1134,7 @@ impl OAuthManager {
 
                 let flow_id = Uuid::new_v4().to_string();
                 let pending = PendingFlow {
+                    initiating_device: None,
                     flow_id: flow_id.clone(),
                     owner: owner.clone(),
                     spec: spec.clone(),
@@ -1259,6 +1275,7 @@ impl OAuthManager {
             flows.insert(
                 flow_id.clone(),
                 PendingFlow {
+                    initiating_device: None,
                     flow_id: flow_id.clone(),
                     owner: owner.clone(),
                     spec: spec.clone(),
