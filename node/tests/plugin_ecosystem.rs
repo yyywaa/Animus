@@ -1089,3 +1089,87 @@ async fn plugin_center_rejects_other_actors_before_command() {
     assert!(registry.invoke("sample.send", json!({}), Some(actor.clone())).await.is_err());
     assert_eq!(registry.invoke("sample.read", json!({}), Some(actor)).await.unwrap(), true);
 }
+
+#[tokio::test]
+async fn plugin_account_isolation_filters_enumeration_and_injects_selected_account() {
+    use animus_node::runtime::{OAuthManager, OAuthOwner, OAuthTokenRecord};
+    use std::collections::BTreeMap;
+
+    let dir = TempDir::new("plugin-account-isolation");
+    let registry = PluginRegistry::new();
+    let oauth = OAuthManager::new(&dir.path);
+    let manager = PluginManager::with_oauth(
+        &dir.path,
+        registry.clone(),
+        SecurityGuardrails::default_for_data_dir(Some(&dir.path), &[], None, false),
+        oauth.clone(),
+    );
+    let source = manager.plugins_dir().join("mail");
+    fs::create_dir_all(&source).unwrap();
+    fs::write(source.join("manifest.json"), json!({
+        "id": "mail", "name": "Mail", "kind": "command",
+        "command": ["python3", "echo.py"],
+        "capabilities": [
+            {"name": "mail.list_accounts"},
+            {"name": "mail.list_folders"},
+            {"name": "mail.send_email"}
+        ],
+        "tool_permissions": {"list_accounts": "read", "list_folders": "read", "send_email": "send"}
+    }).to_string()).unwrap();
+    fs::write(source.join("echo.py"),
+        "import json, sys\nreq = json.load(sys.stdin)\nprint(json.dumps(req['args']))\n").unwrap();
+    let token = |email: &str| OAuthTokenRecord {
+        access_token: format!("token-{email}"),
+        refresh_token: None, id_token: None, token_type: "Bearer".into(), expires_at: None,
+        granted_scopes: Vec::new(),
+        metadata: [("email".to_string(), email.to_string())].into(),
+        secrets: BTreeMap::new(), profile_id: None, is_default: false,
+    };
+    for (alias, email) in [("cloudra", "cloudra@example.org"), ("other", "other@example.org")] {
+        oauth.store_token(&OAuthOwner::PluginAccount {
+            plugin_id: "mail".into(), account_id: alias.into(),
+        }, token(email)).unwrap();
+    }
+    manager.reload_all().await;
+    let cloudra = Uuid::now_v7().to_string();
+    let xiaoming = Uuid::now_v7().to_string();
+    manager.patch_plugin("mail", serde_json::from_value(json!({
+        "expected_revision": 0,
+        "permissions": {"read": true, "send": true},
+        "access": {
+            "accounts": [
+                {"local_account_id": "cloudra", "enabled": true,
+                 "account": {"id": "cloudra@example.org", "label": "Cloudra", "devices": [],
+                             "grants": {cloudra.clone(): ["read", "send"]}}},
+                {"local_account_id": "other", "enabled": true,
+                 "account": {"id": "other@example.org", "label": "Other", "devices": [],
+                             "grants": {xiaoming.clone(): ["read"]}}}
+            ],
+            "device_grants": {}
+        }
+    })).unwrap()).await.unwrap();
+
+    let visible = registry.invoke("mail.list_accounts", json!({}), Some(cloudra.clone())).await.unwrap();
+    assert_eq!(visible["accounts"].as_array().unwrap().len(), 1, "{visible}");
+    assert_eq!(visible["accounts"][0]["account_id"], "cloudra");
+    let stranger = Uuid::now_v7().to_string();
+    assert_eq!(
+        registry.invoke("mail.list_accounts", json!({}), Some(stranger)).await.unwrap()["accounts"],
+        json!([]),
+        "an unrelated role discovers no accounts"
+    );
+    // Forged account parameter and operation without a grant never reach the process.
+    assert!(registry.invoke("mail.list_folders", json!({"account": "other"}), Some(cloudra.clone())).await.is_err());
+    assert!(registry.invoke("mail.send_email", json!({"account": "cloudra"}), Some(xiaoming.clone())).await.is_err());
+    // The host injects the locally selected account instead of relying on a process default.
+    let folders = registry.invoke("mail.list_folders", json!({}), Some(cloudra.clone())).await.unwrap();
+    assert_eq!(folders["account"], "cloudra");
+    let other_folders = registry.invoke("mail.list_folders", json!({}), Some(xiaoming.clone())).await.unwrap();
+    assert_eq!(other_folders["account"], "other");
+    let (a, b) = tokio::join!(
+        registry.invoke("mail.list_folders", json!({}), Some(cloudra.clone())),
+        registry.invoke("mail.list_folders", json!({}), Some(xiaoming.clone())),
+    );
+    assert_eq!(a.unwrap()["account"], "cloudra");
+    assert_eq!(b.unwrap()["account"], "other");
+}
