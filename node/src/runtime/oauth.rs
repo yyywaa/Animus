@@ -9,6 +9,7 @@
 //! - Single-flight per-owner token refresh lock to protect rotating refresh tokens.
 
 pub mod chatgpt;
+pub mod qr;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
