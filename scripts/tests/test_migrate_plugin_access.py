@@ -66,6 +66,28 @@ class MigratePluginAccessTest(unittest.TestCase):
         backups = list(self.root.glob("plugins.json.pre-access-*.bak"))
         self.assertEqual(len(backups), 1)
 
+    def test_creates_plugins_json_when_missing(self):
+        import sys
+        root = self.root
+        (root / "plugins.json").unlink()
+        # local plugin dir with no persisted config must still be migrated
+        (root / "plugins" / "localonly").mkdir()
+        (root / "plugins" / "localonly" / "manifest.json").write_text(json.dumps({
+            "id": "localonly", "permissions": [], "tool_permissions": {},
+            "capabilities": [{"name": "localonly.ping"}]}))
+        original = sys.argv
+        try:
+            sys.argv = ["migrate_plugin_access.py", "--data-dir", str(root), "--apply"]
+            migrate.main()
+        finally:
+            sys.argv = original
+        doc = json.loads((root / "plugins.json").read_text())["plugins"]
+        self.assertTrue(doc["localonly"]["enabled"])
+        self.assertEqual(doc["localonly"]["access"]["device_grants"],
+                         {"uuid-alice": ["use"], "uuid-bob": ["use"]})
+        self.assertEqual(doc["mail"]["access"]["accounts"][0]["account"]["id"],
+                         "work@example.org")
+
     def test_second_run_is_noop(self):
         import sys
         for _ in range(2):

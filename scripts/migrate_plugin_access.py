@@ -162,14 +162,31 @@ def main():
     args = parser.parse_args()
     root = Path(args.data_dir).expanduser()
     plugins_path = root / "plugins.json"
-    if not plugins_path.is_file():
-        raise SystemExit(f"plugins.json not found under {root}")
-    plugins_doc = load_json(plugins_path)
+    plugins_doc = load_json(plugins_path) if plugins_path.is_file() else {"plugins": {}}
+    plugins = plugins_doc.setdefault("plugins", {})
+    # A node may have local/bundled plugin directories without a persisted
+    # plugins.json yet (default enabled for local, disabled for bundled).
+    for sub, enabled_default in (("plugins", True), ("bundled-plugins", False)):
+        base = root / sub
+        if not base.is_dir():
+            continue
+        for folder in sorted(base.iterdir()):
+            manifest_path = folder / "manifest.json"
+            if not manifest_path.is_file():
+                continue
+            manifest = load_json(manifest_path)
+            plugin_id = manifest.get("id") or folder.name
+            if plugin_id not in plugins:
+                plugins[plugin_id] = {
+                    "enabled": enabled_default,
+                    "character_scope": None,
+                    "settings": {},
+                    "permissions": {},
+                }
     tokens = (load_json(root / "oauth_tokens.json").get("tokens") or {}) if (root / "oauth_tokens.json").is_file() else {}
     chars = characters(root)
     config = load_json(root / "config.json") if (root / "config.json").is_file() else {}
     key = device_key(root, config)
-    plugins = plugins_doc.get("plugins") or {}
     changed = []
     for plugin_id, cfg in sorted(plugins.items()):
         cfg["_id"] = plugin_id
@@ -184,12 +201,15 @@ def main():
     if args.apply and not args.dry_run:
         stamp = time.strftime("%Y%m%d-%H%M%S")
         backup = plugins_path.with_name(f"plugins.json.pre-access-{stamp}.bak")
-        shutil.copy2(plugins_path, backup)
+        if plugins_path.is_file():
+            shutil.copy2(plugins_path, backup)
+        else:
+            backup = None
         tmp = plugins_path.with_name(f".plugins.json.tmp-{os.getpid()}")
         tmp.write_text(json.dumps(plugins_doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         os.chmod(tmp, 0o600)
         os.replace(tmp, plugins_path)
-        print(f"updated {len(changed)} plugins; backup={backup}")
+        print(f"updated {len(changed)} plugins; backup={backup or 'none (new file)'}")
     else:
         print(f"dry run: would update {len(changed)} plugins")
 
