@@ -867,8 +867,10 @@ async fn qq_cold_start_rechecks_registration_before_dispatch() {
             signature: String::new(),
         },
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../plugins/qq"),
+        dir.path.join("plugin-data/qq"),
         vec!["python3".into(), "server.py".into()],
         json!({"endpoint":"http://127.0.0.1:1","managed":false,"token":"test"}),
+        None,
         SecurityGuardrails::default_for_data_dir(Some(&dir.path), &[], None, false),
         Some(5000),
     ).unwrap();
@@ -881,4 +883,97 @@ async fn qq_cold_start_rechecks_registration_before_dispatch() {
     let err = first.unwrap_err();
     assert!(err.contains("Nothing sent"), "{err}");
     assert!(concurrent.unwrap_err().contains("QQ busy"));
+}
+
+#[tokio::test]
+async fn command_plugin_receives_current_auth_and_plugin_data_dir() {
+    use animus_node::runtime::{
+        OAuthManager, OAuthOwner, OAuthTokenRecord,
+    };
+
+    let dir = TempDir::new("plugin-auth");
+    let registry = PluginRegistry::new();
+    let oauth = OAuthManager::new(&dir.path);
+    let manager = PluginManager::with_oauth(
+        &dir.path,
+        registry.clone(),
+        SecurityGuardrails::default_for_data_dir(Some(&dir.path), &[], None, false),
+        oauth.clone(),
+    );
+    let plugin_dir = manager.plugins_dir().join("demo.auth");
+    fs::create_dir_all(&plugin_dir).unwrap();
+    fs::write(
+        plugin_dir.join("manifest.json"),
+        serde_json::to_string_pretty(&json!({
+            "schema_version": 1,
+            "id": "demo.auth",
+            "name": "Auth Demo",
+            "scope": "node",
+            "kind": "command",
+            "command": ["python3", "run.py"],
+            "auth": {
+                "kind": "qr",
+                "provider_label": "Demo",
+                "flow": "qr",
+                "login_command": ["python3", "login.py"],
+                "fields": []
+            },
+            "capabilities": [{
+                "name": "demo.auth.check",
+                "signature": "{} -> object",
+                "description": "Returns current auth and data dir."
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        plugin_dir.join("run.py"),
+        "import json, os, sys\nreq = json.load(sys.stdin)\nprint(json.dumps({'auth': req.get('auth'), 'data_dir': os.environ.get('ANIMUS_PLUGIN_DATA_DIR')}))\n",
+    )
+    .unwrap();
+    let owner = OAuthOwner::Plugin("demo.auth".into());
+    let make_record = |token: &str| OAuthTokenRecord {
+        access_token: token.into(),
+        refresh_token: None,
+        id_token: None,
+        token_type: "Bearer".into(),
+        expires_at: None,
+        granted_scopes: Vec::new(),
+        metadata: [("endpoint".into(), "http://127.0.0.1:3000".into())].into(),
+        secrets: [("sign_token".into(), "hidden".into())].into(),
+        profile_id: None,
+        is_default: false,
+    };
+    oauth.store_token(&owner, make_record("tok-1")).unwrap();
+    let summary = manager.reload_all().await;
+    assert!(summary.errors.is_empty(), "{:?}", summary.errors);
+
+    let out = registry
+        .invoke("demo.auth.check", json!({}), None)
+        .await
+        .unwrap();
+    assert_eq!(out["auth"]["access_token"], "tok-1");
+    assert_eq!(out["auth"]["metadata"]["endpoint"], "http://127.0.0.1:3000");
+    assert!(out["auth"].get("secrets").is_none());
+    assert!(!out.to_string().contains("hidden"));
+    assert_eq!(
+        out["data_dir"].as_str().unwrap(),
+        manager.plugin_data_dir("demo.auth").to_string_lossy()
+    );
+    assert!(manager.plugin_data_dir("demo.auth").is_dir());
+
+    oauth.store_token(&owner, make_record("tok-2")).unwrap();
+    let out = registry
+        .invoke("demo.auth.check", json!({}), None)
+        .await
+        .unwrap();
+    assert_eq!(out["auth"]["access_token"], "tok-2");
+
+    oauth.disconnect(&owner).unwrap();
+    let out = registry
+        .invoke("demo.auth.check", json!({}), None)
+        .await
+        .unwrap();
+    assert!(out["auth"].is_null());
 }

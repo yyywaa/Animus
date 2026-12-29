@@ -1,9 +1,14 @@
+import base64
+import contextlib
+import hashlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import unittest
@@ -11,9 +16,13 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from unittest.mock import patch
 
 ROOT = Path(__file__).parent
+sys.path.insert(0, str(ROOT))
 spec = importlib.util.spec_from_file_location("qq_plugin", ROOT / "server.py")
 qq = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(qq)
+rt_spec = importlib.util.spec_from_file_location("qq_runtime", ROOT / "milky_runtime.py")
+rt = importlib.util.module_from_spec(rt_spec)
+rt_spec.loader.exec_module(rt)
 
 
 class Gateway(BaseHTTPRequestHandler):
@@ -88,9 +97,11 @@ class TestQQ(unittest.TestCase):
         self.assertFalse(self.api.calls)
 
     def test_stop_failure_preserves_receipt(self):
-        with patch.dict(qq.settings, self.config), patch.dict(os.environ), \
-                patch("subprocess.run", side_effect=[None, subprocess.TimeoutExpired("stop", 8)]), \
-                patch("builtins.open", return_value=tempfile.TemporaryFile()), \
+        with tempfile.TemporaryDirectory() as temp, patch.dict(qq.settings, self.config), \
+                patch.dict(os.environ, {"ANIMUS_PLUGIN_DATA_DIR": temp}), \
+                patch.object(qq.milky_runtime, "runtime_lock", return_value=contextlib.nullcontext()), \
+                patch.object(qq.milky_runtime, "launch_yogurt", return_value=object()), \
+                patch.object(qq.milky_runtime, "stop_process", side_effect=subprocess.TimeoutExpired("stop", 4)), \
                 patch.object(qq, "milky", return_value={}), \
                 patch.object(qq, "dispatch", return_value={"sent": 13}) as send:
             result = qq.managed_call("reply", {}, "hello")
@@ -100,13 +111,58 @@ class TestQQ(unittest.TestCase):
 
     def test_managed_shutdown_on_failure(self):
         with tempfile.TemporaryDirectory() as temp, patch.dict(qq.settings, self.config), \
-                patch.dict(os.environ), patch("subprocess.run") as run, \
-                patch("builtins.open", return_value=tempfile.TemporaryFile(dir=temp)), \
+                patch.dict(os.environ, {"ANIMUS_PLUGIN_DATA_DIR": temp}), \
+                patch.object(qq.milky_runtime, "runtime_lock", return_value=contextlib.nullcontext()), \
+                patch.object(qq.milky_runtime, "launch_yogurt", return_value=object()), \
+                patch.object(qq.milky_runtime, "stop_process") as stop, \
                 patch.object(qq, "milky", return_value={}), \
                 patch.object(qq, "dispatch", side_effect=qq.Failure("delivery unknown")):
             with self.assertRaisesRegex(qq.Failure, "delivery unknown"):
                 qq.managed_call("reply", {}, "hello")
-            self.assertEqual([c.args[0][2] for c in run.call_args_list], ["start", "stop"])
+            stop.assert_called_once()
+
+    def test_builtin_mode_requires_auth(self):
+        req = {
+            "tool": "qq.contacts",
+            "args": {"scene": "friend"},
+            "settings": {"managed": True, "sign_api_url": "https://sign.lagrangecore.org/"},
+        }
+        p = subprocess.run(
+            [sys.executable, ROOT / "server.py"],
+            input=json.dumps(req),
+            text=True,
+            capture_output=True,
+            timeout=5,
+        )
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("not connected", p.stderr)
+        self.assertNotIn("test-token", p.stdout + p.stderr)
+
+    def test_builtin_mode_reads_auth_and_uses_runtime(self):
+        with tempfile.TemporaryDirectory() as temp, \
+                patch.dict(os.environ, {"ANIMUS_PLUGIN_DATA_DIR": temp}), \
+                patch.object(qq, "settings", {}), \
+                patch.object(qq.milky_runtime, "runtime_lock", return_value=contextlib.nullcontext()), \
+                patch.object(qq.milky_runtime, "launch_yogurt", return_value=object()) as launch, \
+                patch.object(qq.milky_runtime, "stop_process") as stop, \
+                patch.object(qq, "authorize"), \
+                patch.object(qq, "milky", side_effect=[{"uin": 7}, {"friends": [{"user_id": 7, "nickname": "Alice"}]}]) as milky:
+            qq.configure({
+                "tool": "qq.contacts",
+                "args": {"scene": "friend"},
+                "settings": {"managed": True, "sign_api_url": "https://sign.lagrangecore.org/"},
+                "auth": {
+                    "access_token": "milky-token",
+                    "metadata": {"endpoint": "http://127.0.0.1:3000"},
+                },
+            })
+            out = qq.invoke("contacts", {"scene": "friend"})
+            self.assertEqual(out["items"], [{"user_id": 7, "nickname": "Alice"}])
+            self.assertEqual(qq.settings["endpoint"], "http://127.0.0.1:3000")
+            self.assertEqual(qq.settings["token"], "milky-token")
+            self.assertEqual(milky.call_args_list[0].args[0], "get_login_info")
+            launch.assert_called_once()
+            stop.assert_called_once()
 
     @unittest.skipUnless(importlib.util.find_spec("qzone_sdk"), "optional Qzone SDK")
     def test_space_uses_only_selected_author(self):
@@ -119,6 +175,193 @@ class TestQQ(unittest.TestCase):
             result = asyncio.run(qq.space("comment", {"author": 42, "tid": "abc"}, "hello"))
             self.assertEqual(result["commented"], "abc")
             comment.assert_awaited_once_with("42", "42_abc__1", "hello")
+
+
+class TestRuntime(unittest.TestCase):
+    def test_runtime_platform_mapping_and_unsupported(self):
+        self.assertEqual(rt.detect_platform("Linux", "x86_64"), "linux-x64")
+        self.assertEqual(rt.detect_platform("Linux", "aarch64"), "linux-arm64")
+        self.assertEqual(rt.detect_platform("Darwin", "arm64"), "darwin-arm64")
+        self.assertEqual(rt.detect_platform("Windows", "AMD64"), "win32-x64")
+        with self.assertRaises(RuntimeError):
+            rt.detect_platform("Darwin", "x86_64")
+
+    def test_runtime_config_defaults_merge_and_mode(self):
+        with tempfile.TemporaryDirectory() as d:
+            conf = rt.ensure_config(Path(d), {"uin": "10001", "sign_token": "sign"}, {})
+            self.assertEqual(conf["milky"]["http"]["host"], "127.0.0.1")
+            self.assertEqual(conf["protocol"]["os"], "Linux")
+            self.assertEqual(conf["protocol"]["version"], "46494")
+            self.assertEqual(conf["protocol"]["signApiUrl"], "https://sign.lagrangecore.org/")
+            self.assertEqual(conf["protocol"]["uin"], 10001)
+            self.assertEqual(conf["protocol"]["pcLagrangeSignToken"], "sign")
+            self.assertTrue(conf["protocol"]["autoRenewSession"])
+            self.assertTrue(conf["milky"]["http"]["accessToken"])
+            self.assertTrue(conf["milky"]["http"]["port"])
+            self.assertTrue((Path(d) / "config.json").exists())
+            self.assertEqual((Path(d) / "config.json").stat().st_mode & 0o777, 0o600)
+            with self.assertRaises(RuntimeError):
+                rt.ensure_config(Path(d), {"uin": "abc", "sign_token": "sign"}, {})
+
+    def test_runtime_downloads_and_verifies_package(self):
+        payload = b"#!/bin/sh\necho fake\n"
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as archive:
+            info = tarfile.TarInfo("package/yogurt.kexe")
+            info.size = len(payload)
+            info.mode = 0o755
+            archive.addfile(info, io.BytesIO(payload))
+        tarball = buf.getvalue()
+
+        class Registry(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                if self.path.endswith(".tgz"):
+                    body = self.server.tarball
+                    content_type = "application/gzip"
+                else:
+                    body = json.dumps({
+                        "dist": {
+                            "tarball": f"http://127.0.0.1:{self.server.server_port}/pkg.tgz",
+                            "integrity": self.server.integrity,
+                        }
+                    }).encode()
+                    content_type = "application/json"
+                self.send_response(200)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = HTTPServer(("127.0.0.1", 0), Registry)
+        server.tarball = tarball
+        server.integrity = "sha512-" + base64.b64encode(hashlib.sha512(tarball).digest()).decode()
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        base = f"http://127.0.0.1:{server.server_port}"
+        with tempfile.TemporaryDirectory() as d:
+            path = rt.ensure_yogurt(Path(d), registry=base)
+            self.assertEqual(path, rt.binary_path(Path(d)))
+            self.assertTrue(os.access(path, os.X_OK))
+            self.assertEqual(path.read_bytes(), payload)
+        server.integrity = "sha512-" + base64.b64encode(hashlib.sha512(b"bad").digest()).decode()
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaises(RuntimeError):
+                rt.ensure_yogurt(Path(d), registry=base)
+            self.assertFalse(rt.binary_path(Path(d)).exists())
+
+    def test_runtime_lock_rejects_second_holder(self):
+        with tempfile.TemporaryDirectory() as d:
+            result = []
+
+            def hold():
+                try:
+                    with rt.runtime_lock(Path(d)):
+                        result.append("acquired")
+                except RuntimeError:
+                    result.append("busy")
+
+            with rt.runtime_lock(Path(d)):
+                thread = threading.Thread(target=hold)
+                thread.start()
+                thread.join(2)
+            self.assertEqual(result, ["busy"])
+
+
+    def test_login_command_emits_qr_and_done_and_logout_cleans(self):
+        fake = f"""#!{sys.executable}
+import json, pathlib, threading, time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+config = json.loads(pathlib.Path("config.json").read_text())
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        if self.path != "/api/get_login_info" or self.headers.get("Authorization") != "Bearer " + config["milky"]["http"]["accessToken"]:
+            self.send_error(401)
+            return
+        body = json.dumps({{"status": "ok", "retcode": 0, "data": {{"uin": config["protocol"]["uin"]}}}}).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+server = HTTPServer(("127.0.0.1", config["milky"]["http"]["port"]), Handler)
+threading.Thread(target=server.serve_forever, daemon=True).start()
+print("https://example.test/qr", flush=True)
+pathlib.Path("session-store.json").write_text("{{}}")
+while True:
+    time.sleep(0.1)
+"""
+        with tempfile.TemporaryDirectory() as d:
+            data_dir = Path(d)
+            exe = rt.binary_path(data_dir)
+            exe.parent.mkdir(parents=True, exist_ok=True)
+            exe.write_text(fake)
+            exe.chmod(0o755)
+            env = dict(os.environ, ANIMUS_PLUGIN_DATA_DIR=str(data_dir))
+            proc = subprocess.Popen(
+                [sys.executable, str(ROOT / "login.py")],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env,
+            )
+            events = []
+            errors = []
+
+            def read_events():
+                try:
+                    for line in proc.stdout:
+                        if line.strip():
+                            events.append(json.loads(line))
+                except Exception as exc:
+                    errors.append(str(exc))
+
+            reader = threading.Thread(target=read_events)
+            reader.start()
+            proc.stdin.write(json.dumps({
+                "fields": {"uin": "10001", "sign_token": "sign"},
+                "settings": {},
+            }) + "\n")
+            proc.stdin.flush()
+            reader.join(15)
+            if reader.is_alive():
+                proc.kill()
+                proc.wait(timeout=5)
+                self.fail(f"login command timed out; events={events} stderr={proc.stderr.read()}")
+            proc.stdin.close()
+            proc.wait(timeout=5)
+            stderr = proc.stderr.read()
+            proc.stdout.close()
+            proc.stderr.close()
+            self.assertEqual(errors, [])
+            self.assertEqual(proc.returncode, 0, stderr)
+            self.assertIn("qr", [event.get("type") for event in events])
+            done = next(event for event in events if event.get("type") == "done")
+            self.assertEqual(done["metadata"]["account_hint"], "10001")
+            self.assertEqual(done["metadata"]["endpoint"], done["metadata"]["endpoint"])
+            self.assertTrue(done["access_token"])
+            self.assertTrue((data_dir / "config.json").exists())
+            self.assertTrue((data_dir / "session-store.json").exists())
+            (data_dir / "qrcode.png").write_bytes(b"png")
+            logout = subprocess.run(
+                [sys.executable, str(ROOT / "login.py"), "logout"],
+                input="",
+                text=True,
+                capture_output=True,
+                env=env,
+                timeout=10,
+            )
+            self.assertEqual(logout.returncode, 0, logout.stderr)
+            self.assertFalse((data_dir / "config.json").exists())
+            self.assertFalse((data_dir / "session-store.json").exists())
+            self.assertFalse((data_dir / "qrcode.png").exists())
+            self.assertTrue(exe.exists())
 
 
 if __name__ == "__main__":

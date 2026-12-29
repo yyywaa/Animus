@@ -9,8 +9,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::runtime::oauth::{
-    OAuthOwner, OAuthResolvedCredentials, OAuthSpec, OAuthTokenRecord, validate_account_id,
-    verify_credentials_command,
+    OAuthFlowKind, OAuthOwner, OAuthResolvedCredentials, OAuthSpec, OAuthTokenRecord,
+    validate_account_id, verify_credentials_command,
 };
 use crate::runtime::plugin_loader::validate_plugin_id;
 
@@ -23,6 +23,10 @@ pub fn router() -> Router<ApiState> {
         .route("/api/v1/oauth/start", post(start_oauth))
         .route("/api/v1/oauth/complete", post(complete_oauth_manual))
         .route("/api/v1/oauth/flows/{flow_id}", get(get_oauth_flow_status))
+        .route(
+            "/api/v1/oauth/flows/{flow_id}/cancel",
+            post(cancel_oauth_flow),
+        )
         .route("/api/v1/oauth/disconnect", post(disconnect_oauth))
         .route("/api/v1/oauth/credentials", post(submit_credentials))
         .route(
@@ -68,6 +72,8 @@ struct StartOAuthRequest {
     client_id: Option<String>,
     #[serde(default)]
     client_secret: Option<String>,
+    #[serde(default)]
+    fields: BTreeMap<String, String>,
 }
 
 async fn start_oauth(
@@ -91,6 +97,40 @@ async fn start_oauth(
             let spec = base_spec
                 .resolve_profile(req.profile_id.as_deref())
                 .map_err(bad_request)?;
+            if spec.flow == OAuthFlowKind::Qr {
+                let OAuthOwner::Plugin(plugin_id) = &req.owner else {
+                    return Err(bad_request(
+                        "QR auth is only supported for single-account plugins".into(),
+                    ));
+                };
+                let plugin_dir = state.plugin_manager.plugin_dir(plugin_id);
+                let data_dir = state
+                    .plugin_manager
+                    .ensure_plugin_data_dir(plugin_id)
+                    .map_err(bad_request)?;
+                let settings = state
+                    .plugin_manager
+                    .list_plugins()
+                    .into_iter()
+                    .find(|p| p.id == *plugin_id)
+                    .map(|p| p.settings)
+                    .unwrap_or_else(|| json!({}));
+                let started = state
+                    .oauth
+                    .start_qr_flow(
+                        req.owner.clone(),
+                        spec,
+                        req.fields,
+                        plugin_dir,
+                        data_dir,
+                        settings,
+                    )
+                    .await
+                    .map_err(bad_request)?;
+                return Ok(Json(
+                    serde_json::to_value(started).unwrap_or_else(|_| json!({})),
+                ));
+            }
             let client_id = req
                 .client_id
                 .filter(|s| !s.trim().is_empty())
@@ -242,7 +282,25 @@ async fn get_oauth_flow_status(
         .oauth
         .flow_status(&flow_id)
         .ok_or_else(|| (StatusCode::NOT_FOUND, Json(json!({ "error": "OAuth flow not found" }))))?;
+    if view.status == crate::runtime::oauth::OAuthFlowStatusKind::Completed
+        && view.owner.plugin_id().is_some()
+    {
+        let _ = state.plugin_manager.reload_all().await;
+    }
     Ok(Json(serde_json::to_value(view).unwrap_or_else(|_| json!({}))))
+}
+
+async fn cancel_oauth_flow(
+    State(state): State<ApiState>,
+    Path(flow_id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    match state.oauth.cancel_flow(&flow_id) {
+        Ok(()) => Ok(Json(json!({ "ok": true }))),
+        Err(err) if err == "OAuth flow not found" => {
+            Err((StatusCode::NOT_FOUND, Json(json!({ "error": err }))))
+        }
+        Err(err) => Err(bad_request(err)),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -365,6 +423,34 @@ async fn disconnect_oauth(
     State(state): State<ApiState>,
     Json(req): Json<DisconnectOAuthRequest>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let mut cleanup_error = None;
+    if let Some(plugin_id) = req.owner.plugin_id() {
+        if let Some(manifest) = state.plugin_manager.read_manifest(plugin_id) {
+            if let Some(spec) = manifest.auth.as_ref() {
+                if !spec.logout_command.is_empty() {
+                    let plugin_dir = state.plugin_manager.plugin_dir(plugin_id);
+                    let data_dir = state
+                        .plugin_manager
+                        .ensure_plugin_data_dir(plugin_id)
+                        .map_err(bad_request)?;
+                    let settings = state
+                        .plugin_manager
+                        .list_plugins()
+                        .into_iter()
+                        .find(|p| p.id == plugin_id)
+                        .map(|p| p.settings)
+                        .unwrap_or_else(|| json!({}));
+                    if let Err(err) = state
+                        .oauth
+                        .run_logout_command(&plugin_dir, &data_dir, &spec.logout_command, &settings)
+                        .await
+                    {
+                        cleanup_error = Some(err);
+                    }
+                }
+            }
+        }
+    }
     if req.owner == crate::runtime::oauth::chatgpt::owner() {
         state.oauth.disconnect_chatgpt().await.map_err(bad_request)?;
     } else {
@@ -372,6 +458,9 @@ async fn disconnect_oauth(
     }
     if req.owner.plugin_id().is_some() {
         let _ = state.plugin_manager.reload_all().await;
+    }
+    if let Some(err) = cleanup_error {
+        return Err(bad_request(err));
     }
     Ok(Json(json!({ "ok": true })))
 }
