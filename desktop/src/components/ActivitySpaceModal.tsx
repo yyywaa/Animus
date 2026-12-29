@@ -12,7 +12,7 @@ import type {
   TerritoryInboundRule,
 } from "@animus/client";
 import type { Messages } from "../i18n";
-import { CloseIcon, TrashIcon } from "./Icons";
+import { TrashIcon } from "./Icons";
 
 interface ActivitySpaceModalProps {
   client: AnimusClient;
@@ -23,7 +23,6 @@ interface ActivitySpaceModalProps {
   rootIdentity?: RootIdentityResponse | null;
   peers: PeerRecord[];
   trustedUsers?: TrustedUserRecord[];
-  onClose: () => void;
   onGrantsChanged: () => Promise<void>;
   onAddPeer: (peerId: string, label: string, scopes: PeerScope[], ttlMs?: number | null) => Promise<void>;
   onUpdatePeerExpiry?: (peerId: string, ttlMs: number | null) => Promise<void>;
@@ -225,7 +224,6 @@ export const ActivitySpaceModal: React.FC<ActivitySpaceModalProps> = ({
   rootIdentity,
   peers,
   trustedUsers = [],
-  onClose,
   onGrantsChanged,
   onAddPeer,
   onUpdatePeerExpiry,
@@ -286,21 +284,13 @@ export const ActivitySpaceModal: React.FC<ActivitySpaceModalProps> = ({
   }
 
   return (
-    <div className="no-drag fixed inset-0 z-50 bg-black/45 flex items-center justify-center p-4">
-      <div className="flex flex-col w-full max-w-[860px] max-h-[calc(100dvh-2rem)] rounded-lg border border-[var(--border)] bg-[var(--surface)] overflow-hidden">
+      <div className="flex flex-col h-full no-drag">
         {/* Header */}
         <div className="shrink-0 gap-2 min-h-12 px-4 border-b border-[var(--border)] flex items-center justify-between">
           <span className="min-w-0 truncate text-xs font-semibold text-[var(--fg)]">
             {t.activitySpaceModalTitle(characterName)}
           </span>
           {devicePanel}
-          <button
-            aria-label={copy.close}
-            onClick={onClose}
-            className="no-drag shrink-0 w-8 h-8 rounded flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg)] cursor-pointer"
-          >
-            <CloseIcon />
-          </button>
         </div>
 
         <div className="min-h-0 overflow-y-auto [overflow-wrap:anywhere]">
@@ -692,6 +682,5 @@ export const ActivitySpaceModal: React.FC<ActivitySpaceModalProps> = ({
         </div>
         </div>
       </div>
-    </div>
   );
 };

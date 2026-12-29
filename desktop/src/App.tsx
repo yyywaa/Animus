@@ -32,8 +32,8 @@ import { DreamViewModal } from "./components/DreamViewModal";
 import { ChatPane, type ChatTurnItem } from "./components/ChatPane";
 import { GroupChatPane } from "./components/GroupChatPane";
 import { CreateGroupDialog } from "./components/GroupSettingsDrawer";
-import { Models } from "./components/Models";
-import { Settings } from "./components/Settings";
+import { Models, ModelSettings } from "./components/Models";
+import { Settings, type SettingsTab } from "./components/Settings";
 import { Assignments } from "./components/TaskCenter";
 import { LeftSidebar, Navigation } from "./components/LeftSidebar";
 import { MemoryStudio } from "./components/MemoryStudio";
@@ -546,12 +546,9 @@ export const App: React.FC = () => {
   const handleChangeSections = useCallback((patch: Partial<InspectorSectionsState>) => {
     setSections((prev) => ({ ...prev, ...patch }));
   }, []);
-  const [modelScope, setModelScope] = useState<"global" | "character" | null>(null);
-  const openCharacterModels = () => setModelScope("character");
-  const [settingsOpen, setSettingsOpen] = useState(false);
-  const [activityModalOpen, setActivityModalOpen] = useState(false);
-  const [backupModalOpen, setBackupModalOpen] = useState(false);
-  const [pluginModalOpen, setPluginModalOpen] = useState(false);
+  const [characterModelsOpen, setCharacterModelsOpen] = useState(false);
+  const openCharacterModels = () => setCharacterModelsOpen(true);
+  const [settingsTab, setSettingsTab] = useState<SettingsTab | null>(null);
   const [pluginsOverview, setPluginsOverview] = useState<PluginsOverviewResponse | null>(null);
   const [pluginsLoading, setPluginsLoading] = useState(false);
   const [pluginsError, setPluginsError] = useState<string | null>(null);
@@ -569,10 +566,9 @@ export const App: React.FC = () => {
     }
   }, [client]);
 
-  const handleOpenPlugins = useCallback(() => {
-    setPluginModalOpen(true);
-    void refreshPlugins();
-  }, [refreshPlugins]);
+  useEffect(() => {
+    if (settingsTab === "plugins") void refreshPlugins();
+  }, [settingsTab, refreshPlugins]);
 
   const activePlugin = useMemo(
     () => uiPlugins.find((p) => p.id === appearance.activePluginId) ?? null,
@@ -1338,10 +1334,10 @@ export const App: React.FC = () => {
         setDreamingByChar((prev) => ({ ...prev, [charId]: false, [charKey]: false }));
       }
     },
-    onOpenActivitySpace: () => setActivityModalOpen(true),
+    onOpenActivitySpace: () => setSettingsTab("devices"),
     taskCenter: <TaskCenter client={client} locale={appearance.locale} />,
-    onOpenBackup: () => setBackupModalOpen(true),
-    onOpenPlugins: handleOpenPlugins,
+    onOpenBackup: () => setSettingsTab("backup"),
+    onOpenPlugins: () => setSettingsTab("plugins"),
     healthPanel: <NodeHealth client={client} locale={appearance.locale} online={nodeOnline} />,
     uiPlugins,
     onImportUiPlugin: async () => {
@@ -1368,7 +1364,7 @@ export const App: React.FC = () => {
     },
   };
 
-  const navigation = <Navigation {...shellProps} onModels={() => setModelScope("global")} onSettings={() => setSettingsOpen(true)} />;
+  const navigation = <Navigation {...shellProps} onSettings={() => setSettingsTab("node")} />;
   const inspector = sections.rightOpen && (
     <RightInspector onModels={openCharacterModels} key={`inspector-${characterKey ?? "none"}`} {...shellProps} onOpenDreams={() => setDreamModalOpen(true)} activePlugin={activePlugin} pluginCtx={pluginCtx}
       assignments={selectedChar && (
@@ -1504,12 +1500,10 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      {modelScope && (modelScope === "global" || selectedChar) && (
-        <Models {...shellProps} key={modelScope === "global" ? "global" : characterKey}
-          selectedChar={modelScope === "global" ? null : selectedChar}
-          client={client} refresh={refreshGlobal} onClose={() => setModelScope(null)} />
+      {characterModelsOpen && selectedChar && (
+        <Models {...shellProps} key={characterKey} client={client}
+          refresh={refreshGlobal} onClose={() => setCharacterModelsOpen(false)} />
       )}
-      {settingsOpen && <Settings {...shellProps} onClose={() => setSettingsOpen(false)} />}
       {createGroupOpen && (
         <CreateGroupDialog
           client={client}
@@ -1524,178 +1518,189 @@ export const App: React.FC = () => {
           }}
         />
       )}
-      {activityModalOpen && (
-        <ActivitySpaceModal
-          client={client}
-          locale={appearance.locale}
-          t={t}
-          characterName={selectedChar?.display_name || "Animus"}
-          identity={identity}
-          rootIdentity={rootIdentity}
-          peers={peers}
-          trustedUsers={trustedUsers}
-          devicePanel={
-            <DevicePanel
-              character={rootIdentity?.has_root_key ? selectedChar : null}
+      {settingsTab && (
+        <Settings {...shellProps} tab={settingsTab} setTab={setSettingsTab} onClose={() => setSettingsTab(null)}>
+          {settingsTab === "models" && (
+            <>
+              <div className="flex items-center justify-between px-5 py-3 border-b border-[var(--border)]">
+                <strong>{nodeConfig?.llm.default_model}</strong>
+                {shellProps.usagePanel}
+              </div>
+              <ModelSettings {...shellProps} selectedChar={null} client={client}
+                refresh={refreshGlobal} onClose={() => setSettingsTab(null)} />
+            </>
+          )}
+          {settingsTab === "devices" && (
+            <ActivitySpaceModal
               client={client}
-              peers={peers}
               locale={appearance.locale}
-              refresh={refreshGlobal}
-            />
-          }
-          onGrantsChanged={refreshGlobal}
-          onClose={() => setActivityModalOpen(false)}
-          onAddPeer={async (
-            peerId: string,
-            label: string,
-            scopes: PeerScope[],
-            ttlMs?: number | null,
-          ) => {
-            await runWithErrorSurface(async () => {
-              let resolvedId = peerId;
-              if (peerId.startsWith("{")) {
-                const code = JSON.parse(peerId);
-                if (typeof code.endpoint_id !== "string" || code.endpoint_addr?.id !== code.endpoint_id) {
-                  throw new Error("Invalid Animus pairing code");
-                }
-                resolvedId = code.endpoint_id;
-                await client.pairPeer(code.endpoint_id, label, scopes, code.endpoint_addr);
-              } else {
-                await client.pairPeer(peerId, label, scopes);
+              t={t}
+              characterName={selectedChar?.display_name || "Animus"}
+              identity={identity}
+              rootIdentity={rootIdentity}
+              peers={peers}
+              trustedUsers={trustedUsers}
+              devicePanel={
+                <DevicePanel
+                  character={rootIdentity?.has_root_key ? selectedChar : null}
+                  client={client}
+                  peers={peers}
+                  locale={appearance.locale}
+                  refresh={refreshGlobal}
+                />
               }
-              if (ttlMs != null) {
-                await client.setPeerExpiry(resolvedId, ttlMs);
-              }
-              if (rootIdentity?.user_id && scopes.length > 0) {
-                await client.upsertTerritoryRule({
-                  user_id: rootIdentity.user_id,
-                  device_id: resolvedId,
-                  target: { kind: "any_of_owner" },
-                  scopes,
+              onGrantsChanged={refreshGlobal}
+              onAddPeer={async (
+                peerId: string,
+                label: string,
+                scopes: PeerScope[],
+                ttlMs?: number | null,
+              ) => {
+                await runWithErrorSurface(async () => {
+                  let resolvedId = peerId;
+                  if (peerId.startsWith("{")) {
+                    const code = JSON.parse(peerId);
+                    if (typeof code.endpoint_id !== "string" || code.endpoint_addr?.id !== code.endpoint_id) {
+                      throw new Error("Invalid Animus pairing code");
+                    }
+                    resolvedId = code.endpoint_id;
+                    await client.pairPeer(code.endpoint_id, label, scopes, code.endpoint_addr);
+                  } else {
+                    await client.pairPeer(peerId, label, scopes);
+                  }
+                  if (ttlMs != null) {
+                    await client.setPeerExpiry(resolvedId, ttlMs);
+                  }
+                  if (rootIdentity?.user_id && scopes.length > 0) {
+                    await client.upsertTerritoryRule({
+                      user_id: rootIdentity.user_id,
+                      device_id: resolvedId,
+                      target: { kind: "any_of_owner" },
+                      scopes,
+                    });
+                  }
+                  await refreshGlobal();
                 });
-              }
-              await refreshGlobal();
-            });
-          }}
-          onUpdatePeerExpiry={async (peerId: string, ttlMs: number | null) => {
-            await runWithErrorSurface(async () => {
-              await client.setPeerExpiry(peerId, ttlMs);
-              await refreshGlobal();
-            });
-          }}
-          onRemovePeer={async (peerId: string) => {
-            await runWithErrorSurface(async () => {
-              await client.unpairPeer(peerId);
-              await refreshGlobal();
-            });
-          }}
-          onAddTrustedUser={async (label, publicKey) => {
-            await runWithErrorSurface(async () => {
-              await client.upsertUser({ label, public_key: publicKey, verified: false });
-              await refreshGlobal();
-            });
-          }}
-          onVerifyTrustedUser={async (userId) => {
-            await runWithErrorSurface(async () => {
-              await client.verifyUser(userId);
-              await refreshGlobal();
-            });
-          }}
-          onRemoveTrustedUser={async (userId) => {
-            await runWithErrorSurface(async () => {
-              await client.removeUser(userId);
-              await refreshGlobal();
-            });
-          }}
-        />
-      )}
+              }}
+              onUpdatePeerExpiry={async (peerId: string, ttlMs: number | null) => {
+                await runWithErrorSurface(async () => {
+                  await client.setPeerExpiry(peerId, ttlMs);
+                  await refreshGlobal();
+                });
+              }}
+              onRemovePeer={async (peerId: string) => {
+                await runWithErrorSurface(async () => {
+                  await client.unpairPeer(peerId);
+                  await refreshGlobal();
+                });
+              }}
+              onAddTrustedUser={async (label, publicKey) => {
+                await runWithErrorSurface(async () => {
+                  await client.upsertUser({ label, public_key: publicKey, verified: false });
+                  await refreshGlobal();
+                });
+              }}
+              onVerifyTrustedUser={async (userId) => {
+                await runWithErrorSurface(async () => {
+                  await client.verifyUser(userId);
+                  await refreshGlobal();
+                });
+              }}
+              onRemoveTrustedUser={async (userId) => {
+                await runWithErrorSurface(async () => {
+                  await client.removeUser(userId);
+                  await refreshGlobal();
+                });
+              }}
+            />
+          )}
 
-      {backupModalOpen && (
-        <BackupModal
-          client={client}
-          locale={appearance.locale}
-          t={t}
-          status={syncStatus}
-          onClose={() => setBackupModalOpen(false)}
-          onUploadExperiences={async (ids) => {
-            await runWithErrorSurface(async () => {
-              await client.uploadExperiences(ids);
-              await refreshGlobal();
-            });
-          }}
-          onFullBackup={async (localOnly) => {
-            await runWithErrorSurface(async () => {
-              const result = await client.triggerFullBackup({ localOnly });
-              await refreshGlobal();
-              if (result.stream_upload.status === "failed") {
-                setErrorBanner(result.stream_upload.error);
-              }
-            });
-          }}
-          onRespondMetered={async (decision: MeteredDecision, remember: boolean) => {
-            await runWithErrorSurface(async () => {
-              await client.respondMeteredDecision(decision, remember);
-              await refreshGlobal();
-            });
-          }}
-        />
-      )}
+          {settingsTab === "backup" && (
+            <BackupModal
+              client={client}
+              locale={appearance.locale}
+              t={t}
+              status={syncStatus}
+              onUploadExperiences={async (ids) => {
+                await runWithErrorSurface(async () => {
+                  await client.uploadExperiences(ids);
+                  await refreshGlobal();
+                });
+              }}
+              onFullBackup={async (localOnly) => {
+                await runWithErrorSurface(async () => {
+                  const result = await client.triggerFullBackup({ localOnly });
+                  await refreshGlobal();
+                  if (result.stream_upload.status === "failed") {
+                    setErrorBanner(result.stream_upload.error);
+                  }
+                });
+              }}
+              onRespondMetered={async (decision: MeteredDecision, remember: boolean) => {
+                await runWithErrorSurface(async () => {
+                  await client.respondMeteredDecision(decision, remember);
+                  await refreshGlobal();
+                });
+              }}
+            />
+          )}
 
-      {pluginModalOpen && (
-        <PluginManagerModal
-          client={client}
-          overview={pluginsOverview}
-          characters={characters}
-          loading={pluginsLoading}
-          error={pluginsError}
-          appearance={appearance}
-          onClose={() => setPluginModalOpen(false)}
-          onRefresh={refreshPlugins}
-          onReload={async () => {
-            setPluginsLoading(true);
-            setPluginsError(null);
-            try {
-              await client.reloadPlugins();
-              await refreshPlugins();
-            } catch (err) {
-              setPluginsError(err instanceof Error ? err.message : String(err));
-              setPluginsLoading(false);
-            }
-          }}
-          onImportCapabilityPlugin={async () => {
-            setPluginsError(null);
-            try {
-              const folder = window.animusDesktop?.pickFolder
-                ? await window.animusDesktop.pickFolder()
-                : window.prompt("Plugin folder path (containing manifest.json):");
-              if (!folder) return;
-              setPluginsLoading(true);
-              await client.importPlugin(folder);
-              await refreshPlugins();
-            } catch (err) {
-              setPluginsError(err instanceof Error ? err.message : String(err));
-              setPluginsLoading(false);
-            }
-          }}
-          onPatchPlugin={async (id: string, patch: PluginPatch) => {
-            setPluginsError(null);
-            try {
-              await client.patchPlugin(id, patch);
-              await refreshPlugins();
-            } catch (err) {
-              setPluginsError(err instanceof Error ? err.message : String(err));
-            }
-          }}
-          onDeletePlugin={async (id: string) => {
-            setPluginsError(null);
-            try {
-              await client.deletePlugin(id);
-              await refreshPlugins();
-            } catch (err) {
-              setPluginsError(err instanceof Error ? err.message : String(err));
-            }
-          }}
-        />
+          {settingsTab === "plugins" && (
+            <PluginManagerModal
+              client={client}
+              overview={pluginsOverview}
+              characters={characters}
+              loading={pluginsLoading}
+              error={pluginsError}
+              appearance={appearance}
+              onRefresh={refreshPlugins}
+              onReload={async () => {
+                setPluginsLoading(true);
+                setPluginsError(null);
+                try {
+                  await client.reloadPlugins();
+                  await refreshPlugins();
+                } catch (err) {
+                  setPluginsError(err instanceof Error ? err.message : String(err));
+                  setPluginsLoading(false);
+                }
+              }}
+              onImportCapabilityPlugin={async () => {
+                setPluginsError(null);
+                try {
+                  const folder = window.animusDesktop?.pickFolder
+                    ? await window.animusDesktop.pickFolder()
+                    : window.prompt("Plugin folder path (containing manifest.json):");
+                  if (!folder) return;
+                  setPluginsLoading(true);
+                  await client.importPlugin(folder);
+                  await refreshPlugins();
+                } catch (err) {
+                  setPluginsError(err instanceof Error ? err.message : String(err));
+                  setPluginsLoading(false);
+                }
+              }}
+              onPatchPlugin={async (id: string, patch: PluginPatch) => {
+                setPluginsError(null);
+                try {
+                  await client.patchPlugin(id, patch);
+                  await refreshPlugins();
+                } catch (err) {
+                  setPluginsError(err instanceof Error ? err.message : String(err));
+                }
+              }}
+              onDeletePlugin={async (id: string) => {
+                setPluginsError(null);
+                try {
+                  await client.deletePlugin(id);
+                  await refreshPlugins();
+                } catch (err) {
+                  setPluginsError(err instanceof Error ? err.message : String(err));
+                }
+              }}
+            />
+          )}
+        </Settings>
       )}
       {dreamModalOpen && selectedCharId && (
         <DreamViewModal

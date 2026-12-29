@@ -12,7 +12,6 @@ import type {
 import type { AnimusClient } from "@animus/client";
 import { MESSAGES } from "../i18n";
 import type { AppearanceSettings } from "../theme";
-import { CloseIcon } from "./Icons";
 import { PluginAccountsPanel } from "./PluginAccountsPanel";
 import { PluginWebhookPanel } from "./PluginWebhookPanel";
 
@@ -51,7 +50,6 @@ interface PluginManagerModalProps {
   loading: boolean;
   error: string | null;
   appearance: AppearanceSettings;
-  onClose: () => void;
   onRefresh: () => Promise<void>;
   onReload: () => Promise<void>;
   onImportCapabilityPlugin: () => Promise<void>;
@@ -584,7 +582,6 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
   loading,
   error,
   appearance,
-  onClose,
   onRefresh,
   onReload,
   onImportCapabilityPlugin,
@@ -826,8 +823,7 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
   }
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/45 flex items-center justify-center p-4">
-      <div className="w-full max-w-[780px] max-h-[82vh] rounded-lg border border-[var(--border)] bg-[var(--surface)] overflow-hidden text-xs flex flex-col">
+      <div className="flex flex-col h-full">
         {/* Header */}
         <div className="h-11 px-4 border-b border-[var(--border)] flex items-center justify-between shrink-0">
           <div className="flex items-center gap-3">
@@ -855,14 +851,6 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
               ))}
             </div>
           </div>
-          <button
-            type="button"
-            aria-label={labels.close}
-            onClick={onClose}
-            className="w-6 h-6 rounded flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg)] cursor-pointer"
-          >
-            <CloseIcon />
-          </button>
         </div>
 
         {/* Action bar for capability tabs */}
@@ -1002,6 +990,5 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
 
         </div>
       </div>
-    </div>
   );
 };

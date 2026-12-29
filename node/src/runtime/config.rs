@@ -7,6 +7,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use super::character::DEFAULT_AUTO_COMPACT_THRESHOLD_TOKENS;
 use super::sandbox::SandboxConfig;
 use super::tools::DEFAULT_BASH_WAIT_MS;
 
@@ -45,6 +46,7 @@ pub struct LlmSettings {
     pub default_model: String,
     pub max_steps: usize,
     pub max_recent_experiences: usize,
+    pub auto_compact_threshold_tokens: u64,
     pub reasoning_effort: Option<String>,
 }
 
@@ -57,6 +59,7 @@ struct StoredModels {
     source: StoredConnections,
     max_steps: Option<usize>,
     max_recent_experiences: Option<usize>,
+    auto_compact_threshold_tokens: Option<u64>,
     reasoning_effort: Option<String>,
 }
 
@@ -156,6 +159,7 @@ impl From<StoredModels> for LlmSettings {
             default_model: raw.default_model,
             max_steps: raw.max_steps.unwrap_or_default(),
             max_recent_experiences: raw.max_recent_experiences.unwrap_or(20),
+            auto_compact_threshold_tokens: raw.auto_compact_threshold_tokens.unwrap_or(DEFAULT_AUTO_COMPACT_THRESHOLD_TOKENS),
             reasoning_effort: raw.reasoning_effort,
         }
     }
@@ -170,6 +174,7 @@ impl Default for LlmSettings {
             default_model: "gpt-5".into(),
             max_steps: 0,
             max_recent_experiences: 20,
+            auto_compact_threshold_tokens: DEFAULT_AUTO_COMPACT_THRESHOLD_TOKENS,
             reasoning_effort: None,
         }
     }
@@ -199,6 +204,7 @@ impl LlmSettings {
             ch.model = self.default_model.clone();
             ch.max_steps = self.max_steps;
             ch.max_recent_experiences = self.max_recent_experiences;
+            ch.auto_compact_threshold_tokens = self.auto_compact_threshold_tokens;
             ch.reasoning_effort = self.reasoning_effort.clone();
             ch.background = self.policy.background.clone();
             ch.fallback = self.policy.fallback.clone();
@@ -304,6 +310,9 @@ impl LlmSettings {
         }
         if let Some(v) = patch.max_steps {
             self.max_steps = v;
+        }
+        if let Some(v) = patch.auto_compact_threshold_tokens {
+            self.auto_compact_threshold_tokens = v;
         }
         if let Some(v) = patch.max_recent_experiences {
             self.max_recent_experiences = v.max(1);
@@ -593,6 +602,7 @@ impl NodeConfig {
                 connection_id: self.llm.connection_id.clone(),
                 max_steps: self.llm.max_steps,
                 max_recent_experiences: self.llm.max_recent_experiences,
+                auto_compact_threshold_tokens: self.llm.auto_compact_threshold_tokens,
                 reasoning_effort: self.llm.reasoning_effort.clone(),
                 connections: self
                     .llm
@@ -656,6 +666,7 @@ pub struct PublicLlmSettings {
     pub default_model: String,
     pub max_steps: usize,
     pub max_recent_experiences: usize,
+    pub auto_compact_threshold_tokens: u64,
     pub reasoning_effort: Option<String>,
 }
 
@@ -708,6 +719,7 @@ pub struct LlmSettingsPatch {
     pub fallback: Option<String>,
     pub max_steps: Option<usize>,
     pub max_recent_experiences: Option<usize>,
+    pub auto_compact_threshold_tokens: Option<u64>,
     pub reasoning_effort: Option<String>,
 }
 
