@@ -251,6 +251,7 @@ export class AnimusClient {
       client_id?: string;
       client_secret?: string;
       spec?: Record<string, unknown>;
+      fields?: Record<string, string>;
     },
   ): Promise<OAuthStartResult> {
     return this.jsonRequest("POST", "/api/v1/oauth/start", { owner, ...(extra ?? {}) });
@@ -268,6 +269,13 @@ export class AnimusClient {
 
   async getOAuthFlowStatus(flowId: string): Promise<OAuthFlowStatusView> {
     return this.jsonRequest("GET", `/api/v1/oauth/flows/${encodeURIComponent(flowId)}`);
+  }
+
+  async cancelOAuthFlow(flowId: string): Promise<{ ok: boolean }> {
+    return this.jsonRequest(
+      "POST",
+      `/api/v1/oauth/flows/${encodeURIComponent(flowId)}/cancel`,
+    );
   }
 
   async disconnectOAuth(owner: OAuthOwner): Promise<{ ok: boolean }> {

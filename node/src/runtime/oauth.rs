@@ -1315,6 +1315,67 @@ impl OAuthManager {
         Ok(())
     }
 
+    pub async fn run_logout_command(
+        &self,
+        plugin_dir: &Path,
+        data_dir: &Path,
+        command: &[String],
+        settings: &Value,
+    ) -> Result<(), String> {
+        if command.is_empty() || command[0].trim().is_empty() {
+            return Ok(());
+        }
+        let mut cmd = TokioCommand::new(&command[0]);
+        cmd.args(&command[1..])
+            .current_dir(plugin_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        apply_plugin_command_env(&mut cmd, data_dir);
+        let mut child = cmd
+            .spawn()
+            .map_err(|_| "Failed to start QQ logout cleanup".to_string())?;
+        let Some(mut stdin) = child.stdin.take() else {
+            terminate_process_tree(&mut child).await;
+            return Err("QQ logout cleanup missing stdin".to_string());
+        };
+        let payload = serde_json::to_vec(&serde_json::json!({"settings": settings}))
+            .map_err(|_| "Failed to encode QQ logout cleanup".to_string())?;
+        if stdin.write_all(&payload).await.is_err() || stdin.write_all(b"\n").await.is_err() {
+            drop(stdin);
+            terminate_process_tree(&mut child).await;
+            return Err("Failed to send QQ logout cleanup".to_string());
+        }
+        drop(stdin);
+        let stdout_task = child.stdout.take().map(|stdout| {
+            tokio::spawn(async move {
+                let _ = drain_capped(stdout, 64 * 1024).await;
+            })
+        });
+        let stderr_task = child.stderr.take().map(|stderr| {
+            tokio::spawn(async move {
+                let _ = drain_capped(stderr, 64 * 1024).await;
+            })
+        });
+        let wait = tokio::time::timeout(Duration::from_secs(15), child.wait()).await;
+        let result = match wait {
+            Ok(Ok(status)) if status.success() => Ok(()),
+            Ok(_) => Err("QQ logout cleanup failed".to_string()),
+            Err(_) => {
+                terminate_process_tree(&mut child).await;
+                Err("QQ logout cleanup timed out".to_string())
+            }
+        };
+        if let Some(task) = stdout_task {
+            task.abort();
+        }
+        if let Some(task) = stderr_task {
+            task.abort();
+        }
+        result
+    }
+
     fn cancel_flow_internal(&self, flow_id: &str, reason: &str) {
         if let Ok(mut flows) = self.flows.write()
             && let Some(flow) = flows.get_mut(flow_id)
