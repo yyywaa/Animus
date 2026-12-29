@@ -1333,6 +1333,8 @@ impl OAuthManager {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         apply_plugin_command_env(&mut cmd, data_dir);
+        #[cfg(unix)]
+        cmd.process_group(0);
         let mut child = cmd
             .spawn()
             .map_err(|_| "Failed to start QQ logout cleanup".to_string())?;
