@@ -89,8 +89,8 @@ export const QqConnectionPanel: React.FC<QqConnectionPanelProps> = ({
       <button className={button} onClick={() => choose(null)}>{t("返回", "Back", "戻る")}</button>
     </div>
     {onebot ? <>
-      <button className="text-[var(--accent)] underline" onClick={() => void window.animusDesktop?.openExternal?.("https://github.com/NapNeko/NapCatQQ")}>
-        {t("打开 NapCat 安装说明 ↗", "NapCat installation guide ↗", "NapCat 導入ガイド ↗")}
+      <button className="text-[var(--accent)] underline" onClick={() => void window.animusDesktop?.openExternal?.("https://github.com/XueyuanPang-Google/NapCatQQ")}>
+        {t("NapCat 社区存档 ↗", "NapCat archive ↗", "NapCat アーカイブ ↗")}
       </button>
       <p>{t("在电脑上启动 NapCat 并扫码。打开网络配置，添加 OneBot 11 HTTP 服务，监听 127.0.0.1，端口须与下方一致。第三方客户端需保持运行，账号可能受限。", "Start NapCat, scan in NapCat, then add an HTTP Server on 127.0.0.1 using the port below. Keep it running. Account restrictions are possible.", "NapCat でログインし、HTTP サーバーを 127.0.0.1 と下記ポートに設定します。常駐が必要で、アカウントが制限される場合があります。")}</p>
     </> : <p>{t("在 Milky HTTP 配置中找到 host、port 和 accessToken。地址不含 /api。", "Find host, port and accessToken in Milky HTTP settings. Omit /api.", "Milky HTTP 設定で host、port、accessToken を確認し、/api は省いてください。")}</p>}

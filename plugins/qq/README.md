@@ -8,7 +8,9 @@
 
 节点运行用户需要 Python 3.10+。在 QQ 服务设置中选择 NapCat、已有 Milky，或从 Yogurt 高级接入中选择签名来源。向导只读检查会先核对实际 QQ 号，再列出协议端实现、版本和已确认能力；密钥由目标设备生成或粘贴，不进概览、日志或角色上下文。
 
-**NapCat / OneBot 11**。在运行节点的电脑上安装并登录 [NapCat](https://github.com/NapNeko/NapCatQQ)，创建正向 HTTP 服务。使用回环地址和对应端口。已有服务复制 HTTP Token，新建服务可在向导生成密钥并复制到协议端。保存并启动后，检查连接并确认实际 QQ 号。此模式需协议端常驻，支持联系人、群成员与文本发送，暂不支持历史、引用与空间。
+**NapCat / OneBot 11**。NapCat 上游仓库已停止维护并清空，须从 [社区存档](https://github.com/XueyuanPang-Google/NapCatQQ) 或社区分支安装。Windows 最新版见 [NapCatQQ-M](https://github.com/Ming-QWQ520/NapCatQQ-M/releases)；Linux/macOS 目前使用 [4.18.4 跨平台包](https://github.com/vb2250158/NapCatQQ/releases/tag/4.18.4)。Mac 与 VPS 的具体步骤见 [QQ 协议端安装说明](../../docs/qq-protocols.md)。在运行节点的电脑上安装并登录 NapCat，创建正向 HTTP 服务。使用回环地址和对应端口。已有服务复制 HTTP Token，新建服务可在向导生成密钥并复制到协议端。保存并启动后，检查连接并确认实际 QQ 号。此模式需协议端常驻，支持联系人、群成员与文本发送，暂不支持历史、引用与空间。
+
+**SnowLuma / OneBot 11**。SnowLuma 没有 macOS 原生包，Linux 下可用 [v2.4.2 镜像](https://github.com/TomyJan/SnowLuma/releases/tag/v2.4.2)，同样提供 OneBot 11；在面板选择“连接已有服务 → OneBot 11”接入。安装步骤和两者兼容范围见 [QQ 协议端安装说明](../../docs/qq-protocols.md)。
 
 **已有 Milky**。从 Milky HTTP 配置复制地址（不含 /api）和 accessToken，检查并确认账号。两个外部模式都只允许本机回环 HTTP 或远程 HTTPS。
 

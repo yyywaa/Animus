@@ -153,20 +153,35 @@ export const QQSetupPanel: React.FC<QQSetupPanelProps> = ({
       <fieldset disabled={busy} className="space-y-2 rounded border border-[var(--border)] p-3 text-[11px]">
         {onebot ? (
           <>
-            <button
-              type="button"
-              className="text-[var(--accent)] underline"
-              onClick={() =>
-                void window.animusDesktop?.openExternal?.("https://github.com/NapNeko/NapCatQQ")
-              }
-            >
-              {t("打开 NapCat 安装说明 ↗", "NapCat installation guide ↗", "NapCat 導入ガイド ↗")}
-            </button>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                className="text-[var(--accent)] underline"
+                onClick={() =>
+                  void window.animusDesktop?.openExternal?.(
+                    "https://github.com/XueyuanPang-Google/NapCatQQ",
+                  )
+                }
+              >
+                {t("NapCat 社区存档 ↗", "NapCat archive ↗", "NapCat アーカイブ ↗")}
+              </button>
+              <button
+                type="button"
+                className="text-[var(--accent)] underline"
+                onClick={() =>
+                  void window.animusDesktop?.openExternal?.(
+                    "https://github.com/vb2250158/NapCatQQ/releases/tag/4.18.4",
+                  )
+                }
+              >
+                {t("Linux / macOS 4.18.4 包 ↗", "Linux / macOS 4.18.4 ↗", "Linux / macOS 4.18.4 ↗")}
+              </button>
+            </div>
             <p>
               {t(
-                "在电脑上启动 NapCat 并扫码。打开网络配置，添加 OneBot 11 HTTP 服务，监听 127.0.0.1，端口须与下方一致。第三方客户端需保持运行，账号可能受限。",
-                "Start NapCat, scan in NapCat, then add an HTTP Server on 127.0.0.1 using the port below. Keep it running. Account restrictions are possible.",
-                "NapCat でログインし、HTTP サーバーを 127.0.0.1 と下記ポートに設定します。常駐が必要で、アカウントが制限される場合があります。",
+                "NapCat 上游仓库已停止维护并清空：Windows 可用社区分支，Linux/macOS 目前用 4.18.4 跨平台包。启动并扫码后，在网络配置中添加 OneBot 11 HTTP 服务（127.0.0.1，端口与下方一致）并保持运行。SnowLuma 也兼容 OneBot 11，请选择“连接已有服务”。第三方客户端存在账号受限风险。",
+                "The upstream NapCat repository is archived and empty: use the community branch on Windows and the 4.18.4 bundle on Linux/macOS. After login, add an OneBot 11 HTTP server on 127.0.0.1 using the port below and keep it running. SnowLuma also speaks OneBot 11; use “Connect existing service”. Third-party clients carry account-risk.",
+                "NapCat の上流リポジトリは停止・消去済みです。Windows はコミュニティ分岐、Linux/macOS は 4.18.4 パッケージを使ってください。ログイン後、127.0.0.1 に OneBot 11 HTTP サーバーを追加して常駐させます。SnowLuma も OneBot 11 対応のため「既存サービスに接続」を選んでください。サードパーティ由来のアカウント制限リスクがあります。",
               )}
             </p>
           </>
