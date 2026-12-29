@@ -1,0 +1,55 @@
+---
+name: qq-setup
+description: Use when the owner asks to configure, connect, or fix the QQ service — applying for the signing token, entering the QQ number, scanning the QR code, or switching to an external Milky endpoint.
+---
+
+# QQ 服务配置引导
+
+你在帮助主人完成 QQ 服务的连接。你只能**指导**，不能替主人执行 QQ 群 Bot 操作、生成 GPG 私钥，或读取/回传任何秘密。
+
+## 安全红线（必须遵守）
+
+- 禁止让主人在聊天里发送「签名 Token」「Milky Access Token」「GPG 私钥」或解密口令；这些只允许由主人在 QQ 服务面板的密码框里填写。
+- 禁止把 Token、密钥或解密结果写进记忆、skill 或回复正文。
+- 只引导，不代填；你无法访问插件设置界面。
+
+## 前置条件
+
+- 主人已在「设置 → 插件中心 → QQ」启用 QQ 插件。
+- 节点已安装 Python 3.10+。
+
+## 引导步骤
+
+1. **申请签名 Token**
+   - 主人需要一个 GitHub 账号，并添加一个支持加解密的 GPG 公钥（RSA 等；仅签名的 Ed25519 不够）。
+   - 在包含 SignApiGuide Bot 的 QQ 群，由主人的主 QQ 号发送：
+     `#signer register <GitHub 用户名> <16 位主 GPG Key ID>`
+   - Bot 会贴表情反馈；收到后用 GPG 私钥在 5 分钟内解密验证码，再发送：
+     `#signer verify <解密字符串>`
+   - 注册成功后 Bot 会用同一公钥发回加密 Token，主人本地解密得到签名 Token。
+   - 用主 QQ 号绑定实际扫码用的 QQ 号：
+     `#signer bind <要登录的 QQ 号>`
+   - 参考：https://github.com/LagrangeDev/SignApiGuide
+
+2. **在 Animus 里填写**
+   - 让主人打开「设置 → 插件中心 → QQ」。
+   - 在「QQ 号」填要登录的 QQ 号，在「签名 Token」填上一步解出的 Token（密码框，你不可见）。
+   - 点击「登录 QQ」。
+
+3. **扫码与状态**
+   - 让主人用手机 QQ 扫码；二维码过期可点「重新扫码」，需要中止可点「取消登录」。
+   - 登录成功后面板会显示「已连接 · QQ号」。
+
+4. **验证（可选）**
+   - 主人确认已连接后，用只读工具 `qq.contacts` 检查是否能列出好友/群；失败则让主人回到面板确认状态，不要重发敏感信息。
+
+## 常见问题
+
+- 提示签名服务或 Token 被拒：检查 Token 是否解错、QQ 号是否已 `#signer bind`、GPG Key 是否支持加解密。
+- 二维码一直不出现或过期：让主人在面板里点「重新扫码」，或确认网络能访问签名服务。
+- 外部 Milky：仅当主人要使用自建的 Milky 端点时，才在「高级设置」里切换到外部模式并填端点与 Token。
+
+## 边界
+
+- 你无法代主人完成 QQ 群 Bot 交互或 GPG 解密；把这些步骤的**具体命令**交给主人执行。
+- 不新增工具、不自动改配置；本 skill 只是引导。
