@@ -560,6 +560,38 @@ pub struct OAuthFlowStatusView {
     pub stage: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// Externally verified identity reported by the plugin (never a credential).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_identity: Option<String>,
+}
+
+/// Who initiated a login flow and what must still hold when it completes.
+#[derive(Debug, Clone, Default)]
+pub struct FlowBinding {
+    pub initiating_device: Option<String>,
+    pub expected_account: Option<String>,
+    pub expected_revision: Option<u64>,
+}
+
+/// Identity a plugin reports as verified in a credential record. Plugins that
+/// cannot prove an external identity return `None` and can only create a new
+/// independent account.
+pub(crate) fn verified_identity_for(plugin_id: &str, record: &OAuthTokenRecord) -> Option<String> {
+    let key = match plugin_id {
+        "mail" => "email",
+        "qq" => "uin",
+        "xuexitong" => "uid",
+        _ => return None,
+    };
+    let raw = record.metadata.get(key)?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    Some(if plugin_id == "mail" {
+        raw.to_lowercase()
+    } else {
+        raw.to_string()
+    })
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -571,6 +603,9 @@ struct OAuthTokensFile {
 #[derive(Debug, Clone)]
 struct PendingFlow {
     initiating_device: Option<String>,
+    expected_account: Option<String>,
+    expected_revision: Option<u64>,
+    verified_identity: Option<String>,
     flow_id: String,
     owner: OAuthOwner,
     spec: OAuthSpec,
@@ -907,17 +942,71 @@ impl OAuthManager {
         Ok(target)
     }
 
-    pub(crate) fn bind_plugin_flow(&self, flow_id: &str, device: &str) -> Result<(), String> {
-        let mut guard = self.flows.write().map_err(|_| "OAuth flow lock unavailable")?;
-        let flow = guard.get_mut(flow_id).ok_or("Unknown login flow")?;
-        flow.initiating_device = Some(device.into());
-        Ok(())
-    }
-
     pub(crate) fn plugin_flow_on_device(&self, flow_id: &str, device: &str) -> bool {
         self.flows.read().is_ok_and(|flows| flows.get(flow_id).is_some_and(|flow| {
             flow.owner.plugin_id().is_some() && flow.initiating_device.as_deref() == Some(device)
         }))
+    }
+
+    /// Revision stored by the plugin manager on disk, if the plugin exists.
+    fn current_plugin_revision(&self, plugin_id: &str) -> Option<u64> {
+        let root = self.tokens_file.parent()?;
+        let raw = fs::read_to_string(root.join("plugins.json")).ok()?;
+        let value: Value = serde_json::from_str(&raw).ok()?;
+        value.get("plugins")?.get(plugin_id)?.get("revision")?.as_u64()
+    }
+
+    /// Identity a plugin reported as verified for this credential record.
+    fn verified_identity(owner: &OAuthOwner, record: &OAuthTokenRecord) -> Option<String> {
+        owner
+            .plugin_id()
+            .and_then(|plugin| verified_identity_for(plugin, record))
+    }
+
+    /// Re-check the flow's expected account and plugin revision immediately
+    /// before a token is stored. A mismatch leaves the previous connection
+    /// untouched and fails the flow.
+    fn validate_flow_commit(&self, flow_id: &str, record: &OAuthTokenRecord) -> Result<(), String> {
+        let flow = {
+            let flows = self
+                .flows
+                .read()
+                .map_err(|_| "oauth flows lock poisoned".to_string())?;
+            flows
+                .get(flow_id)
+                .cloned()
+                .ok_or_else(|| "OAuth flow not found".to_string())?
+        };
+        if flow.status != OAuthFlowStatusKind::Pending {
+            return Err("OAuth flow is no longer pending".to_string());
+        }
+        if let Some(expected) = flow.expected_revision {
+            let unchanged = flow
+                .owner
+                .plugin_id()
+                .is_some_and(|plugin| self.current_plugin_revision(plugin) == Some(expected));
+            if !unchanged {
+                return Err("Plugin configuration changed; restart login in Plugin Center".into());
+            }
+        }
+        let identity = Self::verified_identity(&flow.owner, record);
+        if let Some(expected) = flow.expected_account.as_deref() {
+            let Some(actual) = identity.as_deref() else {
+                return Err("The plugin did not verify the account; nothing was changed".into());
+            };
+            if !actual.eq_ignore_ascii_case(expected) {
+                return Err(format!(
+                    "Signed in as {actual}, expected {expected}; nothing was changed"
+                ));
+            }
+        }
+        if let Some(identity) = identity
+            && let Ok(mut flows) = self.flows.write()
+            && let Some(flow) = flows.get_mut(flow_id)
+        {
+            flow.verified_identity = Some(identity);
+        }
+        Ok(())
     }
 
     pub fn flow_status(&self, flow_id: &str) -> Option<OAuthFlowStatusView> {
@@ -934,6 +1023,7 @@ impl OAuthManager {
             qr_url: flow.qr_url.clone(),
             stage: flow.stage.clone(),
             message: flow.message.clone(),
+            verified_identity: flow.verified_identity.clone(),
         })
     }
 
@@ -942,9 +1032,31 @@ impl OAuthManager {
         &self,
         owner: OAuthOwner,
         spec: OAuthSpec,
+        creds: OAuthResolvedCredentials,
+        scopes: Vec<String>,
+        default_redirect_uri: String,
+    ) -> Result<OAuthStartResult, String> {
+        self.start_flow_with_binding(
+            owner,
+            spec,
+            creds,
+            scopes,
+            default_redirect_uri,
+            FlowBinding::default(),
+        )
+        .await
+    }
+
+    /// Starts a flow whose completion is bound to an initiating device, an
+    /// expected external account and the plugin revision it was based on.
+    pub async fn start_flow_with_binding(
+        &self,
+        owner: OAuthOwner,
+        spec: OAuthSpec,
         mut creds: OAuthResolvedCredentials,
         scopes: Vec<String>,
         default_redirect_uri: String,
+        binding: FlowBinding,
     ) -> Result<OAuthStartResult, String> {
         if spec.is_credentials() {
             return Err("Credentials auth does not use OAuth flow start".to_string());
@@ -1033,7 +1145,10 @@ impl OAuthManager {
                 let flow_id = Uuid::new_v4().to_string();
 
                 let pending = PendingFlow {
-                    initiating_device: None,
+                    initiating_device: binding.initiating_device.clone(),
+                    expected_account: binding.expected_account.clone(),
+                    expected_revision: binding.expected_revision,
+                    verified_identity: None,
                     flow_id: flow_id.clone(),
                     owner,
                     spec,
@@ -1134,7 +1249,10 @@ impl OAuthManager {
 
                 let flow_id = Uuid::new_v4().to_string();
                 let pending = PendingFlow {
-                    initiating_device: None,
+                    initiating_device: binding.initiating_device.clone(),
+                    expected_account: binding.expected_account.clone(),
+                    expected_revision: binding.expected_revision,
+                    verified_identity: None,
                     flow_id: flow_id.clone(),
                     owner: owner.clone(),
                     spec: spec.clone(),
@@ -1191,6 +1309,28 @@ impl OAuthManager {
         data_dir: PathBuf,
         settings: Value,
     ) -> Result<OAuthStartResult, String> {
+        self.start_qr_flow_with_binding(
+            owner,
+            spec,
+            fields,
+            plugin_dir,
+            data_dir,
+            settings,
+            FlowBinding::default(),
+        )
+        .await
+    }
+
+    pub async fn start_qr_flow_with_binding(
+        &self,
+        owner: OAuthOwner,
+        spec: OAuthSpec,
+        fields: BTreeMap<String, String>,
+        plugin_dir: PathBuf,
+        data_dir: PathBuf,
+        settings: Value,
+        binding: FlowBinding,
+    ) -> Result<OAuthStartResult, String> {
         self.start_qr_flow_with_ttl(
             owner,
             spec,
@@ -1199,6 +1339,7 @@ impl OAuthManager {
             data_dir,
             settings,
             QR_FLOW_TTL,
+            binding,
         )
         .await
     }
@@ -1212,6 +1353,7 @@ impl OAuthManager {
         data_dir: PathBuf,
         settings: Value,
         ttl: Duration,
+        binding: FlowBinding,
     ) -> Result<OAuthStartResult, String> {
         if spec.flow != OAuthFlowKind::Qr {
             return Err("QR auth requires flow `qr`".to_string());
@@ -1275,7 +1417,10 @@ impl OAuthManager {
             flows.insert(
                 flow_id.clone(),
                 PendingFlow {
-                    initiating_device: None,
+                    initiating_device: binding.initiating_device.clone(),
+                    expected_account: binding.expected_account.clone(),
+                    expected_revision: binding.expected_revision,
+                    verified_identity: None,
                     flow_id: flow_id.clone(),
                     owner: owner.clone(),
                     spec: spec.clone(),
@@ -1436,8 +1581,11 @@ impl OAuthManager {
             )
             .await;
         match outcome {
-            QrOutcome::Done(record) => match self.store_token(&owner, record) {
-                Ok(()) => self.mark_flow_completed(&flow_id),
+            QrOutcome::Done(record) => match self.validate_flow_commit(&flow_id, &record) {
+                Ok(()) => match self.store_token(&owner, record) {
+                    Ok(()) => self.mark_flow_completed(&flow_id),
+                    Err(err) => self.fail_flow_if_pending(&flow_id, err),
+                },
                 Err(err) => self.fail_flow_if_pending(&flow_id, err),
             },
             QrOutcome::Cancelled => {
@@ -1626,7 +1774,9 @@ impl OAuthManager {
                     match parse_token_response(&val, None) {
                         Ok(mut record) => {
                             record.profile_id = spec.profile_id.clone();
-                            if let Err(e) = self.store_token(&owner, record) {
+                            if let Err(e) = self.validate_flow_commit(&flow_id, &record) {
+                                self.mark_flow_failed(&flow_id, e);
+                            } else if let Err(e) = self.store_token(&owner, record) {
                                 self.mark_flow_failed(&flow_id, e);
                             } else {
                                 self.mark_flow_completed(&flow_id);
@@ -1760,6 +1910,10 @@ impl OAuthManager {
                 record.profile_id = flow.spec.profile_id.clone();
                 if flow.spec.registration_url.is_some() {
                     record.metadata.insert("oauth_client_id".into(), flow.creds.client_id.clone());
+                }
+                if let Err(err) = self.validate_flow_commit(flow_id, &record) {
+                    self.mark_flow_failed(flow_id, err.clone());
+                    return Err(err);
                 }
                 self.store_token(&flow.owner, record)?;
                 self.mark_flow_completed(flow_id);
@@ -2693,6 +2847,93 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn flow_binding_rejects_wrong_identity_and_stale_revision() {
+        let root = test_root();
+        let (base, _, _) = spawn_mock_oauth_server().await;
+        let mgr = test_manager(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("plugins.json"),
+            serde_json::json!({"plugins": {"mail": {"revision": 3}}}).to_string(),
+        )
+        .unwrap();
+        let spec = OAuthSpec {
+            profile_id: Some("gmail_oauth".into()),
+            registration_url: None,
+            kind: "oauth2".into(),
+            provider_label: "Google".into(),
+            flow: OAuthFlowKind::AuthorizationCode,
+            authorize_url: Some("https://accounts.example.com/auth".into()),
+            token_url: Some(format!("{base}/token")),
+            device_authorization_url: None,
+            scopes: vec!["openid".into()],
+            scope_by_permission: BTreeMap::new(),
+            client_id: Some("cid_1".into()),
+            client_id_field: None,
+            client_secret_field: None,
+            pkce: true,
+            token_request_format: TokenRequestFormat::Form,
+            redirect_uri_override: None,
+            extra_auth_params: BTreeMap::new(),
+            extra_token_params: BTreeMap::new(),
+            extra_headers: BTreeMap::new(),
+            fields: Vec::new(),
+            verify_command: Vec::new(),
+            login_command: Vec::new(),
+            logout_command: Vec::new(),
+            help_url: None,
+            multi_account: false,
+            profiles: Vec::new(),
+        };
+        let owner = OAuthOwner::Plugin("mail".into());
+        for (expected_account, expected_revision, should_pass) in [
+            ("alice@example.com", 3u64, true),
+            ("bob@example.com", 3, false),
+            ("alice@example.com", 2, false),
+        ] {
+            let _ = mgr.disconnect(&owner);
+            let start = mgr
+                .start_flow_with_binding(
+                    owner.clone(),
+                    spec.clone(),
+                    OAuthResolvedCredentials {
+                        client_id: "cid_1".into(),
+                        client_secret: None,
+                    },
+                    spec.scopes.clone(),
+                    "http://127.0.0.1:8787/api/v1/oauth/callback".into(),
+                    FlowBinding {
+                        initiating_device: Some("mac".into()),
+                        expected_account: Some(expected_account.into()),
+                        expected_revision: Some(expected_revision),
+                    },
+                )
+                .await
+                .unwrap();
+            let (_, state) = extract_code_and_state(&format!(
+                "{}&code=unused",
+                start.authorize_url.as_deref().unwrap()
+            ));
+            let state = state.unwrap();
+            let result = mgr.complete_callback(&state, "auth_code_42").await;
+            assert_eq!(
+                result.is_ok(),
+                should_pass,
+                "{expected_account} rev {expected_revision}: {result:?}"
+            );
+            let view = mgr.flow_status(&start.flow_id).unwrap();
+            if should_pass {
+                assert_eq!(view.verified_identity.as_deref(), Some("alice@example.com"));
+                assert!(mgr.get_token(&owner).is_some());
+            } else {
+                assert!(mgr.get_token(&owner).is_none(), "a rejected flow must not store a token");
+                assert_eq!(view.status, OAuthFlowStatusKind::Failed);
+            }
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
     async fn manual_callback_paste_and_single_flight_refresh() {
         let root = test_root();
         let (base, refresh_hits, _) = spawn_mock_oauth_server().await;
@@ -3412,6 +3653,7 @@ while True:
                 dir.join("plugin-data"),
                 serde_json::json!({}),
                 Duration::from_millis(250),
+                FlowBinding::default(),
             )
             .await
             .unwrap();
