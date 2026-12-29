@@ -14,6 +14,7 @@ import type { AppearanceSettings } from "../theme";
 import { PluginAccountsPanel } from "./PluginAccountsPanel";
 import { PluginOAuthPanel } from "./PluginOAuthPanel";
 import { PluginWebhookPanel } from "./PluginWebhookPanel";
+import { QqConnectionPanel } from "./QqConnectionPanel";
 
 type ManagerTab = "catalog" | "global" | "nodes";
 
@@ -383,6 +384,16 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
 
   function renderPluginCard(rec: PluginRecord, allowMutate: boolean) {
     const cardId = `${tab}:${tab === "nodes" ? activeNode?.device_id : ""}:${rec.id}:${rec.character_scope ?? ""}`;
+    const hiddenConfigKeys = new Set([
+      "managed",
+      "endpoint",
+      "token",
+      "sign_api_url",
+      "protocol_version",
+    ]);
+    const configSchema = rec.id === "qq"
+      ? (rec.config_schema ?? []).filter((field) => !hiddenConfigKeys.has(field.key))
+      : (rec.config_schema ?? []);
     const isExpanded = expandedId === cardId;
     const inCatalog = tab === "catalog";
     const names: Record<string, string> = directory.names;
@@ -472,13 +483,21 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
 
         {isExpanded && (
           <div className="px-3 pb-3 pt-1 border-t border-[var(--border)] space-y-2 bg-[var(--surface)]">
-            {allowMutate && !rec.builtin && rec.auth_status && (
+            {allowMutate && !rec.builtin && (rec.id === "qq" ? (
+              <QqConnectionPanel
+                client={client}
+                record={rec}
+                locale={locale}
+                onRefresh={onRefresh}
+                onPatchPlugin={onPatchPlugin}
+              />
+            ) : rec.auth_status ? (
               rec.auth_status.multi_account ? (
                 <PluginAccountsPanel locale={locale} client={client} record={rec} onRefresh={onRefresh} />
               ) : (
                 <PluginOAuthPanel client={client} record={rec} locale={locale} onRefresh={onRefresh} />
               )
-            )}
+            ) : null)}
             {allowMutate &&
               !rec.builtin &&
               rec.permission_schema?.some((p) => p.key === "webhook") && (
@@ -487,15 +506,15 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
                   <PluginWebhookPanel client={client} record={rec} characters={characters} />
                 </details>
               )}
-            {allowMutate && !rec.builtin && (rec.permission_schema?.length || rec.config_schema?.length) ? (
+            {allowMutate && !rec.builtin && (rec.permission_schema?.length || configSchema.length) ? (
               <details>
                 <summary className="cursor-pointer py-1">{labels.permissions}</summary>
                 {!!rec.permission_schema?.length && <PluginPermissionsPanel
                   record={rec} schema={rec.permission_schema}
                   onSave={(permissions) => onPatchPlugin(rec.id, { permissions })}
                 />}
-                {!!rec.config_schema?.length && <PluginSettingsForm
-                  record={rec} schema={rec.config_schema}
+                {!!configSchema.length && <PluginSettingsForm
+                  record={rec} schema={configSchema}
                   onSave={(settings) => onPatchPlugin(rec.id, { settings })}
                 />}
               </details>
