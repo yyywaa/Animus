@@ -1053,6 +1053,66 @@ async fn command_plugin_receives_current_auth_and_plugin_data_dir() {
     assert!(out["auth"].is_null());
 }
 
+#[tokio::test]
+async fn command_plugins_receive_scoped_runtime_injection_access() {
+    let dir = TempDir::new("plugin-runtime");
+    let registry = PluginRegistry::new();
+    let manager = PluginManager::new(
+        &dir.path,
+        registry.clone(),
+        SecurityGuardrails::default_for_data_dir(Some(&dir.path), &[], None, false),
+    );
+    manager.set_runtime_url("http://127.0.0.1:9999");
+
+    let plugin_dir = manager.plugins_dir().join("demo.runtime");
+    fs::create_dir_all(&plugin_dir).unwrap();
+    fs::write(
+        plugin_dir.join("manifest.json"),
+        serde_json::to_string_pretty(&json!({
+            "schema_version": 1,
+            "id": "demo.runtime",
+            "name": "Runtime Demo",
+            "scope": "node",
+            "kind": "command",
+            "command": ["python3", "run.py"],
+            "capabilities": [{
+                "name": "demo.runtime.check",
+                "signature": "{} -> object",
+                "description": "Writes runtime access to the plugin data dir."
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        plugin_dir.join("run.py"),
+        "import json, os, pathlib, sys\nreq = json.load(sys.stdin)\np = pathlib.Path(os.environ['ANIMUS_PLUGIN_DATA_DIR']) / 'runtime.json'\np.write_text(json.dumps(req.get('runtime')))\nprint(json.dumps({'ok': True}))\n",
+    )
+    .unwrap();
+
+    manager.reload_all().await;
+    let out = registry
+        .invoke("demo.runtime.check", json!({}), None)
+        .await
+        .unwrap();
+    assert_eq!(out["ok"], true);
+    let rt: Value = serde_json::from_str(
+        &fs::read_to_string(manager.plugin_data_dir("demo.runtime").join("runtime.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        rt["inject_url"],
+        "http://127.0.0.1:9999/api/v1/plugins/demo.runtime/inject"
+    );
+    let token = rt["token"].as_str().unwrap();
+    assert!(!token.is_empty());
+    assert!(manager.verify_runtime_token("demo.runtime", token));
+    assert!(!manager.verify_runtime_token("other", token));
+    assert_eq!(manager.runtime_token("demo.runtime"), token);
+    assert_ne!(manager.runtime_token("other"), token);
+    assert!(!out.to_string().contains(token));
+}
+
 #[test]
 fn plugin_center_access_units() {
     use animus_node::runtime::plugin_loader::access::{Account, Subject};

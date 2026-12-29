@@ -7,7 +7,7 @@ pub mod mcp_driver;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -24,7 +24,7 @@ use crate::runtime::plugin::{
 };
 use crate::runtime::tools::guardrails::SecurityGuardrails;
 
-use self::cmd_driver::build_command_capabilities;
+use self::cmd_driver::{PluginRuntimeAccess, build_command_capabilities};
 use self::js_driver::{build_js_capabilities, invoke_js_configure};
 use self::mcp_driver::{McpConfig, build_mcp_capabilities};
 
@@ -281,6 +281,13 @@ pub struct PluginReloadSummary {
     pub errors: BTreeMap<String, String>,
 }
 
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
 pub fn validate_plugin_id(raw: &str) -> Result<String, String> {
     let id = raw.trim();
     if id.is_empty() || id == "." || id == ".." || id.contains("..") {
@@ -357,6 +364,8 @@ pub struct PluginManager {
     records: Arc<RwLock<BTreeMap<String, PluginRecord>>>,
     writes: Arc<tokio::sync::Mutex<()>>,
     persisted: Arc<RwLock<PluginsStateFile>>,
+    runtime_url: Arc<Mutex<Option<String>>>,
+    runtime_tokens: Arc<Mutex<BTreeMap<String, String>>>,
 }
 
 impl PluginManager {
@@ -390,7 +399,50 @@ impl PluginManager {
             records: Arc::new(RwLock::new(BTreeMap::new())),
             writes: Default::default(),
             persisted: Arc::new(RwLock::new(initial_state)),
+            runtime_url: Arc::new(Mutex::new(None)),
+            runtime_tokens: Arc::new(Mutex::new(BTreeMap::new())),
         }
+    }
+
+    pub fn set_runtime_url(&self, url: impl Into<String>) {
+        if let Ok(mut guard) = self.runtime_url.lock() {
+            *guard = Some(url.into().trim_end_matches('/').to_string());
+        }
+    }
+
+    pub fn runtime_url(&self) -> String {
+        self.runtime_url
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+            .unwrap_or_else(|| "http://127.0.0.1:8787".to_string())
+    }
+
+    pub fn runtime_token(&self, plugin_id: &str) -> String {
+        let mut guard = self
+            .runtime_tokens
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .entry(plugin_id.to_string())
+            .or_insert_with(|| {
+                format!(
+                    "{}{}",
+                    uuid::Uuid::new_v4().simple(),
+                    uuid::Uuid::new_v4().simple()
+                )
+            })
+            .clone()
+    }
+
+    pub fn verify_runtime_token(&self, plugin_id: &str, provided: &str) -> bool {
+        let Ok(guard) = self.runtime_tokens.lock() else {
+            return false;
+        };
+        let Some(expected) = guard.get(plugin_id) else {
+            return false;
+        };
+        constant_time_eq(expected.as_bytes(), provided.as_bytes())
     }
 
     pub fn plugins_dir(&self) -> &Path {
@@ -851,6 +903,14 @@ impl PluginManager {
             .auth
             .as_ref()
             .map(|_| (self.oauth.clone(), OAuthOwner::Plugin(manifest.id.clone())));
+        let runtime = PluginRuntimeAccess {
+            inject_url: format!(
+                "{}/api/v1/plugins/{}/inject",
+                self.runtime_url().trim_end_matches('/'),
+                manifest.id
+            ),
+            token: self.runtime_token(&manifest.id),
+        };
         build_command_capabilities(
             &dir.to_path_buf(),
             &data_dir,
@@ -858,6 +918,7 @@ impl PluginManager {
             &specs,
             &cfg.settings,
             auth,
+            Some(runtime),
             &self.guardrails,
             manifest.timeout_ms,
         )

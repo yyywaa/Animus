@@ -12,6 +12,12 @@ use crate::runtime::tools::guardrails::{SecurityGuardrails, build_guarded_shell_
 
 const DEFAULT_CMD_TIMEOUT: Duration = Duration::from_secs(30);
 
+#[derive(Clone, Debug)]
+pub struct PluginRuntimeAccess {
+    pub inject_url: String,
+    pub token: String,
+}
+
 /// Local script/CLI plugin capability using JSON stdin/stdout protocol,
 /// wrapped in Animus's OS-level `SecurityGuardrails` and cleaned environment.
 pub struct CommandPluginCapability {
@@ -21,6 +27,7 @@ pub struct CommandPluginCapability {
     command: Vec<String>,
     settings: Value,
     auth: Option<(OAuthManager, OAuthOwner)>,
+    runtime: Option<PluginRuntimeAccess>,
     guardrails: SecurityGuardrails,
     timeout: Duration,
 }
@@ -46,11 +53,17 @@ impl CommandPluginCapability {
             command,
             settings,
             auth,
+            runtime: None,
             guardrails,
             timeout: timeout_ms
                 .map(Duration::from_millis)
                 .unwrap_or(DEFAULT_CMD_TIMEOUT),
         })
+    }
+
+    pub fn with_runtime(mut self, runtime: PluginRuntimeAccess) -> Self {
+        self.runtime = Some(runtime);
+        self
     }
 }
 
@@ -111,6 +124,12 @@ impl HostCapability for CommandPluginCapability {
         });
         if let Some(auth) = auth {
             payload["auth"] = auth;
+        }
+        if let Some(runtime) = &self.runtime {
+            payload["runtime"] = json!({
+                "inject_url": runtime.inject_url,
+                "token": runtime.token,
+            });
         }
         let payload = payload.to_string();
         let guardrails = self.guardrails.clone();
@@ -192,12 +211,13 @@ pub fn build_command_capabilities(
     specs: &[CapabilitySpec],
     settings: &Value,
     auth: Option<(OAuthManager, OAuthOwner)>,
+    runtime: Option<PluginRuntimeAccess>,
     guardrails: &SecurityGuardrails,
     timeout_ms: Option<u64>,
 ) -> Result<Vec<Arc<dyn HostCapability>>, String> {
     let mut caps: Vec<Arc<dyn HostCapability>> = Vec::with_capacity(specs.len());
     for spec in specs {
-        caps.push(Arc::new(CommandPluginCapability::new(
+        let mut cap = CommandPluginCapability::new(
             spec.clone(),
             plugin_dir.clone(),
             data_dir.to_path_buf(),
@@ -206,7 +226,11 @@ pub fn build_command_capabilities(
             auth.clone(),
             guardrails.clone(),
             timeout_ms,
-        )?));
+        )?;
+        if let Some(runtime) = runtime.clone() {
+            cap = cap.with_runtime(runtime);
+        }
+        caps.push(Arc::new(cap));
     }
     Ok(caps)
 }

@@ -112,6 +112,7 @@ async fn main() {
 
     // Start embedded Iroh P2P node; failure never blocks local startup (AGENTS.md §4).
     let mut state = ApiState::new(paths.clone(), store.clone(), plugins.clone(), config.clone());
+    state.plugin_manager.set_runtime_url(format!("http://{bound_addr}"));
     if let Err(err) = state.recover_character_creations().await {
         eprintln!("Failed to recover pending character creation: {err}");
     }
