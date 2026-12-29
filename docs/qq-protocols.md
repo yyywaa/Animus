@@ -12,12 +12,14 @@ Animus 的 QQ 内置服务通过 OneBot 11 或 Milky 接入第三方协议端。
 
 ## 协议兼容
 
-NapCat 和 SnowLuma 都提供 **OneBot 11**（HTTP/WebSocket）。Animus 的连接检查只依赖 `get_login_info`，QQ 工具依赖联系人、群成员、文本发送等基础 OneBot 动作，因此两者都可以接入：
+NapCat 和 SnowLuma 都提供 **OneBot 11**（HTTP/WebSocket）。Animus 的连接检查只依赖 `get_login_info`，因此两者都可以接入：
 
 - NapCat：面板“用 NapCat 接入”，或“连接已有服务 → OneBot 11”
 - SnowLuma：面板“连接已有服务 → OneBot 11”
 
-它们不是可以直接互换的二进制或配置：WebUI 端口不同（NapCat 默认 `6099`，SnowLuma 默认 `5099`）、配置格式不同；NapCat 的扩展 API 和事件不保证在 SnowLuma 中完全一致。Animus 目前只使用基础动作，所以兼容范围足够。两者都需要本机运行 QQNT 客户端并由协议端接管。
+连接后同一套 `qq.*` 工具会使用 OneBot 11 的联系人/群列表、群成员、历史消息（`get_group_msg_history` / `get_friend_msg_history`）、单条消息（`get_msg`）、发送与引用回复（消息段 `reply` / `at`）、表情回应（`set_msg_emoji_like`）、已读（`mark_group_msg_as_read` / `mark_private_msg_as_read`）、撤回（`delete_msg`）和群公告（`_get_group_notice`）等动作。QQ 空间直接向协议端取 `get_login_info` 和 `get_cookies(qzone.qq.com)`，节点 Python 环境安装 qzone-sdk 后即可查看动态和发评论，不依赖 Milky。
+
+它们不是可以直接互换的二进制或配置：WebUI 端口不同（NapCat 默认 `6099`，SnowLuma 默认 `5099`）、配置格式不同；NapCat 的扩展 API 和事件不保证在 SnowLuma 中完全一致。NapCat 4.18.x 已按上述动作适配；其他 OneBot 11 实现若缺少某个动作，对应工具会返回明确错误。两者都需要本机运行 QQNT 客户端并由协议端接管。
 
 ## Mac（Apple Silicon，macOS 26）
 

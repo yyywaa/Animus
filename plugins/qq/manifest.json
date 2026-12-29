@@ -3,7 +3,7 @@
   "id": "qq",
   "name": "QQ",
   "version": "0.1.0",
-  "description": "On-demand QQ conversations and Qzone via a Milky HTTP endpoint. Owner turns only.",
+  "description": "On-demand QQ conversations and Qzone via a Milky or OneBot 11 HTTP endpoint. Owner turns only.",
   "scope": "node",
   "kind": "command",
   "timeout_ms": 60000,
@@ -11,14 +11,14 @@
     {
       "key": "endpoint",
       "type": "string",
-      "label": "Milky HTTP 地址（不含 /api）",
+      "label": "QQ 协议端 HTTP 地址（Milky 或 OneBot 11，Milky 不含 /api）",
       "default": "http://127.0.0.1:3000"
     },
     {
       "key": "token",
       "type": "secret",
-      "label": "Milky Access Token（外部模式）",
-      "description": "关闭「使用内置 Yogurt」时填写外部 Milky 的访问令牌。"
+      "label": "HTTP 访问令牌（外部模式）",
+      "description": "关闭「使用内置 Yogurt」时填写外部 Milky 或 OneBot 11 的访问令牌。"
     },
     {
       "key": "sign_api_url",
@@ -39,7 +39,7 @@
       "type": "boolean",
       "default": true,
       "label": "使用内置 Yogurt（自动管理本机协议端）",
-      "description": "自动下载、扫码登录并按需启停 Yogurt；关闭后使用外部 Milky。"
+      "description": "自动下载、扫码登录并按需启停 Yogurt；关闭后使用外部 Milky 或 OneBot 11。"
     },
     {
       "key": "private_memory",

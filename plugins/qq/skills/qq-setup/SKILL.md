@@ -1,6 +1,6 @@
 ---
 name: qq-setup
-description: Use when the owner asks to configure, connect, or fix the QQ service — applying for the signing token, entering the QQ number, scanning the QR code, or switching to an external Milky endpoint.
+description: Use when the owner asks to configure, connect, or fix the QQ service — applying for the signing token, entering the QQ number, scanning the QR code, or switching to an external Milky or OneBot 11 endpoint.
 ---
 
 # QQ 服务配置引导
@@ -22,7 +22,7 @@ description: Use when the owner asks to configure, connect, or fix the QQ servic
 
 先让主人选择 NapCat / OneBot 11、已有外部 Milky、自定义签名服务或 Lagrange 白名单。不要要求所有人加群。若无法加入白名单群，返回选择页。
 
-**NapCat / OneBot 11**：在 NapCat 登录并启用 HTTP 服务，复制 HTTP 访问密钥或用向导生成并填到协议端。检查连接后由主人确认 QQ 号。仅支持联系人、群成员、文本发送。
+**NapCat / OneBot 11**：在 NapCat 登录并启用 HTTP 服务，复制 HTTP 访问密钥或用向导生成并填到协议端。检查连接后由主人确认 QQ 号。连接后可使用联系人、群成员、历史消息、单条消息、发送与引用回复、表情回应、已读、撤回、群公告和 QQ 空间（空间需节点 Python 环境安装 qzone-sdk）。
 
 **自定义签名服务**：引导主人在 QQ 面板查看目标域名，按服务商文档填写兼容 Yogurt 的签名 API 地址及协议版本。仅在服务商要求时勾选「使用签名令牌」。不需要令牌时留空即可。提醒主人第三方可能记录账号数据，建议临时账号。点击「验证并扫码」后由本人扫码，不向你提供任何密钥或含密钥的地址。
 

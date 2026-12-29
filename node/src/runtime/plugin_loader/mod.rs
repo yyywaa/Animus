@@ -749,11 +749,6 @@ impl PluginManager {
         // Gate exposed capabilities strictly by user-enabled permission switches.
         caps.retain(|cap| {
             if manifest.id == "qq" {
-                if cfg.settings["managed"] == false && cfg.settings["protocol"] == "onebot11"
-                    && !matches!(cap.spec().name.as_str(), "qq.contacts" | "qq.members" | "qq.send_text")
-                {
-                    return false;
-                }
                 match cap.spec().name.as_str() {
                     "qq.reply" if cfg.permissions.get("read") != Some(&true) => return false,
                     "qq.comment" if cfg.permissions.get("space") != Some(&true) => return false,

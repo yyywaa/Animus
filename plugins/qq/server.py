@@ -146,13 +146,171 @@ def send(a, text):
     return {"sent": result["message_seq"], "text": text}
 
 
+_CQ = re.compile(r"\[CQ:([a-zA-Z0-9_-]+)((?:,[^\]]*)?)\]")
+
+
+def _cq_unescape(text):
+    return (text.replace("&#91;", "[").replace("&#93;", "]")
+            .replace("&#44;", ",").replace("&amp;", "&"))
+
+
+def _onebot_segment(seg):
+    kind = seg.get("type")
+    data = seg.get("data") or {}
+    if kind == "text":
+        return str(data.get("text", ""))[:1500]
+    if kind == "at":
+        return "[mention " + str(data.get("qq", "")) + "]"
+    if kind == "face":
+        return "[face " + str(data.get("id", "")) + "]"
+    if kind == "reply":
+        return "[reply " + str(data.get("id", "")) + "]"
+    if kind == "image":
+        summary = data.get("summary")
+        return "[image " + str(summary) + "]" if summary else "[image]"
+    if kind == "file":
+        name = data.get("name") or data.get("file_name")
+        return "[file " + str(name) + "]" if name else "[file]"
+    return "[" + str(kind) + "]"
+
+
+def _onebot_content(message):
+    if isinstance(message, str):
+        def segment(match):
+            kind, raw = match.group(1), match.group(2)
+            data = {}
+            for item in raw.lstrip(",").split(","):
+                if "=" in item:
+                    key, value = item.split("=", 1)
+                    data[key] = _cq_unescape(value)
+            return _onebot_segment({"type": kind, "data": data})
+        parts, start = [], 0
+        for match in _CQ.finditer(message):
+            parts.append(_cq_unescape(message[start:match.start()]))
+            parts.append(segment(match))
+            start = match.end()
+        parts.append(_cq_unescape(message[start:]))
+        return "".join(parts)
+    if isinstance(message, list):
+        return "".join(_onebot_segment(seg) for seg in message[:32]
+                       if isinstance(seg, dict))
+    return ""
+
+
+def _int(value):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def onebot_compact(msg, a):
+    if not isinstance(msg, dict):
+        raise Failure("Invalid message")
+    sender = msg.get("sender") if isinstance(msg.get("sender"), dict) else {}
+    sender_id = sender.get("user_id", msg.get("user_id"))
+    self_id = msg.get("self_id")
+    if a["scene"] == "group":
+        if (msg.get("message_type") not in (None, "group")
+                or str(msg.get("group_id")) != str(a["peer"])):
+            raise Failure("Wrong conversation")
+    else:
+        if msg.get("message_type") not in (None, "private"):
+            raise Failure("Wrong conversation")
+        participants = {str(msg.get("user_id")), str(sender_id)}
+        if str(a["peer"]) not in participants:
+            outgoing = (msg.get("post_type") == "message_sent"
+                        or msg.get("message_sent_type") == "self")
+            if not (self_id is not None and participants <= {str(self_id)}) and not outgoing:
+                raise Failure("Wrong conversation")
+    try:
+        seq = int(msg.get("message_id", msg.get("message_seq")))
+    except (TypeError, ValueError):
+        raise Failure("Invalid message id")
+    return {"seq": seq, "sender": _int(sender_id), "time": _int(msg.get("time")),
+            "content": _onebot_content(msg.get("message"))[:3000]}
+
+
+def onebot_send(a, text):
+    group = a["scene"] == "group"
+    segments = []
+    if "seq" in a:
+        segments.append({"type": "reply", "data": {"id": str(a["seq"])}})
+    if "mention" in a:
+        segments.append({"type": "at", "data": {"qq": str(a["mention"])}})
+    segments.append({"type": "text", "data": {"text": text}})
+    target = {"group_id" if group else "user_id": a["peer"]}
+    result = request("send_group_msg" if group else "send_private_msg",
+                     message=segments, **target)
+    return {"sent": result["message_id"], "text": text}
+
+
+def onebot_history(a):
+    group = a["scene"] == "group"
+    action = "get_group_msg_history" if group else "get_friend_msg_history"
+    target = {"group_id" if group else "user_id": a["peer"]}
+    size = a.get("limit", 10)
+    cursor = a.get("cursor")
+    params = {**target, "count": size + (2 if cursor is not None else 1)}
+    if cursor is not None:
+        params["message_seq"] = cursor
+        params["reverse_order"] = True
+    rows = (request(action, **params) or {}).get("messages") or []
+    if not isinstance(rows, list):
+        raise Failure("Invalid QQ history")
+    if cursor is not None:
+        rows = [row for row in rows
+                if not (isinstance(row, dict)
+                        and str(row.get("message_id", row.get("message_seq")))
+                        == str(cursor))]
+    more = len(rows) > size
+    rows = rows[-size:] if more else rows
+    messages = [onebot_compact(row, a) for row in rows]
+    return {"messages": messages,
+            "next_message_seq": messages[0]["seq"] if more and messages else None}
+
+
+def onebot_announcements(a):
+    rows = None
+    error = None
+    for action in ("_get_group_notice", "get_group_notice"):
+        try:
+            rows = request(action, group_id=a["group"])
+            break
+        except Failure as exc:
+            error = exc
+    else:
+        raise error
+    if not isinstance(rows, list):
+        raise Failure("Invalid group notices")
+    result = []
+    for row in rows[:a.get("limit", 10)]:
+        if not isinstance(row, dict):
+            continue
+        message = row.get("message")
+        text = message.get("text", "") if isinstance(message, dict) else str(message or "")
+        result.append({"author": _int(row.get("sender_id")),
+                       "time": _int(row.get("publish_time")),
+                       "content": str(text)[:3000]})
+    return result
+
+
+def onebot_verify(a, scene, peer):
+    onebot_compact(request("get_msg", message_id=a["seq"]),
+                   {"scene": scene, "peer": peer})
+
+
 async def space(name, a, text):
     try:
         from qzone_sdk import ManualCookieProvider, QZoneClient
     except ImportError:
         raise Failure("Install qzone-sdk==1.0.1 for Qzone")
-    uin = str(milky("get_login_info")["uin"])
-    cookie = milky("get_cookies", domain="qzone.qq.com")["cookies"]
+    if settings.get("protocol") == "onebot11":
+        uin = str(request("get_login_info")["user_id"])
+        cookie = request("get_cookies", domain="qzone.qq.com")["cookies"]
+    else:
+        uin = str(milky("get_login_info")["uin"])
+        cookie = milky("get_cookies", domain="qzone.qq.com")["cookies"]
     client = QZoneClient(auth_provider=ManualCookieProvider(cookie, uin), timeout=8)
     client._http._opener = build_opener(ProxyHandler({}), NoRedirect())
     authorize()
@@ -204,7 +362,7 @@ def invoke(name, args):
     if text is not None and (not isinstance(text, str) or not text.strip() or len(text) > 2000):
         raise Failure("Invalid outgoing text")
     if not settings.get("token"):
-        raise Failure("Configure a Milky access token")
+        raise Failure("Configure a QQ access token")
     if settings.get("managed", True):
         return managed_call(name, a, text)
     return dispatch(name, a, text)
@@ -221,16 +379,29 @@ def authorize():
 def onebot_dispatch(name, a, text):
     if name in ("contacts", "members"):
         return directory(a, onebot=True)
-    if name != "send_text" or "seq" in a:
-        raise Failure("This OneBot connection supports directories and plain messages only")
-    group = a["scene"] == "group"
-    segments = []
-    if "mention" in a:
-        segments.append({"type": "at", "data": {"qq": str(a["mention"])}})
-    segments.append({"type": "text", "data": {"text": text}})
-    target = {"group_id" if group else "user_id": a["peer"]}
-    result = request("send_group_msg" if group else "send_private_msg", message=segments, **target)
-    return {"sent": result["message_id"], "text": text}
+    if name == "announcements":
+        return onebot_announcements(a)
+    if name == "react":
+        onebot_verify(a, "group", a["group"])
+        request("set_msg_emoji_like", message_id=a["seq"],
+                emoji_id=str(a["face"]), set=True)
+        return {"reacted": a["seq"]}
+    if name == "mark_read":
+        group = a["scene"] == "group"
+        request("mark_group_msg_as_read" if group else "mark_private_msg_as_read",
+                **({"group_id": a["peer"]} if group else {"user_id": a["peer"]}))
+        return {"read": a["seq"]}
+    if name == "recall":
+        onebot_verify(a, a["scene"], a["peer"])
+        request("delete_msg", message_id=a["seq"])
+        return {"recalled": a["seq"]}
+    if text is not None:
+        return onebot_send(a, text)
+    if name in ("message", "reply"):
+        return onebot_compact(request("get_msg", message_id=a["seq"]), a)
+    if name == "history":
+        return onebot_history(a)
+    raise Failure("Unsupported OneBot tool")
 
 
 def dispatch(name, a, text):
@@ -246,12 +417,12 @@ def dispatch(name, a, text):
         )
         if str(actual) != str(expected):
             raise Failure("QQ account changed. Reconnect in QQ settings.")
-    if onebot:
-        authorize()
-        return onebot_dispatch(name, a, text)
     if name in ("feed", "moods", "comment", "comment_text"):
         import asyncio
         return asyncio.run(space(name, a, text))
+    if onebot:
+        authorize()
+        return onebot_dispatch(name, a, text)
     authorize()
     if name == "announcements":
         rows = milky("get_group_announcements", group_id=a["group"])["announcements"]

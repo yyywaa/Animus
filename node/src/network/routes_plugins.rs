@@ -220,8 +220,14 @@ async fn import_plugin(
     })))
 }
 
+const QQ_OPERATIONS: [&str; 14] = [
+    "contacts", "members", "history", "message", "announcements",
+    "send_text", "reply", "react", "mark_read", "recall",
+    "feed", "moods", "comment", "comment_text",
+];
+
 async fn probe_qq(Json(input): Json<Value>) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let (path, key, info_path, implementation_key, version_key, operations) =
+    let (path, key, info_path, implementation_key, version_key) =
         match input["protocol"].as_str() {
             Some("onebot11") => (
                 "get_login_info",
@@ -229,7 +235,6 @@ async fn probe_qq(Json(input): Json<Value>) -> Result<Json<Value>, (StatusCode, 
                 "get_version_info",
                 "app_name",
                 "app_version",
-                vec!["contacts", "members", "send_text"],
             ),
             Some("milky") => (
                 "api/get_login_info",
@@ -237,18 +242,6 @@ async fn probe_qq(Json(input): Json<Value>) -> Result<Json<Value>, (StatusCode, 
                 "api/get_impl_info",
                 "impl_name",
                 "impl_version",
-                vec![
-                    "contacts",
-                    "members",
-                    "history",
-                    "message",
-                    "announcements",
-                    "send_text",
-                    "reply",
-                    "react",
-                    "mark_read",
-                    "recall",
-                ],
             ),
             _ => return Err(bad_request("请选择 OneBot 11 或 Milky".into())),
         };
@@ -303,8 +296,8 @@ async fn probe_qq(Json(input): Json<Value>) -> Result<Json<Value>, (StatusCode, 
             "未确认账号，请在协议端登录 QQ 并检查协议类型".into(),
         ));
     }
-    // Version/implementation details are optional: missing info leaves only
-    // the verified basic operations.
+    // Version/implementation details are optional display info and never gate
+    // which QQ tools the verified connection exposes.
     let mut implementation = String::new();
     let mut version = String::new();
     if let Ok(info_response) = client
@@ -324,11 +317,7 @@ async fn probe_qq(Json(input): Json<Value>) -> Result<Json<Value>, (StatusCode, 
             .to_string();
         version = info["data"][version_key].as_str().unwrap_or("").to_string();
     }
-    let operations = if implementation.is_empty() || version.is_empty() {
-        vec!["contacts", "members", "send_text"]
-    } else {
-        operations
-    };
+    let operations = QQ_OPERATIONS.to_vec();
     Ok(Json(json!({
         "uin": uin,
         "nickname": data["nickname"].as_str().unwrap_or(""),
@@ -504,6 +493,10 @@ mod tests {
             let result = probe_qq(Json(json!({"protocol":protocol, "endpoint":endpoint, "token":"test-secret"}))).await.unwrap();
             assert_eq!(result.0["uin"], uin);
             assert!(!result.0.to_string().contains("test-secret"));
+            let operations = result.0["operations"].as_array().unwrap();
+            assert_eq!(operations.len(), 14);
+            assert!(operations.iter().any(|value| value == "history"));
+            assert!(operations.iter().any(|value| value == "feed"));
         }
         server.abort();
     }

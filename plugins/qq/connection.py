@@ -11,11 +11,13 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 MAX_RESPONSE = 65536
 TIMEOUT = 6
 
-ONEBOT_OPERATIONS = ["contacts", "members", "send_text"]
-MILKY_OPERATIONS = [
+OPERATIONS = [
     "contacts", "members", "history", "message", "announcements",
     "send_text", "reply", "react", "mark_read", "recall",
+    "feed", "moods", "comment", "comment_text",
 ]
+ONEBOT_OPERATIONS = OPERATIONS
+MILKY_OPERATIONS = OPERATIONS
 
 
 class ProbeError(Exception):
@@ -74,7 +76,7 @@ def _call(endpoint, path, token):
 
 
 def _optional(endpoint, path, token):
-    """Version/implementation details are optional: missing info keeps basic ops."""
+    """Version/implementation details are optional and never gate operations."""
     try:
         return _call(endpoint, path, token)
     except ProbeError:
@@ -110,7 +112,7 @@ def probe(mode, endpoint, token):
         info = _optional(endpoint, "api/get_impl_info", token)
         implementation = str(info.get("impl_name") or info.get("name") or "")
         version = str(info.get("impl_version") or info.get("version") or "")
-        operations = list(MILKY_OPERATIONS) if implementation and version else ["contacts", "members", "send_text"]
+        operations = list(MILKY_OPERATIONS)
     else:
         raise ProbeError("请选择 OneBot 11 或 Milky")
     if mode == "onebot11":

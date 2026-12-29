@@ -840,6 +840,46 @@ async fn qq_send_permissions_are_independent_of_memory_and_require_owner_turn() 
 }
 
 #[tokio::test]
+async fn qq_onebot_exposes_all_tools() {
+    let dir = TempDir::new("qq-onebot");
+    let registry = PluginRegistry::new();
+    let manager = PluginManager::new(
+        &dir.path,
+        registry.clone(),
+        SecurityGuardrails::default_for_data_dir(Some(&dir.path), &[], None, false),
+    );
+    manager.reload_all().await;
+    let record = manager.patch_plugin("qq", PluginPatch {
+        enabled: Some(true),
+        settings: Some(json!({
+            "managed": false,
+            "protocol": "onebot11",
+            "endpoint": "http://127.0.0.1:3000",
+            "token": "test-token",
+            "bound_uin": "10001",
+        })),
+        permissions: Some([
+            ("read".into(), true),
+            ("send".into(), true),
+            ("space".into(), true),
+            ("comment".into(), true),
+            ("manage".into(), true),
+        ].into()),
+        ..Default::default()
+    }).await.unwrap();
+    for name in [
+        "contacts", "members", "history", "message", "announcements",
+        "send_text", "reply", "react", "mark_read", "recall",
+        "feed", "moods", "comment", "comment_text",
+    ] {
+        assert!(
+            record.capabilities.iter().any(|cap| cap.name == format!("qq.{name}")),
+            "OneBot connection must expose qq.{name}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn qq_plugin_exposes_setup_skill_guide() {
     let dir = TempDir::new("qq-skill");
     let registry = PluginRegistry::new();

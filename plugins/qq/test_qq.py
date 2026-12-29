@@ -82,6 +82,202 @@ class TestQQ(unittest.TestCase):
         self.run_tool("send_text", ok=False, scene="friend", peer=7, text="wrong")
         self.assertEqual(self.api.calls[-1][0], "/get_login_info")
 
+    def onebot_group_message(self, message_id, **extra):
+        message = {
+            "self_id": 10001,
+            "user_id": 7,
+            "message_id": message_id,
+            "message_seq": message_id,
+            "message_type": "group",
+            "group_id": 42,
+            "time": 100 + message_id,
+            "sender": {"user_id": 7, "nickname": "Ada"},
+            "message": [
+                {"type": "text", "data": {"text": "m" + str(message_id)}},
+                {"type": "image", "data": {"url": "sensitive", "summary": "pic"}},
+            ],
+        }
+        message.update(extra)
+        return message
+
+    def test_onebot_history_pages_older_without_media_urls(self):
+        self.config.update(protocol="onebot11", bound_uin="10001")
+        self.api.responses = {
+            "/get_login_info": {"user_id": 10001},
+            "/get_group_msg_history": {"messages": [
+                self.onebot_group_message(1), self.onebot_group_message(2)]},
+        }
+        first = self.run_tool("history", scene="group", peer=42, limit=1)
+        self.assertEqual([row["seq"] for row in first["messages"]], [2])
+        self.assertEqual(first["messages"][0]["sender"], 7)
+        self.assertEqual(first["messages"][0]["content"], "m2[image pic]")
+        self.assertEqual(first["next_message_seq"], 2)
+        self.assertNotIn("sensitive", str(first))
+        self.assertEqual(self.api.calls[-1], (
+            "/get_group_msg_history", {"group_id": 42, "count": 2}))
+
+        self.api.responses["/get_group_msg_history"] = {"messages": [
+            self.onebot_group_message(0),
+            self.onebot_group_message(1),
+            self.onebot_group_message(2),
+        ]}
+        second = self.run_tool("history", scene="group", peer=42, limit=1, cursor=2)
+        self.assertEqual([row["seq"] for row in second["messages"]], [1])
+        self.assertEqual(second["next_message_seq"], 1)
+        self.assertEqual(self.api.calls[-1], ("/get_group_msg_history", {
+            "group_id": 42, "count": 3, "message_seq": 2, "reverse_order": True}))
+
+        self.api.responses["/get_friend_msg_history"] = {"messages": [{
+            "self_id": 10001, "user_id": 10001, "message_id": 9,
+            "message_seq": 9, "message_type": "private", "time": 10,
+            "sender": {"user_id": 10001},
+            "message": [{"type": "text", "data": {"text": "self"}}],
+        }]}
+        friend = self.run_tool("history", scene="friend", peer=7, limit=1)
+        self.assertEqual(friend["messages"][0]["seq"], 9)
+        self.assertEqual(self.api.calls[-1], (
+            "/get_friend_msg_history", {"user_id": 7, "count": 2}))
+
+    def test_onebot_message_and_quote_reply(self):
+        self.config.update(protocol="onebot11", bound_uin="10001")
+        self.api.responses = {
+            "/get_login_info": {"user_id": 10001},
+            "/get_msg": self.onebot_group_message(55, message=[
+                {"type": "reply", "data": {"id": "50"}},
+                {"type": "at", "data": {"qq": "8"}},
+                {"type": "text", "data": {"text": "hi"}},
+            ]),
+            "/send_group_msg": {"message_id": 60},
+            "/send_private_msg": {"message_id": 61},
+        }
+        out = self.run_tool("message", scene="group", peer=42, seq=55)
+        self.assertEqual(out, {"seq": 55, "sender": 7, "time": 155,
+                               "content": "[reply 50][mention 8]hi"})
+        self.assertEqual(self.api.calls[-1], ("/get_msg", {"message_id": 55}))
+
+        read = self.run_tool("reply", scene="group", peer=42, seq=55)
+        self.assertEqual(read, {"seq": 55, "sender": 7, "time": 155,
+                                "content": "[reply 50][mention 8]hi"})
+
+        sent = self.run_tool("reply", scene="group", peer=42, seq=55,
+                             mention=8, _generated="yo")
+        self.assertEqual(sent, {"sent": 60, "text": "yo"})
+        self.assertEqual(self.api.calls[-1], ("/send_group_msg", {
+            "group_id": 42,
+            "message": [
+                {"type": "reply", "data": {"id": "55"}},
+                {"type": "at", "data": {"qq": "8"}},
+                {"type": "text", "data": {"text": "yo"}},
+            ],
+        }))
+
+        self.run_tool("send_text", scene="friend", peer=7, seq=55,
+                      text="[CQ:at,qq=all]")
+        self.assertEqual(self.api.calls[-1], ("/send_private_msg", {
+            "user_id": 7,
+            "message": [
+                {"type": "reply", "data": {"id": "55"}},
+                {"type": "text", "data": {"text": "[CQ:at,qq=all]"}},
+            ],
+        }))
+
+    def test_onebot_notice_reaction_read_and_recall(self):
+        self.config.update(protocol="onebot11", bound_uin="10001")
+        self.api.responses = {
+            "/get_login_info": {"user_id": 10001},
+            "/_get_group_notice": [{
+                "notice_id": "n1", "sender_id": 3, "publish_time": 99,
+                "message": {"text": "notice", "image": []},
+            }],
+            "/get_msg": self.onebot_group_message(55, message=[
+                {"type": "text", "data": {"text": "hi"}}]),
+            "/set_msg_emoji_like": {"result": True},
+            "/delete_msg": {},
+            "/mark_group_msg_as_read": {},
+            "/mark_private_msg_as_read": {},
+        }
+        self.assertEqual(self.run_tool("announcements", group=42), [
+            {"author": 3, "time": 99, "content": "notice"}])
+        self.assertEqual(self.api.calls[-1][0], "/_get_group_notice")
+
+        self.assertEqual(self.run_tool("react", group=42, seq=55, face=14),
+                         {"reacted": 55})
+        self.assertEqual(self.api.calls[-2], ("/get_msg", {"message_id": 55}))
+        self.assertEqual(self.api.calls[-1], ("/set_msg_emoji_like", {
+            "message_id": 55, "emoji_id": "14", "set": True}))
+
+        self.assertEqual(self.run_tool("mark_read", scene="group", peer=42, seq=55),
+                         {"read": 55})
+        self.assertEqual(self.api.calls[-1], (
+            "/mark_group_msg_as_read", {"group_id": 42}))
+        self.assertEqual(self.run_tool("mark_read", scene="friend", peer=7, seq=55),
+                         {"read": 55})
+        self.assertEqual(self.api.calls[-1], (
+            "/mark_private_msg_as_read", {"user_id": 7}))
+
+        self.assertEqual(self.run_tool("recall", scene="group", peer=42, seq=55),
+                         {"recalled": 55})
+        self.assertEqual(self.api.calls[-2], ("/get_msg", {"message_id": 55}))
+        self.assertEqual(self.api.calls[-1], ("/delete_msg", {"message_id": 55}))
+
+        self.api.responses["/get_msg"] = self.onebot_group_message(55, group_id=43)
+        self.run_tool("recall", ok=False, scene="group", peer=42, seq=55)
+        self.assertEqual(self.api.calls[-1][0], "/get_msg")
+
+    def test_onebot_space_uses_onebot_login_and_cookies(self):
+        import asyncio
+        import types
+
+        captured = []
+
+        class Provider:
+            def __init__(self, cookie, uin):
+                captured.append((cookie, uin))
+
+        class Client:
+            def __init__(self, auth_provider, timeout):
+                self.auth_provider = auth_provider
+                self._http = types.SimpleNamespace(_opener=None)
+
+            async def get_feed_list(self, page=1, count=10):
+                return [{
+                    "key": "k", "uin": 7, "nickname": "Ada", "abstime": "now",
+                    "appid_name": "app", "content": "hello", "images": [],
+                }]
+
+        fake = types.ModuleType("qzone_sdk")
+        fake.ManualCookieProvider = Provider
+        fake.QZoneClient = Client
+        with patch.dict(sys.modules, {"qzone_sdk": fake}), \
+                patch.object(qq, "settings", {"protocol": "onebot11", "token": "t"}), \
+                patch.object(qq, "authorize"), \
+                patch.object(qq, "milky") as milky, \
+                patch.object(qq, "request", side_effect=[
+                    {"user_id": 7}, {"cookies": "p_skey=test"}]) as request:
+            out = asyncio.run(qq.space("feed", {"page": 1}, None))
+        self.assertEqual(captured, [("p_skey=test", "7")])
+        self.assertEqual(out[0]["content"], "hello")
+        self.assertEqual([call.args[0] for call in request.call_args_list],
+                         ["get_login_info", "get_cookies"])
+        self.assertEqual(request.call_args_list[1].kwargs, {"domain": "qzone.qq.com"})
+        milky.assert_not_called()
+
+    def test_onebot_dispatch_routes_space_before_onebot_dispatch(self):
+        async def fake_space(name, a, text):
+            return {"space": name}
+
+        with patch.object(qq, "settings", {
+                "protocol": "onebot11", "bound_uin": "7",
+                "endpoint": "http://127.0.0.1:9", "token": "t"}), \
+                patch.object(qq.connection, "login_uin", return_value="7"), \
+                patch.object(qq, "space", fake_space), \
+                patch.object(qq, "onebot_dispatch",
+                             side_effect=AssertionError("onebot path")), \
+                patch.object(qq, "authorize") as authorize:
+            out = qq.dispatch("feed", {"page": 1}, None)
+        self.assertEqual(out, {"space": "feed"})
+        authorize.assert_not_called()
+
     def test_one_page_and_no_media_download(self):
         msg = dict(message_scene="group", peer_id=42, message_seq=8, sender_id=7,
                    time=100, segments=[{"type": "text", "data": {"text": "你好"}},
@@ -446,8 +642,12 @@ class TestConnection(unittest.TestCase):
         )
         self.assertEqual(one["uin"], milky["uin"])
         self.assertNotIn("test-secret", repr(one))
-        self.assertEqual(one["operations"], ["contacts", "members", "send_text"])
-        self.assertNotIn("feed", milky["operations"])
+        self.assertEqual(one["operations"], milky["operations"])
+        self.assertEqual(len(one["operations"]), 14)
+        for name in ("history", "message", "reply", "react", "mark_read",
+                     "recall", "announcements", "feed", "moods", "comment",
+                     "comment_text"):
+            self.assertIn(name, one["operations"])
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
             rt.ensure_config(root, {"uin": "10001", "sign_token": "sign"}, {})
