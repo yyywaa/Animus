@@ -400,14 +400,32 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
           d.record.access?.accounts.some(b => b.account.id === account));
         const binding = holders[0]?.record.access?.accounts.find(b => b.account.id === account);
         if (!binding) throw new Error(locale === "zh" ? "账户暂不可用" : "Account unavailable");
-        const expected: Record<string, number> = {};
-        for (const { node, record } of holders) {
-          const key = node.management_id || node.peer_id || node.device_id;
-          expected[key] = record.revision ?? 0;
+        const expectedOf = (devices: typeof card.devices) => {
+          const expected: Record<string, number> = {};
+          for (const { node, record } of devices) {
+            const key = node.management_id || node.peer_id || node.device_id;
+            expected[key] = record.revision ?? 0;
+          }
+          return expected;
+        };
+        let view = card;
+        let statuses = await localClient.savePluginAccount(
+          rec.id, { ...binding.account, grants }, expectedOf(holders));
+        if (Object.values(statuses).some(status => status !== "saved")) {
+          // The page may be one revision behind (for example after a change
+          // from another surface). Refresh once and retry with fresh grants.
+          const fresh = await localClient.listPlugins();
+          const freshCard = groupPlugins(fresh.nodes ?? []).find(item => item.id === rec.id);
+          const freshHolders = freshCard?.devices.filter(d =>
+            d.record.access?.accounts.some(b => b.account.id === account)) ?? [];
+          const freshBinding = freshHolders[0]?.record.access?.accounts.find(b => b.account.id === account);
+          if (freshCard && freshBinding) {
+            view = freshCard;
+            statuses = await localClient.savePluginAccount(
+              rec.id, { ...freshBinding.account, grants }, expectedOf(freshHolders));
+          }
         }
-        const statuses = await localClient.savePluginAccount(
-          rec.id, { ...binding.account, grants }, expected);
-        const labelOf = (key: string) => card.devices.find(d =>
+        const labelOf = (key: string) => view.devices.find(d =>
           (d.node.management_id || d.node.peer_id || d.node.device_id) === key)?.node.label ?? key;
         const text = locale === "zh"
           ? { saved: "已保存", rejected: "失败", unknown: "待核实" }
