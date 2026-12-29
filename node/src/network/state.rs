@@ -394,7 +394,7 @@ impl ApiState {
                     let dispatch_state = worker_state.clone();
                     tokio::spawn(async move {
                         let _ = dispatch_state
-                            .dispatch_phone_push(&character_id, prompt)
+                            .dispatch_owner_push(&character_id, prompt)
                             .await;
                     });
                 }
@@ -1395,6 +1395,13 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
         });
     }
 
+    pub fn spawn_owner_push(&self, character_id: String, prompt: String) {
+        let task_state = self.clone();
+        tokio::spawn(async move {
+            let _ = task_state.dispatch_owner_push(&character_id, prompt).await;
+        });
+    }
+
     pub(crate) async fn run_job_step(
         &self,
         character_id: &str,
@@ -1475,7 +1482,7 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
         res.map(|_| ())
     }
 
-    async fn dispatch_phone_push(
+    pub async fn dispatch_owner_push(
         &self,
         character_id: &str,
         prompt: String,
