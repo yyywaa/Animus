@@ -251,8 +251,11 @@ export class AnimusClient {
     return res.tools;
   }
 
-  async unregisterPlugin(pluginId: string): Promise<{ plugin_id: string; removed_tools: string[] }> {
-    return this.deletePlugin(pluginId);
+  async unregisterPlugin(
+    pluginId: string,
+    revision: number,
+  ): Promise<{ plugin_id: string; removed_tools: string[] }> {
+    return this.deletePlugin(pluginId, revision);
   }
 
   async startOAuth(
