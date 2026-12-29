@@ -298,8 +298,10 @@ function waitFor(fn, timeout = 10000) {
     await panel.getByRole("button", { name: "插件中心", exact: true }).click();
     await panel.getByRole("button", { name: /QQ/ }).first().click();
     assert.equal(await panel.getByLabel("签名 Token").count(), 0);
+    await panel.getByRole("button", { name: "高级 · 使用 Yogurt" }).click();
     await panel.getByRole("button", { name: "自定义签名服务" }).click();
     assert.equal(await panel.getByLabel("签名 Token").count(), 0);
+    assert.equal(await panel.getByText("换一种方式").count(), 1);
     await panel.getByLabel("签名 API 地址").fill("https://example.test/sign");
     await panel.getByLabel("使用签名令牌").check();
     await panel.getByLabel("签名 Token").fill("discard");
@@ -327,14 +329,13 @@ function waitFor(fn, timeout = 10000) {
     await panel.getByRole("button", { name: "退出登录", exact: true }).waitFor();
     await panel.getByRole("button", { name: "退出登录", exact: true }).click();
     await waitFor(() => state.disconnects === 1);
-    await panel.getByRole("button", { name: "使用外部 Milky" }).waitFor();
-
-
-    await panel.getByRole("button", { name: "使用外部 Milky", exact: true }).click();
+    await panel.getByRole("button", { name: "返回", exact: true }).last().click();
+    await panel.getByRole("button", { name: "连接已有服务" }).click();
+    await panel.getByRole("button", { name: "Milky", exact: true }).click();
     await panel.getByLabel("Milky HTTP 地址").waitFor();
     assert.equal(state.patches.length, 0);
     await panel.getByRole("button", { name: "返回", exact: true }).last().click();
-    await panel.getByRole("button", { name: "NapCat · OneBot 11" }).click();
+    await panel.getByRole("button", { name: "用 NapCat 接入" }).click();
     await panel.getByRole("button", { name: "生成访问密钥" }).click();
     await panel.getByRole("button", { name: "检查连接" }).click();
     await panel.getByText(/Alice.*10001/).waitFor();

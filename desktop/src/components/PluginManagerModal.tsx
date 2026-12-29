@@ -14,7 +14,7 @@ import type { AppearanceSettings } from "../theme";
 import { PluginAccountsPanel } from "./PluginAccountsPanel";
 import { PluginOAuthPanel } from "./PluginOAuthPanel";
 import { PluginWebhookPanel } from "./PluginWebhookPanel";
-import { QqConnectionPanel } from "./QqConnectionPanel";
+import { QQSetupPanel } from "./QQSetupPanel";
 
 import { groupPlugins } from "../pluginCenter";
 
@@ -503,7 +503,9 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
         {isExpanded && (
           <div className="px-3 pb-3 pt-1 border-t border-[var(--border)] space-y-2 bg-[var(--surface)]">
             {allowMutate && !rec.builtin && (rec.id === "qq" ? (
-              <QqConnectionPanel
+              <QQSetupPanel
+                device={active?.node.management_id || active?.node.peer_id || active?.node.device_id || ""}
+                expectedUin={typeof rec.settings?.bound_uin === "string" ? rec.settings.bound_uin : undefined}
                 client={client}
                 record={rec}
                 locale={locale}
