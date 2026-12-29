@@ -11,6 +11,7 @@
     "build": "pnpm build:electron && pnpm build:renderer",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.electron.json --noEmit",
     "start": "pnpm build && electron .",
+    "test:sharing": "pnpm build && node tests/sharing.e2e.cjs",
     "test": "node --test tests/*.test.ts"
   },
   "dependencies": {
@@ -25,6 +26,7 @@
     "@types/react-dom": "^19.1.0",
     "@vitejs/plugin-react": "^4.5.0",
     "electron": "^36.2.0",
+    "playwright-core": "1.62.1",
     "tailwindcss": "^4.1.0",
     "typescript": "^5.8.3",
     "vite": "^6.3.5"

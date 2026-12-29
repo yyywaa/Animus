@@ -6,7 +6,7 @@ import type { Locale } from "../i18n";
 export const sharingLabels = {
   zh: {
     title: "环境共享",
-    hint: "授权后，角色可以在后台按需读取本机。关闭窗口即停止共享，锁屏或休眠时暂停。",
+    hint: "授权后，角色可以在后台按需读取本机。本机记住所选范围。关窗、锁屏或休眠会暂停，恢复需确认。全部停止会清除选择。",
     offline: "请使用桌面端启动本机节点。外部节点无法直接读取这台电脑。",
     activity: "空闲时间与电源",
     foreground: "前台应用和窗口标题",
@@ -27,7 +27,7 @@ export const sharingLabels = {
   },
   en: {
     title: "Desktop sharing",
-    hint: "Authorized characters can request data in the background. Closing the window stops sharing. Lock or sleep pauses it.",
+    hint: "Authorized characters can request data in the background. Selections stay on this device. Closing, locking or sleeping pauses sharing until you confirm. Stop all clears selections.",
     offline: "Start the local node from the desktop app to share this computer.",
     activity: "Idle time and power",
     foreground: "Active app and title",
@@ -48,7 +48,7 @@ export const sharingLabels = {
   },
   ja: {
     title: "環境共有",
-    hint: "許可したキャラクターはバックグラウンドでも取得できます。ウィンドウを閉じると終了し、ロックやスリープで一時停止します。",
+    hint: "許可したキャラクターはバックグラウンドでも取得できます。選択は端末に保存されます。ウィンドウを閉じるときやロック時、スリープ時に一時停止し、再開には確認が必要です。すべて停止すると選択が消えます。",
     offline: "デスクトップアプリからローカルノードを起動してください。",
     activity: "待機時間と電源",
     foreground: "アプリとウィンドウ名",

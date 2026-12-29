@@ -20,6 +20,7 @@ export interface ModelConnection {
 export interface ModelOptions {
   max_steps: number;
   max_recent_experiences: number;
+  auto_compact_threshold_tokens: number;
   reasoning_effort: string | null;
 }
 
@@ -113,6 +114,7 @@ export interface CharacterConfig {
   model: string;
   max_steps?: number;
   max_recent_experiences?: number;
+  auto_compact_threshold_tokens?: number;
   reasoning_effort?: string | null;
 }
 
@@ -125,6 +127,7 @@ export interface CharacterPatch {
   model?: string;
   max_steps?: number;
   max_recent_experiences?: number;
+  auto_compact_threshold_tokens?: number;
   reasoning_effort?: string | null;
 }
 

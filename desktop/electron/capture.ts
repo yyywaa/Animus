@@ -1,4 +1,5 @@
 import {
+  app,
   BrowserWindow,
   clipboard,
   desktopCapturer,
@@ -12,6 +13,7 @@ import {
 import { execFile, type ChildProcess } from "node:child_process";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
+import fs from "node:fs";
 import path from "node:path";
 
 const names = {
@@ -109,13 +111,29 @@ async function observe(grant: Grant) {
   }
 }
 
-// Grants and audit metadata live only in this desktop session. The renderer
-// can manage grants but has no IPC method to perform or retrieve observations.
+// Remember selections locally. Reading always requires confirmation in this window.
 export function registerCapture(child: ChildProcess | null, characters: () => Promise<Character[]>) {
   const grants = new Map<string, Grant>();
+  const file = path.join(app.getPath("userData"), "sharing.json");
+  if (child && fs.existsSync(file)) {
+    try {
+      const saved: Grant[] = JSON.parse(fs.readFileSync(file, "utf8"));
+      for (const g of saved) {
+        if (g.actor && Object.hasOwn(names, g.tool)) grants.set(g.actor + ":" + g.tool, g);
+      }
+    } catch (error) {
+      grants.clear();
+      console.warn("Cannot load desktop sharing settings", error);
+    }
+  }
+  function saveSelections() {
+    if (!grants.size) return fs.rmSync(file, { force: true });
+    fs.writeFileSync(file + ".tmp", JSON.stringify([...grants.values()]), { mode: 0o600 });
+    fs.renameSync(file + ".tmp", file);
+  }
   const log: { actor: string; tool: Tool; time: number; status: string }[] = [];
   let connected = false;
-  let paused = false;
+  let paused = grants.size > 0;
   let generation = 0;
   let tray: Tray | undefined;
   const state = () => ({ connected, paused, grants: [...grants.values()], log });
@@ -146,6 +164,7 @@ export function registerCapture(child: ChildProcess | null, characters: () => Pr
   function stop() {
     grants.clear();
     update();
+    saveSelections();
   }
   function pause() {
     paused = grants.size > 0;
@@ -165,6 +184,7 @@ export function registerCapture(child: ChildProcess | null, characters: () => Pr
     else if (action === "revoke") {
       grants.delete(key);
       update();
+      saveSelections();
     } else if (action === "grant" || action === "resume") {
       if (!connected) throw new Error("Desktop node unavailable");
       const version = generation;
@@ -195,32 +215,32 @@ export function registerCapture(child: ChildProcess | null, characters: () => Pr
                 g.label + " (" + g.actor + ") · " + names[g.tool] + (g.source ? " · " + g.source.name : ""),
             )
             .join("\n") +
-          "\n\n共享到本次窗口关闭。角色可在后台或通过已授权设备读取，无需逐次确认。内容可能发送给模型，文字可能进入历史与同步。请勿共享含密码或他人隐私的内容。",
+          "\n\n本机会记住所选范围。关闭窗口后暂停，下次需确认恢复。角色可在后台或通过已授权设备读取，无需逐次确认。内容可能发送给模型，文字可能进入历史与同步。请勿共享含密码或他人隐私的内容。",
         buttons: ["取消", "允许"],
         defaultId: 0,
         cancelId: 0,
       });
       if (response === 1 && version === generation && !win.isDestroyed() && connected) {
-        if (grant) {
-          if (!tray)
-            tray = new Tray(
-              nativeImage
-                .createFromPath(path.resolve(__dirname, "../assets/icon.png"))
-                .resize({ width: 18, height: 18 }),
-            );
-          grants.set(key, grant);
-        } else paused = false;
+        if (!tray)
+          tray = new Tray(
+            nativeImage
+              .createFromPath(path.resolve(__dirname, "../assets/icon.png"))
+              .resize({ width: 18, height: 18 }),
+          );
+        if (grant) grants.set(key, grant);
+        else paused = false;
         update();
+        if (grant) saveSelections();
       }
     }
     return state();
   });
 
-  if (!child?.stdout || !child.stdin) return stop;
+  if (!child?.stdout || !child.stdin) return pause;
   const output = child.stdin;
   function disconnect() {
     connected = false;
-    stop();
+    pause();
   }
   output.on("error", disconnect);
   const lines = createInterface({ input: child.stdout });
@@ -280,5 +300,5 @@ export function registerCapture(child: ChildProcess | null, characters: () => Pr
       );
     notify();
   });
-  return stop;
+  return pause;
 }

@@ -12,7 +12,10 @@ const powerMonitor = Object.assign(new EventEmitter(), { getSystemIdleState: () 
 const frame = {};
 const event = { sender: { mainFrame: frame }, senderFrame: frame };
 const win = { isFocused: () => focused, isDestroyed: () => false, getMediaSourceId: () => "animus" };
+const fs = require("node:fs");
+const dir = fs.mkdtempSync(require("node:path").join(require("node:os").tmpdir(), "animus-sharing-"));
 const fake = {
+  app: { getPath: () => dir },
   ipcMain: { handle: (key, fn) => handlers.set(key, fn) },
   BrowserWindow: { fromWebContents: () => win, getAllWindows: () => [] },
   dialog: { showMessageBox: async () => ({ response: prompts.shift() ?? 0 }) },
@@ -47,7 +50,8 @@ Module._load = function (name, ...args) {
   return name === "electron" ? fake : load.call(this, name, ...args);
 };
 const child = { stdin: new PassThrough(), stdout: new PassThrough() };
-const stop = require("../dist-electron/capture.js").registerCapture(child, async () => [
+const { registerCapture } = require("../dist-electron/capture.js");
+const closeWindow = registerCapture(child, async () => [
   { character_uuid: "actor", display_name: "Cloudra" },
   { character_uuid: "other", display_name: "Cloudra" },
 ]);
@@ -57,10 +61,10 @@ const clip = "device.clipboard",
   shot = "device.screenshot";
 const change = (action, tool = clip) => manage(event, action, "actor", tool);
 let counter = 0;
-async function request(actor = "actor", name = clip) {
+async function request(actor = "actor", name = clip, node = child) {
   const id = String(counter++);
-  const reply = once(child.stdin, "data");
-  child.stdout.write("animus.desktop " + JSON.stringify({ actor, name, id }) + "\n");
+  const reply = once(node.stdin, "data");
+  node.stdout.write("animus.desktop " + JSON.stringify({ actor, name, id }) + "\n");
   const res = JSON.parse((await reply)[0].toString());
   assert.equal(res.id, id);
   return res;
@@ -101,9 +105,29 @@ async function request(actor = "actor", name = clip) {
   const allowed = request("actor", shot);
   release();
   assert.equal((await allowed).result.__animus_media.mime_type, "image/jpeg");
-  stop();
+  closeWindow();
   const state = await change("state");
-  assert.equal(state.grants.length, 0);
+  assert.equal(state.paused, true);
+  assert.equal(state.grants.length, 1);
+  const restart = () => {
+    const node = { stdin: new PassThrough(), stdout: new PassThrough() };
+    registerCapture(node, async () => []);
+    node.stdout.write("animus.desktop ready\n");
+    return { node, manage: handlers.get("animus:sharing") };
+  };
+  const { node, manage: reopened } = restart();
+  const saved = await reopened(event, "state");
+  assert.deepEqual(saved.grants, state.grants);
+  assert.equal(saved.paused, true);
+  assert.deepEqual(saved.log, []);
+  assert.ok((await request("actor", shot, node)).error);
+  prompts.push(1);
+  assert.equal((await reopened(event, "resume")).paused, false);
+  const resumed = request("actor", shot, node);
+  release();
+  assert.ok((await resumed).result.attached);
+  await reopened(event, "stop");
+  assert.deepEqual((await restart().manage(event, "state")).grants, []);
   assert.equal(JSON.stringify(state.log).includes("private test data"), false);
   assert.equal(JSON.stringify(state.log).includes("base64"), false);
   assert.ok((await request("actor", shot)).error);
@@ -113,4 +137,4 @@ async function request(actor = "actor", name = clip) {
 })().catch((e) => {
   console.error(e);
   process.exitCode = 1;
-});
+}).finally(() => fs.rmSync(dir, { recursive: true, force: true }));
