@@ -2377,7 +2377,6 @@ impl ClientRpcHandler for ApiState {
                         "default_model": cfg.llm.default_model,
                         "peer_count": devices.len(),
                         "recoverable_chat": true,
-                        "rpc_multiplex": true,
                         "phone_subscription": true,
                         "can_create_character": caller.tier == DeviceTrustTier::FullTerritory
                             && self.territory.check_user_device_scope(

@@ -161,7 +161,8 @@ async fn bridge_connects_over_animus_rpc_2_with_3_msg_pq_ake_and_streams_chat() 
         .bind()
         .await
         .unwrap();
-    let host_addr = host_ep.addr();
+    let port = host_ep.bound_sockets().into_iter().find(|a| a.is_ipv4()).unwrap().port();
+    let host_addr = iroh::EndpointAddr::new(host_ep.id()).with_ip_addr(([127, 0, 0, 1], port).into());
     let char_uuid = Uuid::now_v7();
     let exp_id = Uuid::now_v7();
     let owner_pk_srv = owner_pk.clone();
@@ -187,7 +188,9 @@ async fn bridge_connects_over_animus_rpc_2_with_3_msg_pq_ake_and_streams_chat() 
                 |uid| (uid == owner_uid_srv).then(|| owner_pk_srv.clone()),
             )
             .unwrap();
-            let sh_bytes = serde_json::to_vec(&ServerHandshakeMessage::ServerHello(sh)).unwrap();
+            let mut hello = serde_json::to_value(ServerHandshakeMessage::ServerHello(sh)).unwrap();
+            hello["multiplex"] = json!(true);
+            let sh_bytes = serde_json::to_vec(&hello).unwrap();
             write_frame(&mut send, &sh_bytes).await.unwrap();
 
             let cf_bytes = read_frame(&mut recv, 1024 * 1024).await.unwrap();
@@ -202,7 +205,7 @@ async fn bridge_connects_over_animus_rpc_2_with_3_msg_pq_ake_and_streams_chat() 
                 assert_eq!(req_val["action"], "get_node_info");
                 let reply = json!({
                     "type": "client_json",
-                    "body_json": json!({"rpc_multiplex": true}).to_string()
+                    "body_json": json!({}).to_string()
                 });
                 let ct = send_c.encrypt_frame(&serde_json::to_vec(&reply).unwrap()).unwrap();
                 write_frame(&mut send, &ct).await.unwrap();
@@ -257,19 +260,17 @@ async fn bridge_connects_over_animus_rpc_2_with_3_msg_pq_ake_and_streams_chat() 
         .unwrap();
 
     let mut received = Vec::new();
-    let session = animus_iroh::RpcSession::default();
     animus_iroh::client_call_v2_over_endpoint(
-        &session, &phone_ep, &phone_store, host_addr.clone(), "get_node_info", json!({}),
+        &phone_ep, &phone_store, host_addr.clone(), "get_node_info", json!({}),
     ).await.unwrap();
     for expected in [true, false] {
         let update = animus_iroh::client_call_v2_over_endpoint(
-            &session, &phone_ep, &phone_store, host_addr.clone(),
+            &phone_ep, &phone_store, host_addr.clone(),
             "phone_wait_updates", json!({"subscribe": true}),
         ).await.unwrap();
         assert_eq!(update["updated"], expected);
     }
     animus_iroh::stream_chat_v2_over_endpoint(
-        &session,
         &phone_ep,
         &phone_store,
         host_addr,

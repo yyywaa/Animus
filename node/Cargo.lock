@@ -100,6 +100,7 @@ name = "animus-node"
 version = "0.1.0"
 dependencies = [
  "animus-crypto",
+ "animus_iroh",
  "argon2",
  "axum",
  "base64 0.22.1",
@@ -121,6 +122,22 @@ dependencies = [
  "tower",
  "uuid",
  "zeroize",
+]
+
+[[package]]
+name = "animus_iroh"
+version = "0.1.0"
+dependencies = [
+ "animus-crypto",
+ "base64 0.22.1",
+ "iroh",
+ "jni 0.21.1",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
