@@ -2,7 +2,10 @@ package dev.animus.android
 
 import android.content.Context
 import android.net.Uri
+import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
+import kotlinx.coroutines.isActive
+import java.util.UUID
 import android.util.Base64
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -60,6 +63,39 @@ class PeerTransfers(private val context: Context, private val host: PairedHost) 
         } ?: "upload.bin"
         val chat = action == "phone_upload_attachment"
         val mime = resolver.getType(uri)
+        // Store only a selection key and a random nonce. Rust also binds it to
+        // the digest so a replaced document never resumes the old content.
+        val pending = context.getSharedPreferences("pending_uploads", Context.MODE_PRIVATE)
+        val key = UUID.nameUUIDFromBytes(listOf(host.endpointId, action, channel, uri).joinToString("\u0000").toByteArray()).toString()
+        val nonce = pending.getString(key, null) ?: UUID.randomUUID().toString().also {
+            check(pending.edit().putString(key, it).commit()) { "无法保存上传进度" }
+        }
+        val metadata = JSONObject().put("transfer_id", nonce).put("name", name).put("chat", chat)
+        if (chat) metadata.put("channel_id", channel).put("mime_type", mime)
+        val job = currentCoroutineContext()
+        fun stream(fd: ParcelFileDescriptor): JSONObject {
+            job.ensureActive()
+            val result = IrohBridge.upload(host, fd.fd, metadata) { sent, total ->
+                if (job.isActive) progress(sent, total)
+                job.isActive
+            }
+            if (!result.optBoolean("spool")) pending.edit().remove(key).commit()
+            return result
+        }
+
+        // Never pass a slice of a provider's backing file as a whole file.
+        val direct = try {
+            resolver.openAssetFileDescriptor(uri, "r")
+        } catch (_: java.io.FileNotFoundException) {
+            null
+        }
+        val response = direct?.use { asset ->
+            val fd = asset.parcelFileDescriptor
+            if (asset.startOffset == 0L && fd.statSize >= 0 && asset.length == fd.statSize) stream(fd) else null
+        }
+        if (response != null && !response.optBoolean("legacy") && !response.optBoolean("spool")) {
+            return@withContext response
+        }
         val temp = File.createTempFile("transfer", ".part", context.cacheDir)
         try {
             requireNotNull(resolver.openInputStream(uri)).use { input ->
@@ -77,6 +113,12 @@ class PeerTransfers(private val context: Context, private val host: PairedHost) 
                     }
                 }
             }
+            if (response?.optBoolean("legacy") != true) {
+                val result = ParcelFileDescriptor.open(temp, ParcelFileDescriptor.MODE_READ_ONLY).use { stream(it) }
+                if (!result.optBoolean("legacy")) return@withContext result
+            }
+            // Only an explicit unknown-variant response from an old node can
+            // select the legacy path. Never downgrade after an ambiguous write.
             val digest = hash(temp)
             val size = temp.length()
             require(!chat || size > 0) { "不能发送空附件" }

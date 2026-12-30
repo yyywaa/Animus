@@ -848,10 +848,11 @@ async fn handle_incoming_connection(ctx: ServerAcceptContext, incoming: iroh::en
         handle_pair_connection(&ctx, conn, &remote_endpoint_id).await;
         return;
     }
-    // Keep the transport alive while each stream independently authenticates.
-    // Backpressure before accepting the next stream bounds concurrent handshakes.
-    let slots = Arc::new(tokio::sync::Semaphore::new(16));
-    while let Ok(slot) = slots.clone().acquire_owned().await {
+    // Keep the connection alive independently of any one stream. Bound the
+    // number of concurrent handshakes and requests admitted per connection.
+    let slots = Arc::new(tokio::sync::Semaphore::new(8));
+    loop {
+        let Ok(slot) = slots.clone().acquire_owned().await else { break };
         let Ok((send, recv)) = conn.accept_bi().await else { break };
         let ctx = ctx.clone();
         let remote = remote_endpoint_id.clone();
@@ -908,7 +909,13 @@ async fn handle_rpc_stream(
         }
     };
 
-    let Ok(sh_bytes) = serde_json::to_vec(&ServerHandshakeMessage::ServerHello(server_hello)) else {
+    // Optional transport hint only. Older readers ignore this field. Each
+    // stream still needs its own verified delegation and fresh cipher pair.
+    let Ok(mut hello) = serde_json::to_value(ServerHandshakeMessage::ServerHello(server_hello)) else {
+        return;
+    };
+    hello["multiplex"] = serde_json::Value::Bool(true);
+    let Ok(sh_bytes) = serde_json::to_vec(&hello) else {
         return;
     };
     if write_frame(&mut send, &sh_bytes).await.is_err() {
@@ -948,6 +955,7 @@ async fn handle_rpc_stream(
     if let Ok(RpcRequest::FileUploadStream { metadata }) = parsed_req {
         upload::receive(&ctx, &caller, metadata, &mut recv, &mut send, recv_cipher, send_cipher).await;
         let _ = send.finish();
+        let _ = tokio::time::timeout(Duration::from_secs(30), send.stopped()).await;
         return;
     }
 
@@ -986,6 +994,7 @@ async fn handle_rpc_stream(
         let _ = write_frame(&mut send, &enc).await;
     }
     let _ = send.finish();
+    let _ = tokio::time::timeout(Duration::from_secs(30), send.stopped()).await;
 }
 
 async fn send_handshake_error(
@@ -1000,6 +1009,7 @@ async fn send_handshake_error(
         let _ = write_frame(send, &bytes).await;
     }
     let _ = send.finish();
+    let _ = tokio::time::timeout(Duration::from_secs(5), send.stopped()).await;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1032,6 +1042,7 @@ async fn handle_chat_stream_request(
         )
         .await;
         let _ = send.finish();
+        let _ = tokio::time::timeout(Duration::from_secs(5), send.stopped()).await;
         return;
     }
 
@@ -1044,6 +1055,7 @@ async fn handle_chat_stream_request(
         )
         .await;
         let _ = send.finish();
+        let _ = tokio::time::timeout(Duration::from_secs(5), send.stopped()).await;
         return;
     };
 
@@ -1081,6 +1093,7 @@ async fn handle_chat_stream_request(
     drop(ev_rx);
     let _ = run_task.await;
     let _ = send.finish();
+    let _ = tokio::time::timeout(Duration::from_secs(30), send.stopped()).await;
 }
 
 async fn send_encrypted_stream_error(

@@ -955,6 +955,58 @@ impl LlmProvider for EchoLlm {
     }
 }
 
+async fn setup_echo_character(
+    api_host: &ApiState, node_host: &P2pNode, store_host: &StoreHandle,
+    vault_host: &Arc<RwLock<LocalVault>>, owner_user: &HybridSigningKey, ts: i64,
+) -> (Uuid, CharacterPolicy) {
+    let char_uuid = Uuid::now_v7();
+    vault_host.write().unwrap().put_dek(char_uuid, 1, [0x44; 32]).unwrap();
+    api_host
+        .save_character(&CharacterConfig::new_with_uuid(
+            char_uuid,
+            "Endra",
+            "You are Endra.",
+            "mock-model",
+        ))
+        .unwrap();
+
+    let initial_policy = CharacterPolicy {
+        owner_user_id: owner_user.user_id(),
+        sync_device_ids: BTreeSet::from([node_host.endpoint_id()]),
+        active_dek_version: 1,
+        ..CharacterPolicy::default()
+    };
+    let initial_claim = CharacterAuthClaim::sign_with_default_expiry(
+        owner_user,
+        char_uuid,
+        1,
+        1,
+        initial_policy.sync_device_ids.clone(),
+        BTreeMap::new(),
+        ts,
+    )
+    .unwrap();
+    store_host
+        .append_local(
+            EventEnvelope::new(
+                Uuid::now_v7(),
+                char_uuid,
+                ts,
+                "mac-host",
+                EventPayload::CharacterPolicyUpdated {
+                    policy: initial_policy.clone(),
+                    base_revision: 0,
+                    auth_claim: Some(initial_claim),
+                },
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    (char_uuid, initial_policy)
+}
+
 #[tokio::test]
 async fn standard_device_of_owner_can_chat_but_rejected_on_admin_and_policy_mutations() {
     let dir_host = TempDir::new("t4-host");
@@ -1076,50 +1128,9 @@ async fn standard_device_of_owner_can_chat_but_rejected_on_admin_and_policy_muta
     let stale = node_pc.call_peer(node_host.endpoint_addr(), edit).await.unwrap();
     assert!(matches!(stale, RpcResponse::Error {ref message, ..} if message.contains("revision conflict")));
 
-    let char_uuid = Uuid::now_v7();
-    vault_host.write().unwrap().put_dek(char_uuid, 1, [0x44; 32]).unwrap();
-    api_host
-        .save_character(&CharacterConfig::new_with_uuid(
-            char_uuid,
-            "Endra",
-            "You are Endra.",
-            "mock-model",
-        ))
-        .unwrap();
-
-    let initial_policy = CharacterPolicy {
-        owner_user_id: owner_user.user_id(),
-        sync_device_ids: BTreeSet::from([node_host.endpoint_id()]),
-        active_dek_version: 1,
-        ..CharacterPolicy::default()
-    };
-    let initial_claim = CharacterAuthClaim::sign_with_default_expiry(
-        &owner_user,
-        char_uuid,
-        1,
-        1,
-        initial_policy.sync_device_ids.clone(),
-        BTreeMap::new(),
-        ts,
-    )
-    .unwrap();
-    store_host
-        .append_local(
-            EventEnvelope::new(
-                Uuid::now_v7(),
-                char_uuid,
-                ts,
-                "mac-host",
-                EventPayload::CharacterPolicyUpdated {
-                    policy: initial_policy.clone(),
-                    base_revision: 0,
-                    auth_claim: Some(initial_claim),
-                },
-            )
-            .unwrap(),
-        )
-        .await
-        .unwrap();
+    let (char_uuid, initial_policy) = setup_echo_character(
+        &api_host, &node_host, &store_host, &vault_host, &owner_user, ts,
+    ).await;
 
     // 1. StandardDevice of owner CAN chat via ClientChatStream.
     let req_id = Uuid::now_v7();
@@ -3563,4 +3574,176 @@ async fn plugin_route_summary_is_same_owner_only_and_filters_candidates() {
     let denied = node_phone.call_peer(node_mac.endpoint_addr(), route_request(actor)).await.unwrap();
     assert!(matches!(denied, RpcResponse::Error { ref code, .. } if code == "forbidden"), "{denied:?}");
     let _ = (node_mac, node_vps, node_phone, node_friend);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn android_upload_stream_resumes_and_replays_receipt() {
+    use animus_iroh::{BridgeIdentityStore, upload::upload_file};
+    use animus_node::runtime::{P2pRelayMode, P2pSettings};
+    let dir = TempDir::new("upload-host");
+    let phone_dir = TempDir::new("upload-android");
+    let paths = DataPaths::from_root(&dir.path);
+    let (vault, store) = open_test_vault_and_store(&paths, 0x63);
+    let owner = vault.read().unwrap().user_signing_key().unwrap().clone();
+    let id = make_identity(&paths.device_key, &owner, DeviceTrustTier::FullTerritory);
+    let users = TrustedUserStore::load_or_empty(paths.root().join("users.json")).unwrap();
+    users
+        .upsert_verified("owner", owner.verify_key().clone(), now_ms())
+        .unwrap();
+    let territory =
+        TerritoryPolicyStore::load_or_empty(paths.root().join("territory.json")).unwrap();
+    territory
+        .set_inbound_rule(
+            owner.user_id(),
+            None,
+            CharacterTarget::AnyOfOwner,
+            [PeerScope::ClientChat],
+        )
+        .unwrap();
+    let port = std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let host = P2pNode::start_with_settings(
+        "host",
+        &paths.device_key,
+        id,
+        users,
+        territory.clone(),
+        Some(store.clone()),
+        Some(vault.clone()),
+        PluginRegistry::new(),
+        None,
+        &P2pSettings {
+            udp_port: Some(port),
+            relay_mode: P2pRelayMode::Disabled,
+            relay_url: None,
+        },
+    )
+    .await
+    .unwrap();
+    let api = ApiState::new(
+        paths,
+        store.clone(),
+        PluginRegistry::new(),
+        NodeConfig::default_for_root(dir.path.clone()),
+    )
+    .with_llm_override(Arc::new(EchoLlm))
+    .with_p2p(host.clone());
+    let (character, _) = setup_echo_character(
+        &api, &host, &store, &vault, &owner, now_ms(),
+    ).await;
+    let addr = iroh::EndpointAddr::new(host.endpoint_addr().id)
+        .with_ip_addr(([127, 0, 0, 1], port).into());
+    let mut phone = BridgeIdentityStore::load_or_create(&phone_dir.path).unwrap();
+    let device = phone.device_identity();
+    let delegation = DeviceDelegation::sign(
+        &owner,
+        device.device_id,
+        device.device_sig_pk,
+        device.device_kem_pk,
+        DeviceTrustTier::StandardDevice,
+        now_ms() - 1000,
+        Some(now_ms() + 86400000),
+    )
+    .unwrap();
+    phone
+        .upsert_trusted_user("owner", owner.verify_key().clone(), true, now_ms())
+        .unwrap();
+    phone
+        .import_device_delegation(delegation, now_ms())
+        .unwrap();
+    #[derive(Debug)]
+    struct CountConnections(Arc<AtomicUsize>);
+    impl iroh::endpoint::EndpointHooks for CountConnections {
+        async fn after_handshake<'a>(&'a self, _: &'a iroh::endpoint::Connection)
+            -> iroh::endpoint::AfterHandshakeOutcome {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            iroh::endpoint::AfterHandshakeOutcome::Accept
+        }
+    }
+    let count = Arc::new(AtomicUsize::new(0));
+    let ep = Endpoint::builder(presets::Minimal)
+        .hooks(CountConnections(count.clone()))
+        .secret_key(phone.iroh_secret_key().clone())
+        .relay_mode(RelayMode::Disabled)
+        .bind()
+        .await
+        .unwrap();
+    let file = phone_dir.path.join("photo");
+    let data = (0..8 * 1024 * 1024 + 7)
+        .map(|i| (i % 251) as u8)
+        .collect::<Vec<_>>();
+    fs::write(&file, &data).unwrap();
+    let open = || fs::File::open(&file).unwrap();
+    let meta = json!({"name":"photo.jpg","chat":true,"transfer_id":Uuid::new_v4(),"mime_type":"image/jpeg"});
+    let err = upload_file(&ep, &phone, addr.clone(), open(), meta.clone(), |_, _| true)
+        .await
+        .unwrap_err();
+    assert!(err.contains("file_receive"), "{err}");
+    territory
+        .set_inbound_rule(
+            owner.user_id(),
+            None,
+            CharacterTarget::AnyOfOwner,
+            [PeerScope::ClientChat, PeerScope::FileReceive],
+        )
+        .unwrap();
+    // Cancel one upload while a second file and a chat use sibling streams.
+    let mut events = Vec::new();
+    let second = json!({"name":"second.jpg","chat":false,"transfer_id":Uuid::new_v4()});
+    let (cancelled, chat, sibling) = tokio::join!(
+        upload_file(&ep, &phone, addr.clone(), open(), meta.clone(), |sent, _| sent == 0),
+        animus_iroh::stream_chat_v2_over_endpoint(
+            &ep, &phone, addr.clone(), character, None, "hello", Some(Uuid::now_v7()),
+            |event| events.push(event),
+        ),
+        upload_file(&ep, &phone, addr.clone(), open(), second, |_, _| true),
+    );
+    assert_eq!(cancelled.unwrap_err(), "Cancelled");
+    chat.unwrap();
+    assert!(events.iter().any(|v| v["final_message"] == "reply from host"), "{events:?}");
+    assert_eq!(sibling.unwrap()["next"], data.len());
+    let inbox = store.files().await.unwrap();
+    assert_eq!(inbox.len(), 1);
+    assert_eq!(inbox[0].name, "second.jpg");
+    store.delete_file(inbox[0].id).await.unwrap();
+    let mut offsets = vec![];
+    let result = upload_file(
+        &ep,
+        &phone,
+        addr.clone(),
+        open(),
+        meta.clone(),
+        |sent, _| {
+            offsets.push(sent);
+            true
+        },
+    )
+    .await
+    .unwrap();
+    assert!(offsets[0] >= 512 * 1024, "expected a durable resume cursor: {offsets:?}");
+    assert_eq!(
+        fs::read(result["attachment"]["path"].as_str().unwrap()).unwrap(),
+        data
+    );
+    let replay = upload_file(&ep, &phone, addr.clone(), open(), meta, |sent, total| {
+        assert!(sent == 0 || sent == total);
+        true
+    })
+    .await
+    .unwrap();
+    assert_eq!(replay, result);
+    assert!(store.files().await.unwrap().is_empty());
+    fs::write(&file, []).unwrap();
+    let empty = json!({"name":"empty.bin","chat":false,"transfer_id":Uuid::new_v4()});
+    upload_file(&ep, &phone, addr, open(), empty, |_, _| true)
+        .await
+        .unwrap();
+    assert_eq!(store.files().await.unwrap()[0].size, 0);
+    assert_eq!(count.load(Ordering::SeqCst), 1, "expected one QUIC connection");
+    ep.close().await;
+    host.shutdown().await;
 }
