@@ -10,6 +10,14 @@ import java.io.File
 import java.nio.file.Files
 
 class AnimusModelsAndCacheTest {
+    @Test
+    fun partialConnectionAndLostUpdateStreamAreRetried() {
+        val state = AnimusUiState(irohReady = true, hosts = listOf(PairedHost("a", "A")), hostOnline = true)
+        assertFalse(state.needsRecovery())
+        assertTrue(state.copy(characterListFailed = true).needsRecovery())
+        assertTrue(state.copy(hostOnline = false, loading = true).needsRecovery())
+        assertFalse(state.copy(hostOnline = false, hosts = emptyList()).needsRecovery())
+    }
 
     @Test
     fun retryAcknowledgementKeepsNewerAttachmentOnlyMessage() {

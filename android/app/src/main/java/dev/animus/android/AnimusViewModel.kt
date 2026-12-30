@@ -10,6 +10,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -66,6 +67,9 @@ data class AnimusUiState(
         activeHostId = id,
         characters = cached,
     )
+
+    internal fun needsRecovery() = irohReady && activeHost != null &&
+        (!hostOnline || characterListFailed)
 
     fun characterById(id: String): CharacterItem? =
         characters.firstOrNull { it.characterId == id }
@@ -179,11 +183,13 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
         activateHost(cleaned, updated)
     }
 
-    fun reconnectIfNeeded() {
+    private var hostRefresh: Job? = null
+
+    fun reconnectIfNeeded(force: Boolean = false) {
         val state = _ui.value
-        if (state.irohReady && state.activeHost != null && !state.hostOnline && !state.loading) {
-            refreshHostAndCharacters()
-        }
+        if (!state.irohReady || state.activeHost == null) return
+        if (hostRefresh?.isActive == true || (!force && !state.needsRecovery())) return
+        refreshHostAndCharacters(silent = true)
     }
 
     private var refreshGeneration = 0L
@@ -191,6 +197,8 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
     fun selectHost(endpointId: String) = activateHost(endpointId, _ui.value.hosts)
 
     private fun activateHost(id: String?, hosts: List<PairedHost>) {
+        phoneUpdatesJob?.cancel()
+        phoneUpdatesHost = null
         prefs.saveActiveHostId(id)
         val cached = id?.let { cache.loadCharacters(it) }.orEmpty()
         _ui.update { it.copy(hosts = hosts).switchHost(id, cached) }
@@ -207,12 +215,15 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun refreshHostAndCharacters() {
+    fun refreshHostAndCharacters() = refreshHostAndCharacters(silent = false)
+
+    private fun refreshHostAndCharacters(silent: Boolean) {
+        hostRefresh?.cancel()
         val generation = ++refreshGeneration
         val host = _ui.value.activeHost ?: return
         if (!_ui.value.irohReady) return
-        viewModelScope.launch {
-            _ui.update { it.copy(loading = true, errorBanner = null) }
+        hostRefresh = viewModelScope.launch {
+            if (!silent) _ui.update { it.copy(loading = true, errorBanner = null) }
             val infoRes = IrohBridge.clientCall(host.endpointId, "get_node_info", directAddr = host.directAddr)
             if (generation != refreshGeneration) return@launch
             infoRes.onSuccess { info ->
@@ -230,8 +241,8 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
                     it.copy(
                         hostOnline = false,
                         canCreateCharacter = false,
-                        loading = false,
-                        errorBanner = err.message,
+                        loading = if (silent) it.loading else false,
+                        errorBanner = if (silent) it.errorBanner else err.message,
                     )
                 }
                 return@launch
@@ -267,13 +278,17 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
                         }
                     }
                     cache.saveCharacters(host.endpointId, list)
-                    _ui.update { it.copy(characters = list, loading = false, characterListFailed = false) }
+                    _ui.update { it.copy(characters = list, loading = if (silent) it.loading else false, characterListFailed = false) }
                     refreshPhoneChats()
                     refreshPhoneApprovals()
                     startPhoneUpdates(host)
                 }
                 .onFailure { err ->
-                    _ui.update { it.copy(loading = false, characterListFailed = true, errorBanner = err.message) }
+                    _ui.update { it.copy(
+                        loading = if (silent) it.loading else false,
+                        characterListFailed = true,
+                        errorBanner = if (silent) it.errorBanner else err.message,
+                    ) }
                 }
         }
     }
@@ -388,6 +403,7 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             IrohBridge.phoneListChats(host.endpointId, host.directAddr)
                 .onSuccess { data ->
+                    if (_ui.value.activeHost != host) return@onSuccess
                     val chats = parsePhoneChats(data.optJSONArray("chats"))
                     cache.savePhoneChats(host.endpointId, chats)
                     _ui.update { it.copy(phoneChats = chats) }
@@ -404,6 +420,7 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             IrohBridge.phoneListApprovals(host.endpointId, directAddr = host.directAddr)
                 .onSuccess { data ->
+                    if (_ui.value.activeHost != host) return@onSuccess
                     val approvals = parsePhoneApprovals(data.optJSONArray("approvals"))
                     _ui.update { it.copy(phoneApprovals = approvals) }
                 }
@@ -420,7 +437,10 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
                 val current = _ui.value.activeHost
                 if (current?.endpointId != host.endpointId || !_ui.value.irohReady) break
                 val result = IrohBridge.phoneWaitUpdates(host.endpointId, host.directAddr)
+                coroutineContext.ensureActive()
+                if (host != _ui.value.activeHost) break
                 if (result.isSuccess) {
+                    if (!_ui.value.hostOnline) reconnectIfNeeded()
                     backoff = 1000L
                     if (result.getOrNull()?.optBoolean("updated") == true) {
                         refreshPhoneChats()
@@ -434,6 +454,7 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
                         if (groupId != null) loadGroupChat(groupId, silent = true)
                     }
                 } else {
+                    _ui.update { it.copy(hostOnline = false) }
                     delay(backoff)
                     backoff = (backoff * 2).coerceAtMost(15_000L)
                 }
