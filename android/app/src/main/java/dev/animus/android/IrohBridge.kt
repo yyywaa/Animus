@@ -15,6 +15,10 @@ fun interface StreamCallback {
     fun onEvent(eventJson: String)
 }
 
+internal fun interface UploadProgress {
+    fun onProgress(sent: Long, total: Long): Boolean
+}
+
 object IrohBridge {
     init {
         System.loadLibrary("animus_iroh")
@@ -59,6 +63,18 @@ object IrohBridge {
         action: String,
         payloadJson: String,
     ): String
+
+    @JvmStatic
+    private external fun nativeUpload(
+        peerEndpointId: String,
+        directAddr: String,
+        fd: Int,
+        metadata: String,
+        callback: UploadProgress,
+    ): String
+
+    internal fun upload(host: PairedHost, fd: Int, metadata: JSONObject, callback: UploadProgress) =
+        unwrapOk(nativeUpload(host.endpointId, host.directAddr, fd, metadata.toString(), callback), "Upload failed")
 
     @JvmStatic
     private external fun nativeChatStream(
