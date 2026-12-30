@@ -11,6 +11,39 @@ import java.nio.file.Files
 
 class AnimusModelsAndCacheTest {
     @Test
+    fun groupRecoveryUsesConfirmedCursorAndKeepsNewestMetadata() = kotlinx.coroutines.runBlocking {
+        val requests = mutableListOf<String>()
+        val result = catchUpGroup("g", "2") { cursor ->
+            requests.add(cursor)
+            val ids = when (cursor) {
+                "" -> 5..6
+                "5" -> 3..5
+                "3" -> 1..2
+                else -> error("read past checkpoint")
+            }
+            PhoneChatDetail(
+                "g", "page$cursor", emptyList(), null, false, false, NotifyPolicy.NORMAL,
+                ids.map { PhoneTimelineItem("message", it.toString(), it.toLong()) }, true,
+            )
+        }
+        assertEquals(listOf("", "5", "3"), requests)
+        assertEquals("page", result.name)
+        assertEquals((1..6).map { it.toString() }, result.timeline.map { it.eventId })
+    }
+
+    @Test(expected = IllegalStateException::class)
+    fun stalledGroupCursorCannotAdvanceReadReceipt() {
+        kotlinx.coroutines.runBlocking {
+            catchUpGroup("g", "missing") {
+                PhoneChatDetail(
+                    "g", null, emptyList(), null, false, false, NotifyPolicy.NORMAL,
+                    listOf(PhoneTimelineItem("message", "same", 1)), true,
+                )
+            }
+        }
+    }
+
+    @Test
     fun partialConnectionAndLostUpdateStreamAreRetried() {
         val state = AnimusUiState(irohReady = true, hosts = listOf(PairedHost("a", "A")), hostOnline = true)
         assertFalse(state.needsRecovery())

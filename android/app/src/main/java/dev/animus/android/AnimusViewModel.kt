@@ -75,6 +75,32 @@ data class AnimusUiState(
         characters.firstOrNull { it.characterId == id }
 }
 
+// The encrypted snapshot is also the checkpoint. Local outbox rows never enter it.
+internal suspend fun catchUpGroup(
+    channel: String,
+    checkpoint: String?,
+    fetch: suspend (String) -> PhoneChatDetail,
+): PhoneChatDetail {
+    val latest = fetch("")
+    require(latest.channelId == channel)
+    if (checkpoint.isNullOrBlank() || !latest.hasMore ||
+        latest.timeline.any { it.eventId == checkpoint }) return latest
+    val pages = ArrayDeque<List<PhoneTimelineItem>>()
+    pages.addFirst(latest.timeline)
+    val cursors = mutableSetOf<String>()
+    var page = latest
+    while (page.hasMore) {
+        val before = page.timeline.firstOrNull()?.eventId.orEmpty()
+        check(before.isNotBlank() && cursors.add(before)) { "Invalid group history cursor" }
+        page = fetch(before)
+        require(page.channelId == channel)
+        pages.addFirst(page.timeline)
+        if (page.timeline.any { it.eventId == checkpoint }) break
+    }
+    val history = pages.flatten().distinctBy { it.eventId }
+    return latest.copy(timeline = history, hasMore = page.hasMore)
+}
+
 internal fun List<ChatMessage>.withLiveTurn(turn: List<ChatMessage>): List<ChatMessage> =
     filterNot { message -> turn.any { it.id == message.id } } + turn
 
@@ -281,6 +307,13 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
                     _ui.update { it.copy(characters = list, loading = if (silent) it.loading else false, characterListFailed = false) }
                     refreshPhoneChats()
                     refreshPhoneApprovals()
+                    if (silent) {
+                        when (val route = _ui.value.route) {
+                            is ScreenRoute.GroupChat -> loadGroupChat(route.channelId, silent = true)
+                            is ScreenRoute.GroupSettings -> loadGroupChat(route.channelId, silent = true)
+                            else -> Unit
+                        }
+                    }
                     startPhoneUpdates(host, infoRes.getOrNull()?.optBoolean("phone_subscription") == true)
                 }
                 .onFailure { err ->
@@ -508,9 +541,19 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
         groupReads[key]?.cancel()
         groupReads[key] = viewModelScope.launch {
             if (!silent) _ui.update { it.copy(groupLoading = true) }
-            IrohBridge.phoneGetChat(host.endpointId, groupId, directAddr = host.directAddr)
-                .onSuccess { data ->
-                    val detail = parsePhoneChatDetail(data)
+            val checkpoint = cache.loadGroupChat(host.endpointId, groupId)
+                ?.timeline?.lastOrNull()?.eventId
+            runCatching {
+                catchUpGroup(groupId, checkpoint) { before ->
+                    val data = IrohBridge.phoneGetChat(
+                        host.endpointId, groupId, before = before, directAddr = host.directAddr,
+                    ).getOrThrow()
+                    parsePhoneChatDetail(data)
+                }
+            }
+                .onSuccess { detail ->
+                    coroutineContext.ensureActive()
+                    if (_ui.value.activeHost != host) return@onSuccess
                     cache.saveGroupChat(host.endpointId, detail)
                     val merged = mergePendingIntoDetail(host.endpointId, detail)
                     val activeId = when (val route = _ui.value.route) {
@@ -532,6 +575,8 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
                     }
                 }
                 .onFailure { err ->
+                    coroutineContext.ensureActive()
+                    if (_ui.value.activeHost != host) return@onFailure
                     _ui.update { it.copy(groupLoading = false, errorBanner = err.message) }
                 }
         }
