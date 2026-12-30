@@ -172,52 +172,66 @@ async fn bridge_connects_over_animus_rpc_2_with_3_msg_pq_ake_and_streams_chat() 
         let incoming = host_ep.accept().await.unwrap();
         let conn = incoming.await.unwrap();
         let remote_id = conn.remote_id().to_string();
-        let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+        // Only one accept: a second connection cannot satisfy this test.
+        for first in [true, false] {
+            let (mut send, mut recv) = conn.accept_bi().await.unwrap();
 
-        let ch_bytes = read_frame(&mut recv, 1024 * 1024).await.unwrap();
-        let ch: animus_crypto::ClientHello = serde_json::from_slice(&ch_bytes).unwrap();
-        let (srv, sh) = PqAkeServer::respond(
-            host_del,
-            &host_sig_sk,
-            &remote_id,
-            &ch,
-            now_ms(),
-            |uid| (uid == owner_uid_srv).then(|| owner_pk_srv.clone()),
-        )
-        .unwrap();
-        let sh_bytes = serde_json::to_vec(&ServerHandshakeMessage::ServerHello(sh)).unwrap();
-        write_frame(&mut send, &sh_bytes).await.unwrap();
+            let ch_bytes = read_frame(&mut recv, 1024 * 1024).await.unwrap();
+            let ch: animus_crypto::ClientHello = serde_json::from_slice(&ch_bytes).unwrap();
+            let (srv, sh) = PqAkeServer::respond(
+                host_del.clone(),
+                &host_sig_sk,
+                &remote_id,
+                &ch,
+                now_ms(),
+                |uid| (uid == owner_uid_srv).then(|| owner_pk_srv.clone()),
+            )
+            .unwrap();
+            let sh_bytes = serde_json::to_vec(&ServerHandshakeMessage::ServerHello(sh)).unwrap();
+            write_frame(&mut send, &sh_bytes).await.unwrap();
 
-        let cf_bytes = read_frame(&mut recv, 1024 * 1024).await.unwrap();
-        let cf: animus_crypto::ClientFinish = serde_json::from_slice(&cf_bytes).unwrap();
-        let (cipher, _peer) = srv.complete(&cf).unwrap();
-        let (mut send_c, mut recv_c) = cipher.split();
+            let cf_bytes = read_frame(&mut recv, 1024 * 1024).await.unwrap();
+            let cf: animus_crypto::ClientFinish = serde_json::from_slice(&cf_bytes).unwrap();
+            let (cipher, _peer) = srv.complete(&cf).unwrap();
+            let (mut send_c, mut recv_c) = cipher.split();
 
-        let req_ct = read_frame(&mut recv, 1024 * 1024).await.unwrap();
-        let req_pt = recv_c.decrypt_frame(&req_ct).unwrap();
-        let req_val: Value = serde_json::from_slice(&req_pt).unwrap();
-        assert_eq!(req_val["type"], "client_chat_stream");
-        assert_eq!(req_val["character_uuid"], char_uuid.to_string());
-        assert_eq!(req_val["experience_id"], exp_id.to_string());
+            let req_ct = read_frame(&mut recv, 1024 * 1024).await.unwrap();
+            let req_pt = recv_c.decrypt_frame(&req_ct).unwrap();
+            let req_val: Value = serde_json::from_slice(&req_pt).unwrap();
+            if first {
+                assert_eq!(req_val["action"], "get_node_info");
+                let reply = json!({
+                    "type": "client_json",
+                    "body_json": json!({"rpc_multiplex": true}).to_string()
+                });
+                let ct = send_c.encrypt_frame(&serde_json::to_vec(&reply).unwrap()).unwrap();
+                write_frame(&mut send, &ct).await.unwrap();
+                send.finish().unwrap();
+                continue;
+            }
+            assert_eq!(req_val["type"], "client_chat_stream");
+            assert_eq!(req_val["character_uuid"], char_uuid.to_string());
+            assert_eq!(req_val["experience_id"], exp_id.to_string());
 
-        for ev in [
-            json!({
-                "type": "turn_started",
-                "character_uuid": char_uuid,
-                "experience_id": exp_id,
-                "speaker_user_id": owner_uid_srv,
-            }),
-            json!({
-                "type": "turn_completed",
-                "experience_id": exp_id,
-                "steps_executed": 1,
-                "final_message": "hello over animus/rpc/2",
-            }),
-        ] {
-            let ct = send_c.encrypt_frame(&serde_json::to_vec(&ev).unwrap()).unwrap();
-            write_frame(&mut send, &ct).await.unwrap();
+            for ev in [
+                json!({
+                    "type": "turn_started",
+                    "character_uuid": char_uuid,
+                    "experience_id": exp_id,
+                    "speaker_user_id": owner_uid_srv,
+                }),
+                json!({
+                    "type": "turn_completed",
+                    "experience_id": exp_id,
+                    "steps_executed": 1,
+                    "final_message": "hello over animus/rpc/2",
+                }),
+            ] {
+                let ct = send_c.encrypt_frame(&serde_json::to_vec(&ev).unwrap()).unwrap();
+                write_frame(&mut send, &ct).await.unwrap();
+            }
+            let _ = send.finish();
         }
-        let _ = send.finish();
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     });
 
@@ -230,7 +244,12 @@ async fn bridge_connects_over_animus_rpc_2_with_3_msg_pq_ake_and_streams_chat() 
         .unwrap();
 
     let mut received = Vec::new();
+    let session = animus_iroh::RpcSession::default();
+    animus_iroh::client_call_v2_over_endpoint(
+        &session, &phone_ep, &phone_store, host_addr.clone(), "get_node_info", json!({}),
+    ).await.unwrap();
     animus_iroh::stream_chat_v2_over_endpoint(
+        &session,
         &phone_ep,
         &phone_store,
         host_addr,

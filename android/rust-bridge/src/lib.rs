@@ -232,7 +232,40 @@ impl BridgeIdentityStore {
     }
 }
 
+/// One active phone entry point. Only cache after an authenticated capability
+/// response. An older node handles exactly one stream per connection.
+#[derive(Default)]
+pub struct RpcSession(RwLock<Option<Arc<iroh::endpoint::Connection>>>);
+
+impl RpcSession {
+    async fn connection(
+        &self,
+        ep: &Endpoint,
+        addr: EndpointAddr,
+    ) -> Result<Arc<iroh::endpoint::Connection>, String> {
+        if let Some(conn) = self.0.read().await.as_ref()
+            && conn.remote_id() == addr.id
+            && conn.close_reason().is_none()
+        {
+            return Ok(conn.clone());
+        }
+        tokio::time::timeout(HANDSHAKE_TIMEOUT, ep.connect(addr, ANIMUS_RPC_ALPN))
+            .await
+            .map_err(|_| "connect timed out".to_string())?
+            .map(Arc::new)
+            .map_err(|e| format!("connect failed: {e:#}"))
+    }
+
+    async fn forget(&self, failed: &Arc<iroh::endpoint::Connection>) {
+        let mut slot = self.0.write().await;
+        if slot.as_ref().is_some_and(|c| Arc::ptr_eq(c, failed)) {
+            *slot = None;
+        }
+    }
+}
+
 struct BridgeState {
+    session: RpcSession,
     rt: Runtime,
     endpoint: RwLock<Option<Endpoint>>,
     identity_store: RwLock<Option<BridgeIdentityStore>>,
@@ -370,6 +403,7 @@ fn bridge() -> Result<Arc<BridgeState>, String> {
     let state = Arc::new(BridgeState {
         rt,
         endpoint: RwLock::new(None),
+        session: RpcSession::default(),
         identity_store: RwLock::new(None),
         cached_relays: RwLock::new(HashMap::new()),
     });
@@ -546,17 +580,40 @@ async fn run_client_pq_ake(
 }
 
 pub async fn client_call_v2_over_endpoint(
+    session: &RpcSession,
     ep: &Endpoint,
     store: &BridgeIdentityStore,
     addr: EndpointAddr,
     action: &str,
     payload: Value,
 ) -> Result<Value, String> {
-    let conn = tokio::time::timeout(HANDSHAKE_TIMEOUT, ep.connect(addr, ANIMUS_RPC_ALPN))
-        .await
-        .map_err(|_| "connect timed out".to_string())?
-        .map_err(|e| format!("connect failed: {e:#}"))?;
-    let (mut send, mut recv, cipher) = run_client_pq_ake(&conn, store).await?;
+    let conn = session.connection(ep, addr).await?;
+    let call = call_on_stream(&conn, store, action, payload);
+    let result = match action {
+        "get_node_info" | "list_characters" | "phone_wait_updates" => {
+            tokio::time::timeout(Duration::from_secs(35), call)
+                .await
+                .unwrap_or_else(|_| Err(format!("{action} timed out")))
+        }
+        _ => call.await,
+    };
+    if action == "get_node_info" {
+        if result.as_ref().is_ok_and(|info| info["rpc_multiplex"] == true) {
+            *session.0.write().await = Some(conn);
+        } else {
+            session.forget(&conn).await;
+        }
+    }
+    result
+}
+
+async fn call_on_stream(
+    conn: &iroh::endpoint::Connection,
+    store: &BridgeIdentityStore,
+    action: &str,
+    payload: Value,
+) -> Result<Value, String> {
+    let (mut send, mut recv, cipher) = run_client_pq_ake(conn, store).await?;
     let (mut send_c, mut recv_c) = cipher.split();
 
     let req = json!({
@@ -591,6 +648,7 @@ pub async fn client_call_v2_over_endpoint(
 
 #[allow(clippy::too_many_arguments)]
 pub async fn stream_chat_v2_over_endpoint<F>(
+    session: &RpcSession,
     ep: &Endpoint,
     store: &BridgeIdentityStore,
     addr: EndpointAddr,
@@ -603,10 +661,7 @@ pub async fn stream_chat_v2_over_endpoint<F>(
 where
     F: FnMut(Value),
 {
-    let conn = tokio::time::timeout(HANDSHAKE_TIMEOUT, ep.connect(addr, ANIMUS_RPC_ALPN))
-        .await
-        .map_err(|_| "connect timed out".to_string())?
-        .map_err(|e| format!("connect failed: {e:#}"))?;
+    let conn = session.connection(ep, addr).await?;
     let (mut send, mut recv, cipher) = run_client_pq_ake(&conn, store).await?;
     let (mut send_c, mut recv_c) = cipher.split();
 
@@ -1124,7 +1179,7 @@ pub extern "system" fn Java_dev_animus_android_IrohBridge_nativeClientCall(
                 .await
                 .clone()
                 .ok_or_else(|| "identity store not started".to_string())?;
-            let call = client_call_v2_over_endpoint(&ep, &store, addr, &action, payload);
+            let call = client_call_v2_over_endpoint(&state_async.session, &ep, &store, addr, &action, payload);
             // A blocking JNI call cannot be interrupted by a Kotlin coroutine timeout.
             if matches!(action.as_str(), "file_upload" | "phone_upload_attachment") {
                 tokio::time::timeout(Duration::from_secs(45), call)
@@ -1213,6 +1268,7 @@ pub extern "system" fn Java_dev_animus_android_IrohBridge_nativeChatStream(
                 .clone()
                 .ok_or_else(|| "identity store not started".to_string())?;
             stream_chat_v2_over_endpoint(
+                &state_async.session,
                 &ep,
                 &store,
                 addr,
@@ -1253,6 +1309,7 @@ pub extern "system" fn Java_dev_animus_android_IrohBridge_nativeShutdown(
         let state_async = Arc::clone(state);
         state.rt.block_on(async move {
             let ep = state_async.endpoint.write().await.take();
+            *state_async.session.0.write().await = None;
             if let Some(ep) = ep {
                 ep.close().await;
             }
