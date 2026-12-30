@@ -1,3 +1,5 @@
+pub mod upload;
+mod connections;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::future::Future;
@@ -68,6 +70,7 @@ pub struct BridgeIdentityStore {
     user_sk: Option<HybridSigningKey>,
     delegation: Option<DeviceDelegation>,
     trusted_users: BTreeMap<String, BridgeTrustedUser>,
+    connections: Arc<connections::Connections>,
 }
 
 impl BridgeIdentityStore {
@@ -97,6 +100,7 @@ impl BridgeIdentityStore {
             user_sk,
             delegation,
             trusted_users,
+            connections: Arc::default(),
         })
     }
 
@@ -499,7 +503,7 @@ pub async fn read_frame<R: AsyncReadExt + Unpin>(
 async fn run_client_pq_ake(
     conn: &iroh::endpoint::Connection,
     store: &BridgeIdentityStore,
-) -> Result<(iroh::endpoint::SendStream, iroh::endpoint::RecvStream, SessionCipher), String> {
+) -> Result<(iroh::endpoint::SendStream, iroh::endpoint::RecvStream, SessionCipher, bool), String> {
     let delegation = store
         .delegation()
         .ok_or_else(|| "no DeviceDelegation imported on this Android device".to_string())?
@@ -519,8 +523,10 @@ async fn run_client_pq_ake(
     let sh_bytes = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_frame(&mut recv, MAX_RPC_BYTES))
         .await
         .map_err(|_| "ServerHello timed out".to_string())??;
+    let hello: Value = serde_json::from_slice(&sh_bytes).map_err(|e| format!("decode ServerHello: {e}"))?;
+    let multiplex = hello["multiplex"] == true;
     let sh_msg: ServerHandshakeMessage =
-        serde_json::from_slice(&sh_bytes).map_err(|e| format!("decode ServerHello: {e}"))?;
+        serde_json::from_value(hello).map_err(|e| format!("decode ServerHello: {e}"))?;
     let server_hello = match sh_msg {
         ServerHandshakeMessage::ServerHello(sh) => sh,
         ServerHandshakeMessage::Error { code, message } => {
@@ -542,7 +548,7 @@ async fn run_client_pq_ake(
         .map_err(|e| format!("serialize ClientFinish: {e}"))?;
     write_frame(&mut send, &cf_bytes).await?;
 
-    Ok((send, recv, session_cipher))
+    Ok((send, recv, session_cipher, multiplex))
 }
 
 pub async fn client_call_v2_over_endpoint(
@@ -552,11 +558,7 @@ pub async fn client_call_v2_over_endpoint(
     action: &str,
     payload: Value,
 ) -> Result<Value, String> {
-    let conn = tokio::time::timeout(HANDSHAKE_TIMEOUT, ep.connect(addr, ANIMUS_RPC_ALPN))
-        .await
-        .map_err(|_| "connect timed out".to_string())?
-        .map_err(|e| format!("connect failed: {e:#}"))?;
-    let (mut send, mut recv, cipher) = run_client_pq_ake(&conn, store).await?;
+    let (_conn, mut send, mut recv, cipher) = store.connections.open(ep, store, addr).await?;
     let (mut send_c, mut recv_c) = cipher.split();
 
     let req = json!({
@@ -603,11 +605,7 @@ pub async fn stream_chat_v2_over_endpoint<F>(
 where
     F: FnMut(Value),
 {
-    let conn = tokio::time::timeout(HANDSHAKE_TIMEOUT, ep.connect(addr, ANIMUS_RPC_ALPN))
-        .await
-        .map_err(|_| "connect timed out".to_string())?
-        .map_err(|e| format!("connect failed: {e:#}"))?;
-    let (mut send, mut recv, cipher) = run_client_pq_ake(&conn, store).await?;
+    let (_conn, mut send, mut recv, cipher) = store.connections.open(ep, store, addr).await?;
     let (mut send_c, mut recv_c) = cipher.split();
 
     let req = json!({

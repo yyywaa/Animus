@@ -28,3 +28,6 @@ sha2 = "0.11"
 tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 uuid = { version = "1", features = ["serde", "v4", "v5", "v7"] }
 zeroize = { version = "1.8", features = ["derive"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+animus_iroh = { path = "../android/rust-bridge" }
