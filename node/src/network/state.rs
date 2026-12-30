@@ -2205,6 +2205,25 @@ fn require_owner_full_territory(
 }
 
 impl ClientRpcHandler for ApiState {
+    fn phone_subscription(&self, owner: String) -> Option<tokio::sync::mpsc::Receiver<String>> {
+        let state = self.clone();
+        let mut events = self.phone_router.subscribe_ui();
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        tokio::spawn(async move {
+            // Register before asking for reconciliation so snapshots cannot miss a change.
+            if tx.send(serde_json::json!({"updated": true}).to_string()).await.is_err() {
+                return;
+            }
+            for _ in 1..32 {
+                let next = super::routes_phone::next_phone_update(&state, &owner, &mut events);
+                let Ok(update) = next.await else { break };
+                if tx.send(update.to_string()).await.is_err() { break }
+            }
+        });
+        Some(rx)
+    }
+
+
     fn stream_attachment<'a>(
         &'a self, caller: &'a CallerIdentity, metadata: &'a serde_json::Value,
         staged: Option<(&'a str, Uuid)>,
@@ -2359,6 +2378,7 @@ impl ClientRpcHandler for ApiState {
                         "peer_count": devices.len(),
                         "recoverable_chat": true,
                         "rpc_multiplex": true,
+                        "phone_subscription": true,
                         "can_create_character": caller.tier == DeviceTrustTier::FullTerritory
                             && self.territory.check_user_device_scope(
                                 &caller.user_id, &caller.device_id, PeerScope::ClientAdmin,

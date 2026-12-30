@@ -235,7 +235,17 @@ impl BridgeIdentityStore {
 /// One active phone entry point. Only cache after an authenticated capability
 /// response. An older node handles exactly one stream per connection.
 #[derive(Default)]
-pub struct RpcSession(RwLock<Option<Arc<iroh::endpoint::Connection>>>);
+pub struct RpcSession {
+    transport: RwLock<Option<Arc<iroh::endpoint::Connection>>>,
+    updates: tokio::sync::Mutex<Option<UpdateReader>>,
+}
+
+struct UpdateReader {
+    conn: Arc<iroh::endpoint::Connection>,
+    recv: iroh::endpoint::RecvStream,
+    cipher: animus_crypto::SessionRecvCipher,
+    remaining: usize,
+}
 
 impl RpcSession {
     async fn connection(
@@ -243,7 +253,7 @@ impl RpcSession {
         ep: &Endpoint,
         addr: EndpointAddr,
     ) -> Result<Arc<iroh::endpoint::Connection>, String> {
-        if let Some(conn) = self.0.read().await.as_ref()
+        if let Some(conn) = self.transport.read().await.as_ref()
             && conn.remote_id() == addr.id
             && conn.close_reason().is_none()
         {
@@ -257,7 +267,7 @@ impl RpcSession {
     }
 
     async fn forget(&self, failed: &Arc<iroh::endpoint::Connection>) {
-        let mut slot = self.0.write().await;
+        let mut slot = self.transport.write().await;
         if slot.as_ref().is_some_and(|c| Arc::ptr_eq(c, failed)) {
             *slot = None;
         }
@@ -588,7 +598,28 @@ pub async fn client_call_v2_over_endpoint(
     payload: Value,
 ) -> Result<Value, String> {
     let conn = session.connection(ep, addr).await?;
-    let call = call_on_stream(&conn, store, action, payload);
+    let call = async {
+        if action == "phone_wait_updates" && payload["subscribe"] == true {
+            // Taking the reader before awaiting makes cancellation discard partial frames.
+            let mut slot = session.updates.lock().await;
+            let mut reader = match slot.take().filter(|r| Arc::ptr_eq(&r.conn, &conn)) {
+                Some(reader) => reader,
+                None => {
+                    let (recv, cipher) = request_stream(&conn, store, action, payload).await?;
+                    UpdateReader { conn: conn.clone(), recv, cipher, remaining: 32 }
+                }
+            };
+            let frame = read_response(&mut reader.recv, &mut reader.cipher).await?;
+            reader.remaining -= 1;
+            if reader.remaining > 0 {
+                *slot = Some(reader);
+            }
+            Ok(frame)
+        } else {
+            let (mut recv, mut cipher) = request_stream(&conn, store, action, payload).await?;
+            read_response(&mut recv, &mut cipher).await
+        }
+    };
     let result = match action {
         "get_node_info" | "list_characters" | "phone_wait_updates" => {
             tokio::time::timeout(Duration::from_secs(35), call)
@@ -599,7 +630,7 @@ pub async fn client_call_v2_over_endpoint(
     };
     if action == "get_node_info" {
         if result.as_ref().is_ok_and(|info| info["rpc_multiplex"] == true) {
-            *session.0.write().await = Some(conn);
+            *session.transport.write().await = Some(conn);
         } else {
             session.forget(&conn).await;
         }
@@ -607,14 +638,14 @@ pub async fn client_call_v2_over_endpoint(
     result
 }
 
-async fn call_on_stream(
+async fn request_stream(
     conn: &iroh::endpoint::Connection,
     store: &BridgeIdentityStore,
     action: &str,
     payload: Value,
-) -> Result<Value, String> {
-    let (mut send, mut recv, cipher) = run_client_pq_ake(conn, store).await?;
-    let (mut send_c, mut recv_c) = cipher.split();
+) -> Result<(iroh::endpoint::RecvStream, animus_crypto::SessionRecvCipher), String> {
+    let (mut send, recv, cipher) = run_client_pq_ake(conn, store).await?;
+    let (mut send_c, recv_c) = cipher.split();
 
     let req = json!({
         "type": "client_call",
@@ -627,7 +658,14 @@ async fn call_on_stream(
     write_frame(&mut send, &ct).await?;
     let _ = send.finish();
 
-    let resp_ct = read_frame(&mut recv, MAX_RPC_BYTES).await?;
+    Ok((recv, recv_c))
+}
+
+async fn read_response(
+    recv: &mut iroh::endpoint::RecvStream,
+    recv_c: &mut animus_crypto::SessionRecvCipher,
+) -> Result<Value, String> {
+    let resp_ct = read_frame(recv, MAX_RPC_BYTES).await?;
     let resp_pt = recv_c
         .decrypt_frame(&resp_ct)
         .map_err(|e| format!("decrypt response: {e}"))?;
@@ -1309,9 +1347,10 @@ pub extern "system" fn Java_dev_animus_android_IrohBridge_nativeShutdown(
         let state_async = Arc::clone(state);
         state.rt.block_on(async move {
             let ep = state_async.endpoint.write().await.take();
-            *state_async.session.0.write().await = None;
+            *state_async.session.transport.write().await = None;
             if let Some(ep) = ep {
                 ep.close().await;
+                *state_async.session.updates.lock().await = None;
             }
             state_async.cached_relays.write().await.clear();
         });
