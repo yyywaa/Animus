@@ -41,7 +41,7 @@ async fn attempt(
 ) -> Result<Value, String> {
     let size = metadata["size"].as_u64().ok_or("Invalid size")?;
     let (_conn, mut send, mut recv, mut tx, mut rx, first) = tokio::time::timeout(IDLE, async {
-        let (conn, mut send, mut recv, cipher) = store.connections.open(ep, store, addr).await?;
+        let (conn, mut send, mut recv, cipher, _) = store.connections.open(ep, store, addr).await?;
         let (mut tx, mut rx) = cipher.split();
         let req = json!({"type":"file_upload_stream","metadata":metadata});
         let frame = tx

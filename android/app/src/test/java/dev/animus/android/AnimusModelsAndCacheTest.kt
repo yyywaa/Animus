@@ -11,6 +11,17 @@ import java.nio.file.Files
 
 class AnimusModelsAndCacheTest {
     @Test
+    fun automaticEntryChangesNeverReplaceAnOpenConversation() {
+        val state = AnimusUiState(characters = listOf(CharacterItem("c", "C", "", "")))
+        assertTrue(state.canFailOver())
+        assertFalse(state.copy(route = ScreenRoute.Chat("c")).canFailOver())
+        assertFalse(state.copy(route = ScreenRoute.GroupChat("g")).canFailOver())
+        assertFalse(state.copy(isStreaming = true).canFailOver())
+        assertFalse(state.copy(hostOnline = true).canFailOver())
+        assertFalse(state.copy(characters = emptyList()).canFailOver())
+    }
+
+    @Test
     fun groupRecoveryUsesConfirmedCursorAndKeepsNewestMetadata() = kotlinx.coroutines.runBlocking {
         val requests = mutableListOf<String>()
         val result = catchUpGroup("g", "2") { cursor ->

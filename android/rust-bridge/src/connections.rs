@@ -16,7 +16,7 @@ impl Connections {
         ep: &Endpoint,
         store: &BridgeIdentityStore,
         addr: EndpointAddr,
-    ) -> Result<(Connection, SendStream, RecvStream, SessionCipher), String> {
+    ) -> Result<(Connection, SendStream, RecvStream, SessionCipher, bool), String> {
         let slot = {
             let mut peers = self.peers.lock().await;
             peers.retain(|_, slot| {
@@ -36,7 +36,7 @@ impl Connections {
         if let Some(conn) = cached.clone().filter(|c| c.close_reason().is_none()) {
             drop(cached);
             match run_client_pq_ake(&conn, store).await {
-                Ok((send, recv, cipher, _)) => return Ok((conn, send, recv, cipher)),
+                Ok((send, recv, cipher, _, own)) => return Ok((conn, send, recv, cipher, own)),
                 Err(e) if conn.close_reason().is_none() => return Err(e),
                 Err(_) => {}
             }
@@ -44,18 +44,18 @@ impl Connections {
             cached = slot.lock().await;
             if let Some(new) = cached.clone().filter(|c| c.close_reason().is_none()) {
                 drop(cached);
-                let (send, recv, cipher, _) = run_client_pq_ake(&new, store).await?;
-                return Ok((new, send, recv, cipher));
+                let (send, recv, cipher, _, own) = run_client_pq_ake(&new, store).await?;
+                return Ok((new, send, recv, cipher, own));
             }
         }
         let conn = tokio::time::timeout(HANDSHAKE_TIMEOUT, ep.connect(addr, ANIMUS_RPC_ALPN))
             .await
             .map_err(|_| "connect timed out")?
             .map_err(|e| format!("connect failed: {e:#}"))?;
-        let (send, recv, cipher, multiplex) = run_client_pq_ake(&conn, store).await?;
+        let (send, recv, cipher, multiplex, own) = run_client_pq_ake(&conn, store).await?;
         if multiplex {
             *cached = Some(conn.clone());
         }
-        Ok((conn, send, recv, cipher))
+        Ok((conn, send, recv, cipher, own))
     }
 }

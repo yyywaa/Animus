@@ -505,7 +505,7 @@ pub async fn read_frame<R: AsyncReadExt + Unpin>(
 async fn run_client_pq_ake(
     conn: &iroh::endpoint::Connection,
     store: &BridgeIdentityStore,
-) -> Result<(iroh::endpoint::SendStream, iroh::endpoint::RecvStream, SessionCipher, bool), String> {
+) -> Result<(iroh::endpoint::SendStream, iroh::endpoint::RecvStream, SessionCipher, bool, bool), String> {
     let delegation = store
         .delegation()
         .ok_or_else(|| "no DeviceDelegation imported on this Android device".to_string())?
@@ -536,7 +536,7 @@ async fn run_client_pq_ake(
         }
     };
 
-    let (client_finish, session_cipher, _verified_host) = ake_client
+    let (client_finish, session_cipher, verified_host) = ake_client
         .finish(
             store.device_sig_key(),
             &remote_id,
@@ -550,7 +550,9 @@ async fn run_client_pq_ake(
         .map_err(|e| format!("serialize ClientFinish: {e}"))?;
     write_frame(&mut send, &cf_bytes).await?;
 
-    Ok((send, recv, session_cipher, multiplex))
+    let own_territory = verified_host.tier == DeviceTrustTier::FullTerritory
+        && store.delegation().is_some_and(|d| d.user_id == verified_host.user_id);
+    Ok((send, recv, session_cipher, multiplex, own_territory))
 }
 
 struct RpcReader {
@@ -558,6 +560,7 @@ struct RpcReader {
     recv: iroh::endpoint::RecvStream,
     cipher: animus_crypto::SessionRecvCipher,
     remaining: usize,
+    own_territory: bool,
 }
 
 pub async fn client_call_v2_over_endpoint(
@@ -584,7 +587,11 @@ pub async fn client_call_v2_over_endpoint(
         return Ok(frame);
     }
     let mut reader = request_stream(ep, store, addr, action, payload).await?;
-    reader.read().await
+    let mut reply = reader.read().await?;
+    if action == "get_node_info" && let Some(obj) = reply.as_object_mut() {
+        obj.insert("verified_own_territory".into(), json!(reader.own_territory));
+    }
+    Ok(reply)
 }
 
 async fn request_stream(
@@ -594,7 +601,7 @@ async fn request_stream(
     action: &str,
     payload: Value,
 ) -> Result<RpcReader, String> {
-    let (conn, mut send, recv, cipher) = store.connections.open(ep, store, addr).await?;
+    let (conn, mut send, recv, cipher, own_territory) = store.connections.open(ep, store, addr).await?;
     let (mut send_c, recv_c) = cipher.split();
 
     let req = json!({
@@ -608,7 +615,7 @@ async fn request_stream(
     write_frame(&mut send, &ct).await?;
     let _ = send.finish();
 
-    Ok(RpcReader { conn, recv, cipher: recv_c, remaining: 32 })
+    Ok(RpcReader { conn, recv, cipher: recv_c, remaining: 32, own_territory })
 }
 
 impl RpcReader {
@@ -647,7 +654,7 @@ pub async fn stream_chat_v2_over_endpoint<F>(
 where
     F: FnMut(Value),
 {
-    let (_conn, mut send, mut recv, cipher) = store.connections.open(ep, store, addr).await?;
+    let (_conn, mut send, mut recv, cipher, _) = store.connections.open(ep, store, addr).await?;
     let (mut send_c, mut recv_c) = cipher.split();
 
     let req = json!({
