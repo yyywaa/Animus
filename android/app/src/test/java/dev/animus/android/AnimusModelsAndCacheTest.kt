@@ -11,6 +11,20 @@ import java.nio.file.Files
 
 class AnimusModelsAndCacheTest {
     @Test
+    fun failedFastEntryCannotStarveOtherCandidates() {
+        val health = EntryHealth()
+        val ids = listOf("a", "b")
+        health.success("a", 100)
+        health.success("b", 25)
+        assertEquals("b", health.choose(ids, 0))
+        health.failed("b", 1)
+        assertEquals("a", health.choose(ids, 2))
+        health.failed("a", 3)
+        assertEquals(null, health.choose(ids, 4))
+        assertEquals("b", health.choose(ids, 60_001))
+    }
+
+    @Test
     fun automaticEntryChangesNeverReplaceAnOpenConversation() {
         val state = AnimusUiState(characters = listOf(CharacterItem("c", "C", "", "")))
         assertTrue(state.canFailOver())

@@ -239,6 +239,7 @@ impl BridgeIdentityStore {
 }
 
 struct BridgeState {
+    stop_updates: tokio::sync::Notify,
     rt: Runtime,
     endpoint: RwLock<Option<Endpoint>>,
     identity_store: RwLock<Option<BridgeIdentityStore>>,
@@ -374,6 +375,7 @@ fn bridge() -> Result<Arc<BridgeState>, String> {
         .build()
         .map_err(|e| format!("failed to build tokio runtime: {e}"))?;
     let state = Arc::new(BridgeState {
+        stop_updates: tokio::sync::Notify::new(),
         rt,
         endpoint: RwLock::new(None),
         identity_store: RwLock::new(None),
@@ -1133,6 +1135,22 @@ pub extern "system" fn Java_dev_animus_android_IrohBridge_nativePairStep(
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_animus_android_IrohBridge_stopPhoneUpdates(
+    _env: JNIEnv,
+    _class: JClass,
+) {
+    if let Some(state) = BRIDGE.get() {
+        state.stop_updates.notify_waiters();
+        if let Ok(identity) = state.identity_store.try_read()
+            && let Some(store) = identity.as_ref()
+            && let Ok(mut reader) = store.updates.try_lock()
+        {
+            *reader = None;
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_animus_android_IrohBridge_nativeClientCall(
     mut env: JNIEnv,
     _class: JClass,
@@ -1173,7 +1191,13 @@ pub extern "system" fn Java_dev_animus_android_IrohBridge_nativeClientCall(
                 .ok_or_else(|| "identity store not started".to_string())?;
             let call = client_call_v2_over_endpoint(&ep, &store, addr, &action, payload);
             // A blocking JNI call cannot be interrupted by a Kotlin coroutine timeout.
-            if matches!(action.as_str(), "get_node_info" | "list_characters" | "phone_wait_updates") {
+            if action == "phone_wait_updates" {
+                tokio::select! {
+                    _ = state_async.stop_updates.notified() => Err("subscription stopped".into()),
+                    response = tokio::time::timeout(Duration::from_secs(35), call) =>
+                        response.map_err(|_| "subscription timed out".to_string())?,
+                }
+            } else if matches!(action.as_str(), "get_node_info" | "list_characters") {
                 tokio::time::timeout(Duration::from_secs(35), call)
                     .await
                     .map_err(|_| format!("{action} timed out"))?

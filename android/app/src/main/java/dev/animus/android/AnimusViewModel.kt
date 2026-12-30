@@ -1,6 +1,7 @@
 package dev.animus.android
 
 import android.app.Application
+import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -130,6 +131,27 @@ private fun groupText(text: String, attachments: JSONArray?): String = buildList
     }
 }.joinToString("\n")
 
+// Rank only when recovering. Do not probe healthy alternatives in the background.
+internal class EntryHealth {
+    private val latency = mutableMapOf<String, Long>()
+    private val retryAfter = mutableMapOf<String, Long>()
+
+    fun success(id: String, elapsed: Long) {
+        latency[id] = latency[id]?.let { (3 * it + elapsed) / 4 } ?: elapsed
+        retryAfter.remove(id)
+    }
+
+    fun failed(id: String, now: Long) {
+        retryAfter[id] = now + 60_000L
+    }
+
+    fun clearCooldown(id: String) { retryAfter.remove(id) }
+
+    fun choose(ids: Collection<String>, now: Long) = ids
+        .filter { (retryAfter[it] ?: 0L) <= now }
+        .minWithOrNull(compareBy<String> { latency[it] ?: Long.MAX_VALUE }.thenBy { it })
+}
+
 class AnimusViewModel(application: Application) : AndroidViewModel(application) {
     private val prefs = NodePrefs(application)
     private val cache = ChatCache(application)
@@ -227,8 +249,7 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
     fun selectHost(endpointId: String) = activateHost(endpointId, _ui.value.hosts)
 
     private fun activateHost(id: String?, hosts: List<PairedHost>) {
-        phoneUpdatesJob?.cancel()
-        phoneUpdatesHost = null
+        stopUpdates()
         prefs.saveActiveHostId(id)
         val cached = id?.let { cache.loadCharacters(it) }.orEmpty()
         _ui.update { it.copy(hosts = hosts).switchHost(id, cached) }
@@ -245,23 +266,45 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    private var candidateOffset = 0
+    private val health = EntryHealth()
+    private var foreground = false
+
+    fun setForeground(visible: Boolean) {
+        foreground = visible
+        if (visible) {
+            reconnectIfNeeded(force = true)
+        } else {
+            stopUpdates()
+        }
+    }
+
+    private fun stopUpdates() {
+        phoneUpdatesJob?.cancel()
+        phoneUpdatesHost = null
+        if (_ui.value.irohReady) IrohBridge.stopPhoneUpdates()
+    }
+
+    private suspend fun probe(id: String, address: String): Result<JSONObject> {
+        val start = SystemClock.elapsedRealtime()
+        return IrohBridge.clientCall(id, "get_node_info", directAddr = address)
+            .onSuccess { health.success(id, SystemClock.elapsedRealtime() - start) }
+            .onFailure { health.failed(id, SystemClock.elapsedRealtime()) }
+    }
 
     private suspend fun tryOtherTerritory(host: PairedHost, generation: Long) {
-        fun idle() = generation == refreshGeneration && _ui.value.activeHost == host &&
+        fun idle() = foreground && generation == refreshGeneration && _ui.value.activeHost == host &&
             _ui.value.canFailOver() && activeSends.isEmpty() && groupSends.isEmpty()
         if (!idle()) return
         val state = _ui.value
         val candidates = prefs.clusterPeers(host.endpointId).filter {
             it != host.endpointId && it != state.localEndpointId
-        }.sorted()
-        if (candidates.isEmpty()) return
-        // Try one candidate per recovery cycle so an offline cluster does not fan out.
-        val id = candidates[candidateOffset.mod(candidates.size)]
-        candidateOffset++
+        }
+        val id = health.choose(candidates, SystemClock.elapsedRealtime()) ?: return
         val known = state.hosts.find { it.endpointId == id }
         val address = known?.directAddr.orEmpty()
-        val info = IrohBridge.clientCall(id, "get_node_info", directAddr = address).getOrNull() ?: return
+        val info = probe(id, address).getOrNull() ?: return
+        // Also cool down reachable nodes that fail the remaining eligibility checks.
+        health.failed(id, SystemClock.elapsedRealtime())
         if (!idle() || !info.optBoolean("verified_own_territory") ||
             info.optString("endpoint_id") != id) return
         val visible = IrohBridge.clientCall(id, "list_characters", directAddr = address)
@@ -271,6 +314,7 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
             visible.optJSONObject(it)?.optString("character_uuid")
         }.toSet()
         if (!state.characters.all { it.characterUuid in uuids }) return
+        health.clearCooldown(id)
         val hosts = if (known != null) state.hosts else
             state.hosts + PairedHost(id, info.optString("device_id", id.take(10)))
         prefs.saveHosts(hosts)
@@ -287,7 +331,7 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
         if (!_ui.value.irohReady) return
         hostRefresh = viewModelScope.launch {
             if (!silent) _ui.update { it.copy(loading = true, errorBanner = null) }
-            val infoRes = IrohBridge.clientCall(host.endpointId, "get_node_info", directAddr = host.directAddr)
+            val infoRes = probe(host.endpointId, host.directAddr)
             if (generation != refreshGeneration) return@launch
             infoRes.onSuccess { info ->
                 val peers = if (info.optBoolean("verified_own_territory"))
@@ -506,6 +550,7 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun startPhoneUpdates(host: PairedHost, subscribe: Boolean) {
+        if (!foreground) return
         if (phoneUpdatesHost == (host.endpointId to subscribe) && phoneUpdatesJob?.isActive == true) return
         phoneUpdatesJob?.cancel()
         phoneUpdatesHost = host.endpointId to subscribe

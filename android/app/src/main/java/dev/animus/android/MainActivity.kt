@@ -43,7 +43,7 @@ class MainActivity : ComponentActivity() {
                 try {
                     // onAvailable also reports the initial default network.
                     var previous = networks.activeNetwork
-                    viewModel.reconnectIfNeeded(force = true)
+                    viewModel.setForeground(true)
                     while (true) {
                         val changed = withTimeoutOrNull(15_000L) { changes.receive() } != null
                         val current = networks.activeNetwork
@@ -53,6 +53,7 @@ class MainActivity : ComponentActivity() {
                         previous = current
                     }
                 } finally {
+                    viewModel.setForeground(false)
                     networks.unregisterNetworkCallback(callback)
                     changes.close()
                 }

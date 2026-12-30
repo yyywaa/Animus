@@ -54,6 +54,9 @@ object IrohBridge {
     ): String
 
     @JvmStatic
+    external fun stopPhoneUpdates()
+
+    @JvmStatic
     private external fun nativeClientCall(
         peerEndpointId: String,
         directAddr: String,
