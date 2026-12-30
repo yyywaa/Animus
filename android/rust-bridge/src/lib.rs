@@ -238,6 +238,7 @@ impl BridgeIdentityStore {
 pub struct RpcSession {
     transport: RwLock<Option<Arc<iroh::endpoint::Connection>>>,
     updates: tokio::sync::Mutex<Option<UpdateReader>>,
+    stop_updates: tokio::sync::Notify,
 }
 
 struct UpdateReader {
@@ -599,9 +600,22 @@ pub async fn client_call_v2_over_endpoint(
     action: &str,
     payload: Value,
 ) -> Result<Value, String> {
-    let conn = session.connection(ep, addr).await?;
+    let subscribing = action == "phone_wait_updates" && payload["subscribe"] == true;
+    // A candidate probe can replace the cached transport while this subscription
+    // is healthy. Continue that reader instead of looping over initial snapshots.
+    let subscribed = if subscribing {
+        session.updates.lock().await.as_ref()
+            .filter(|r| r.conn.remote_id() == addr.id && r.conn.close_reason().is_none())
+            .map(|r| r.conn.clone())
+    } else {
+        None
+    };
+    let conn = match subscribed {
+        Some(conn) => conn,
+        None => session.connection(ep, addr).await?,
+    };
     let call = async {
-        if action == "phone_wait_updates" && payload["subscribe"] == true {
+        if subscribing {
             // Taking the reader before awaiting makes cancellation discard partial frames.
             let mut slot = session.updates.lock().await;
             let mut reader = match slot.take().filter(|r| Arc::ptr_eq(&r.conn, &conn)) {
@@ -628,7 +642,12 @@ pub async fn client_call_v2_over_endpoint(
         }
     };
     let result = match action {
-        "get_node_info" | "list_characters" | "phone_wait_updates" => {
+        "phone_wait_updates" => tokio::select! {
+            _ = session.stop_updates.notified() => Err("subscription stopped".into()),
+            response = tokio::time::timeout(Duration::from_secs(35), call) =>
+                response.unwrap_or_else(|_| Err("subscription timed out".into())),
+        },
+        "get_node_info" | "list_characters" => {
             tokio::time::timeout(Duration::from_secs(35), call)
                 .await
                 .unwrap_or_else(|_| Err(format!("{action} timed out")))
@@ -1183,6 +1202,19 @@ pub extern "system" fn Java_dev_animus_android_IrohBridge_nativePairStep(
         Err(e) => err_json(e),
     };
     rust_to_jstr(&mut env, &out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_animus_android_IrohBridge_stopPhoneUpdates(
+    _env: JNIEnv,
+    _class: JClass,
+) {
+    if let Some(state) = BRIDGE.get() {
+        state.session.stop_updates.notify_waiters();
+        if let Ok(mut reader) = state.session.updates.try_lock() {
+            *reader = None;
+        }
+    }
 }
 
 #[unsafe(no_mangle)]
