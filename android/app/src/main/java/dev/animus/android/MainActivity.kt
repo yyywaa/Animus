@@ -1,10 +1,13 @@
 package dev.animus.android
 
+import android.net.ConnectivityManager
+import android.net.Network
 import android.os.Bundle
+import kotlinx.coroutines.channels.Channel
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.launch
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -29,9 +32,29 @@ class MainActivity : ComponentActivity() {
         )
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.RESUMED) {
-                while (true) {
-                    viewModel.reconnectIfNeeded()
-                    delay(15000)
+                val networks = getSystemService(ConnectivityManager::class.java)!!
+                val changes = Channel<Unit>(Channel.CONFLATED)
+                val callback = object : ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: Network) {
+                        changes.trySend(Unit)
+                    }
+                }
+                networks.registerDefaultNetworkCallback(callback)
+                try {
+                    // onAvailable also reports the initial default network.
+                    var previous = networks.activeNetwork
+                    viewModel.reconnectIfNeeded(force = true)
+                    while (true) {
+                        val changed = withTimeoutOrNull(15_000L) { changes.receive() } != null
+                        val current = networks.activeNetwork
+                        if (!changed || current != previous) {
+                            viewModel.reconnectIfNeeded(force = changed)
+                        }
+                        previous = current
+                    }
+                } finally {
+                    networks.unregisterNetworkCallback(callback)
+                    changes.close()
                 }
             }
         }
