@@ -174,7 +174,7 @@ async fn bridge_connects_over_animus_rpc_2_with_3_msg_pq_ake_and_streams_chat() 
         let conn = incoming.await.unwrap();
         let remote_id = conn.remote_id().to_string();
         // Only one accept: a second connection cannot satisfy this test.
-        for first in [true, false] {
+        for step in 0..3 {
             let (mut send, mut recv) = conn.accept_bi().await.unwrap();
 
             let ch_bytes = read_frame(&mut recv, 1024 * 1024).await.unwrap();
@@ -201,7 +201,7 @@ async fn bridge_connects_over_animus_rpc_2_with_3_msg_pq_ake_and_streams_chat() 
             let req_ct = read_frame(&mut recv, 1024 * 1024).await.unwrap();
             let req_pt = recv_c.decrypt_frame(&req_ct).unwrap();
             let req_val: Value = serde_json::from_slice(&req_pt).unwrap();
-            if first {
+            if step == 0 {
                 assert_eq!(req_val["action"], "get_node_info");
                 let reply = json!({
                     "type": "client_json",
@@ -209,6 +209,19 @@ async fn bridge_connects_over_animus_rpc_2_with_3_msg_pq_ake_and_streams_chat() 
                 });
                 let ct = send_c.encrypt_frame(&serde_json::to_vec(&reply).unwrap()).unwrap();
                 write_frame(&mut send, &ct).await.unwrap();
+                send.finish().unwrap();
+                continue;
+            }
+            if step == 1 {
+                assert_eq!(req_val["action"], "phone_wait_updates");
+                for updated in [true, false] {
+                    let reply = json!({
+                        "type": "client_json",
+                        "body_json": json!({"updated": updated}).to_string(),
+                    });
+                    let ct = send_c.encrypt_frame(&serde_json::to_vec(&reply).unwrap()).unwrap();
+                    write_frame(&mut send, &ct).await.unwrap();
+                }
                 send.finish().unwrap();
                 continue;
             }
@@ -250,6 +263,13 @@ async fn bridge_connects_over_animus_rpc_2_with_3_msg_pq_ake_and_streams_chat() 
     animus_iroh::client_call_v2_over_endpoint(
         &phone_ep, &phone_store, host_addr.clone(), "get_node_info", json!({}),
     ).await.unwrap();
+    for expected in [true, false] {
+        let update = animus_iroh::client_call_v2_over_endpoint(
+            &phone_ep, &phone_store, host_addr.clone(),
+            "phone_wait_updates", json!({"subscribe": true}),
+        ).await.unwrap();
+        assert_eq!(update["updated"], expected);
+    }
     animus_iroh::stream_chat_v2_over_endpoint(
         &phone_ep,
         &phone_store,

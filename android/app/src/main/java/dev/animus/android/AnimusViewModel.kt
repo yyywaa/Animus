@@ -114,7 +114,7 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
     private val keyFile = File(application.filesDir, "device.key")
     private val memoryStreams = mutableMapOf<String, CachedStream>()
     private var phoneUpdatesJob: Job? = null
-    private var phoneUpdatesHost: String? = null
+    private var phoneUpdatesHost: Pair<String, Boolean>? = null
     private val lastMarkedGroups = mutableMapOf<String, String>()
 
     private val _ui = MutableStateFlow(
@@ -281,7 +281,7 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
                     _ui.update { it.copy(characters = list, loading = if (silent) it.loading else false, characterListFailed = false) }
                     refreshPhoneChats()
                     refreshPhoneApprovals()
-                    startPhoneUpdates(host)
+                    startPhoneUpdates(host, infoRes.getOrNull()?.optBoolean("phone_subscription") == true)
                 }
                 .onFailure { err ->
                     _ui.update { it.copy(
@@ -427,16 +427,16 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    private fun startPhoneUpdates(host: PairedHost) {
-        if (phoneUpdatesHost == host.endpointId && phoneUpdatesJob?.isActive == true) return
+    private fun startPhoneUpdates(host: PairedHost, subscribe: Boolean) {
+        if (phoneUpdatesHost == (host.endpointId to subscribe) && phoneUpdatesJob?.isActive == true) return
         phoneUpdatesJob?.cancel()
-        phoneUpdatesHost = host.endpointId
+        phoneUpdatesHost = host.endpointId to subscribe
         phoneUpdatesJob = viewModelScope.launch {
             var backoff = 1000L
             while (true) {
                 val current = _ui.value.activeHost
                 if (current?.endpointId != host.endpointId || !_ui.value.irohReady) break
-                val result = IrohBridge.phoneWaitUpdates(host.endpointId, host.directAddr)
+                val result = IrohBridge.phoneWaitUpdates(host.endpointId, subscribe, host.directAddr)
                 coroutineContext.ensureActive()
                 if (host != _ui.value.activeHost) break
                 if (result.isSuccess) {

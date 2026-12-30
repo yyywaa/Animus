@@ -1901,8 +1901,16 @@ pub(crate) async fn phone_resolve_approval(
 }
 
 pub(crate) async fn phone_wait_updates(state: &ApiState, owner: &str) -> PhoneResult<Value> {
-    let human = participant_user(owner);
     let mut rx = state.phone_router.subscribe_ui();
+    next_phone_update(state, owner, &mut rx).await
+}
+
+pub(crate) async fn next_phone_update(
+    state: &ApiState,
+    owner: &str,
+    rx: &mut tokio::sync::broadcast::Receiver<PhoneUiEvent>,
+) -> PhoneResult<Value> {
+    let human = participant_user(owner);
     let event = tokio::time::timeout(Duration::from_secs(14), async {
         loop {
             match rx.recv().await {
@@ -1925,10 +1933,10 @@ pub(crate) async fn phone_wait_updates(state: &ApiState, owner: &str) -> PhoneRe
                         }
                     };
                     if allowed {
-                        return Some(event);
+                        return Some(json!({ "updated": true, "event": event }));
                     }
                 }
-                Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Lagged(_)) => return Some(json!({ "updated": true })),
                 Err(RecvError::Closed) => return None,
             }
         }
@@ -1937,7 +1945,7 @@ pub(crate) async fn phone_wait_updates(state: &ApiState, owner: &str) -> PhoneRe
     .ok()
     .flatten();
     Ok(match event {
-        Some(event) => json!({ "updated": true, "event": event }),
+        Some(event) => event,
         None => json!({ "updated": false }),
     })
 }

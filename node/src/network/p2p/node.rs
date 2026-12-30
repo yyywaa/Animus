@@ -56,6 +56,10 @@ impl From<&VerifiedPeer> for CallerIdentity {
 /// Callback handler mounted by `ApiState` so authenticated lightweight/peer clients
 /// can manage characters, inspect memory, and stream chat turns over Iroh QUIC.
 pub trait ClientRpcHandler: Send + Sync {
+    fn phone_subscription(&self, _owner: String) -> Option<mpsc::Receiver<String>> {
+        None
+    }
+
     fn resolve_character_uuid(&self, character_id: &str) -> Option<Uuid> {
         Uuid::parse_str(character_id).ok()
     }
@@ -978,6 +982,32 @@ async fn handle_rpc_stream(
         )
         .await;
         return;
+    }
+
+    if let Ok(RpcRequest::ClientCall { action, payload_json }) = &parsed_req
+        && action == "phone_wait_updates"
+        && serde_json::from_str::<serde_json::Value>(payload_json)
+            .is_ok_and(|p| p["subscribe"] == true)
+    {
+        let allowed = || phone_action_scope_allowed(
+            &ctx.territory, &caller.user_id, &caller.device_id, action, PeerScope::ClientChat,
+        );
+        let mounted = ctx.client_handler.read().ok().and_then(|g| g.clone());
+        if allowed() && let Some(mut updates) = mounted
+            .and_then(|h| h.phone_subscription(caller.user_id.clone()))
+        {
+            while let Some(body_json) = updates.recv().await {
+                if !allowed() { break }
+                let response = RpcResponse::ClientJson { body_json };
+                let Ok(bytes) = serde_json::to_vec(&response) else { break };
+                let Ok(frame) = send_cipher.encrypt_frame(&bytes) else { break };
+                if !matches!(tokio::time::timeout(
+                    HANDSHAKE_TIMEOUT, write_frame(&mut send, &frame)
+                ).await, Ok(Ok(_))) { break }
+            }
+            let _ = send.finish();
+            return;
+        }
     }
 
     let response = match parsed_req {

@@ -71,6 +71,7 @@ pub struct BridgeIdentityStore {
     delegation: Option<DeviceDelegation>,
     trusted_users: BTreeMap<String, BridgeTrustedUser>,
     connections: Arc<connections::Connections>,
+    updates: Arc<tokio::sync::Mutex<Option<RpcReader>>>,
 }
 
 impl BridgeIdentityStore {
@@ -101,6 +102,7 @@ impl BridgeIdentityStore {
             delegation,
             trusted_users,
             connections: Arc::default(),
+            updates: Arc::default(),
         })
     }
 
@@ -551,6 +553,13 @@ async fn run_client_pq_ake(
     Ok((send, recv, session_cipher, multiplex))
 }
 
+struct RpcReader {
+    conn: iroh::endpoint::Connection,
+    recv: iroh::endpoint::RecvStream,
+    cipher: animus_crypto::SessionRecvCipher,
+    remaining: usize,
+}
+
 pub async fn client_call_v2_over_endpoint(
     ep: &Endpoint,
     store: &BridgeIdentityStore,
@@ -558,8 +567,35 @@ pub async fn client_call_v2_over_endpoint(
     action: &str,
     payload: Value,
 ) -> Result<Value, String> {
-    let (_conn, mut send, mut recv, cipher) = store.connections.open(ep, store, addr).await?;
-    let (mut send_c, mut recv_c) = cipher.split();
+    if action == "phone_wait_updates" && payload["subscribe"] == true {
+        // Take the reader out before awaiting: a cancelled partial read is never reused.
+        let mut slot = store.updates.lock().await;
+        let mut reader = match slot.take().filter(|r| {
+            r.conn.remote_id() == addr.id && r.conn.close_reason().is_none()
+        }) {
+            Some(reader) => reader,
+            None => request_stream(ep, store, addr, action, payload).await?,
+        };
+        let frame = reader.read().await?;
+        reader.remaining -= 1;
+        if reader.remaining > 0 {
+            *slot = Some(reader);
+        }
+        return Ok(frame);
+    }
+    let mut reader = request_stream(ep, store, addr, action, payload).await?;
+    reader.read().await
+}
+
+async fn request_stream(
+    ep: &Endpoint,
+    store: &BridgeIdentityStore,
+    addr: EndpointAddr,
+    action: &str,
+    payload: Value,
+) -> Result<RpcReader, String> {
+    let (conn, mut send, recv, cipher) = store.connections.open(ep, store, addr).await?;
+    let (mut send_c, recv_c) = cipher.split();
 
     let req = json!({
         "type": "client_call",
@@ -572,22 +608,28 @@ pub async fn client_call_v2_over_endpoint(
     write_frame(&mut send, &ct).await?;
     let _ = send.finish();
 
-    let resp_ct = read_frame(&mut recv, MAX_RPC_BYTES).await?;
-    let resp_pt = recv_c
-        .decrypt_frame(&resp_ct)
-        .map_err(|e| format!("decrypt response: {e}"))?;
-    let resp: Value = serde_json::from_slice(&resp_pt).map_err(|e| format!("decode resp: {e}"))?;
-    match resp.get("type").and_then(Value::as_str) {
-        Some("client_json") => {
-            let body = resp.get("body_json").and_then(Value::as_str).unwrap_or("{}");
-            serde_json::from_str(body).map_err(|e| format!("decode client_json: {e}"))
+    Ok(RpcReader { conn, recv, cipher: recv_c, remaining: 32 })
+}
+
+impl RpcReader {
+    async fn read(&mut self) -> Result<Value, String> {
+        let resp_ct = read_frame(&mut self.recv, MAX_RPC_BYTES).await?;
+        let resp_pt = self.cipher
+            .decrypt_frame(&resp_ct)
+            .map_err(|e| format!("decrypt response: {e}"))?;
+        let resp: Value = serde_json::from_slice(&resp_pt).map_err(|e| format!("decode resp: {e}"))?;
+        match resp.get("type").and_then(Value::as_str) {
+            Some("client_json") => {
+                let body = resp.get("body_json").and_then(Value::as_str).unwrap_or("{}");
+                serde_json::from_str(body).map_err(|e| format!("decode client_json: {e}"))
+            }
+            Some("error") => {
+                let code = resp.get("code").and_then(Value::as_str).unwrap_or("error");
+                let msg = resp.get("message").and_then(Value::as_str).unwrap_or("rpc error");
+                Err(format!("{code}: {msg}"))
+            }
+            _ => Ok(resp),
         }
-        Some("error") => {
-            let code = resp.get("code").and_then(Value::as_str).unwrap_or("error");
-            let msg = resp.get("message").and_then(Value::as_str).unwrap_or("rpc error");
-            Err(format!("{code}: {msg}"))
-        }
-        _ => Ok(resp),
     }
 }
 

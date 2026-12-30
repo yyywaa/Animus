@@ -343,11 +343,12 @@ object IrohBridge {
 
     suspend fun phoneWaitUpdates(
         peerEndpointId: String,
+        subscribe: Boolean,
         directAddr: String = "",
     ): Result<JSONObject> = clientCall(
         peerEndpointId,
         "phone_wait_updates",
-        JSONObject(),
+        JSONObject().put("subscribe", subscribe),
         directAddr,
     )
 
