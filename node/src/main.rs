@@ -112,6 +112,7 @@ async fn main() {
 
     // Start embedded Iroh P2P node; failure never blocks local startup (AGENTS.md §4).
     let mut state = ApiState::new(paths.clone(), store.clone(), plugins.clone(), config.clone());
+    state.plugin_manager.set_runtime_url(format!("http://{bound_addr}"));
     if let Err(err) = state.recover_character_creations().await {
         eprintln!("Failed to recover pending character creation: {err}");
     }
@@ -166,7 +167,7 @@ async fn main() {
     }
     let vault_arc = store.vault().await.expect("access node local vault");
     let p2p_identity_res = {
-        let vault_guard = vault_arc.read().expect("lock local vault");
+        let mut vault_guard = vault_arc.write().expect("lock local vault");
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
@@ -179,6 +180,15 @@ async fn main() {
             &paths.root().join("device_delegation.json"),
             &vault_guard,
         )
+        .and_then(|(secret, identity)| {
+            let delegation = &identity.delegation;
+            if vault_guard.user_signing_key().is_none() {
+                let owner = users.lookup_verified_key(&delegation.user_id)
+                    .ok_or("missing verified device owner")?;
+                vault_guard.bind_delegated_owner(delegation, owner, now_ms)?;
+            }
+            Ok((secret, identity))
+        })
     };
     match p2p_identity_res {
         Ok((_, node_identity)) => {

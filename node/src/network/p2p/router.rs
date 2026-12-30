@@ -4,8 +4,10 @@ use iroh::{EndpointAddr, EndpointId};
 use serde_json::{Value, json};
 
 use crate::runtime::{
-    BoxFuture, CapabilitySpec, HostCapability, PluginRegistry, RemoteToolRouter,
+    BoxFuture, CapabilitySpec, HostCapability, PluginRegistry, QqStep, RemoteToolRouter,
 };
+use crate::runtime::plugin_loader::access::Candidate;
+use uuid::Uuid;
 
 use super::node::P2pNode;
 use super::protocol::{RpcRequest, RpcResponse};
@@ -39,6 +41,99 @@ impl RemoteToolRouter for IrohRemoteRouter {
 
     fn local_endpoint_id(&self) -> &str {
         &self.local_endpoint_id
+    }
+
+    fn route_candidates<'a>(
+        &'a self,
+        actor: Uuid,
+        tool_name: &'a str,
+    ) -> BoxFuture<'a, Vec<Candidate>> {
+        let node = self.node.clone();
+        let tool_name = tool_name.to_string();
+        Box::pin(async move {
+            let owner = node.identity().delegation.user_id.clone();
+            let mut rows = Vec::new();
+            for device in node.territory().list_devices() {
+                if device
+                    .owner_user_id
+                    .as_deref()
+                    .is_some_and(|other| other != owner)
+                {
+                    continue;
+                }
+                let Ok(target) = resolve_target_addr(&node, &device.device_id) else {
+                    continue;
+                };
+                let response = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    node.call_peer(
+                        target,
+                        RpcRequest::ClientCall {
+                            action: "plugin_route".into(),
+                            payload_json: json!({
+                                "character_uuid": actor,
+                                "tool_name": tool_name,
+                            })
+                            .to_string(),
+                        },
+                    ),
+                )
+                .await;
+                if let Ok(Ok(RpcResponse::ClientJson { body_json })) = response
+                    && let Ok(mut reported) = serde_json::from_str::<Vec<Candidate>>(&body_json)
+                {
+                    for row in &mut reported {
+                        row.label = device.label.clone();
+                        row.local = false;
+                    }
+                    rows.extend(reported);
+                }
+            }
+            rows
+        })
+    }
+
+    fn invoke_qq_step<'a>(
+        &'a self,
+        device_ref: &'a str,
+        actor: Uuid,
+        step: QqStep,
+        tool_name: &'a str,
+        args: Value,
+    ) -> BoxFuture<'a, Result<Value, String>> {
+        let node = self.node.clone();
+        let device_ref = device_ref.to_string();
+        let tool_name = tool_name.to_string();
+        Box::pin(async move {
+            let target = resolve_target_addr(&node, &device_ref)?;
+            let response = tokio::time::timeout(
+                std::time::Duration::from_secs(60),
+                node.call_peer(
+                    target,
+                    RpcRequest::ClientCall {
+                        action: "plugin_qq_step".into(),
+                        payload_json: json!({
+                            "character_uuid": actor,
+                            "step": step,
+                            "tool_name": tool_name,
+                            "args": args,
+                        })
+                        .to_string(),
+                    },
+                ),
+            )
+            .await
+            .map_err(|_| "QQ step timed out; delivery may have happened, do not resend".to_string())?
+            .map_err(|e| format!("QQ step failed: {e}"))?;
+            match response {
+                RpcResponse::ClientJson { body_json } => serde_json::from_str(&body_json)
+                    .map_err(|e| format!("invalid QQ step response: {e}")),
+                RpcResponse::Error { code, message } => {
+                    Err(format!("remote `{device_ref}` QQ error ({code}): {message}"))
+                }
+                other => Err(format!("unexpected QQ step response: {other:?}")),
+            }
+        })
     }
 
     fn invoke_remote<'a>(

@@ -667,9 +667,9 @@ async fn execute_plugin_webhook(
         }
     }
 
-    let invoked = state
-        .plugins
-        .invoke(&tool_name, args, plugin_scope.clone())
+    let mut delivery = state.plugins.clone();
+    delivery.webhook_delivery = true;
+    let invoked = delivery.invoke(&tool_name, args, plugin_scope.clone())
         .await;
 
     let raw_result = match invoked {

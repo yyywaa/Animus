@@ -139,7 +139,7 @@ async fn wake_webhooks(
             .vault()
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        let uid = vault.read().unwrap().user_id();
+        let uid = vault.read().unwrap().node_owner_id();
         if uid.as_deref() != Some(core.policy.owner_user_id.as_str()) {
             return Err(StatusCode::FORBIDDEN);
         }
@@ -179,7 +179,7 @@ async fn resolve_owner_user_id(state: &ApiState, core: &CoreState) -> String {
         return core.policy.owner_user_id.clone();
     }
     if let Ok(vault) = state.store.vault().await
-        && let Some(uid) = vault.read().unwrap().user_id()
+        && let Some(uid) = vault.read().unwrap().node_owner_id()
     {
         return uid;
     }
@@ -250,8 +250,8 @@ struct CharacterPatch {
     connection_id: Option<String>,
     background: Option<String>,
     fallback: Option<String>,
-    max_steps: Option<usize>,
     max_recent_experiences: Option<usize>,
+    auto_compact_threshold_tokens: Option<u64>,
     reasoning_effort: Option<String>,
 }
 
@@ -281,7 +281,7 @@ async fn patch_character(
         }
         cfg.connection_id = Some(id);
     } else if cfg.connection_id.as_deref() == Some("global") && (patch.model.is_some() ||
-        patch.max_steps.is_some() || patch.max_recent_experiences.is_some() || patch.reasoning_effort.is_some() ||
+        patch.auto_compact_threshold_tokens.is_some() || patch.max_recent_experiences.is_some() || patch.reasoning_effort.is_some() ||
         patch.background.is_some() || patch.fallback.is_some()) {
         cfg.connection_id = node.llm.active_id();
     }
@@ -290,8 +290,8 @@ async fn patch_character(
     if let Some(v) = patch.model {
         cfg.model = v;
     }
-    if let Some(v) = patch.max_steps {
-        cfg.max_steps = v;
+    if let Some(v) = patch.auto_compact_threshold_tokens {
+        cfg.auto_compact_threshold_tokens = v;
     }
     if let Some(v) = patch.max_recent_experiences {
         cfg.max_recent_experiences = v.max(1);
@@ -1669,7 +1669,7 @@ async fn send_message(
             .vault()
             .await
             .ok()
-            .and_then(|v| v.read().unwrap().user_id())
+            .and_then(|v| v.read().unwrap().node_owner_id())
             .unwrap_or_else(|| "owner".to_string());
         rt.handle_experience_input(exp_id, owner_uid, body.text)
             .await
@@ -1706,7 +1706,7 @@ async fn send_message_stream(
         .vault()
         .await
         .ok()
-        .and_then(|v| v.read().unwrap().user_id())
+        .and_then(|v| v.read().unwrap().node_owner_id())
         .unwrap_or_else(|| "owner".to_string());
 
     let (sse_tx, sse_rx) = mpsc::channel::<RuntimeStreamEvent>(64);

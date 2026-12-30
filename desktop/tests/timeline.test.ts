@@ -307,3 +307,39 @@ test("convertEventsToChatItems merges an approval request and resolution into on
   assert.equal(items[0]?.phoneApproval?.resolvedChannelId, "chan-1");
   assert.deepEqual(items[0]?.eventIds, ["ev-req", "ev-res"]);
 });
+
+test("committed tool log shows execution receipts from prior events", () => {
+  const events: TimelineEvent[] = [
+    {
+      event_id: "step-1",
+      character_id: "char-1",
+      occurred_at: 1,
+      source_device_id: "mac-1",
+      payload: {
+        type: "agent_step_completed",
+        outputs: [{ type: "tool_call", call_id: "c1", tool_name: "run_js" }],
+        tool_results: [
+          {
+            call_id: "c1",
+            is_error: false,
+            receipts: [
+              {
+                attempted_device: "vps",
+                executed_device: "mac",
+                account_label: "qq:10001",
+                reason: "current device does not support space",
+              },
+              { attempted_device: "vps", executed_device: null },
+            ],
+          },
+        ],
+      },
+    },
+  ];
+  const items = convertEventsToChatItems(events, new Set(), null);
+  assert.deepEqual(items[0]?.toolLog, [
+    "call run_js",
+    "  ↳ executed mac · qq:10001 · current device does not support space",
+    "  ↳ attempted vps (unknown)",
+  ]);
+});

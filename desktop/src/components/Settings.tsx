@@ -8,7 +8,7 @@ import { CloseIcon, TrashIcon } from "./Icons";
 import { NotificationSettings, notificationLabels } from "./Notifications";
 import { Sharing, sharingLabels } from "./Sharing";
 
-type SettingsTab = "node" | "appearance" | "sharing" | "notifications";
+export type SettingsTab = "models" | "plugins" | "devices" | "backup" | "node" | "appearance" | "sharing" | "notifications";
 
 type Props = Pick<
   AnimusShellProps,
@@ -42,9 +42,16 @@ export function Settings({
   selectedChar,
   taskCenter,
   onClose,
-}: Props & { onClose: () => void }) {
+  tab,
+  setTab,
+  children,
+}: Props & {
+  onClose: () => void;
+  tab: SettingsTab;
+  setTab: (tab: SettingsTab) => void;
+  children: React.ReactNode;
+}) {
   const dialog = useRef<HTMLDialogElement>(null);
-  const [tab, setTab] = useState<SettingsTab>("node");
   const [copied, setCopied] = useState(false);
   const [profileName, setProfileName] = useState("");
   const [profileSaved, setProfileSaved] = useState(false);
@@ -62,7 +69,7 @@ export function Settings({
       ref={dialog}
       onClose={onClose}
       aria-label={t.settings}
-      className="m-auto w-[620px] max-w-[94vw] rounded-xl bg-[var(--surface)] text-[var(--fg)] backdrop:bg-black/40 text-xs"
+      className="m-auto w-[940px] max-w-[94vw] rounded-xl bg-[var(--surface)] text-[var(--fg)] backdrop:bg-black/40 text-xs"
     >
       <header className="flex items-center justify-between border-b border-[var(--border)] px-5 py-4">
         <strong className="text-sm">{t.settings}</strong>
@@ -74,11 +81,15 @@ export function Settings({
           <CloseIcon />
         </button>
       </header>
-      <div className="flex h-[min(440px,68vh)]">
-        <nav className="w-36 shrink-0 space-y-1 p-2 bg-[var(--surface-muted)]">
+      <div className="flex h-[min(640px,78vh)]">
+        <nav className="w-36 overflow-y-auto shrink-0 space-y-1 p-2 bg-[var(--surface-muted)]">
           {(
             [
               ["node", t.localNode],
+              ["models", { zh: "全局模型", en: "Global model", ja: "既定モデル" }[appearance.locale]],
+              ["plugins", t.services],
+              ["devices", t.devices],
+              ["backup", t.backup],
               ["notifications", notificationLabels[appearance.locale].title],
               ["sharing", sharingLabels[appearance.locale].title],
               ["appearance", t.appearance],
@@ -94,7 +105,8 @@ export function Settings({
             </button>
           ))}
         </nav>
-        <div className="min-w-0 flex-1 p-5 overflow-y-auto space-y-4">
+        <div className={`min-w-0 flex-1 overflow-y-auto ${["models", "plugins", "devices", "backup"].includes(tab) ? "" : "p-5 space-y-4"}`}>
+          {children}
           {tab === "node" && (
             <>
               <div className="rounded-lg border border-[var(--border)] bg-[var(--bg)] p-3 space-y-2">

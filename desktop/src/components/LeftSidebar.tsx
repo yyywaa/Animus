@@ -149,14 +149,8 @@ export function Navigation({
   syncStatus,
   nodeOnline,
   healthPanel,
-  peers,
-  onOpenActivitySpace,
-  onOpenPlugins,
   onOpenBackup,
   onSettings,
-  onModels,
-  appearance,
-  nodeConfig,
 }: Pick<
   AnimusShellProps,
   | "t"
@@ -164,30 +158,14 @@ export function Navigation({
   | "syncStatus"
   | "nodeOnline"
   | "healthPanel"
-  | "peers"
-  | "onOpenActivitySpace"
-  | "onOpenPlugins"
   | "onOpenBackup"
-  | "nodeConfig"
-  | "appearance"
-> & { onSettings: () => void; onModels: () => void }) {
+> & { onSettings: () => void }) {
   const pendingExpCount = syncStatus?.pending_experiences.length ?? 0;
   const hasMeteredPrompt = Boolean(syncStatus?.pending_metered_prompt);
   const row =
     "flex items-center justify-between w-full px-2 py-2 text-xs rounded-md hover:bg-current/5 cursor-pointer";
   return (
     <nav className="shrink-0 border-t border-[var(--border)] p-2 bg-[var(--surface)]">
-      <button className={row} onClick={onOpenActivitySpace}>
-        {t.devices}
-        <span className="text-[var(--fg-muted)]">{peers.length}</span>
-      </button>
-      <button className={row} onClick={onOpenPlugins}>
-        {t.services}
-      </button>
-      <button className={row} onClick={onModels}>
-        {{ zh: "全局模型", en: "Global model", ja: "既定モデル" }[appearance.locale]}
-        <span className="max-w-[65%] truncate text-[var(--fg-muted)]">{nodeConfig?.llm.connection_id ? nodeConfig.llm.default_model : "＋"}</span>
-      </button>
       <button className={row} onClick={onSettings}>
         {t.settings}
       </button>

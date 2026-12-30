@@ -26,7 +26,7 @@ use crate::runtime::{
     DreamOutcome, DreamRunConfig, DreamStopReason, DreamingEngine, JsSandbox,
     LocalCharacterResolver, LlmProvider, NodeConfig, OAuthManager, PendingInput,
     PendingMeteredPrompt, PhoneEventCallback, PhoneRouter, PhoneRouterConfig, PhoneRuntimeNotice,
-    PhoneUiEvent, PhoneWakeDispatcher, PluginManager, PluginRegistry, ResponsesClient,
+    PhoneUiEvent, PhoneWakeDispatcher, PluginManager, PluginRecord, PluginRegistry, ResponsesClient,
     RuntimeStreamEvent, SecurityGuardrails, StreamUploadOutcome, TaskCompletionNotice, TurnControl,
     WakeLeaseAcquirer, execute_readonly_poll_command, register_memory_tools_for_uuid,
     register_phone_tools_for_uuid_with_display_names, register_plugin_reload_tool,
@@ -103,6 +103,9 @@ pub struct ApiState {
     pub store: StoreHandle,
     pub plugins: PluginRegistry,
     pub plugin_manager: PluginManager,
+    /// Last confirmed, sanitized plugin views keyed by owner and device. Used
+    /// only to show the last known state of an offline device.
+    pub(super) plugin_snapshots: Arc<Mutex<BTreeMap<String, Vec<PluginRecord>>>>,
     pub plugin_webhooks: Arc<super::plugin_webhooks::PluginWebhookStore>,
     pub oauth: OAuthManager,
     pub config: Arc<RwLock<NodeConfig>>,
@@ -353,6 +356,7 @@ impl ApiState {
             plugin_manager,
             plugin_webhooks,
             oauth,
+            plugin_snapshots: Arc::default(),
             budget_gate: Arc::default(),
             character_creation: Arc::default(),
             phone_approval_lock: Arc::default(),
@@ -390,7 +394,7 @@ impl ApiState {
                     let dispatch_state = worker_state.clone();
                     tokio::spawn(async move {
                         let _ = dispatch_state
-                            .dispatch_phone_push(&character_id, prompt)
+                            .dispatch_owner_push(&character_id, prompt)
                             .await;
                     });
                 }
@@ -1391,6 +1395,13 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
         });
     }
 
+    pub fn spawn_owner_push(&self, character_id: String, prompt: String) {
+        let task_state = self.clone();
+        tokio::spawn(async move {
+            let _ = task_state.dispatch_owner_push(&character_id, prompt).await;
+        });
+    }
+
     pub(crate) async fn run_job_step(
         &self,
         character_id: &str,
@@ -1471,7 +1482,7 @@ pub const DREAMING_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
         res.map(|_| ())
     }
 
-    async fn dispatch_phone_push(
+    pub async fn dispatch_owner_push(
         &self,
         character_id: &str,
         prompt: String,
@@ -2291,6 +2302,47 @@ impl ClientRpcHandler for ApiState {
                         Some(RuntimeStreamEvent::Error { message }) => return Err(message),
                         _ => return Err("host did not acknowledge this input".into()),
                     }
+                }
+                "plugin_center" => super::routes_plugins::manage_local(self, &caller.device_id, payload).await?,
+                "plugin_route" => {
+                    let actor = payload["character_uuid"]
+                        .as_str()
+                        .and_then(|raw| Uuid::parse_str(raw).ok())
+                        .ok_or_else(|| "invalid character_uuid".to_string())?;
+                    let tool_name = payload["tool_name"]
+                        .as_str()
+                        .ok_or_else(|| "missing tool_name".to_string())?;
+                    let key = super::plugin_center::local_key(self);
+                    let label = self.config_snapshot().device_id;
+                    let rows = self.plugins.route_candidates(tool_name, actor, &key, &label, true);
+                    serde_json::to_value(rows).map_err(|e| e.to_string())?
+                }
+                "plugin_qq_step" => {
+                    let actor = payload["character_uuid"]
+                        .as_str()
+                        .and_then(|raw| Uuid::parse_str(raw).ok())
+                        .ok_or_else(|| "invalid character_uuid".to_string())?;
+                    let step: crate::runtime::QqStep = serde_json::from_value(
+                        payload["step"].clone(),
+                    )
+                    .map_err(|_| "invalid QQ step".to_string())?;
+                    let tool_name = payload["tool_name"]
+                        .as_str()
+                        .filter(|name| name.starts_with("qq."))
+                        .ok_or_else(|| "invalid QQ tool".to_string())?;
+                    let scope = crate::runtime::plugin_loader::access::CallScope {
+                        actor,
+                        account: None,
+                        operation: tool_name.to_string(),
+                    };
+                    crate::runtime::execute_qq_step(
+                        &self.plugins,
+                        &scope,
+                        step,
+                        tool_name,
+                        payload["args"].clone(),
+                    )
+                    .await?
                 }
                 "get_node_info" => {
                     let cfg = self.config_snapshot();

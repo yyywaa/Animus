@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-pub const DEFAULT_AUTO_COMPACT_THRESHOLD_TOKENS: u64 = 100_000;
+pub const DEFAULT_AUTO_COMPACT_THRESHOLD_TOKENS: u64 = 256_000;
 
 /// Static/hot-reloadable definition of an independent Character.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -23,9 +23,6 @@ pub struct CharacterConfig {
     pub background: String,
     #[serde(default)]
     pub fallback: String,
-    /// Maximum model steps per input. Zero disables the limit.
-    #[serde(default)]
-    pub max_steps: usize,
     #[serde(default = "default_max_recent_experiences")]
     pub max_recent_experiences: usize,
     /// Automatic ContextLimit compaction threshold in tokens. `0` disables auto-compact.
@@ -63,7 +60,6 @@ impl CharacterConfig {
             connection_id: None,
             background: String::new(),
             fallback: String::new(),
-            max_steps: 0,
             max_recent_experiences: default_max_recent_experiences(),
             auto_compact_threshold_tokens: default_auto_compact_threshold_tokens(),
             reasoning_effort: None,
@@ -85,7 +81,6 @@ impl CharacterConfig {
             connection_id: None,
             background: String::new(),
             fallback: String::new(),
-            max_steps: 0,
             max_recent_experiences: default_max_recent_experiences(),
             auto_compact_threshold_tokens: default_auto_compact_threshold_tokens(),
             reasoning_effort: None,

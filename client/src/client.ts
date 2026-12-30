@@ -2,6 +2,8 @@ import type {
   ActiveStreamResponse,
   BackupSyncStatus,
   BilateralDeviceGrant,
+  CenterReply,
+  CenterRequest,
   CharacterConfig,
   CharacterMemorySnapshot,
   CharacterPatch,
@@ -35,8 +37,10 @@ import type {
   PhoneChatSummary,
   PhoneUiEvent,
   PluginAccountSummary,
+  PluginAccess,
   PluginPatch,
   PluginReloadResponse,
+  PluginSaveStatus,
   PluginWebhookRuleItem,
   PluginsOverviewResponse,
   WebhookDeliveryRecord,
@@ -68,6 +72,13 @@ export class AnimusClient {
   private readonly baseUrl: string;
   private readonly apiToken?: string;
   private readonly fetchImpl: typeof fetch;
+  private managementPeer?: string;
+
+  forPluginDevice(peerId: string): AnimusClient {
+    const remote = new AnimusClient({ baseUrl: this.baseUrl, apiToken: this.apiToken, fetchImpl: this.fetchImpl });
+    remote.managementPeer = peerId;
+    return remote;
+  }
 
   constructor(options: AnimusClientOptions = {}) {
     this.baseUrl = (options.baseUrl ?? "http://127.0.0.1:8787").replace(/\/+$/, "");
@@ -240,8 +251,11 @@ export class AnimusClient {
     return res.tools;
   }
 
-  async unregisterPlugin(pluginId: string): Promise<{ plugin_id: string; removed_tools: string[] }> {
-    return this.jsonRequest("DELETE", `/api/v1/plugins/${encodeURIComponent(pluginId)}`);
+  async unregisterPlugin(
+    pluginId: string,
+    revision: number,
+  ): Promise<{ plugin_id: string; removed_tools: string[] }> {
+    return this.deletePlugin(pluginId, revision);
   }
 
   async startOAuth(
@@ -251,6 +265,9 @@ export class AnimusClient {
       client_id?: string;
       client_secret?: string;
       spec?: Record<string, unknown>;
+      fields?: Record<string, string>;
+      expected_account?: string;
+      expected_revision?: number;
     },
   ): Promise<OAuthStartResult> {
     return this.jsonRequest("POST", "/api/v1/oauth/start", { owner, ...(extra ?? {}) });
@@ -270,6 +287,13 @@ export class AnimusClient {
     return this.jsonRequest("GET", `/api/v1/oauth/flows/${encodeURIComponent(flowId)}`);
   }
 
+  async cancelOAuthFlow(flowId: string): Promise<{ ok: boolean }> {
+    return this.jsonRequest(
+      "POST",
+      `/api/v1/oauth/flows/${encodeURIComponent(flowId)}/cancel`,
+    );
+  }
+
   async disconnectOAuth(owner: OAuthOwner): Promise<{ ok: boolean }> {
     return this.jsonRequest("POST", "/api/v1/oauth/disconnect", { owner });
   }
@@ -278,11 +302,13 @@ export class AnimusClient {
     owner: OAuthOwner,
     fields: Record<string, string>,
     profileId?: string,
+    expected?: { expected_account?: string; expected_revision?: number },
   ): Promise<{ ok: boolean; status: OAuthStatus; accounts?: PluginAccountSummary[] }> {
     return this.jsonRequest("POST", "/api/v1/oauth/credentials", {
       owner,
       fields,
       ...(profileId ? { profile_id: profileId } : {}),
+      ...(expected ?? {}),
     });
   }
 
@@ -298,10 +324,12 @@ export class AnimusClient {
   async setDefaultPluginAccount(
     pluginId: string,
     accountId: string,
+    expectedRevision?: number,
   ): Promise<{ ok: boolean; accounts: PluginAccountSummary[] }> {
+    const query = expectedRevision === undefined ? "" : `?expected_revision=${expectedRevision}`;
     return this.jsonRequest(
       "PATCH",
-      `/api/v1/oauth/accounts/${encodeURIComponent(pluginId)}/${encodeURIComponent(accountId)}/default`,
+      `/api/v1/oauth/accounts/${encodeURIComponent(pluginId)}/${encodeURIComponent(accountId)}/default${query}`,
     );
   }
 
@@ -1382,8 +1410,58 @@ export class AnimusClient {
     return this.jsonRequest("POST", "/api/v1/plugins/reload");
   }
 
+  async probeQQ(input: { protocol: "onebot11" | "milky"; endpoint: string; token: string }): Promise<{
+    uin: string;
+    nickname: string;
+    implementation?: string;
+    version?: string;
+    operations?: string[];
+  }> {
+    return this.jsonRequest("POST", "/api/v1/plugins/qq/probe", input);
+  }
+
   async patchPlugin(pluginId: string, patch: PluginPatch): Promise<PluginMutationResponse> {
     return this.jsonRequest("PATCH", `/api/v1/plugins/${encodeURIComponent(pluginId)}`, patch);
+  }
+
+  /** Aggregated, sanitized view of the owner's devices for the plugin center. */
+  async pluginCenter(): Promise<CenterReply> {
+    return this.listPlugins();
+  }
+
+  /** Send one management request directly to a target device. */
+  async managePlugin(device: string, request: CenterRequest): Promise<CenterReply> {
+    const resp = await this.fetchImpl(
+      `${this.baseUrl}/api/v1/plugins/center/${encodeURIComponent(device)}`,
+      {
+        method: "POST",
+        headers: this.buildHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify(request),
+      },
+    );
+    const text = await resp.text();
+    if (!resp.ok) {
+      throw new Error(
+        `Animus API POST /api/v1/plugins/center/${device} failed (${resp.status}): ${text}`,
+      );
+    }
+    return JSON.parse(text) as CenterReply;
+  }
+
+  /**
+   * Submit an account-level change to the local plugin center, which reads and
+   * writes every device that holds the account and returns one status per device.
+   */
+  async savePluginAccount(
+    pluginId: string,
+    account: PluginAccess["accounts"][number]["account"],
+    expected: Record<string, number>,
+  ): Promise<Record<string, PluginSaveStatus>> {
+    return this.jsonRequest("POST", "/api/v1/plugins/center/account/save", {
+      plugin_id: pluginId,
+      account,
+      expected,
+    });
   }
 
   async importPlugin(sourceDir: string): Promise<PluginMutationResponse> {
@@ -1394,11 +1472,25 @@ export class AnimusClient {
 
   async deletePlugin(
     pluginId: string,
+    revision?: number,
   ): Promise<{ plugin_id: string; removed_tools: string[]; cloud_sync_triggered: boolean }> {
-    return this.jsonRequest("DELETE", `/api/v1/plugins/${encodeURIComponent(pluginId)}`);
+    if (this.managementPeer) {
+      return this.managePlugin(this.managementPeer, {
+        method: "DELETE",
+        path: `/api/v1/plugins/${encodeURIComponent(pluginId)}`,
+        body: { expected_revision: revision },
+      }) as Promise<{ plugin_id: string; removed_tools: string[]; cloud_sync_triggered: boolean }>;
+    }
+    const query = revision === undefined ? "" : `?expected_revision=${revision}`;
+    return this.jsonRequest("DELETE", `/api/v1/plugins/${encodeURIComponent(pluginId)}${query}`);
   }
 
   private async jsonRequest<T>(method: string, path: string, body?: unknown): Promise<T> {
+    if (this.managementPeer) {
+      body = { method, path, body };
+      path = `/api/v1/plugins/center/${encodeURIComponent(this.managementPeer)}`;
+      method = "POST";
+    }
     const resp = await this.fetchImpl(`${this.baseUrl}${path}`, {
       method,
       headers: this.buildHeaders(

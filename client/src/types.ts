@@ -18,8 +18,8 @@ export interface ModelConnection {
 }
 
 export interface ModelOptions {
-  max_steps: number;
   max_recent_experiences: number;
+  auto_compact_threshold_tokens: number;
   reasoning_effort: string | null;
 }
 
@@ -111,8 +111,8 @@ export interface CharacterConfig {
   display_name: string;
   base_instructions: string;
   model: string;
-  max_steps?: number;
   max_recent_experiences?: number;
+  auto_compact_threshold_tokens?: number;
   reasoning_effort?: string | null;
 }
 
@@ -123,8 +123,8 @@ export interface CharacterPatch {
   display_name?: string;
   base_instructions?: string;
   model?: string;
-  max_steps?: number;
   max_recent_experiences?: number;
+  auto_compact_threshold_tokens?: number;
   reasoning_effort?: string | null;
 }
 
@@ -427,6 +427,8 @@ export type RuntimeStreamEvent =
       call_id: string;
       output: string;
       is_error: boolean;
+      receipt?: ExecutionReceipt;
+      receipts?: ExecutionReceipt[];
     }
   | {
       type: "step_committed";
@@ -518,7 +520,7 @@ export type OAuthOwner =
   | { kind: "plugin_account"; plugin_id: string; account_id: string }
   | { kind: "provider"; id: string };
 
-export type OAuthFlowKind = "authorization_code" | "device_code" | "credentials";
+export type OAuthFlowKind = "authorization_code" | "device_code" | "credentials" | "qr";
 
 export interface AuthFieldDecl {
   key: string;
@@ -550,12 +552,13 @@ export interface PluginAccountSummary {
 export interface OAuthStatus {
   provider_label: string;
   flow: OAuthFlowKind;
-  auth_kind?: "oauth2" | "credentials";
+  auth_kind?: "oauth2" | "credentials" | "qr";
   connected: boolean;
   account_hint?: string;
   expires_at?: number;
   granted_scopes?: string[];
   fields?: AuthFieldDecl[];
+  help_url?: string;
   multi_account?: boolean;
   profiles?: AuthProfileView[];
   accounts?: PluginAccountSummary[];
@@ -623,6 +626,9 @@ export interface OAuthFlowStatusView {
   owner: OAuthOwner;
   status: "pending" | "completed" | "failed" | "expired";
   error?: string;
+  qr_url?: string;
+  stage?: string;
+  message?: string;
 }
 
 export interface PluginPermissionDecl {
@@ -632,7 +638,20 @@ export interface PluginPermissionDecl {
   default: boolean;
 }
 
+export type PluginGrants = Record<string, string[]>;
+
+export interface PluginAccess {
+  accounts: {
+    local_account_id: string;
+    enabled: boolean;
+    account: { id: string; label: string; devices: string[]; grants: PluginGrants };
+  }[];
+  device_grants: PluginGrants;
+}
+
 export interface PluginRecord {
+  access?: PluginAccess;
+  revision?: number;
   id: string;
   name: string;
   version: string;
@@ -691,13 +710,39 @@ export interface SkillAuditEntry {
 }
 
 export interface PluginNodeGroup {
+  management_id?: string;
   device_id: string;
   label: string;
   peer_id?: string;
   is_self: boolean;
   online: boolean;
+  /** True when plugins are the last confirmed view of an offline device. */
+  last_known?: boolean;
   plugins: PluginRecord[];
 }
+
+/** Per-device result of an account-level save. */
+export type PluginSaveStatus = "saved" | "rejected" | "unknown";
+
+/** Where a plugin operation was attempted and, when confirmed, executed. */
+export interface ExecutionReceipt {
+  attempted_device: string;
+  executed_device?: string | null;
+  account_label?: string | null;
+  reason?: string | null;
+}
+
+/** One management request forwarded to a target device's plugin center. */
+export interface CenterRequest {
+  method: "GET" | "PATCH" | "POST" | "DELETE";
+  path: string;
+  body?: unknown;
+}
+
+export type CenterReply =
+  | PluginsOverviewResponse
+  | PluginMutationResponse
+  | Record<string, unknown>;
 
 export interface PluginsOverviewResponse {
   catalog?: string[];
@@ -707,6 +752,8 @@ export interface PluginsOverviewResponse {
 }
 
 export interface PluginPatch {
+  access?: PluginAccess;
+  expected_revision?: number;
   enabled?: boolean;
   character_scope?: string | null;
   settings?: Record<string, unknown>;

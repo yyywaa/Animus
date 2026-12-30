@@ -1403,3 +1403,78 @@ async fn owner_input_never_leaks_into_group_or_peer_and_guards_fail_closed() {
         .expect_err("forwarding experience.open to remote device must be rejected");
     assert!(fwd_err.contains("forbidden"), "{fwd_err}");
 }
+
+#[tokio::test]
+async fn qq_owner_reply_uses_fresh_context_and_records_relationship_speaker() {
+    use animus_node::runtime::{PluginManager, PluginPatch, SecurityGuardrails};
+    use axum::{Json, Router, routing::post};
+    use serde_json::Value;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let sink = sent.clone();
+    let app = Router::new()
+        .route("/api/get_message", post(|| async {
+            Json(json!({"status":"ok","retcode":0,"data":{"message":{
+                "message_scene":"group","peer_id":10,"sender_id":42,"message_seq":12,
+                "time":1,"segments":[{"type":"text","data":{"text":"QQ_HELLO"}}]
+            }}}))
+        }))
+        .route("/api/send_group_message", post(move |Json(body): Json<Value>| async move {
+            sink.lock().unwrap().push(body);
+            Json(json!({"status":"ok","retcode":0,"data":{"message_seq":13}}))
+        }));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let dir = TempDir::new("qq-owner");
+    let cid = Uuid::now_v7();
+    let store = open_test_store(&dir, cid);
+    let plugins = PluginRegistry::new();
+    let manager = PluginManager::new(
+        &dir.path,
+        plugins.clone(),
+        SecurityGuardrails::default_for_data_dir(Some(&dir.path), &[], None, false),
+    );
+    manager.reload_all().await;
+    manager.patch_plugin("qq", PluginPatch {
+        enabled: Some(true),
+        settings: Some(json!({"managed":false,"endpoint":endpoint,"token":"local-test"})),
+        permissions: Some([("send".into(), true)].into()),
+        ..Default::default()
+    }).await.unwrap();
+    let (llm, recorded) = ScriptedLlm::new(|_, idx| {
+        let item = match idx {
+            0 => ToolCall {
+                call_id: "qq-reply".into(),
+                tool_name: RUN_JS_TOOL_NAME.into(),
+                arguments_json: json!({"code": r#"
+                    const target = {scene:"group",peer:10,seq:12};
+                    try { await callTool("qq.reply", {...target,_generated:"INJECTED"}); } catch {}
+                    await callTool("qq.send_text", {scene:"group",peer:10,text:"first message"});
+                    return await callTool("qq.reply", target);
+                "#}).to_string(),
+            },
+            1 => ModelOutputItem::Message { text: "public answer".into() },
+            _ => ModelOutputItem::Message { text: "done".into() },
+        };
+        Ok(ModelCompletion {items: vec![item], usage: None})
+    });
+    let mut rt = CharacterRuntime::load(
+        CharacterConfig::new_with_uuid(cid, "Cloudra", "private prompt", "mock"),
+        "mac", store.clone(), Arc::new(llm), plugins, JsSandbox::new(SandboxConfig::default()),
+    ).await.unwrap();
+    rt.handle_user_input("OWNER_ONLY").await.unwrap();
+    server.abort();
+    let state = store.load_core_state(cid).await.unwrap();
+    assert!(state.experiences.values().any(|exp| exp.kind == ExperienceKind::Group
+        && exp.participants == BTreeSet::from(["qq:42".to_string()])));
+    let calls = recorded.lock().unwrap();
+    let draft = all_text(&calls[1].input);
+    assert!(calls[1].prompt_cache_key.is_none());
+    assert!(draft.contains("QQ_HELLO") && !draft.contains("OWNER_ONLY") && !draft.contains("private prompt"));
+    let sent = sent.lock().unwrap();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0]["group_id"], 10);
+    assert_eq!(sent[0]["message"][0]["data"]["text"], "first message");
+    assert_eq!(sent[1]["message"][1]["data"]["text"], "public answer");
+}

@@ -21,7 +21,7 @@ const copy = {
   zh: {
     global: "全局模型", follow: "跟随全局", provider: "服务商", add: "添加服务商", edit: "管理连接",
     name: "连接名称", remove: "删除连接", confirm: "确定删除这个连接？", back: "返回", custom: "自定义",
-    advanced: "高级设置", effort: "推理强度", auto: "模型默认", background: "后台模型", fallback: "备用模型",
+    advanced: "高级设置", threshold: "自动压缩阈值（tokens，0 关闭）", effort: "推理强度", auto: "模型默认", background: "后台模型", fallback: "备用模型",
     same: "同一连接内的模型 ID，留空使用主模型或不启用备用。", local: "保存后将为该角色使用独立配置。",
     other: "输入其他模型 ID", choose: "使用", empty: "添加服务商后，在这里选择模型。",
     protocol: "接口协议", auth: "鉴权方式", login: "使用 ChatGPT 登录", wait: "请在节点浏览器完成授权",
@@ -32,7 +32,7 @@ const copy = {
   en: {
     global: "Global model", follow: "Use global", provider: "Provider", add: "Add provider", edit: "Manage connection",
     name: "Connection name", remove: "Delete connection", confirm: "Delete this connection?", back: "Back", custom: "Custom",
-    advanced: "Advanced", effort: "Reasoning effort", auto: "Model default", background: "Background model", fallback: "Fallback model",
+    advanced: "Advanced", threshold: "Auto-compact threshold (tokens, 0 disables)", effort: "Reasoning effort", auto: "Model default", background: "Background model", fallback: "Fallback model",
     same: "Model IDs on this connection. Leave blank for the main model and no fallback.", local: "Saving creates a character override.",
     other: "Enter another model ID", choose: "Use", empty: "Add a provider to select a model.",
     protocol: "Protocol", auth: "Authentication", login: "Continue with ChatGPT", wait: "Complete authorization on this node.",
@@ -43,7 +43,7 @@ const copy = {
   ja: {
     global: "既定モデル", follow: "既定を使う", provider: "プロバイダー", add: "接続を追加", edit: "接続を管理",
     name: "接続名", remove: "接続を削除", confirm: "この接続を削除しますか？", back: "戻る", custom: "カスタム",
-    advanced: "詳細設定", effort: "思考強度", auto: "デフォルト", background: "バックグラウンドモデル", fallback: "予備モデル",
+    advanced: "詳細設定", threshold: "自動圧縮のしきい値（トークン、0 で無効）", effort: "思考強度", auto: "デフォルト", background: "バックグラウンドモデル", fallback: "予備モデル",
     same: "同じ接続のモデル ID。空欄では主モデルを使い、予備は無効です。", local: "保存すると個別設定になります。",
     other: "他のモデル ID を入力", choose: "選択", empty: "接続を追加してモデルを選択してください。",
     protocol: "プロトコル", auth: "認証方法", login: "ChatGPT で続行", wait: "このノードで認証を完了してください。",
@@ -70,7 +70,7 @@ const preset = (c: ModelConnection) => providers.find(p => p.url && p.url === cl
 export function Models(props: Props) {
   const dialog = useRef<HTMLDialogElement>(null);
   useEffect(() => { dialog.current?.showModal(); }, []);
-  const { t, nodeConfig, onClose, usagePanel, selectedChar, appearance } = props;
+  const { t, onClose, usagePanel, selectedChar, appearance } = props;
   const l = copy[appearance.locale];
   return <dialog ref={dialog} onClose={onClose} aria-label={t.modelLabel}
     className="m-auto w-[630px] max-w-[94vw] max-h-[90vh] rounded-xl border border-[var(--border)] bg-[var(--surface)] text-[var(--fg)] backdrop:bg-black/40 text-xs">
@@ -79,9 +79,14 @@ export function Models(props: Props) {
       {usagePanel}
       <button aria-label={t.closeSettings} className="cursor-pointer p-1" onClick={onClose}><CloseIcon /></button>
     </header>
-    {nodeConfig?.llm.connections ? <Picker {...props} llm={nodeConfig.llm} /> :
-      <p className="p-5">{nodeConfig ? l.upgrade : t.nodeOffline}</p>}
+    <ModelSettings {...props} />
   </dialog>;
+}
+
+export function ModelSettings(props: Props) {
+  const { nodeConfig, t, appearance } = props;
+  return nodeConfig?.llm.connections ? <Picker {...props} llm={nodeConfig.llm} /> :
+    <p className="p-5">{nodeConfig ? copy[appearance.locale].upgrade : t.nodeOffline}</p>;
 }
 
 function Picker(props: Settings) {
@@ -99,7 +104,8 @@ function Picker(props: Settings) {
   const [other, setOther] = useState("");
   const [catalog, setCatalog] = useState<{ id: string; label: string | null }[]>([]);
   const [options, setOptions] = useState<Options>({
-    max_steps: ch?.max_steps ?? llm.max_steps, max_recent_experiences: ch?.max_recent_experiences ?? llm.max_recent_experiences,
+    auto_compact_threshold_tokens: ch?.auto_compact_threshold_tokens ?? llm.auto_compact_threshold_tokens,
+    max_recent_experiences: ch?.max_recent_experiences ?? llm.max_recent_experiences,
     reasoning_effort: (ch ? ch.reasoning_effort : llm.reasoning_effort) ?? "",
     background: ch?.background ?? llm.policy.background, fallback: ch?.fallback ?? llm.policy.fallback,
   });
@@ -128,7 +134,8 @@ function Picker(props: Settings) {
         await client.patchConfig({ llm: { connection_id: id, default_model: model, ...settings } });
       }
       await refresh();
-      onClose();
+      if (ch) onClose();
+      else show("pick");
     } catch (e) { setError(String(e)); }
     finally { setBusy(false); }
   }
@@ -140,7 +147,7 @@ function Picker(props: Settings) {
   const choices = !conn ? [] : conn.backend === "chatgpt" ? catalog :
     [...new Set([...preset(conn).models, ...conn.models, ...(active === conn.id ? [current] : [])])]
       .filter(Boolean).map(id => ({ id, label: null }));
-  return <fieldset disabled={busy}>
+  return <fieldset className="min-w-0" disabled={busy}>
     {page === "advanced" ? <form className="space-y-4 p-5" onSubmit={e => { e.preventDefault(); void save(active, current, options); }}>
       <button type="button" className={link} onClick={() => show("pick")}>‹ {l.back}</button>
       <strong className="ml-4">{l.advanced} · {current}</strong>
@@ -152,9 +159,17 @@ function Picker(props: Settings) {
         </select>
       </label>
       <div className="grid grid-cols-2 gap-3">
-        {(["max_steps","max_recent_experiences"] as const).map(k => <label key={k}>{k === "max_steps" ? t.maxStepsLabel : t.maxExpsLabel}
-          <input type="number" required min={k === "max_steps" ? 0 : 1} className={input} value={Number.isNaN(options[k]) ? "" : options[k]}
-            onChange={e => setOptions({ ...options, [k]: e.target.valueAsNumber })} /></label>)}
+        <label className="col-span-2">{t.maxExpsLabel}
+          <input type="number" required min={1} className={input}
+            value={Number.isNaN(options.max_recent_experiences) ? "" : options.max_recent_experiences}
+            onChange={e => setOptions({ ...options, max_recent_experiences: e.target.valueAsNumber })} />
+        </label>
+        <label className="col-span-2">{l.threshold}
+          {llm.auto_compact_threshold_tokens == null ? <p className="mt-1 text-[var(--fg-muted)]">{l.upgrade}</p> :
+          <input type="number" required min={0} max={Number.MAX_SAFE_INTEGER} className={input}
+            value={Number.isNaN(options.auto_compact_threshold_tokens) ? "" : options.auto_compact_threshold_tokens}
+            onChange={e => setOptions({ ...options, auto_compact_threshold_tokens: e.target.valueAsNumber })} />}
+        </label>
         {(conn?.backend === "agy" ? ["background"] as const : ["background","fallback"] as const).map(k => <label key={k}>{l[k]}
           <input className={input} value={options[k]} list="model-ids" onChange={e => setOptions({ ...options, [k]: e.target.value })} /></label>)}
         <datalist id="model-ids">{choices.map(m => <option key={m.id} value={m.id} />)}</datalist>

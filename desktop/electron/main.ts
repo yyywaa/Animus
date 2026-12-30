@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, nativeImage, shell } from "electron";
+import { app, BrowserWindow, clipboard, dialog, ipcMain, nativeImage, shell } from "electron";
 import { registerCapture } from "./capture";
 import { ChildProcess, spawn } from "node:child_process";
 import crypto from "node:crypto";
@@ -249,6 +249,13 @@ function buildProxyHeaders(extra?: Record<string, string>): Record<string, strin
   return headers;
 }
 
+function registerClipboardIpc(): void {
+  ipcMain.handle("animus:copy-text", (_evt, text: unknown) => {
+    clipboard.writeText(String(text ?? ""));
+    return true;
+  });
+}
+
 function registerApiProxyIpc(): void {
   ipcMain.handle(
     "animus:api-request",
@@ -433,7 +440,7 @@ function resolveAppIconPath(): string | null {
   return fs.existsSync(candidate) ? candidate : null;
 }
 
-function createWindow(stopSharing: () => void): void {
+function createWindow(pauseSharing: () => void): void {
   const iconPath = resolveAppIconPath();
   const win = new BrowserWindow({
     width: 1180,
@@ -450,8 +457,8 @@ function createWindow(stopSharing: () => void): void {
     },
   });
 
-  win.on("closed", stopSharing);
-  win.webContents.on("render-process-gone", stopSharing);
+  win.on("closed", pauseSharing);
+  win.webContents.on("render-process-gone", pauseSharing);
   const devUrl = process.env.VITE_DEV_SERVER_URL;
   if (devUrl) {
     void win.loadURL(devUrl);
@@ -471,21 +478,22 @@ app.whenReady().then(async () => {
     }
   }
   registerUiPluginIpc();
+  registerClipboardIpc();
   registerApiProxyIpc();
   ipcMain.handle("animus:startup-issue", () => startupIssue);
   await ensureLocalNode();
-  const stopSharing = registerCapture(nodeProcess, async () => {
+  const pauseSharing = registerCapture(nodeProcess, async () => {
     const res = await fetch(DEFAULT_API_URL + "/api/v1/characters", {
       headers: buildProxyHeaders(), signal: AbortSignal.timeout(5000), redirect: "error",
     });
     if (!res.ok) throw new Error("Cannot verify local characters");
     return (await res.json()).characters;
   });
-  createWindow(stopSharing);
+  createWindow(pauseSharing);
 
   app.on("activate", () => {
     if (BrowserWindow.getAllWindows().length === 0) {
-      createWindow(stopSharing);
+      createWindow(pauseSharing);
     }
   });
 });

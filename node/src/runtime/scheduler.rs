@@ -665,41 +665,16 @@ impl BackgroundCoordinator {
 /// phone-tracked channel stream, but only when their DEK is available locally.
 pub async fn sync_uuids_with_phone(store: &StoreHandle, base: &[Uuid]) -> Vec<Uuid> {
     let mut out: Vec<Uuid> = base.to_vec();
-    let mut owner_uid: Option<String> = None;
-    let mut owner_phone_has_dek = false;
     if let Ok(vault) = store.vault().await
         && let Ok(guard) = vault.read()
+        && let Some(owner) = guard.node_owner_id()
     {
-        owner_uid = guard.user_signing_key().map(|key| key.user_id());
-        if let Some(owner) = &owner_uid {
-            owner_phone_has_dek = guard.active_dek(owner_phone_uuid(owner)).is_ok();
+        let phone = owner_phone_uuid(&owner);
+        if guard.active_dek(phone).is_ok() {
+            out.push(phone);
         }
     }
-    if owner_uid.is_none() {
-        for &character_uuid in base {
-            if let Ok(core) = store.load_core_state(character_uuid).await
-                && !core.policy.owner_user_id.is_empty()
-            {
-                owner_uid = Some(core.policy.owner_user_id);
-                break;
-            }
-        }
-        if let Some(owner) = &owner_uid
-            && let Ok(vault) = store.vault().await
-            && let Ok(guard) = vault.read()
-        {
-            owner_phone_has_dek = guard.active_dek(owner_phone_uuid(owner)).is_ok();
-        }
-    }
-    let mut streams = base.to_vec();
-    if let Some(owner) = &owner_uid {
-        let owner_phone = owner_phone_uuid(owner);
-        if owner_phone_has_dek {
-            out.push(owner_phone);
-            streams.push(owner_phone);
-        }
-    }
-    if let Ok(channels) = store.active_phone_channel_uuids(&streams).await {
+    if let Ok(channels) = store.active_phone_channel_uuids(&out).await {
         out.extend(channels);
     }
     out.sort_unstable();

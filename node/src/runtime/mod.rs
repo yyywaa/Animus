@@ -14,6 +14,7 @@ pub mod oauth;
 pub mod phone_router;
 pub mod plugin;
 pub mod plugin_loader;
+mod qq;
 pub mod sandbox;
 pub mod scheduler;
 pub mod tools;
@@ -37,10 +38,11 @@ pub use llm::{
     StreamDeltaField, TokenUsage, ToolTurnSession, run_js_tool_definition,
 };
 pub use oauth::{
-    OAuthFlowKind, OAuthFlowStatusKind, OAuthFlowStatusView, OAuthManager, OAuthOwner,
+    FlowBinding, OAuthFlowKind, OAuthFlowStatusKind, OAuthFlowStatusView, OAuthManager, OAuthOwner,
     OAuthResolvedCredentials, OAuthSpec, OAuthStartResult, OAuthStatus, OAuthTokenRecord,
     TokenRequestFormat,
 };
+pub use qq::{QqStep, execute_qq_step};
 pub use phone_router::{
     DEFAULT_LONG_CHAT_REMINDER_THRESHOLD, DEFAULT_PHONE_DEBOUNCE_MS, DEFAULT_PHONE_MAX_WAIT_MS,
     LocalCharacterResolver, PHONE_WAKE_LEASE_TTL_SECS, PhoneRouter, PhoneRouterConfig,

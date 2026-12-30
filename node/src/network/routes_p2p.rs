@@ -76,14 +76,10 @@ async fn get_root_identity(
     })?;
     let (has_root_key, user_id, public_key, device_sig_pk, device_kem_pk) = {
         let guard = vault.read().unwrap();
-        let (has_root, uid, pk) = match guard.user_signing_key() {
-            Some(sk) => (true, Some(sk.user_id()), Some(sk.verify_key().clone())),
-            None => (false, None, None),
-        };
         (
-            has_root,
-            uid,
-            pk,
+            guard.user_signing_key().is_some(),
+            guard.node_owner_id(),
+            guard.node_owner_key().cloned(),
             guard.device_sig_key().verify_key().clone(),
             guard.device_kem_key().public_key(),
         )

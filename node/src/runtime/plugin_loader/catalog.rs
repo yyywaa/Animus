@@ -42,6 +42,7 @@ pub(super) const SERVICES: &[Service] = &[
         "chaoxing.py"
     ),
     service!("channels", "server.py"),
+    service!("qq", "server.py", "connection.py", "login.py", "milky_runtime.py", "skills/qq-setup/SKILL.md"),
 ];
 
 impl Service {

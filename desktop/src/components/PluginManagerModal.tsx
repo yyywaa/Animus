@@ -1,10 +1,9 @@
 import React, { useEffect, useMemo, useState } from "react";
 import type {
   CharacterConfig,
-  OAuthStartResult,
   PluginConfigField,
-  PluginNodeGroup,
   PluginPatch,
+  PluginGrants,
   PluginPermissionDecl,
   PluginRecord,
   PluginsOverviewResponse,
@@ -12,34 +11,36 @@ import type {
 import type { AnimusClient } from "@animus/client";
 import { MESSAGES } from "../i18n";
 import type { AppearanceSettings } from "../theme";
-import { CloseIcon } from "./Icons";
 import { PluginAccountsPanel } from "./PluginAccountsPanel";
+import { PluginOAuthPanel } from "./PluginOAuthPanel";
 import { PluginWebhookPanel } from "./PluginWebhookPanel";
+import { QQSetupPanel } from "./QQSetupPanel";
 
-type ManagerTab = "catalog" | "global" | "nodes";
+import { groupPlugins } from "../pluginCenter";
 
 const serviceDirectory = {
   zh: {
     title: "内置服务", imported: "本机导入版", enable: "启用", disable: "停用", off: "未启用", on: "已启用",
     hint: "展开服务即可配置账号和权限。启用后，所选角色才能调用。",
-    names: { mail: "邮箱管理", search: "网络搜索", xuexitong: "学习通", channels: "消息渠道" },
+    names: { qq: "QQ", mail: "邮箱管理", search: "网络搜索", xuexitong: "学习通", channels: "消息渠道" },
     descriptions: {
       mail: "收取、搜索和整理多账号邮件，起草或发送回复",
       search: "使用 DeepSeek 搜索网页并提取正文，需要 API Key",
       xuexitong: "查看课程、作业、考试和通知，下载课程资料",
       channels: "连接消息、邮件和日历账号，设置自动触发",
+      qq: "按需查看群聊、私聊和 QQ 空间，通过 Milky 协议端收发消息",
     },
   },
   ja: {
     title: "標準サービス", imported: "インポート版", enable: "有効化", disable: "無効化", off: "無効", on: "有効",
     hint: "サービスを開いてアカウントと権限を設定し、有効にするとキャラクターが利用できます。",
-    names: { mail: "メール管理", search: "ウェブ検索", xuexitong: "学習通", channels: "メッセージ連携" },
+    names: { qq: "QQ", mail: "メール管理", search: "ウェブ検索", xuexitong: "学習通", channels: "メッセージ連携" },
     descriptions: {},
   },
   en: {
     title: "Included services", imported: "Imported copy", enable: "Enable", disable: "Disable", off: "Disabled", on: "Enabled",
     hint: "Expand a service to configure accounts and permissions. Enable it to grant access to the selected characters.",
-    names: { mail: "Mail", search: "Web search", xuexitong: "Xuexitong", channels: "Communication channels" },
+    names: { qq: "QQ", mail: "Mail", search: "Web search", xuexitong: "Xuexitong", channels: "Communication channels" },
     descriptions: {},
   },
 };
@@ -51,12 +52,11 @@ interface PluginManagerModalProps {
   loading: boolean;
   error: string | null;
   appearance: AppearanceSettings;
-  onClose: () => void;
   onRefresh: () => Promise<void>;
   onReload: () => Promise<void>;
   onImportCapabilityPlugin: () => Promise<void>;
   onPatchPlugin: (id: string, patch: PluginPatch) => Promise<void>;
-  onDeletePlugin: (id: string) => Promise<void>;
+  onDeletePlugin: (id: string, revision?: number) => Promise<void>;
 }
 
 
@@ -296,299 +296,17 @@ const PluginPermissionsPanel: React.FC<PluginPermissionsPanelProps> = ({
   );
 };
 
-interface PluginOAuthPanelProps {
-  client: AnimusClient;
-  record: PluginRecord;
-  onRefresh: () => Promise<void>;
-}
-
-const PluginOAuthPanel: React.FC<PluginOAuthPanelProps> = ({ client, record, onRefresh }) => {
-  const status = record.auth_status;
-  const isCredentials = status?.auth_kind === "credentials" || status?.flow === "credentials";
-  const [busy, setBusy] = useState(false);
-  const [activeFlow, setActiveFlow] = useState<OAuthStartResult | null>(null);
-  const [showManual, setShowManual] = useState(false);
-  const [manualInput, setManualInput] = useState("");
-  const [credentialValues, setCredentialValues] = useState<Record<string, string>>({});
-  const [feedback, setFeedback] = useState<{ ok: boolean; msg: string } | null>(null);
-
-  useEffect(() => {
-    if (!activeFlow) return;
-    let cancelled = false;
-    const timer = window.setInterval(() => {
-      void (async () => {
-        try {
-          const view = await client.getOAuthFlowStatus(activeFlow.flow_id);
-          if (cancelled) return;
-          if (view.status === "completed") {
-            setActiveFlow(null);
-            setManualInput("");
-            setShowManual(false);
-            setFeedback({ ok: true, msg: "Signed in and reloaded." });
-            await onRefresh();
-          } else if (view.status === "failed" || view.status === "expired") {
-            setActiveFlow(null);
-            setFeedback({ ok: false, msg: view.error ?? `OAuth ${view.status}` });
-          }
-        } catch {
-          // Keep waiting while user finishes browser login.
-        }
-      })();
-    }, 2000);
-    return () => {
-      cancelled = true;
-      window.clearInterval(timer);
-    };
-  }, [activeFlow, client, onRefresh]);
-
-  if (!status) return null;
-
-  async function openInBrowser(url: string) {
-    if (window.animusDesktop?.openExternal) {
-      await window.animusDesktop.openExternal(url);
-    } else {
-      window.open(url, "_blank", "noopener,noreferrer");
-    }
-  }
-
-  async function handleStart() {
-    setBusy(true);
-    setFeedback(null);
-    try {
-      const started = await client.startOAuth({ kind: "plugin", id: record.id });
-      setActiveFlow(started);
-      const targetUrl =
-        started.authorize_url ?? started.verification_uri_complete ?? started.verification_uri;
-      if (targetUrl) {
-        await openInBrowser(targetUrl);
-      }
-      setFeedback({
-        ok: true,
-        msg:
-          started.flow === "device_code"
-            ? `Enter code ${started.user_code ?? ""} in browser...`
-            : "Browser opened. Complete sign-in to connect.",
-      });
-    } catch (e) {
-      setFeedback({ ok: false, msg: e instanceof Error ? e.message : String(e) });
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function handleManualComplete(e: React.FormEvent) {
-    e.preventDefault();
-    if (!activeFlow || !manualInput.trim()) return;
-    setBusy(true);
-    setFeedback(null);
-    try {
-      await client.completeOAuthManual(activeFlow.flow_id, manualInput.trim());
-      setActiveFlow(null);
-      setManualInput("");
-      setShowManual(false);
-      setFeedback({ ok: true, msg: "Signed in and reloaded." });
-      await onRefresh();
-    } catch (err) {
-      setFeedback({ ok: false, msg: err instanceof Error ? err.message : String(err) });
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function handleCredentialsLogin(e: React.FormEvent) {
-    e.preventDefault();
-    if (!status) return;
-    setBusy(true);
-    setFeedback(null);
-    try {
-      await client.submitAuthCredentials({ kind: "plugin", id: record.id }, credentialValues);
-      setCredentialValues({});
-      setFeedback({ ok: true, msg: "Signed in and reloaded." });
-      await onRefresh();
-    } catch (err) {
-      setFeedback({ ok: false, msg: err instanceof Error ? err.message : String(err) });
-      setCredentialValues((prev) => {
-        const next = { ...prev };
-        for (const field of status.fields ?? []) {
-          if (field.type === "secret") next[field.key] = "";
-        }
-        return next;
-      });
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function handleDisconnect() {
-    setBusy(true);
-    setFeedback(null);
-    try {
-      await client.disconnectOAuth({ kind: "plugin", id: record.id });
-      setActiveFlow(null);
-      setCredentialValues({});
-      setFeedback({ ok: true, msg: "Disconnected." });
-      await onRefresh();
-    } catch (e) {
-      setFeedback({ ok: false, msg: e instanceof Error ? e.message : String(e) });
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  return (
-    <div className="p-2.5 rounded border border-[var(--border)] bg-[var(--surface-muted)] space-y-2">
-      <div className="flex items-center justify-between gap-2">
-        <div>
-          <div className="text-[11px] font-medium text-[var(--fg)]">
-            Account ({status.provider_label})
-          </div>
-          <div className="text-[10px] text-[var(--fg-muted)]">
-            {status.connected
-              ? `Connected${status.account_hint ? ` · ${status.account_hint}` : ""}`
-              : "Not signed in"}
-          </div>
-        </div>
-        <div className="flex items-center gap-1.5">
-          {!isCredentials && (
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void handleStart()}
-              className="px-2.5 py-1 rounded text-[11px] border border-[var(--accent)] text-[var(--accent)] hover:bg-[var(--accent-soft)] cursor-pointer disabled:opacity-50"
-            >
-              {status.connected
-                ? `Reconnect ${status.provider_label}`
-                : `Sign in with ${status.provider_label}`}
-            </button>
-          )}
-          {status.connected && (
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void handleDisconnect()}
-              className="px-2 py-1 rounded text-[11px] border border-[var(--border)] text-[var(--fg-muted)] hover:text-red-500 cursor-pointer disabled:opacity-50"
-            >
-              Disconnect
-            </button>
-          )}
-        </div>
-      </div>
-
-      {isCredentials && !status.connected && (
-        <form onSubmit={(e) => void handleCredentialsLogin(e)} className="space-y-2">
-          {(status.fields ?? []).map((field) => (
-            <label key={field.key} className="block space-y-0.5">
-              <span className="text-[10px] text-[var(--fg-muted)]">
-                {field.label}
-                {field.required ? " *" : ""}
-              </span>
-              <input
-                type={field.type === "secret" ? "password" : "text"}
-                autoComplete="off"
-                required={field.required}
-                placeholder={field.placeholder}
-                value={credentialValues[field.key] ?? ""}
-                disabled={busy}
-                onChange={(e) =>
-                  setCredentialValues((prev) => ({ ...prev, [field.key]: e.target.value }))
-                }
-                className="w-full px-2 py-1 rounded text-[11px] border border-[var(--border)] bg-[var(--surface)] text-[var(--fg)]"
-              />
-              {field.description && (
-                <span className="block text-[10px] text-[var(--fg-muted)]">
-                  {field.description}
-                </span>
-              )}
-            </label>
-          ))}
-          <button
-            type="submit"
-            disabled={busy}
-            className="px-2.5 py-1 rounded text-[11px] border border-[var(--accent)] text-[var(--accent)] hover:bg-[var(--accent-soft)] cursor-pointer disabled:opacity-50"
-          >
-            Sign in
-          </button>
-        </form>
-      )}
-
-      {isCredentials && status.connected && (
-        <div className="flex items-center gap-1.5">
-          <span className="inline-flex items-center gap-1 text-[10px] font-medium text-emerald-500">
-            <span aria-hidden="true">●</span> Connected
-          </span>
-          {status.account_hint && (
-            <span className="text-[10px] text-[var(--fg-muted)]">{status.account_hint}</span>
-          )}
-        </div>
-      )}
-
-      {!isCredentials && activeFlow?.flow === "device_code" && activeFlow.user_code && (
-        <div className="p-2 rounded border border-[var(--border)] bg-[var(--surface)] space-y-1">
-          <div className="text-[10px] text-[var(--fg-muted)]">Device verification code:</div>
-          <div className="font-mono text-sm font-semibold tracking-wider text-[var(--fg)] select-all">
-            {activeFlow.user_code}
-          </div>
-          {activeFlow.verification_uri && (
-            <div className="text-[10px] font-mono text-[var(--fg-muted)] break-all">
-              {activeFlow.verification_uri}
-            </div>
-          )}
-        </div>
-      )}
-
-      {!isCredentials && activeFlow?.flow === "authorization_code" && (
-        <div className="space-y-1.5">
-          <button
-            type="button"
-            onClick={() => setShowManual((v) => !v)}
-            className="text-[10px] text-[var(--fg-muted)] underline cursor-pointer"
-          >
-            {showManual
-              ? "Hide manual callback paste"
-              : "Remote node? Paste callback URL or code manually"}
-          </button>
-          {showManual && (
-            <form onSubmit={(e) => void handleManualComplete(e)} className="flex gap-1.5">
-              <input
-                type="text"
-                value={manualInput}
-                onChange={(e) => setManualInput(e.target.value)}
-                placeholder="Paste http://127.0.0.1:.../callback?code=... or raw code"
-                className="flex-1 px-2 py-1 rounded text-[11px] border border-[var(--border)] bg-[var(--surface)] text-[var(--fg)]"
-              />
-              <button
-                type="submit"
-                disabled={busy || !manualInput.trim()}
-                className="px-2 py-1 rounded text-[11px] border border-[var(--accent)] text-[var(--accent)] cursor-pointer disabled:opacity-50"
-              >
-                Complete
-              </button>
-            </form>
-          )}
-        </div>
-      )}
-
-      {feedback && (
-        <div className={`text-[10px] ${feedback.ok ? "text-emerald-500" : "text-red-500"}`}>
-          {feedback.msg}
-        </div>
-      )}
-    </div>
-  );
-};
-
 export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
-  client,
+  client: localClient,
   overview,
   characters,
   loading,
   error,
   appearance,
-  onClose,
   onRefresh,
   onReload,
   onImportCapabilityPlugin,
-  onPatchPlugin,
+  onPatchPlugin: patchLocal,
   onDeletePlugin,
 }) => {
   const { locale } = appearance;
@@ -599,79 +317,196 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
     en: { enabled: "Enabled", disabled: "Disabled", remove: "Remove service", scope: "Character scope", offline: "Offline", empty: "No devices", none: "No services", services: "services", automation: "Automation", permissions: "Permissions & settings", close: "Close", nodes: "Device services", global: "Global services", local: "This device", remote: "Manage accounts and permissions on that device", all: "All characters", linked: "Connected", login: "Disconnected", functions: "Technical details", filter: "Find a device", add: "Import service", reload: "Reload", refresh: "Refresh", heading: "Select a service to manage accounts and permissions", shared: "Available to characters across devices" },
   }[locale];
   const directory = serviceDirectory[locale];
-  const [selectedTab, setTab] = useState<ManagerTab | null>(null);
-  const local = overview?.nodes.find(node => node.is_self);
-  const catalog = (overview?.catalog ?? []).flatMap(id =>
-    local?.plugins.filter(rec => rec.id === id && !rec.builtin) ?? [],
-  );
-  const tab = selectedTab ?? (catalog.length ? "catalog" : "nodes");
-  const [nodeSearch, setNodeSearch] = useState("");
-  const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
-  const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [selected, setSelected] = useState<string | null>(null);
+  const [peer, setPeer] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [remoteError, setRemoteError] = useState("");
+  const [search, setSearch] = useState("");
+  const [actionDevice, setActionDevice] = useState("");
+  const actionNodes = overview?.nodes ?? [];
+  const actionNode =
+    actionNodes.find((node) => (node.management_id || node.peer_id || node.device_id) === actionDevice) ??
+    actionNodes.find((node) => node.is_self);
+  const cards = groupPlugins(overview?.nodes ?? []);
+  const card = cards.find(c => c.id === selected);
+  const active = card?.devices.find(d => (d.node.peer_id ?? null) === peer);
+  const client = useMemo(() => peer ? localClient.forPluginDevice(peer) : localClient, [localClient, peer]);
+  const names: Record<string, string> = directory.names;
+  const icons: Record<string, string> = { qq: "QQ", mail: "✉", search: "⌕", xuexitong: "学", channels: "#" };
 
-  const nodes = overview?.nodes ?? [];
-  const globalPlugins = overview?.global ?? [];
-
-  useEffect(() => {
-    const first = nodes.find(n => n.is_self) ?? nodes[0];
-    if (!selectedDeviceId && first) {
-      setSelectedDeviceId(first.device_id);
+  async function onPatchPlugin(id: string, patch: PluginPatch) {
+    if (!peer) return patchLocal(id, patch);
+    setRemoteError("");
+    try {
+      await client.patchPlugin(id, patch);
+      await onRefresh();
+    } catch (err) {
+      setRemoteError(err instanceof Error ? err.message : String(err));
     }
-  }, [nodes, selectedDeviceId]);
+  }
 
-  const filteredNodes = useMemo(() => {
-    const q = nodeSearch.trim().toLowerCase();
-    if (!q) return nodes;
-    return nodes.filter(
-      (n) =>
-        n.device_id.toLowerCase().includes(q) ||
-        n.label.toLowerCase().includes(q) ||
-        (n.peer_id ?? "").toLowerCase().includes(q),
-    );
-  }, [nodes, nodeSearch]);
+  async function handleImport() {
+    const key = actionNode?.peer_id ?? actionNode?.management_id;
+    if (actionNode && !actionNode.is_self && key) {
+      const path = window.prompt(
+        locale === "zh" ? "目标设备上的插件目录路径" : "Plugin folder path on the target device",
+      );
+      if (!path?.trim()) return;
+      setRemoteError("");
+      try {
+        await localClient.forPluginDevice(key).importPlugin(path.trim());
+        await onRefresh();
+      } catch (err) {
+        setRemoteError(err instanceof Error ? err.message : String(err));
+      }
+      return;
+    }
+    await onImportCapabilityPlugin();
+  }
 
-  const activeNode: PluginNodeGroup | null = useMemo(() => {
-    return nodes.find((n) => n.device_id === selectedDeviceId) ?? nodes[0] ?? null;
-  }, [nodes, selectedDeviceId]);
+  async function handleReload() {
+    const key = actionNode?.peer_id ?? actionNode?.management_id;
+    if (actionNode && !actionNode.is_self && key) {
+      setRemoteError("");
+      try {
+        await localClient.forPluginDevice(key).reloadPlugins();
+        await onRefresh();
+      } catch (err) {
+        setRemoteError(err instanceof Error ? err.message : String(err));
+      }
+      return;
+    }
+    await onReload();
+  }
 
   async function handleToggle(rec: PluginRecord) {
     setBusyId(rec.id);
     try {
-      await onPatchPlugin(rec.id, { enabled: !rec.enabled });
+      await onPatchPlugin(rec.id, { expected_revision: rec.revision, enabled: !rec.enabled });
     } finally {
       setBusyId(null);
     }
   }
 
-  async function handleCharacterScopeChange(rec: PluginRecord, nextScope: string) {
+  async function grant(rec: PluginRecord, grants: PluginGrants, account?: string) {
+    if (!card || !active) return;
     setBusyId(rec.id);
+    setRemoteError("");
     try {
-      await onPatchPlugin(rec.id, {
-        character_scope: nextScope.trim() ? nextScope.trim() : null,
-      });
+      if (account) {
+        // Account-level changes are reconciled by the local plugin center so
+        // every device holding the account is read before any write.
+        const holders = card.devices.filter(d =>
+          d.record.access?.accounts.some(b => b.account.id === account));
+        const binding = holders[0]?.record.access?.accounts.find(b => b.account.id === account);
+        if (!binding) throw new Error(locale === "zh" ? "账户暂不可用" : "Account unavailable");
+        const expectedOf = (devices: typeof card.devices) => {
+          const expected: Record<string, number> = {};
+          for (const { node, record } of devices) {
+            const key = node.management_id || node.peer_id || node.device_id;
+            expected[key] = record.revision ?? 0;
+          }
+          return expected;
+        };
+        let view = card;
+        let statuses = await localClient.savePluginAccount(
+          rec.id, { ...binding.account, grants }, expectedOf(holders));
+        if (Object.values(statuses).some(status => status !== "saved")) {
+          // The page may be one revision behind (for example after a change
+          // from another surface). Refresh once and retry with fresh grants.
+          const fresh = await localClient.listPlugins();
+          const freshCard = groupPlugins(fresh.nodes ?? []).find(item => item.id === rec.id);
+          const freshHolders = freshCard?.devices.filter(d =>
+            d.record.access?.accounts.some(b => b.account.id === account)) ?? [];
+          const freshBinding = freshHolders[0]?.record.access?.accounts.find(b => b.account.id === account);
+          if (freshCard && freshBinding) {
+            view = freshCard;
+            statuses = await localClient.savePluginAccount(
+              rec.id, { ...freshBinding.account, grants }, expectedOf(freshHolders));
+          }
+        }
+        const labelOf = (key: string) => view.devices.find(d =>
+          (d.node.management_id || d.node.peer_id || d.node.device_id) === key)?.node.label ?? key;
+        const text = locale === "zh"
+          ? { saved: "已保存", rejected: "失败", unknown: "待核实" }
+          : locale === "ja"
+            ? { saved: "保存済み", rejected: "失敗", unknown: "要確認" }
+            : { saved: "Saved", rejected: "Rejected", unknown: "Verify" };
+        const outcomes = Object.entries(statuses).map(([key, status]) =>
+          `${labelOf(key)} · ${text[status]}`);
+        if (Object.values(statuses).some(status => status !== "saved")) {
+          setRemoteError(outcomes.join(" / "));
+        }
+      } else {
+        const target = active.node.peer_id
+          ? localClient.forPluginDevice(active.node.peer_id)
+          : localClient;
+        await target.patchPlugin(rec.id, {
+          expected_revision: rec.revision,
+          access: { accounts: [], device_grants: grants },
+        });
+      }
+      await onRefresh();
+    } catch (err) {
+      setRemoteError(String(err));
     } finally {
       setBusyId(null);
     }
+  }
+
+  function rolePermissions(rec: PluginRecord, grants: PluginGrants, id?: string) {
+    const operations = (rec.permission_schema ?? []).filter(p => p.key !== "webhook");
+    const options = operations.length ? operations : [{key:"use", label:directory.enable, default:true}];
+    return characters.map(ch => {
+      const actor = ch.character_uuid;
+      if (!actor) return null;
+      const selected = grants[actor] ?? [];
+      return <div key={actor} className="py-2 flex flex-wrap gap-2 items-center">
+        <span className="font-medium mr-1">{ch.display_name || ch.character_id}</span>
+        {options.map(op => <label key={op.key} className="flex gap-1 items-center">
+          <input type="checkbox" checked={selected.includes(op.key)}
+            disabled={busyId !== null || (!selected.includes(op.key) && !(rec.permissions?.[op.key] ?? op.default))}
+            onChange={e => {
+              const next = e.target.checked ? [...selected, op.key] : selected.filter(v => v !== op.key);
+              void grant(rec, {...grants, [actor]: next}, id);
+            }} />
+          {op.label}
+        </label>)}
+      </div>;
+    });
   }
 
   async function handleDelete(rec: PluginRecord) {
     setBusyId(rec.id);
+    setRemoteError("");
     try {
-      await onDeletePlugin(rec.id);
+      const target = peer ? localClient.forPluginDevice(peer) : localClient;
+      await target.deletePlugin(rec.id, rec.revision);
+      await onRefresh();
+    } catch (err) {
+      setRemoteError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusyId(null);
     }
   }
 
   function renderPluginCard(rec: PluginRecord, allowMutate: boolean) {
-    const cardId = `${tab}:${tab === "nodes" ? activeNode?.device_id : ""}:${rec.id}:${rec.character_scope ?? ""}`;
-    const isExpanded = expandedId === cardId;
-    const inCatalog = tab === "catalog";
+    const cardId = `${peer ?? "local"}:${rec.id}`;
+    const hiddenConfigKeys = new Set([
+      "managed",
+      "endpoint",
+      "token",
+      "sign_api_url",
+      "protocol_version",
+    ]);
+    const configSchema = rec.id === "qq"
+      ? (rec.config_schema ?? []).filter((field) => !hiddenConfigKeys.has(field.key))
+      : (rec.config_schema ?? []);
+    const isExpanded = true;
     const names: Record<string, string> = directory.names;
     const descriptions: Record<string, string> = directory.descriptions;
-    const title = inCatalog && rec.bundled ? names[rec.id] : undefined;
-    const description = (inCatalog && rec.bundled && descriptions[rec.id]) || rec.description;
+    const title = rec.bundled ? names[rec.id] : undefined;
+    const description = (rec.bundled && descriptions[rec.id]) || rec.description;
     const isBusy = busyId === rec.id;
     const connected = rec.auth_status?.accounts?.filter(account => account.connected).length;
     const statusColor =
@@ -687,23 +522,11 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
         className="rounded-md border border-[var(--border)] bg-[var(--surface-muted)] overflow-hidden"
       >
         <div className="px-3 py-2.5 flex items-center justify-between gap-2">
-          <button
-            type="button"
-            aria-expanded={isExpanded}
-            onClick={() => setExpandedId(isExpanded ? null : cardId)}
-            className="flex-1 min-w-0 text-left cursor-pointer"
-          >
+          <div className="flex-1 min-w-0 text-left">
             <div className="flex items-center gap-2 flex-wrap">
               <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${statusColor}`} />
-              <span aria-hidden="true">{isExpanded ? "▾" : "▸"}</span>
+
               <span className="font-medium text-[var(--fg)] truncate">{title || rec.name || rec.id}</span>
-              {inCatalog && (
-                <span className="text-[11px] text-[var(--fg-muted)]">
-                  {!rec.bundled && directory.imported + " · "}
-                  {rec.scope === "global" ? labels.global : labels.local}
-                  {!rec.error && " · " + (rec.enabled ? directory.on : directory.off)}
-                </span>
-              )}
               {rec.auth_status && (
                 <span className="text-[11px] text-[var(--fg-muted)]">
                   {connected ? `${labels.linked} · ${connected}` : rec.auth_status.connected ? labels.linked : labels.login}
@@ -719,24 +542,10 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
             {rec.error && (
               <div className="text-[11px] text-red-500 mt-1 break-all">{rec.error}</div>
             )}
-          </button>
+          </div>
 
           {allowMutate && !rec.builtin && (
             <div className="flex items-center gap-1.5 shrink-0">
-              <select
-                disabled={isBusy}
-                value={rec.character_scope ?? ""}
-                onChange={(e) => void handleCharacterScopeChange(rec, e.target.value)}
-                aria-label={labels.scope}
-                className="max-w-32 px-1.5 py-1 rounded text-[11px] border border-[var(--border)] bg-[var(--surface)] text-[var(--fg)] cursor-pointer"
-              >
-                <option value="">{labels.all}</option>
-                {characters.map((ch) => (
-                  <option key={ch.character_id} value={ch.character_id}>
-                    {ch.display_name} ({ch.character_id})
-                  </option>
-                ))}
-              </select>
               <button
                 type="button"
                 disabled={isBusy}
@@ -755,31 +564,53 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
 
         {isExpanded && (
           <div className="px-3 pb-3 pt-1 border-t border-[var(--border)] space-y-2 bg-[var(--surface)]">
-            {allowMutate && !rec.builtin && rec.auth_status && (
+            {allowMutate && !rec.builtin && (rec.id === "qq" ? (
+              <QQSetupPanel
+                device={active?.node.management_id || active?.node.peer_id || active?.node.device_id || ""}
+                expectedUin={typeof rec.settings?.bound_uin === "string" ? rec.settings.bound_uin : undefined}
+                client={client}
+                record={rec}
+                locale={locale}
+                onRefresh={onRefresh}
+                onPatchPlugin={(id, patch) => onPatchPlugin(id, { ...patch, expected_revision: rec.revision })}
+              />
+            ) : rec.auth_status ? (
               rec.auth_status.multi_account ? (
                 <PluginAccountsPanel locale={locale} client={client} record={rec} onRefresh={onRefresh} />
               ) : (
-                <PluginOAuthPanel client={client} record={rec} onRefresh={onRefresh} />
+                <PluginOAuthPanel client={client} record={rec} locale={locale} onRefresh={onRefresh} />
               )
+            ) : null)}
+            {!rec.builtin && (!rec.auth_status || !!rec.access?.accounts.length) && (
+              <section className="border-t border-[var(--border)] pt-2">
+                <strong>{locale === "zh" ? "角色权限" : locale === "ja" ? "キャラクター権限" : "Character access"}</strong>
+                {!rec.access && <p>{labels.scope} · {rec.character_scope || labels.all}</p>}
+                {rec.access?.accounts.length ? rec.access.accounts.map(binding => (
+                  <div key={binding.local_account_id} className="mt-2 rounded border border-[var(--border)] px-2 py-1">
+                    <div>{binding.account.label} · {binding.local_account_id}</div>
+                    {rolePermissions(rec, binding.account.grants, binding.account.id)}
+                  </div>
+                )) : rolePermissions(rec, rec.access?.device_grants ?? {})}
+              </section>
             )}
             {allowMutate &&
-              !rec.builtin &&
+              !peer && !rec.builtin &&
               rec.permission_schema?.some((p) => p.key === "webhook") && (
                 <details>
                   <summary className="cursor-pointer py-1">{labels.automation}</summary>
                   <PluginWebhookPanel client={client} record={rec} characters={characters} />
                 </details>
               )}
-            {allowMutate && !rec.builtin && (rec.permission_schema?.length || rec.config_schema?.length) ? (
+            {allowMutate && !rec.builtin && (rec.permission_schema?.length || configSchema.length) ? (
               <details>
                 <summary className="cursor-pointer py-1">{labels.permissions}</summary>
                 {!!rec.permission_schema?.length && <PluginPermissionsPanel
                   record={rec} schema={rec.permission_schema}
-                  onSave={(permissions) => onPatchPlugin(rec.id, { permissions })}
+                  onSave={(permissions) => onPatchPlugin(rec.id, { expected_revision: rec.revision, permissions })}
                 />}
-                {!!rec.config_schema?.length && <PluginSettingsForm
-                  record={rec} schema={rec.config_schema}
-                  onSave={(settings) => onPatchPlugin(rec.id, { settings })}
+                {!!configSchema.length && <PluginSettingsForm
+                  record={rec} schema={configSchema}
+                  onSave={(settings) => onPatchPlugin(rec.id, { expected_revision: rec.revision, settings })}
                 />}
               </details>
             ) : null}
@@ -826,55 +657,28 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
   }
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/45 flex items-center justify-center p-4">
-      <div className="w-full max-w-[780px] max-h-[82vh] rounded-lg border border-[var(--border)] bg-[var(--surface)] overflow-hidden text-xs flex flex-col">
-        {/* Header */}
-        <div className="h-11 px-4 border-b border-[var(--border)] flex items-center justify-between shrink-0">
-          <div className="flex items-center gap-3">
-            <span className="font-semibold text-[var(--fg)]">{t.services}</span>
-            <div className="flex items-center gap-1">
-              {(
-                [
-                  ...(catalog.length ? [["catalog", directory.title]] : []),
-                  ["nodes", `${labels.nodes} (${nodes.length})`],
-                  ["global", `${labels.global} (${globalPlugins.length})`],
-                ] as Array<[ManagerTab, string]>
-              ).map(([key, label]) => (
-                <button
-                  key={key}
-                  type="button"
-                  onClick={() => setTab(key)}
-                  className={`px-2.5 py-1 rounded text-[11px] cursor-pointer transition-colors ${
-                    tab === key
-                      ? "bg-[var(--accent)] text-white font-medium"
-                      : "text-[var(--fg-muted)] hover:text-[var(--fg)]"
-                  }`}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-          </div>
-          <button
-            type="button"
-            aria-label={labels.close}
-            onClick={onClose}
-            className="w-6 h-6 rounded flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg)] cursor-pointer"
-          >
-            <CloseIcon />
-          </button>
-        </div>
-
+      <div className="flex flex-col h-full">
         {/* Action bar for capability tabs */}
           <div className="px-4 py-2 border-b border-[var(--border)] bg-[var(--surface-muted)] flex items-center justify-between gap-2 shrink-0">
             <div className="text-[11px] text-[var(--fg-muted)] min-w-0">
-              {tab === "catalog" ? directory.hint : tab === "global" ? labels.shared : labels.heading}
+              {labels.heading}
             </div>
             <div className="flex items-center gap-1.5 shrink-0">
+              <select
+                aria-label={locale === "zh" ? "目标设备" : "Target device"}
+                value={actionNode ? (actionNode.management_id || actionNode.peer_id || actionNode.device_id) : ""}
+                onChange={(event) => setActionDevice(event.target.value)}
+                className="px-1.5 py-1 rounded text-[11px] border border-[var(--border)] bg-[var(--surface)] text-[var(--fg)]"
+              >
+                {actionNodes.map((node) => {
+                  const key = node.management_id || node.peer_id || node.device_id;
+                  return <option key={key} value={key}>{node.is_self ? labels.local : node.label}</option>;
+                })}
+              </select>
               <button
                 type="button"
                 disabled={loading}
-                onClick={() => void onImportCapabilityPlugin()}
+                onClick={() => void handleImport()}
                 className="px-2.5 py-1 rounded border border-[var(--border)] bg-[var(--surface)] text-[var(--fg)] hover:border-[var(--accent)] cursor-pointer"
               >
                 {labels.add}
@@ -882,7 +686,7 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
               <button
                 type="button"
                 disabled={loading}
-                onClick={() => void onReload()}
+                onClick={() => void handleReload()}
                 className="px-2.5 py-1 rounded border border-[var(--border)] bg-[var(--surface)] text-[var(--fg)] hover:border-[var(--accent)] cursor-pointer"
               >
                 {labels.reload}
@@ -898,110 +702,69 @@ export const PluginManagerModal: React.FC<PluginManagerModalProps> = ({
             </div>
           </div>
 
-        {error && (
+        {(error || remoteError) && (
           <div className="px-4 py-2 bg-red-500/10 border-b border-red-500/30 text-red-500 text-[11px] shrink-0">
-            {error}
+            {error || remoteError}
           </div>
         )}
 
-        {/* Body */}
-        <div className="flex-1 min-h-0 overflow-hidden flex">
-          {tab === "catalog" && (
-            <div className="flex-1 min-w-0 overflow-y-auto p-4 space-y-2">
-              {catalog.map(rec => renderPluginCard(rec, true))}
+        <div className="flex-1 min-h-0 flex">
+          <div className="w-[37%] min-w-[145px] border-r border-[var(--border)] p-3 overflow-y-auto">
+            <input type="search" value={search} onChange={e => setSearch(e.target.value)}
+              placeholder={locale === "zh" ? "查找插件" : locale === "ja" ? "プラグイン検索" : "Find plugin"}
+              className="w-full mb-3 px-2 py-1.5 rounded border border-[var(--border)] bg-[var(--surface)]" />
+            <div className="grid grid-cols-[repeat(auto-fill,minmax(76px,1fr))] gap-2">
+              {cards.filter(c => [c.id, c.name, names[c.id]].join(" ").toLowerCase().includes(search.trim().toLowerCase())).map(c => {
+                const title = names[c.id] || c.name;
+                return <button key={c.id} aria-pressed={c.id === selected} title={title}
+                  className={`flex flex-col items-center gap-1.5 min-w-0 py-3 rounded-lg cursor-pointer hover:bg-[var(--surface-muted)] ${selected === c.id ? "bg-[var(--accent-soft)] text-[var(--accent)]" : ""}`}
+                  onClick={() => {
+                    setSelected(c.id);
+                    setPeer(c.devices[0]!.node.peer_id ?? null);
+                    setRemoteError("");
+                  }}>
+                  <span aria-hidden="true" className="w-9 h-9 rounded-xl border border-[var(--border)] bg-[var(--surface)] grid place-items-center font-semibold text-sm">
+                    {icons[c.id] || title.slice(0, 2).toUpperCase()}
+                  </span>
+                  <span className="w-full truncate px-1">{title}</span>
+                </button>;
+              })}
             </div>
-          )}
-          {tab === "global" && (
-            <div className="flex-1 overflow-y-auto p-4 space-y-2">
-              {overview?.plugins_dir && (
-                <div className="text-[10px] font-mono text-[var(--fg-muted)] mb-2">
-                  dir: {overview.plugins_dir}
-                </div>
-              )}
-              {globalPlugins.length === 0 ? (
-                <div className="text-center py-8 text-[var(--fg-muted)]">
-                  {labels.none}
-                </div>
-              ) : (
-                globalPlugins.map((rec) => renderPluginCard(rec, true))
-              )}
-            </div>
-          )}
-
-          {tab === "nodes" && (
-            <>
-              {/* Left node selector (scales cleanly to many cluster devices) */}
-              <div className="w-[210px] border-r border-[var(--border)] flex flex-col shrink-0">
-                <div className="p-2 border-b border-[var(--border)]">
-                  <input
-                    type="text"
-                    value={nodeSearch}
-                    onChange={(e) => setNodeSearch(e.target.value)}
-                    placeholder={labels.filter}
-                    className="w-full px-2 py-1 rounded border border-[var(--border)] bg-[var(--surface-muted)] text-[var(--fg)] text-[11px] outline-none"
-                  />
-                </div>
-                <div className="flex-1 overflow-y-auto p-2 space-y-1">
-                  {filteredNodes.map((n) => {
-                    const isActive = activeNode?.device_id === n.device_id;
-                    return (
-                      <button
-                        key={n.device_id}
-                        type="button"
-                        onClick={() => setSelectedDeviceId(n.device_id)}
-                        className={`w-full px-2.5 py-2 rounded text-left cursor-pointer border transition-colors ${
-                          isActive
-                            ? "border-[var(--accent)] bg-[var(--surface-muted)]"
-                            : "border-transparent hover:bg-[var(--surface-muted)]"
-                        }`}
-                      >
-                        <div className="flex items-center justify-between gap-1">
-                          <span className="font-medium text-[var(--fg)] truncate">
-                            {n.label}
-                            {n.is_self ? ` (${labels.local})` : ""}
-                          </span>
-                          <span
-                            className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                              n.online ? "bg-emerald-500" : "bg-zinc-400"
-                            }`}
-                          />
-                        </div>
-                        <div className="text-[10px] text-[var(--fg-muted)] mt-0.5">
-                          {n.online ? `${n.plugins.length} ${labels.services}` : labels.offline}
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              {/* Right plugin list for selected node */}
-              <div className="flex-1 overflow-y-auto p-4 space-y-2">
-                {!activeNode ? (
-                  <div className="text-center py-8 text-[var(--fg-muted)]">{labels.empty}</div>
-                ) : !activeNode.online ? (
-                  <div className="text-center py-8 text-[var(--fg-muted)]">
-                    {activeNode.label} · {labels.offline}
+          </div>
+          <div className="flex-1 min-w-0 overflow-y-auto p-4 space-y-3">
+            {!card && <p className="text-[var(--fg-muted)]">{cards.length ? labels.heading : labels.none}</p>}
+            {card && <>
+              {card.accounts.length > 0 && <div className="space-y-1 rounded border border-[var(--border)] p-2">
+                {card.accounts.map(account => <div key={account.id}>
+                  <strong>{account.label}</strong>
+                  <span className="ml-2 text-[11px] text-[var(--fg-muted)]">{account.id}</span>
+                  <div className="flex flex-wrap gap-2 mt-1">
+                    {account.devices.map(device => <span key={device.node.peer_id || device.node.device_id}
+                      className="text-[11px] text-[var(--fg-muted)]">
+                      {device.node.label} · {device.node.online ? (device.record.enabled ? directory.on : directory.off)
+                        : device.lastKnown === "connected" ? (locale === "zh" ? "离线 · 上次已连接" : "Offline · last connected")
+                        : device.lastKnown === "disabled" ? (locale === "zh" ? "离线 · 上次未启用" : "Offline · last disabled")
+                        : (locale === "zh" ? "状态未知" : "Status unknown")}
+                    </span>)}
                   </div>
-                ) : activeNode.plugins.length === 0 ? (
-                  <div className="text-center py-8 text-[var(--fg-muted)]">
-                    {activeNode.label} · {labels.none}
-                  </div>
-                ) : (
-                  <>
-                    <div className="text-[11px] text-[var(--fg-muted)] mb-2">
-                      <span className="font-mono text-[var(--fg)]">{activeNode.label}</span>
-                      {!activeNode.is_self && <span> · {labels.remote}</span>}
-                    </div>
-                    {activeNode.plugins.map((rec) => renderPluginCard(rec, activeNode.is_self))}
-                  </>
-                )}
+                </div>)}
+              </div>}
+              <div className="flex flex-wrap gap-2">
+                {card.devices.map(({node, record, lastKnown}) => <button key={node.peer_id || node.device_id || "self"}
+                  onClick={() => {setPeer(node.peer_id ?? null); setRemoteError("");}}
+                  aria-pressed={active?.node === node}
+                  className={`px-2 py-1.5 rounded border cursor-pointer ${active?.node === node ? "text-[var(--accent)] border-[var(--accent)]" : "border-[var(--border)]"}`}>
+                  {node.label} · {node.online ? (record.enabled ? directory.on : directory.off)
+                    : lastKnown === "connected" ? (locale === "zh" ? "离线 · 上次已连接" : "Offline · last connected")
+                    : lastKnown === "disabled" ? (locale === "zh" ? "离线 · 上次未启用" : "Offline · last disabled")
+                    : (locale === "zh" ? "状态未知" : "Status unknown")}
+                </button>)}
               </div>
-            </>
-          )}
-
+              {active?.node.online ? renderPluginCard(active.record, true) :
+                <span className="text-[var(--fg-muted)]">{locale === "zh" ? "离线，无法修改；重新连接后会刷新状态" : "Offline: changes are disabled until reconnect"}</span>}
+            </>}
+          </div>
         </div>
       </div>
-    </div>
   );
 };

@@ -57,6 +57,15 @@ export function selectDirectTimelineExperiences(
   });
 }
 
+function formatReceipt(receipt: Record<string, unknown>): string {
+  const device = receipt.executed_device
+    ? `executed ${String(receipt.executed_device)}`
+    : `attempted ${String(receipt.attempted_device ?? "?")} (unknown)`;
+  const account = receipt.account_label ? ` · ${String(receipt.account_label)}` : "";
+  const reason = receipt.reason ? ` · ${String(receipt.reason)}` : "";
+  return `  ↳ ${device}${account}${reason}`;
+}
+
 function describeToolCall(toolName: string, argsJson?: unknown): string {
   if (toolName !== "run_js" || typeof argsJson !== "string") return toolName;
   try {
@@ -100,6 +109,9 @@ export function convertEventsToChatItems(
       });
     } else if (p.type === "agent_step_completed") {
       const outputs = Array.isArray(p.outputs) ? (p.outputs as Array<Record<string, unknown>>) : [];
+      const toolResults = Array.isArray(p.tool_results)
+        ? (p.tool_results as Array<Record<string, unknown>>)
+        : [];
       const reasoningParts: string[] = [];
       const toolLogs: string[] = [];
       const messageParts: string[] = [];
@@ -113,6 +125,12 @@ export function convertEventsToChatItems(
             out.arguments_json,
           );
           toolLogs.push(`call ${name}`);
+          const result = toolResults.find((row) => row.call_id === out.call_id);
+          if (Array.isArray(result?.receipts)) {
+            toolLogs.push(
+              ...(result.receipts as Array<Record<string, unknown>>).map(formatReceipt),
+            );
+          }
         } else if (out.type === "message") {
           messageParts.push(String(out.text ?? ""));
         }

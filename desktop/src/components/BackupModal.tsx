@@ -1,7 +1,6 @@
 import React, { useState } from "react";
 import type { AnimusClient, BackupSyncStatus, MeteredDecision } from "@animus/client";
 import type { Locale, Messages } from "../i18n";
-import { CloseIcon } from "./Icons";
 import { Recovery } from "./Recovery";
 import { Vault } from "./Vault";
 
@@ -10,7 +9,6 @@ interface BackupModalProps {
   locale: Locale;
   t: Messages;
   status: BackupSyncStatus | null;
-  onClose: () => void;
   onUploadExperiences: (ids: string[]) => Promise<void>;
   onFullBackup: (localOnly: boolean) => Promise<void>;
   onRespondMetered: (decision: MeteredDecision, remember: boolean) => Promise<void>;
@@ -21,7 +19,6 @@ export const BackupModal: React.FC<BackupModalProps> = ({
   locale,
   t,
   status,
-  onClose,
   onUploadExperiences,
   onFullBackup,
   onRespondMetered,
@@ -38,19 +35,12 @@ export const BackupModal: React.FC<BackupModalProps> = ({
   }
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/45 flex items-center justify-center p-4">
-      <div className="w-full max-w-[460px] rounded-lg border border-[var(--border)] bg-[var(--surface)] overflow-hidden text-xs">
+      <div className="max-w-2xl mx-auto">
         <div className="h-10 px-4 border-b border-[var(--border)] flex items-center justify-between">
           <span className="font-semibold text-[var(--fg)]">{t.backupModalTitle}</span>
-          <button
-            onClick={onClose}
-            className="w-6 h-6 rounded flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg)] cursor-pointer"
-          >
-            <CloseIcon />
-          </button>
         </div>
 
-        <div className="p-4 space-y-3 max-h-[80vh] overflow-y-auto">
+        <div className="p-4 space-y-3">
           <Recovery client={client} locale={locale} />
           <LedgerMaintenance client={client} locale={locale} />
           {/* Metered network confirmation banner if pending */}
@@ -192,7 +182,6 @@ export const BackupModal: React.FC<BackupModalProps> = ({
           </div>
         </div>
       </div>
-    </div>
   );
 };
 
