@@ -177,6 +177,13 @@ class NodePrefs(context: Context) {
         prefs.edit().putString("hosts", arr.toString()).apply()
     }
 
+    fun saveClusterPeers(id: String, peers: Set<String>) {
+        prefs.edit().putStringSet("cluster_peers:$id", peers).apply()
+    }
+
+    fun clusterPeers(id: String): Set<String> =
+        prefs.getStringSet("cluster_peers:$id", emptySet()).orEmpty()
+
     fun loadActiveHostId(): String? = prefs.getString("active_host_id", null)
 
     fun saveActiveHostId(endpointId: String?) {

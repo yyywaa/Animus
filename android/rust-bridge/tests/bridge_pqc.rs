@@ -202,7 +202,7 @@ async fn bridge_connects_over_animus_rpc_2_with_3_msg_pq_ake_and_streams_chat() 
                 assert_eq!(req_val["action"], "get_node_info");
                 let reply = json!({
                     "type": "client_json",
-                    "body_json": json!({"rpc_multiplex": true}).to_string()
+                    "body_json": json!({"rpc_multiplex": true, "verified_own_territory": false}).to_string()
                 });
                 let ct = send_c.encrypt_frame(&serde_json::to_vec(&reply).unwrap()).unwrap();
                 write_frame(&mut send, &ct).await.unwrap();
@@ -258,9 +258,10 @@ async fn bridge_connects_over_animus_rpc_2_with_3_msg_pq_ake_and_streams_chat() 
 
     let mut received = Vec::new();
     let session = animus_iroh::RpcSession::default();
-    animus_iroh::client_call_v2_over_endpoint(
+    let info = animus_iroh::client_call_v2_over_endpoint(
         &session, &phone_ep, &phone_store, host_addr.clone(), "get_node_info", json!({}),
     ).await.unwrap();
+    assert_eq!(info["verified_own_territory"], true);
     for expected in [true, false] {
         let update = animus_iroh::client_call_v2_over_endpoint(
             &session, &phone_ep, &phone_store, host_addr.clone(),

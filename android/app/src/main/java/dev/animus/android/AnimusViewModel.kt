@@ -71,6 +71,10 @@ data class AnimusUiState(
     internal fun needsRecovery() = irohReady && activeHost != null &&
         (!hostOnline || characterListFailed)
 
+    internal fun canFailOver() = route == ScreenRoute.CharacterList && mainTab == 0 &&
+        !showPairingSheet && !showCreateCharDialog && !showCreateGroupDialog &&
+        !isStreaming && !loading && !hostOnline && characters.isNotEmpty()
+
     fun characterById(id: String): CharacterItem? =
         characters.firstOrNull { it.characterId == id }
 }
@@ -241,6 +245,39 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    private var candidateOffset = 0
+
+    private suspend fun tryOtherTerritory(host: PairedHost, generation: Long) {
+        fun idle() = generation == refreshGeneration && _ui.value.activeHost == host &&
+            _ui.value.canFailOver() && activeSends.isEmpty() && groupSends.isEmpty()
+        if (!idle()) return
+        val state = _ui.value
+        val candidates = prefs.clusterPeers(host.endpointId).filter {
+            it != host.endpointId && it != state.localEndpointId
+        }.sorted()
+        if (candidates.isEmpty()) return
+        // Try one candidate per recovery cycle so an offline cluster does not fan out.
+        val id = candidates[candidateOffset.mod(candidates.size)]
+        candidateOffset++
+        val known = state.hosts.find { it.endpointId == id }
+        val address = known?.directAddr.orEmpty()
+        val info = IrohBridge.clientCall(id, "get_node_info", directAddr = address).getOrNull() ?: return
+        if (!idle() || !info.optBoolean("verified_own_territory") ||
+            info.optString("endpoint_id") != id) return
+        val visible = IrohBridge.clientCall(id, "list_characters", directAddr = address)
+            .getOrNull()?.optJSONArray("characters") ?: return
+        if (!idle()) return
+        val uuids = (0 until visible.length()).mapNotNull {
+            visible.optJSONObject(it)?.optString("character_uuid")
+        }.toSet()
+        if (!state.characters.all { it.characterUuid in uuids }) return
+        val hosts = if (known != null) state.hosts else
+            state.hosts + PairedHost(id, info.optString("device_id", id.take(10)))
+        prefs.saveHosts(hosts)
+        activateHost(id, hosts)
+        _ui.update { it.copy(statusBanner = "已切换至 ${id.take(10)}，原节点待发消息保留") }
+    }
+
     fun refreshHostAndCharacters() = refreshHostAndCharacters(silent = false)
 
     private fun refreshHostAndCharacters(silent: Boolean) {
@@ -253,6 +290,9 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
             val infoRes = IrohBridge.clientCall(host.endpointId, "get_node_info", directAddr = host.directAddr)
             if (generation != refreshGeneration) return@launch
             infoRes.onSuccess { info ->
+                val peers = if (info.optBoolean("verified_own_territory"))
+                    stringList(info.optJSONArray("cluster_peers")).toSet() else emptySet()
+                prefs.saveClusterPeers(host.endpointId, peers)
                 if (info.optBoolean("recoverable_chat")) legacyHosts.remove(host.endpointId)
                 else legacyHosts.add(host.endpointId)
                 _ui.update {
@@ -270,6 +310,11 @@ class AnimusViewModel(application: Application) : AndroidViewModel(application) 
                         loading = if (silent) it.loading else false,
                         errorBanner = if (silent) it.errorBanner else err.message,
                     )
+                }
+                val reason = err.message.orEmpty()
+                if (silent && (reason.startsWith("connect ") || reason.startsWith("open_bi ") ||
+                        reason.contains("timed out") || reason.startsWith("read frame"))) {
+                    tryOtherTerritory(host, generation)
                 }
                 return@launch
             }

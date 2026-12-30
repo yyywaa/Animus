@@ -2371,7 +2371,19 @@ impl ClientRpcHandler for ApiState {
                         .map(|p| p.endpoint_id())
                         .unwrap_or_default();
                     let devices = self.territory.list_devices();
+                    let now = super::p2p::identity::current_unix_ms();
+                    let same_owner = self.p2p.as_ref().is_some_and(|p|
+                        p.identity().delegation.user_id == caller.user_id
+                    );
+                    // Endpoint IDs are discovery hints, never transferable permissions.
+                    let peers: Vec<_> = devices.iter().filter(|d|
+                        same_owner && d.owner_user_id.as_deref() == Some(caller.user_id.as_str())
+                            && d.device_id != caller.device_id && d.device_id != endpoint_id
+                            && d.expires_at.is_none_or(|expires| expires > now)
+                            && d.endpoint_addr.as_ref().is_some_and(|a| a.id.to_string() == d.device_id)
+                    ).map(|d| &d.device_id).collect();
                     serde_json::json!({
+                        "cluster_peers": peers,
                         "device_id": cfg.device_id,
                         "endpoint_id": endpoint_id,
                         "default_model": cfg.llm.default_model,

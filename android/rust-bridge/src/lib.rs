@@ -543,7 +543,7 @@ pub async fn read_frame<R: AsyncReadExt + Unpin>(
 async fn run_client_pq_ake(
     conn: &iroh::endpoint::Connection,
     store: &BridgeIdentityStore,
-) -> Result<(iroh::endpoint::SendStream, iroh::endpoint::RecvStream, SessionCipher), String> {
+) -> Result<(iroh::endpoint::SendStream, iroh::endpoint::RecvStream, SessionCipher, bool), String> {
     let delegation = store
         .delegation()
         .ok_or_else(|| "no DeviceDelegation imported on this Android device".to_string())?
@@ -572,7 +572,7 @@ async fn run_client_pq_ake(
         }
     };
 
-    let (client_finish, session_cipher, _verified_host) = ake_client
+    let (client_finish, session_cipher, verified_host) = ake_client
         .finish(
             store.device_sig_key(),
             &remote_id,
@@ -586,7 +586,9 @@ async fn run_client_pq_ake(
         .map_err(|e| format!("serialize ClientFinish: {e}"))?;
     write_frame(&mut send, &cf_bytes).await?;
 
-    Ok((send, recv, session_cipher))
+    let own_territory = verified_host.tier == DeviceTrustTier::FullTerritory
+        && store.delegation().is_some_and(|d| d.user_id == verified_host.user_id);
+    Ok((send, recv, session_cipher, own_territory))
 }
 
 pub async fn client_call_v2_over_endpoint(
@@ -605,7 +607,7 @@ pub async fn client_call_v2_over_endpoint(
             let mut reader = match slot.take().filter(|r| Arc::ptr_eq(&r.conn, &conn)) {
                 Some(reader) => reader,
                 None => {
-                    let (recv, cipher) = request_stream(&conn, store, action, payload).await?;
+                    let (recv, cipher, _) = request_stream(&conn, store, action, payload).await?;
                     UpdateReader { conn: conn.clone(), recv, cipher, remaining: 32 }
                 }
             };
@@ -616,8 +618,13 @@ pub async fn client_call_v2_over_endpoint(
             }
             Ok(frame)
         } else {
-            let (mut recv, mut cipher) = request_stream(&conn, store, action, payload).await?;
-            read_response(&mut recv, &mut cipher).await
+            let (mut recv, mut cipher, own_territory) = request_stream(&conn, store, action, payload).await?;
+            let mut reply = read_response(&mut recv, &mut cipher).await?;
+            if action == "get_node_info" && let Some(obj) = reply.as_object_mut() {
+                // Always overwrite wire claims with the authenticated delegation result.
+                obj.insert("verified_own_territory".into(), json!(own_territory));
+            }
+            Ok(reply)
         }
     };
     let result = match action {
@@ -643,8 +650,8 @@ async fn request_stream(
     store: &BridgeIdentityStore,
     action: &str,
     payload: Value,
-) -> Result<(iroh::endpoint::RecvStream, animus_crypto::SessionRecvCipher), String> {
-    let (mut send, recv, cipher) = run_client_pq_ake(conn, store).await?;
+) -> Result<(iroh::endpoint::RecvStream, animus_crypto::SessionRecvCipher, bool), String> {
+    let (mut send, recv, cipher, own_territory) = run_client_pq_ake(conn, store).await?;
     let (mut send_c, recv_c) = cipher.split();
 
     let req = json!({
@@ -658,7 +665,7 @@ async fn request_stream(
     write_frame(&mut send, &ct).await?;
     let _ = send.finish();
 
-    Ok((recv, recv_c))
+    Ok((recv, recv_c, own_territory))
 }
 
 async fn read_response(
@@ -700,7 +707,7 @@ where
     F: FnMut(Value),
 {
     let conn = session.connection(ep, addr).await?;
-    let (mut send, mut recv, cipher) = run_client_pq_ake(&conn, store).await?;
+    let (mut send, mut recv, cipher, _) = run_client_pq_ake(&conn, store).await?;
     let (mut send_c, mut recv_c) = cipher.split();
 
     let req = json!({
