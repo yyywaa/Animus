@@ -1,3 +1,5 @@
+pub mod upload;
+mod connections;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::future::Future;
@@ -68,6 +70,8 @@ pub struct BridgeIdentityStore {
     user_sk: Option<HybridSigningKey>,
     delegation: Option<DeviceDelegation>,
     trusted_users: BTreeMap<String, BridgeTrustedUser>,
+    connections: Arc<connections::Connections>,
+    updates: Arc<tokio::sync::Mutex<Option<RpcReader>>>,
 }
 
 impl BridgeIdentityStore {
@@ -97,6 +101,8 @@ impl BridgeIdentityStore {
             user_sk,
             delegation,
             trusted_users,
+            connections: Arc::default(),
+            updates: Arc::default(),
         })
     }
 
@@ -232,50 +238,7 @@ impl BridgeIdentityStore {
     }
 }
 
-/// One active phone entry point. Only cache after an authenticated capability
-/// response. An older node handles exactly one stream per connection.
-#[derive(Default)]
-pub struct RpcSession {
-    transport: RwLock<Option<Arc<iroh::endpoint::Connection>>>,
-    updates: tokio::sync::Mutex<Option<UpdateReader>>,
-}
-
-struct UpdateReader {
-    conn: Arc<iroh::endpoint::Connection>,
-    recv: iroh::endpoint::RecvStream,
-    cipher: animus_crypto::SessionRecvCipher,
-    remaining: usize,
-}
-
-impl RpcSession {
-    async fn connection(
-        &self,
-        ep: &Endpoint,
-        addr: EndpointAddr,
-    ) -> Result<Arc<iroh::endpoint::Connection>, String> {
-        if let Some(conn) = self.transport.read().await.as_ref()
-            && conn.remote_id() == addr.id
-            && conn.close_reason().is_none()
-        {
-            return Ok(conn.clone());
-        }
-        tokio::time::timeout(HANDSHAKE_TIMEOUT, ep.connect(addr, ANIMUS_RPC_ALPN))
-            .await
-            .map_err(|_| "connect timed out".to_string())?
-            .map(Arc::new)
-            .map_err(|e| format!("connect failed: {e:#}"))
-    }
-
-    async fn forget(&self, failed: &Arc<iroh::endpoint::Connection>) {
-        let mut slot = self.transport.write().await;
-        if slot.as_ref().is_some_and(|c| Arc::ptr_eq(c, failed)) {
-            *slot = None;
-        }
-    }
-}
-
 struct BridgeState {
-    session: RpcSession,
     rt: Runtime,
     endpoint: RwLock<Option<Endpoint>>,
     identity_store: RwLock<Option<BridgeIdentityStore>>,
@@ -413,7 +376,6 @@ fn bridge() -> Result<Arc<BridgeState>, String> {
     let state = Arc::new(BridgeState {
         rt,
         endpoint: RwLock::new(None),
-        session: RpcSession::default(),
         identity_store: RwLock::new(None),
         cached_relays: RwLock::new(HashMap::new()),
     });
@@ -543,7 +505,7 @@ pub async fn read_frame<R: AsyncReadExt + Unpin>(
 async fn run_client_pq_ake(
     conn: &iroh::endpoint::Connection,
     store: &BridgeIdentityStore,
-) -> Result<(iroh::endpoint::SendStream, iroh::endpoint::RecvStream, SessionCipher, bool), String> {
+) -> Result<(iroh::endpoint::SendStream, iroh::endpoint::RecvStream, SessionCipher, bool, bool), String> {
     let delegation = store
         .delegation()
         .ok_or_else(|| "no DeviceDelegation imported on this Android device".to_string())?
@@ -563,8 +525,10 @@ async fn run_client_pq_ake(
     let sh_bytes = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_frame(&mut recv, MAX_RPC_BYTES))
         .await
         .map_err(|_| "ServerHello timed out".to_string())??;
+    let hello: Value = serde_json::from_slice(&sh_bytes).map_err(|e| format!("decode ServerHello: {e}"))?;
+    let multiplex = hello["multiplex"] == true;
     let sh_msg: ServerHandshakeMessage =
-        serde_json::from_slice(&sh_bytes).map_err(|e| format!("decode ServerHello: {e}"))?;
+        serde_json::from_value(hello).map_err(|e| format!("decode ServerHello: {e}"))?;
     let server_hello = match sh_msg {
         ServerHandshakeMessage::ServerHello(sh) => sh,
         ServerHandshakeMessage::Error { code, message } => {
@@ -588,70 +552,56 @@ async fn run_client_pq_ake(
 
     let own_territory = verified_host.tier == DeviceTrustTier::FullTerritory
         && store.delegation().is_some_and(|d| d.user_id == verified_host.user_id);
-    Ok((send, recv, session_cipher, own_territory))
+    Ok((send, recv, session_cipher, multiplex, own_territory))
+}
+
+struct RpcReader {
+    conn: iroh::endpoint::Connection,
+    recv: iroh::endpoint::RecvStream,
+    cipher: animus_crypto::SessionRecvCipher,
+    remaining: usize,
+    own_territory: bool,
 }
 
 pub async fn client_call_v2_over_endpoint(
-    session: &RpcSession,
     ep: &Endpoint,
     store: &BridgeIdentityStore,
     addr: EndpointAddr,
     action: &str,
     payload: Value,
 ) -> Result<Value, String> {
-    let conn = session.connection(ep, addr).await?;
-    let call = async {
-        if action == "phone_wait_updates" && payload["subscribe"] == true {
-            // Taking the reader before awaiting makes cancellation discard partial frames.
-            let mut slot = session.updates.lock().await;
-            let mut reader = match slot.take().filter(|r| Arc::ptr_eq(&r.conn, &conn)) {
-                Some(reader) => reader,
-                None => {
-                    let (recv, cipher, _) = request_stream(&conn, store, action, payload).await?;
-                    UpdateReader { conn: conn.clone(), recv, cipher, remaining: 32 }
-                }
-            };
-            let frame = read_response(&mut reader.recv, &mut reader.cipher).await?;
-            reader.remaining -= 1;
-            if reader.remaining > 0 {
-                *slot = Some(reader);
-            }
-            Ok(frame)
-        } else {
-            let (mut recv, mut cipher, own_territory) = request_stream(&conn, store, action, payload).await?;
-            let mut reply = read_response(&mut recv, &mut cipher).await?;
-            if action == "get_node_info" && let Some(obj) = reply.as_object_mut() {
-                // Always overwrite wire claims with the authenticated delegation result.
-                obj.insert("verified_own_territory".into(), json!(own_territory));
-            }
-            Ok(reply)
+    if action == "phone_wait_updates" && payload["subscribe"] == true {
+        // Take the reader out before awaiting: a cancelled partial read is never reused.
+        let mut slot = store.updates.lock().await;
+        let mut reader = match slot.take().filter(|r| {
+            r.conn.remote_id() == addr.id && r.conn.close_reason().is_none()
+        }) {
+            Some(reader) => reader,
+            None => request_stream(ep, store, addr, action, payload).await?,
+        };
+        let frame = reader.read().await?;
+        reader.remaining -= 1;
+        if reader.remaining > 0 {
+            *slot = Some(reader);
         }
-    };
-    let result = match action {
-        "get_node_info" | "list_characters" | "phone_wait_updates" => {
-            tokio::time::timeout(Duration::from_secs(35), call)
-                .await
-                .unwrap_or_else(|_| Err(format!("{action} timed out")))
-        }
-        _ => call.await,
-    };
-    if action == "get_node_info" {
-        if result.as_ref().is_ok_and(|info| info["rpc_multiplex"] == true) {
-            *session.transport.write().await = Some(conn);
-        } else {
-            session.forget(&conn).await;
-        }
+        return Ok(frame);
     }
-    result
+    let mut reader = request_stream(ep, store, addr, action, payload).await?;
+    let mut reply = reader.read().await?;
+    if action == "get_node_info" && let Some(obj) = reply.as_object_mut() {
+        obj.insert("verified_own_territory".into(), json!(reader.own_territory));
+    }
+    Ok(reply)
 }
 
 async fn request_stream(
-    conn: &iroh::endpoint::Connection,
+    ep: &Endpoint,
     store: &BridgeIdentityStore,
+    addr: EndpointAddr,
     action: &str,
     payload: Value,
-) -> Result<(iroh::endpoint::RecvStream, animus_crypto::SessionRecvCipher, bool), String> {
-    let (mut send, recv, cipher, own_territory) = run_client_pq_ake(conn, store).await?;
+) -> Result<RpcReader, String> {
+    let (conn, mut send, recv, cipher, own_territory) = store.connections.open(ep, store, addr).await?;
     let (mut send_c, recv_c) = cipher.split();
 
     let req = json!({
@@ -665,35 +615,33 @@ async fn request_stream(
     write_frame(&mut send, &ct).await?;
     let _ = send.finish();
 
-    Ok((recv, recv_c, own_territory))
+    Ok(RpcReader { conn, recv, cipher: recv_c, remaining: 32, own_territory })
 }
 
-async fn read_response(
-    recv: &mut iroh::endpoint::RecvStream,
-    recv_c: &mut animus_crypto::SessionRecvCipher,
-) -> Result<Value, String> {
-    let resp_ct = read_frame(recv, MAX_RPC_BYTES).await?;
-    let resp_pt = recv_c
-        .decrypt_frame(&resp_ct)
-        .map_err(|e| format!("decrypt response: {e}"))?;
-    let resp: Value = serde_json::from_slice(&resp_pt).map_err(|e| format!("decode resp: {e}"))?;
-    match resp.get("type").and_then(Value::as_str) {
-        Some("client_json") => {
-            let body = resp.get("body_json").and_then(Value::as_str).unwrap_or("{}");
-            serde_json::from_str(body).map_err(|e| format!("decode client_json: {e}"))
+impl RpcReader {
+    async fn read(&mut self) -> Result<Value, String> {
+        let resp_ct = read_frame(&mut self.recv, MAX_RPC_BYTES).await?;
+        let resp_pt = self.cipher
+            .decrypt_frame(&resp_ct)
+            .map_err(|e| format!("decrypt response: {e}"))?;
+        let resp: Value = serde_json::from_slice(&resp_pt).map_err(|e| format!("decode resp: {e}"))?;
+        match resp.get("type").and_then(Value::as_str) {
+            Some("client_json") => {
+                let body = resp.get("body_json").and_then(Value::as_str).unwrap_or("{}");
+                serde_json::from_str(body).map_err(|e| format!("decode client_json: {e}"))
+            }
+            Some("error") => {
+                let code = resp.get("code").and_then(Value::as_str).unwrap_or("error");
+                let msg = resp.get("message").and_then(Value::as_str).unwrap_or("rpc error");
+                Err(format!("{code}: {msg}"))
+            }
+            _ => Ok(resp),
         }
-        Some("error") => {
-            let code = resp.get("code").and_then(Value::as_str).unwrap_or("error");
-            let msg = resp.get("message").and_then(Value::as_str).unwrap_or("rpc error");
-            Err(format!("{code}: {msg}"))
-        }
-        _ => Ok(resp),
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 pub async fn stream_chat_v2_over_endpoint<F>(
-    session: &RpcSession,
     ep: &Endpoint,
     store: &BridgeIdentityStore,
     addr: EndpointAddr,
@@ -706,8 +654,7 @@ pub async fn stream_chat_v2_over_endpoint<F>(
 where
     F: FnMut(Value),
 {
-    let conn = session.connection(ep, addr).await?;
-    let (mut send, mut recv, cipher, _) = run_client_pq_ake(&conn, store).await?;
+    let (_conn, mut send, mut recv, cipher, _) = store.connections.open(ep, store, addr).await?;
     let (mut send_c, mut recv_c) = cipher.split();
 
     let req = json!({
@@ -1224,9 +1171,13 @@ pub extern "system" fn Java_dev_animus_android_IrohBridge_nativeClientCall(
                 .await
                 .clone()
                 .ok_or_else(|| "identity store not started".to_string())?;
-            let call = client_call_v2_over_endpoint(&state_async.session, &ep, &store, addr, &action, payload);
+            let call = client_call_v2_over_endpoint(&ep, &store, addr, &action, payload);
             // A blocking JNI call cannot be interrupted by a Kotlin coroutine timeout.
-            if matches!(action.as_str(), "file_upload" | "phone_upload_attachment") {
+            if matches!(action.as_str(), "get_node_info" | "list_characters" | "phone_wait_updates") {
+                tokio::time::timeout(Duration::from_secs(35), call)
+                    .await
+                    .map_err(|_| format!("{action} timed out"))?
+            } else if matches!(action.as_str(), "file_upload" | "phone_upload_attachment") {
                 tokio::time::timeout(Duration::from_secs(45), call)
                     .await
                     .map_err(|_| "upload timed out".to_string())?
@@ -1313,7 +1264,6 @@ pub extern "system" fn Java_dev_animus_android_IrohBridge_nativeChatStream(
                 .clone()
                 .ok_or_else(|| "identity store not started".to_string())?;
             stream_chat_v2_over_endpoint(
-                &state_async.session,
                 &ep,
                 &store,
                 addr,
@@ -1354,10 +1304,8 @@ pub extern "system" fn Java_dev_animus_android_IrohBridge_nativeShutdown(
         let state_async = Arc::clone(state);
         state.rt.block_on(async move {
             let ep = state_async.endpoint.write().await.take();
-            *state_async.session.transport.write().await = None;
             if let Some(ep) = ep {
                 ep.close().await;
-                *state_async.session.updates.lock().await = None;
             }
             state_async.cached_relays.write().await.clear();
         });
