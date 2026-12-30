@@ -83,3 +83,25 @@ jobs:
       - run: pnpm --dir cloud typecheck
       - run: pnpm --dir client typecheck
       - run: pnpm --dir desktop typecheck
+
+  mobile:
+    name: Android session and bridge
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - run: gradle -p android :app:testDebugUnitTest
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: android/rust-bridge
+      - run: cargo test --locked --manifest-path android/rust-bridge/Cargo.toml
+        if: ${{ !cancelled() }}
